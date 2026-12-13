@@ -8,7 +8,8 @@ commits a variable number of tokens per step (speculative decoding).
 
 Before the first prompt, the chat compiles the backend's decode kernels that are not in the compile
 cache (``kernels()``; after a code change, all of them), several in parallel worker processes,
-then warms up and captures its decode step, so the first turn starts decoding at once.
+then warms representative prefill shapes and captures its decode step. Each turn still pays
+for processing its actual prompt; uncommon shapes can incur additional setup.
 
 Each turn prefills the new prompt tokens, then decodes. A backend whose step is CUDA-graph
 capturable decodes inside one graph of steps feeding up to SYNC_EVERY positions per replay,
@@ -116,6 +117,9 @@ class ChatModel(Protocol):
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """Feed ``ids`` at positions ``start ..`` into the caches; the last token's logits."""
+
+    def warm_prefill(self) -> None:
+        """Warm the family's prompt kernels before any conversation state is live."""
 
     def reply_decoder(self) -> Callable[[list[int], bool], str]:
         """A fresh terminal decoder. Given new IDs and a final flag, return text to append."""
@@ -538,10 +542,11 @@ def compile_kernels(calls: list[tuple]):
 
 
 def prepare(chat: Chat, temperature: float):
-    """Everything the first turn would otherwise wait for: the backend's cold kernels, then the
-    decode warm-up and CUDA-graph capture at ``temperature`` (``Chat.decoder``)."""
+    """Prepare the family's prompt kernels and its decode graph before accepting requests."""
     compile_kernels(chat.model.backend.kernels())
-    with console.status("warming up the decode step"):
+    with console.status("warming up prefill and decode"):
+        chat.cached = []  # warm-up overwrites real cache rows
+        chat.model.warm_prefill()
         chat.decoder(temperature)
         torch.cuda.synchronize()
 

@@ -30,13 +30,15 @@ import typer
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
 from mega_decode.megakernel.spec import SpecStep
-from mega_decode.qwen4 import fast, geometry, mtp, ref, spec
-from mega_decode.qwen4.prefill import prefill_prompt
+from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.ref import CHECKPOINT_REVISION
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
 
 class Reference:
+    """Eager reference *decode*. Prompt tokens use the same batched bf16 prefill as every
+    backend; that path checkpoints GDN state at chunk tips, not at every prompt token."""
+
     capturable = False
     prefill_context: mtp.MTPDrafter | None = None
 
@@ -50,8 +52,9 @@ class Reference:
         return ref.forward_tokens(self.weights, token, int(pos.item()), self.cache)
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        commit = self.prefill_context.commit if self.prefill_context is not None else None
-        return prefill_prompt(self.weights, self.cache, ids, start, commit)
+        context = self.prefill_context
+        commit = context.prefill_commit if context is not None else None
+        return prefill.prefill_prompt(self.weights, self.cache, ids, start, commit)
 
 
 def check_grouped_mm(device: torch.device) -> None:
@@ -294,6 +297,21 @@ class Qwen4ChatModel:
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         return self.backend.prefill(ids, start)
+
+    def warm_prefill(self) -> None:
+        """Warm token-batched kernels outside the first user turn. None of these tokens
+        enter the conversation: its first request rebuilds the caches from position zero."""
+        # Warm dense, mixed and sparse-only attention, including one-token resumes. At eight
+        # experts per token the short and full chunks also straddle grouped MoE's 4096-row
+        # specialization (8 * rows < 32767) when capacity permits.
+        cap = self.max_len
+        end = min(prefill.CHUNK, cap - 1)
+        self.prefill([0] * end, 0)
+        self.prefill([0], end)
+        first = min(32, cap - 2)
+        self.prefill([0] * first, 0)
+        self.prefill([0], first)
+        self.prefill([0] * min(prefill.CHUNK, cap - first - 1), first + 1)
 
     def reply_decoder(self) -> Callable[[list[int], bool], str]:
         decoder = ReplyTextDecoder(self.tokenizer)

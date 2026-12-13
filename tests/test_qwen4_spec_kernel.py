@@ -9,6 +9,8 @@ import torch
 from mega_decode.megakernel.chat import Chat
 from mega_decode.qwen4 import chat, mtp, prefill, ref
 
+from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
+
 pytestmark = pytest.mark.usefixtures("requires_sm100")
 
 
@@ -41,15 +43,22 @@ def make_backends(
 
 @pytest.mark.parametrize("verify_tokens,k", [(None, 3), (4, 4)], ids=["default-T3", "T4"])
 @torch.no_grad()
-def test_spec_graph_matches_host_acceptance_after_batched_prefill(verify_tokens, k):
+def test_spec_graph_matches_host_acceptance_after_batched_prefill(verify_tokens, k, monkeypatch):
+    monkeypatch.setattr(prefill, "CHUNK", 17)
     live, host = make_backends(verify_tokens)
     # Chat captures before prefill and starts the first verify immediately after the prompt.
     conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
     run, input_token, rows = conversation.decoder(0.0)
     assert rows.shape == (1, 1 + k)
-    ids = list(range(ref.CONV_RING - 1))
-    full = host.prefill(ids, 0)
-    logits = live.prefill(ids, 0)
+    ids = torch.arange(ref.CONV_RING - 1, device="cuda")
+    logits = live.prefill(ids.tolist(), 0)
+    cache = ref.Qwen4Cache.empty(live.weights.config, live.cache.max_len)
+    oracle = mtp.MTPDrafter(live.drafter.context.weights, cache.tokens, k - 1)
+    prefill_mtp_oracle(live.weights, ids, 0, cache, oracle)
+    assert_mtp_prefix_close(live.drafter.context, oracle, len(ids))
+
+    # Acceptance is exact only for the same block rounding, including the prefilled caches.
+    full = host.prefill(ids.tolist(), 0)
     torch.testing.assert_close(logits, full, rtol=0, atol=0)
     anchor = full.argmax().reshape(1)
     input_token.copy_(logits.argmax())

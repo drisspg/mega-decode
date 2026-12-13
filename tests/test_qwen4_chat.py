@@ -6,12 +6,26 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._inductor.utils import fresh_cache
 from typer.testing import CliRunner
 
-from mega_decode.megakernel.chat import SYNC_EVERY, Chat, ChatOptions, family_module, run_turn
+from mega_decode.megakernel.chat import (
+    SYNC_EVERY,
+    Chat,
+    ChatOptions,
+    family_module,
+    prepare,
+    run_turn,
+)
 from mega_decode.qwen4 import chat, fast, mtp, prefill, ref
 
-from .qwen4_tiny import compare_logits, fp32_copy
+from .qwen4_tiny import (
+    assert_mtp_prefix_close,
+    compare_logits,
+    fp32_copy,
+    prefill_mtp_oracle,
+    tiny_weights,
+)
 
 
 @pytest.fixture
@@ -195,33 +209,102 @@ def test_batched_prefill_resumes_then_decodes_from_oracle_history(weights, monke
 
 @torch.no_grad()
 def test_batched_prefill_compiled_ops_reuse_prompt_length_variants(weights):
-    cache = ref.Qwen4Cache.empty(weights.config, 96)
-    backend = chat.Reference(weights, cache)
-    for length in (15, 37):
-        backend.prefill(list(range(length)), 0)
-    # These lengths change prompt bounds, not model geometry or the algorithms' tiles.
-    with torch.compiler.set_stance("fail_on_recompile"):
-        for length in (19, 41, 53):
-            logits = backend.prefill(list(range(length)), 0)
+    def exercise(capacity, lengths):
+        backend = chat.Reference(weights, ref.Qwen4Cache.empty(weights.config, capacity))
+        start = 0
+        for count in lengths:
+            logits = backend.prefill(list(range(count)), start)
             assert logits.isfinite().all()
+            start += count
+
+    # Singleton and multi-row paths, including a dense-only prefix, a dense/sparse split,
+    # then sparse-only resumes. Neither convolution ring bounds nor capacity are model shapes.
+    exercise(96, [1, 3, 17, 1, 37])
+    exercise(96, [41])
+    graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    with torch.compiler.set_stance("fail_on_recompile"):
+        for capacity in (96, 144):
+            exercise(capacity, [1, 4, 19, 1, 36])
+            exercise(capacity, [43])
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
+
+
+@torch.no_grad()
+def test_batched_moe_rounding_is_independent_of_first_compile_shape(requires_sm100):
+    # Keep the checkpoint's 256-way softmax and top-8 renormalization, but use narrow experts.
+    cfg = replace(
+        ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=(), hidden_size=64,
+        num_experts=256, moe_intermediate_size=32, shared_intermediate_size=64,
+    )  # fmt: skip
+    w = ref.random_weights(cfg).layers[0].moe
+    generator = torch.Generator(device="cuda").manual_seed(6)
+    x = torch.randn(2048, cfg.hidden_size, device="cuda", generator=generator).bfloat16()
+
+    def compile_then_run(first: int) -> torch.Tensor:
+        torch.compiler.reset()
+        # A cached FX graph from the other order would mask a first-shape-dependent schedule.
+        with fresh_cache():
+            prefill.KERNELS.moe(cfg, w, x[:first])
+            return prefill.KERNELS.moe(cfg, w, x).cpu()
+
+    torch.testing.assert_close(compile_then_run(32), compile_then_run(2048), rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_prepared_chat_prefills_new_turns_without_compiling(requires_sm100):
+    # Start with cold Dynamo guards even if a previous test ran the same model geometry.
+    torch.compiler.reset()
+    model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
+    model.max_len = 8192
+    cfg = ref.KERNEL_TEST_CONFIG
+    model.backend = chat.Reference(
+        ref.random_weights(cfg), ref.Qwen4Cache.empty(cfg, model.max_len)
+    )
+    conversation = Chat(model)
+    prepare(conversation, 0.0)
+    graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    ids = [i % cfg.vocab_size for i in range(5001)]
+    with torch.compiler.set_stance("fail_on_recompile"):
+        # Large MoE row count, sparse-only singleton, then restart below the dense boundary
+        # (2051 rows) and cross it inside the resumed suffix.
+        for end, new in ((5000, 5000), (5001, 1), (2000, 2000), (2100, 100)):
+            logits, fed = conversation.prefill(ids[:end])
+            assert fed == new and logits.isfinite().all()
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
+
+
+def test_compiled_row_shapes_have_independent_model_budgets():
+    # Give each width room only for the singleton and multi-row schedules. A shared cache
+    # would already be full when the second geometry runs its first prompt.
+    @fast.compile_rows
+    def reduce(x):
+        return x.sum(-1)
+
+    def run(width, count):
+        x = torch.arange(count * width).view(count, width)
+        assert torch.equal(reduce(x), x.sum(-1))
+
+    with torch._dynamo.config.patch(recompile_limit=2):
+        for width in (4, 16):
+            for count in (1, 3):
+                run(width, count)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            for width in (16, 4):
+                run(width, 21)
+
+
+@pytest.mark.parametrize(("start", "ids"), [(0, []), (-1, [2]), (62, [2, 3, 4])])
+def test_invalid_batched_prefill_does_not_overwrite_prefix(weights, start, ids):
+    cache = ref.Qwen4Cache.empty(weights.config, 64)
+    cache.tokens.fill_(7)
+    with pytest.raises(ValueError, match="out-of-bounds prefill"):
+        prefill.prefill_prompt(weights, cache, ids, start)
+    assert (cache.tokens == 7).all()
 
 
 @pytest.fixture(scope="module")
 def weights(requires_sm100):
     return tiny_weights()
-
-
-def tiny_weights() -> ref.Qwen4Weights:
-    """Two layers: PLE + GDN, then indexed attention. No HF modeling or checkpoint needed."""
-    config = ref.Qwen4Config(
-        hidden_size=64, vocab_size=96, eos_token_id=1, layer_types=(ref.LINEAR, ref.INDEXED),
-        hc_count=2, hc_lowrank=8, num_q_heads=4, num_kv_heads=2, head_dim=16, rotary_dim=8,
-        linear_k_heads=1, linear_v_heads=2, linear_k_dim=16, linear_v_dim=16,
-        index_heads=2, index_head_dim=8, index_budget=8, num_experts=4, experts_per_token=2,
-        moe_intermediate_size=32, shared_intermediate_size=32, ple_layers=(0,),
-        ple_embed_dim=64, heads_per_ngram=1,
-    )  # fmt: skip
-    return ref.random_weights(config, seed=123)
 
 
 @pytest.mark.parametrize(
@@ -349,42 +432,41 @@ def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path,
     conversation = Chat(model)
     cache = ref.Qwen4Cache.empty(c, capacity)
     oracle = mtp.MTPDrafter(draft_weights, cache.tokens, k - 1, kernels=fast.FAST)
+    host = chat.SpecTorch(weights, ref.Qwen4Cache.empty(c, capacity), draft_weights, k)
     prompt = torch.arange(13, device=device)
     suffix = torch.arange(21, 28, device=device)
 
-    def clean_prefill(ids, start):
-        return prefill.prefill_prompt(weights, cache, ids.tolist(), start, oracle.commit)
-
-    model.stops = {int(clean_prefill(prompt, 0).argmax())}
+    prefill_mtp_oracle(weights, prompt, 0, cache, oracle)
+    model.stops = {int(host.prefill(prompt.tolist(), 0).argmax())}
     stopped = conversation.generate(prompt.tolist(), 5, 0.0, lambda *_: None)
     assert stopped.stopped and stopped.tokens == []
     assert conversation.cached == prompt.tolist()
     model.stops.clear()
     pos = prompt.numel() + suffix.numel()
-    anchor = clean_prefill(suffix, len(prompt)).argmax().reshape(1)
+    prefill_mtp_oracle(weights, suffix, len(prompt), cache, oracle)
+    anchor = host.prefill(suffix.tolist(), len(prompt)).argmax().reshape(1)
+    # Verification can return correct tokens even if the prompt never reached the drafter.
+    # Check the prompt features before another replay overwrites them in the ring.
+    reply = conversation.generate(
+        torch.cat([prompt, suffix]).tolist(),
+        6,
+        0.0,
+        lambda *_: None,
+        on_prefill=lambda: assert_mtp_prefix_close(model.backend.drafter, oracle, pos),
+    )
     expected = anchor.tolist()
-    target = fast.TorchTargetBlock(weights, cache, k)
     while len(expected) < 6:
         positions = torch.arange(pos, pos + k, device=device)
-        drafts = oracle.propose(anchor, positions[:1])
-        logits, features = target(torch.cat([anchor, drafts]), positions[:1])
+        drafts = host.drafter.propose(anchor, positions[:1])
+        logits, features = host.decode.target(torch.cat([anchor, drafts]), positions[:1])
         verified = logits.argmax(-1)
         a = next(
             (i for i, (x, y) in enumerate(zip(drafts.tolist(), verified.tolist())) if x != y),
             k - 1,
         )
-        oracle.commit(features[: a + 1], positions[: a + 1])
+        host.drafter.commit(features[: a + 1], positions[: a + 1])
         expected.extend(verified[: a + 1].tolist())
         anchor = verified[a : a + 1]
         pos += a + 1
-    reply = conversation.generate(torch.cat([prompt, suffix]).tolist(), 6, 0.0, lambda *_: None)
     assert reply.prompt_tokens == len(suffix)
     assert reply.tokens == expected[:6]
-    # Missing per-chunk drafter commits can leave the *tokens* correct (verification corrects
-    # the drafts) but destroy acceptance. All settled MTP KV rows must match the clean branch.
-    end = len(prompt) + len(suffix) - 1
-    for live, clean in (
-        (model.backend.drafter.cache.k, oracle.cache.k),
-        (model.backend.drafter.cache.v, oracle.cache.v),
-    ):
-        torch.testing.assert_close(live[:, :, :end], clean[:, :, :end], rtol=0, atol=0)

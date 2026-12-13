@@ -21,7 +21,7 @@ from typing import Annotated
 import torch
 import typer
 
-from mega_decode.qwen4 import fast, geometry, ref
+from mega_decode.qwen4 import fast, geometry, prefill, ref
 from mega_decode.qwen4.bench_support import (
     benchmark_cuda_graph_stats,
     capture,
@@ -87,11 +87,7 @@ def benchmark_context(
     context = prompt.numel() + 1
     capacity = cache_capacity(context, c.index_group, capacity)
     baseline = ref.Qwen4Cache.empty(c, capacity, device=prompt.device)
-    # Bounded prefill chunks keep the dense attention score and expert workspaces small at 8K.
-    for start in range(0, prompt.numel(), 256):
-        first = ref.forward_tokens(
-            weights, prompt[start : start + 256], start, baseline, kernels=fast.FAST
-        )
+    first = prefill.prefill_prompt(weights, baseline, prompt.tolist(), 0)
     token = first.argmax().reshape(1)
     pos = torch.tensor([prompt.numel()], dtype=torch.int32, device=prompt.device)
     modes = {"staged": "staged", "halves": "halves", "visit": "visit", "megakernel": None}

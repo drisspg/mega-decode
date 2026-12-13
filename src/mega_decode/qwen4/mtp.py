@@ -13,14 +13,14 @@ parity with either runtime's fused kernels. Draft rounding affects acceptance, n
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-from mega_decode.qwen4 import ref
+from mega_decode.qwen4 import fast, ref
 
 
 @dataclass(frozen=True)
@@ -131,6 +131,28 @@ def forward_tokens(
     return F.linear(mixed, weights.decoder.lm_head).float(), h
 
 
+def project_context(
+    weights: MTPWeights,
+    hidden: torch.Tensor,
+    tokens: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Project true target features and successor tokens to MTP K, V and raw index keys."""
+    cfg = weights.decoder.config
+    layer = weights.decoder.layers[0]
+    x, _ = ref.hyper_connection(cfg, layer.attn_hc, fuse_inputs(weights, hidden, tokens))
+    attn = layer.mixer
+    head_shape = (-1, cfg.num_kv_heads, cfg.head_dim)
+    k = ref.rms_norm(F.linear(x, attn.k).view(head_shape), attn.k_norm, cfg.rms_eps)
+    k = ref.rope(k.transpose(0, 1), cos, sin)
+    v = F.linear(x, attn.v).view(head_shape).transpose(0, 1)
+    return k, v, F.linear(x, attn.index_qk[-cfg.index_head_dim :])
+
+
+prefill_projection = fast.compile_rows(project_context)
+
+
 class MTPDrafter:
     """The MTP ``DraftModel`` for ``megakernel.spec.SpecStep``. Reads ``target_tokens`` from
     the target's position-indexed cache after every verify or prefill. Its own cache stores
@@ -155,7 +177,10 @@ class MTPDrafter:
         self.cache = ref.Qwen4Cache.empty(config, target_tokens.numel(), target_tokens.device)
         self.features = weights.decoder.embed.new_zeros((ref.CONV_RING, config.hc_size))
 
-    @torch.no_grad()
+    def prefill_commit(self, features: torch.Tensor, positions: torch.Tensor) -> None:
+        """Use the row-batched projection on prompt chunks, not on decode/oracle commits."""
+        self._commit(features, positions, prefill_projection)
+
     def commit(
         self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None
     ) -> None:
@@ -163,28 +188,26 @@ class MTPDrafter:
         only needs the layer input, not the attention output, MoE or logits. All rows may be
         written regardless of ``last``: the next proposal starts at the first pending pair.
         """
+        self._commit(features, positions, project_context)
+
+    @torch.no_grad()
+    def _commit(self, features: torch.Tensor, positions: torch.Tensor, project: Callable) -> None:
         positions = positions.long()
         cfg = self.weights.decoder.config
-        layer = self.weights.decoder.layers[0]
         # At the first token there is no preceding target feature. Write that dummy pair to
         # the final KV slot; it is masked until a future real row overwrites it.
         predecessor = self.features[(positions[:1] - 1) % self.features.shape[0]]
-        h = fuse_inputs(
-            self.weights, torch.cat([predecessor, features[:-1]]), self.target_tokens[positions]
-        )
-        ref.write_ring(self.features, positions, features)
-        x, _ = ref.hyper_connection(cfg, layer.attn_hc, h)
+        hidden = torch.cat([predecessor, features[:-1]])
         rows = (positions - 1) % self.cache.max_len
         cos, sin = ref.rope_cos_sin(cfg, rows)
-        attn = layer.mixer
-        head_shape = (-1, cfg.num_kv_heads, cfg.head_dim)
-        k = ref.rms_norm(F.linear(x, attn.k).view(head_shape), attn.k_norm, cfg.rms_eps)
-        self.cache.k[0][:, rows] = ref.rope(k.transpose(0, 1), cos, sin)
-        self.cache.v[0][:, rows] = F.linear(x, attn.v).view(head_shape).transpose(0, 1)
-        self.cache.index_k[0, rows] = F.linear(x, attn.index_qk[-cfg.index_head_dim :])
+        k, v, index_k = project(self.weights, hidden, self.target_tokens[positions], cos, sin)
+        ref.write_ring(self.features, positions, features)
+        self.cache.k[0][:, rows] = k
+        self.cache.v[0][:, rows] = v
+        self.cache.index_k[0, rows] = index_k
         group = cfg.index_group
         groups = ref.touched_groups(rows, group, self.cache.max_len // group)
-        ref.pool_index_groups(cfg, attn, self.cache, 0, groups)
+        ref.pool_index_groups(cfg, self.weights.decoder.layers[0].mixer, self.cache, 0, groups)
 
     @torch.no_grad()
     def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:

@@ -11,7 +11,7 @@ from types import ModuleType
 import pytest
 import torch
 
-from mega_decode.qwen4.ref import weights_from_hf
+from mega_decode.qwen4 import mtp, ref
 
 
 def transformers_qwen4() -> ModuleType:
@@ -73,7 +73,7 @@ def tiny_models(monkeypatch: pytest.MonkeyPatch):
     """The same bf16 weights as HF's eager text decoder and as the torch oracle."""
     force_torch_gdn(monkeypatch)
     hf = tiny_hf_model()
-    return hf, weights_from_hf(hf)
+    return hf, ref.weights_from_hf(hf)
 
 
 def save_tiny_checkpoint(hf, path: Path) -> Path:
@@ -101,6 +101,54 @@ def save_tiny_checkpoint(hf, path: Path) -> Path:
         json.dumps({"model_type": "qwen4_moe", "text_config": text_config})
     )
     return path
+
+
+def tiny_weights() -> ref.Qwen4Weights:
+    """Two layers: PLE + GDN, then indexed attention. No HF modeling or checkpoint needed."""
+    config = ref.Qwen4Config(
+        hidden_size=64, vocab_size=96, eos_token_id=1, layer_types=(ref.LINEAR, ref.INDEXED),
+        hc_count=2, hc_lowrank=8, num_q_heads=4, num_kv_heads=2, head_dim=16, rotary_dim=8,
+        linear_k_heads=1, linear_v_heads=2, linear_k_dim=16, linear_v_dim=16,
+        index_heads=2, index_head_dim=8, index_budget=8, num_experts=4, experts_per_token=2,
+        moe_intermediate_size=32, shared_intermediate_size=32, ple_layers=(0,),
+        ple_embed_dim=64, heads_per_ngram=1,
+    )  # fmt: skip
+    return ref.random_weights(config, seed=123)
+
+
+def prefill_mtp_oracle(
+    weights: ref.Qwen4Weights,
+    tokens: torch.Tensor,
+    start: int,
+    cache: ref.Qwen4Cache,
+    drafter: mtp.MTPDrafter,
+) -> None:
+    rows = start + torch.arange(tokens.numel(), device=tokens.device)
+    ref.forward_tokens(
+        weights, tokens, start, cache, observe=lambda features: drafter.commit(features, rows)
+    )
+
+
+def assert_mtp_prefix_close(actual: mtp.MTPDrafter, oracle: mtp.MTPDrafter, end: int) -> None:
+    # KV has one fewer row than target features: the last token's successor is still pending.
+    pairs = end - 1
+    groups = pairs // oracle.weights.decoder.config.index_group
+    for name, got, want in (
+        ("k", actual.cache.k[:, :, :pairs], oracle.cache.k[:, :, :pairs]),
+        ("v", actual.cache.v[:, :, :pairs], oracle.cache.v[:, :, :pairs]),
+        ("raw index", actual.cache.index_k[:, :pairs], oracle.cache.index_k[:, :pairs]),
+        (
+            "pooled index",
+            actual.cache.index_groups[:, :groups],
+            oracle.cache.index_groups[:, :groups],
+        ),
+        ("features", actual.features[:end], oracle.features[:end]),
+    ):
+        # Batched target sublayers and the MTP projections round differently. Allow a few
+        # bf16 ulps of each oracle row's scale, so a missing or shifted row cannot hide.
+        scale = want.float().abs().amax(-1)
+        delta = (got.float() - want.float()).abs().amax(-1)
+        assert (delta <= 4 * torch.finfo(torch.bfloat16).eps * scale).all(), (name, delta, scale)
 
 
 def fp32_copy(value):

@@ -814,23 +814,18 @@ def recurrent_gated_delta_rule(q, k, v, g, beta, state, *, save_state=None):
     return out.transpose(1, 2).contiguous().to(dtype), state
 
 
-def hyper_connection(
-    config: Qwen4Config, hc: HyperConnection, h: torch.Tensor, *, joint_projection: bool = False
-):
+def hyper_connection(config: Qwen4Config, hc: HyperConnection, h: torch.Tensor):
     """HF's ``GatedResidual`` on the streams ``h`` (tokens, hc_size): the mixed input
     (tokens, hidden) and the per-stream output weights (tokens, hc_count), None without
     ``inject``."""
+    normed = rms_norm(h, hc.norm, config.rms_eps, group=config.hidden_size)
+    down = F.linear(normed, hc.down)
+    injection = F.linear(normed, hc.inject) if hc.inject is not None else None
+    return mix_streams(config, hc, normed, down, injection)
+
+
+def mix_streams(config, hc, normed, down, injection):
     n, size = config.hc_count, config.hidden_size
-    normed = rms_norm(h, hc.norm, config.rms_eps, group=size)
-    if joint_projection and hc.inject is not None:
-        # The four-row injection GEMM would stream the same wide activation a second time.
-        # Pad output channels for the BF16 GEMM; neither the weights nor the cache change.
-        w = torch.cat((hc.down, hc.inject))
-        both = F.linear(normed, F.pad(w, (0, 0, 0, -w.shape[0] % 16)))
-        down, injection = both[:, : w.shape[0]].split((hc.down.shape[0], n), dim=-1)
-    else:
-        down = F.linear(normed, hc.down)
-        injection = F.linear(normed, hc.inject) if hc.inject is not None else None
     mix = torch.sigmoid(F.linear(F.silu(down / n), hc.up)).unflatten(-1, (n, size))
     mixed = (mix * normed.unflatten(-1, (n, size))).mean(dim=-2)
     return mixed, None if injection is None else 2 * torch.sigmoid(injection / n)
@@ -861,11 +856,10 @@ def ngram_ids(config: Qwen4Config, w: PLE, tokens: torch.Tensor, positions: torc
     return torch.cat(blocks, dim=-1)
 
 
-def ple(config, w: PLE, cache: Qwen4Cache, slot: int, h, positions, start):
-    """HF's ``Qwen4MoeTextPLELayer``: the streams' gated n-gram value plus its dilated
-    convolution (tokens, hc_size), to add to ``h``."""
+def ple_values(config, w: PLE, tokens, h, positions):
+    """Gated n-gram values and their normalized convolution inputs, (tokens, hc_size)."""
     n, size = config.hc_count, config.hidden_size
-    embeddings = F.embedding(ngram_ids(config, w, cache.tokens, positions), w.table).flatten(-2)
+    embeddings = F.embedding(ngram_ids(config, w, tokens, positions), w.table).flatten(-2)
     key = rms_norm(F.linear(embeddings, w.key), w.norm_key, config.rms_eps, group=size)
     value = F.linear(embeddings, w.value)
     query = rms_norm(h, w.norm_query, config.rms_eps, group=size)
@@ -873,7 +867,13 @@ def ple(config, w: PLE, cache: Qwen4Cache, slot: int, h, positions, start):
     gate = gate / math.sqrt(size)
     gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
     gated = (torch.sigmoid(gate) * value.unsqueeze(-2)).flatten(-2)
-    normed = rms_norm(gated, w.norm_conv, config.rms_eps, group=size)
+    return gated, rms_norm(gated, w.norm_conv, config.rms_eps, group=size)
+
+
+def ple(config, w: PLE, cache: Qwen4Cache, slot: int, h, positions, start):
+    """HF's ``Qwen4MoeTextPLELayer``: the streams' gated n-gram value plus its dilated
+    convolution (tokens, hc_size), to add to ``h``."""
+    gated, normed = ple_values(config, w, cache.tokens, h, positions)
     conv = causal_conv(
         cache.ple_conv[slot], normed, w.conv, positions, start,
         state=config.ple_state, dilation=config.ngram_size,

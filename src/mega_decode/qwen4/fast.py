@@ -1,7 +1,7 @@
 """Batched torch operations and CUDA-graph capturable Qwen4 decode."""
 
 from collections.abc import Callable
-from functools import wraps
+from functools import cache, wraps
 
 import torch
 import torch.nn.functional as F
@@ -9,20 +9,41 @@ import torch.nn.functional as F
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.spec import check_rewind, verify_block
 
+# Timing can change reduction order. Even without timing, Inductor uses the first row count
+# to tile persistent reductions unless batch_invariant canonicalizes their size hint.
+PREFILL_COMPILE_OPTIONS = {
+    "emulate_precision_casts": True,
+    "deterministic": True,
+    "batch_invariant": True,
+    "triton.autotune_pointwise": False,
+    "max_autotune": False,
+    "max_autotune_pointwise": False,
+    "max_autotune_gemm": False,
+    "coordinate_descent_tuning": False,
+    "benchmark_kernel": False,
+    "benchmark_fusion": False,
+}
+
 
 def compile_rows(fn: Callable) -> Callable:
     """Compile GEMMs and pointwise ops with fixed model geometry and a dynamic token axis.
 
     Tensor arguments are token-major activations; weights are passed in the model dataclasses.
+    Separate model widths should not consume each other's Dynamo recompilation budget.
     """
-    compiled = torch.compile(fn, fullgraph=True, options={"emulate_precision_casts": True})
+
+    @cache
+    def region(row_shapes):
+        return torch.compile(
+            fn, fullgraph=True, isolate_recompiles=True, options=PREFILL_COMPILE_OPTIONS
+        )
 
     @wraps(fn)
     def call(*args):
-        for arg in args:
-            if isinstance(arg, torch.Tensor):
-                torch._dynamo.maybe_mark_dynamic(arg, 0)
-        return compiled(*args)
+        rows = [arg for arg in args if isinstance(arg, torch.Tensor)]
+        for arg in rows:
+            torch._dynamo.maybe_mark_dynamic(arg, 0)
+        return region(tuple(arg.shape[1:] for arg in rows))(*args)
 
     return call
 

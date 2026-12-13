@@ -10,7 +10,6 @@ the L2-normalized queries and keys enter the rule in bf16.
 
 import torch
 import torch.nn.functional as F
-from attn_gym.linear import causal_conv1d, chunk_gdn
 
 from mega_decode.qwen4.fast import compile_rows
 from mega_decode.qwen4.ref import (
@@ -56,6 +55,8 @@ def gated_delta_rule(q, k, v, g, beta, state: torch.Tensor | None):
     the fp32 ``state`` (1, v_heads, k_dim, v_dim), None for zeros; returns (bf16 output, fp32
     final state). Zero-pads head dimensions below the kernels' smallest: padded key components
     and value columns stay zero through the recurrence, so the padding is exact."""
+    from attn_gym.linear import chunk_gdn  # loads CuTeDSL: only when prefill runs
+
     k_dim, v_dim = q.shape[-1], v.shape[-1]
     dim = max(KERNEL_HEAD_DIM, k_dim, v_dim)
     if dim > min(k_dim, v_dim):
@@ -65,9 +66,10 @@ def gated_delta_rule(q, k, v, g, beta, state: torch.Tensor | None):
             state = F.pad(state, (0, dim - v_dim, 0, dim - k_dim))
     if state is not None:
         state = state.transpose(-1, -2).contiguous()  # the kernels' (.., v_dim, k_dim)
+    # Fixed configurations: benchmarking candidates (Triton, off SM100) can change bits.
     out, final = chunk_gdn(
         q[None], k[None], v[None], g[None], beta[None], state,
-        scale=k_dim**-0.5, output_final_state=True,
+        scale=k_dim**-0.5, output_final_state=True, kernel_options={"autotune": False},
     )  # fmt: skip
     return out[0, ..., :v_dim], final.transpose(-1, -2)[..., :k_dim, :v_dim]
 
@@ -83,15 +85,20 @@ def linear_attention(
 ) -> torch.Tensor:
     """``ref.linear_attention`` for the tokens ``x`` (tokens, hidden) at ``positions`` (start,
     start + 1, ..; ``start`` on the host): updates the layer's convolution ring and writes its
-    state after the last position."""
-    ring, mixed = cache.conv[slot], F.linear(x, w.qkv)
-    history = ring_history(ring, positions, config.linear_conv - 1)
-    qkv = causal_conv1d(mixed[None], w.conv, activation="silu", initial_state=history[None])[0]
+    state after the last position. From position 0 it reads neither cache."""
+    from attn_gym.linear import causal_conv1d
+
+    if not isinstance(start, int):
+        raise TypeError("batched prefill needs a host start position")
+    ring, states, mixed = cache.conv[slot], cache.state[slot], F.linear(x, w.qkv)
+    history = state = None
+    if start:
+        history = ring_history(ring, positions, config.linear_conv - 1)[None]
+        # One-element index tensors: a 0-d device index would be read on the host.
+        state = states[(positions[:1] - 1) % STATE_RING]
+    qkv = causal_conv1d(mixed[None], w.conv, activation="silu", initial_state=history)[0]
     write_ring(ring, positions, mixed)
     q, k, v, beta, g = rule_inputs(config, w, x, qkv)
-    states = cache.state[slot]
-    # One-element index tensors: a 0-d device index would be read on the host.
-    state = states[(positions[:1] - 1) % STATE_RING] if start else None
     out, state = gated_delta_rule(q, k, v, g, beta, state)
     states[positions[-1:] % STATE_RING] = state
     return output(config, w, x, out)

@@ -11,9 +11,7 @@ from mega_decode.qwen4.ref import INDEXED, IndexedAttention, Qwen4Cache, Qwen4Co
 
 from .qwen4_tiny import compare_logits, fp32_copy
 
-pytestmark = pytest.mark.usefixtures(
-    "requires_sm100", "fp32_bf16_matmul_reductions", "isolated_model_compiles"
-)
+pytestmark = pytest.mark.usefixtures("requires_sm100", "fp32_bf16_matmul_reductions")
 
 # Two complete groups per query: rows at positions < 11 attend densely.
 TINY = Qwen4Config(
@@ -117,11 +115,26 @@ def test_matches_oracle_given_its_selection(config, max_len, chunks, monkeypatch
         assert metrics["passed"], (i, metrics)
 
 
-@pytest.mark.parametrize(("config", "prefix", "count"), [(TINY, 9, 40), (REAL, 2047, 2100)])
-def test_selection_is_ranked_causal_and_repeatable(config, prefix, count):
+@pytest.mark.parametrize(
+    ("config", "prefix", "count", "slab_rows"),
+    [
+        (TINY, 9, 40, None),
+        (TINY, 9, 40, 10),  # 38 scored rows: three slabs and a partial tail
+        (REAL, 2047, 2100, None),
+        (REAL, 2047, 2100, 600),  # 2096 scored rows: three slabs and a partial tail
+    ],
+    ids=["tiny", "tiny-slabs", "real-width", "real-width-slabs"],
+)
+def test_selection_is_ranked_causal_and_repeatable(config, prefix, count, slab_rows, monkeypatch):
     """Each scored row keeps a top-scoring set of the budget's size among its complete groups,
     sorted, and the same set on every call, even with scores tied at the cutoff (a group whose
-    ReLU'd dots all vanish scores 0, common just past the budget)."""
+    ReLU'd dots all vanish scores 0, common just past the budget). Rows of later score slabs
+    see the groups complete at their own positions."""
+    if slab_rows is not None:
+        groups = (prefix + count) // config.index_group
+        monkeypatch.setattr(
+            prefill, "SCORE_SLAB_BYTES", slab_rows * 4 * config.index_heads * groups
+        )
     w = attention_weights(config, 11)
     cache = Qwen4Cache.empty(config, 8192 if config is REAL else 64)
     run_chunks(prefill.indexed_attention, config, w, cache, [prefix], seed=12)
@@ -156,18 +169,16 @@ def test_selection_is_ranked_causal_and_repeatable(config, prefix, count):
 
 
 def test_ignores_unwritten_cache_rows_and_repeats_bitwise():
-    """Rows at or after the prompt end (including the open pool group) never reach the
-    output, and a repeated call sums in the same order."""
+    """Each chunk reads only rows already written (rows at or after its end, including the
+    open pool group, never reach the output), and a repeated call sums in the same order."""
     config, max_len, chunks = REAL, 8192, [2001, 2600]
     w = attention_weights(config, 5)
     outs = []
     for poison in (False, True, True):
         cache = Qwen4Cache.empty(config, max_len)
         if poison:
-            end = sum(chunks)
-            for tensor in (cache.k[:, :, end:], cache.v[:, :, end:], cache.index_k[:, end:]):
+            for tensor in (cache.k, cache.v, cache.index_k, cache.index_groups):
                 tensor.fill_(float("nan"))
-            cache.index_groups[:, end // config.index_group :].fill_(float("nan"))
         outs.append(run_chunks(prefill.indexed_attention, config, w, cache, chunks, seed=9))
     for clean, *poisoned in zip(*outs, strict=True):
         assert torch.isfinite(clean).all()

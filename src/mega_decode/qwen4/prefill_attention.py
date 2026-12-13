@@ -4,18 +4,20 @@ position, without its dense (tokens, keys) scores.
 A query at position ``p`` sees the tokens of its top ``index_budget / index_group`` complete
 key groups (group ``g`` is complete for ``p`` iff ``(g + 1) * index_group <= p + 1``) plus
 those of its own incomplete group. While ``p`` has at most that many complete groups it sees
-every earlier token, so those rows run dense causal attention (cuDNN SDPA) and skip the indexer.
+every earlier token, so those rows run dense causal attention (flash SDPA) and skip the indexer.
 Later rows score the visible groups with GEMMs over slabs of rows whose fp32 head dot products
 fit in ``SCORE_SLAB_BYTES`` (512 MiB; a short prompt's slab may hold every group). They attend
 to the selected groups with Attention Gym's ``paged_sparse_decode``. Its shared-source window
 adds the incomplete group; it reads the position-indexed KV caches through page views, without
 copies. No (tokens, keys) attention scores are materialized.
 
-Numerics differ from the oracle's eager attention in summation order and in the tiled softmax's
-probability rounding (HF rounds probabilities to bf16 before the value GEMM), and in
-tie-breaking: a group whose ReLU'd dot products all vanish scores exactly zero. ATen's top-k
-may keep different tied groups than HF's. Sorting the chosen IDs fixes the attention reduction
-order for that set; repeatability on the pinned stack is tested, not a cross-version tie policy.
+Numerics differ from the oracle's eager attention in summation order and in the softmax: HF
+rounds normalized probabilities to bf16 before the value GEMM, while the tiled kernels round
+each tile's unnormalized exponentials, rescale the running sums online and normalize at the
+end. They also differ in tie-breaking: a group whose ReLU'd dot products all vanish scores
+exactly zero, and ATen's top-k may keep different tied groups than HF's. Sorting the chosen IDs
+fixes the attention reduction order for that set; repeatability on the pinned stack is tested,
+not a cross-version tie policy.
 """
 
 import math
@@ -24,13 +26,13 @@ import torch
 import torch.nn.functional as F
 from attn_gym.sparse import PagedKV, paged_sparse_decode
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.attention.bias import causal_lower_right
 
-from .fast import compile_rows
+from .fast import PREFILL_COMPILE_OPTIONS, compile_rows
 from .ref import IndexedAttention, Qwen4Cache, Qwen4Config, pool_index_groups, rms_norm, rope
 
 PAGE = 64  # positions per page of the KV cache views
 SCORE_SLAB_BYTES = 1 << 29  # bound on one slab's fp32 (rows, index_heads, groups) dot products
-SDPA_BACKENDS = [SDPBackend.CUDNN_ATTENTION, SDPBackend.FLASH_ATTENTION]  # fused only
 
 
 def page_size(capacity: int) -> int:
@@ -83,20 +85,23 @@ def gated_output(w: IndexedAttention, out, gate):
 
 def dense_attention(q: torch.Tensor, cache: Qwen4Cache, slot: int, start: int) -> torch.Tensor:
     """Causal GQA of the queries ``q`` (tokens, heads, d) at ``start ..`` over every cached key
-    up to each. A resumed prefix pads the queries to start at position 0 (at most
-    ``dense_positions`` rows): cuDNN's causal mask aligns queries and keys at the top left, and
-    PyTorch routes lower-right causal masks only to kernels 2.5-4x slower at these shapes."""
-    end = start + q.shape[0]
-    queries = F.pad(q.transpose(0, 1)[None], (0, 0, start, 0))
+    up to each, as contiguous (tokens, heads, d). Flash attention aligns a lower-right causal
+    mask natively and needs no per-length plan; cuDNN costs ~50 ms to plan each new length."""
+    count = q.shape[0]
+    end = start + count
     keys, values = cache.k[slot, None, :, :end], cache.v[slot, None, :, :end]
-    with sdpa_kernel(SDPA_BACKENDS, set_priority=True):
+    with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
         out = F.scaled_dot_product_attention(
-            queries, keys, values, is_causal=True, enable_gqa=True
+            q.transpose(0, 1)[None],
+            keys,
+            values,
+            attn_mask=causal_lower_right(count, end),
+            enable_gqa=True,
         )
-    return out[0, :, start:].transpose(0, 1)
+    return out[0].transpose(0, 1)
 
 
-@torch.compile(dynamic=True, fullgraph=True)
+@torch.compile(dynamic=True, fullgraph=True, options=PREFILL_COMPILE_OPTIONS)
 def visible_scores(dots: torch.Tensor, first: int, group: int) -> torch.Tensor:
     """HF's indexer scores up to the positive scale ``1 / sqrt(index_dim)``: fp32 (rows, groups)
     from the head dot products (rows, index_heads, groups) of positions ``first ..``, -inf at
@@ -165,9 +170,10 @@ def indexed_attention(
     cache.k[slot, :, start:end] = k.transpose(0, 1)
     cache.v[slot, :, start:end] = v.transpose(0, 1)
     cache.index_k[slot, start:end] = index_k
-    pool_index_groups(
-        config, w, cache, slot, torch.arange(start // group, end // group, device=x.device)
-    )
+    if start // group < end // group:
+        pool_index_groups(
+            config, w, cache, slot, torch.arange(start // group, end // group, device=x.device)
+        )
 
     dense = min(count, max(0, dense_positions(config) - start))
     parts = []
