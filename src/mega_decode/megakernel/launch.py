@@ -1,0 +1,128 @@
+"""The host side of the megakernels' launches: instruction tables dealt to CTAs, a one-launch
+dependency chain's state (``Launch``), and reading tagged scratch."""
+
+from collections.abc import Iterable
+
+import torch
+from attn_gym.warpdrive import compat
+
+from .constants import SMEM_BYTES
+from .table import layout_static
+from .tagged import scratch_offsets
+
+
+def device_gpu_arch(device: torch.device | str) -> str:
+    """CuTeDSL compile target of a TMA runner's device, not the ambient CUDA device."""
+    major, minor = torch.cuda.get_device_capability(device)
+    gpu_arch = f"sm_{major}{minor}a"
+    if gpu_arch not in compat.Arch.__members__:
+        raise ValueError(f"CuTeDSL {compat.CUTEDSL_VERSION} cannot target {gpu_arch} on {device}")
+    return gpu_arch
+
+
+def device_smem_bytes(device: torch.device | str) -> int:
+    """Per-block opt-in shared memory, capped at the budget used to size the kernels."""
+    return min(torch.cuda.get_device_properties(device).shared_memory_per_block_optin, SMEM_BYTES)
+
+
+def deal(rows: list[list[int]], ctas: int) -> list[list[list[int]]]:
+    """``rows`` (in dependency order) dealt round-robin over ``ctas`` lists."""
+    return [rows[c::ctas] for c in range(ctas)]
+
+
+def table_of(lists: list[list[list[int]]], words: int) -> torch.Tensor:
+    """Per-CTA row lists (each row its first ``words - 1`` words) as an int32 ``(slots * ctas,
+    words)`` table (``layout_static``), each row ending in its index."""
+    return index_rows(layout_static(lists, words))
+
+
+def index_rows(rows: list[list[int]], first: int = 0) -> torch.Tensor:
+    """``rows`` as an int32 table, each ending in its index ``first + i`` (the trace's row ID)."""
+    return torch.tensor([row + [first + i] for i, row in enumerate(rows)], dtype=torch.int32)
+
+
+def tagged_values(words: torch.Tensor) -> torch.Tensor:
+    """The fp32 values of int64 tagged words (``tagged.pack_tagged``: value bits low), ignoring
+    their tags."""
+    return words.view(torch.int32)[..., 0::2].view(torch.float32)
+
+
+class Launch:
+    """One kernel's launch state as a one-launch dependency chain (``tagged.advance_epoch``):
+    its instruction table (``build(op, ctas)``), tagged scratch (``op.scratch_shapes``: words
+    per buffer), ``[epoch, finished CTAs]`` state and a placeholder trace buffer argument, which
+    a traced runner replaces with its session's. ``trace``: compile ``op`` with that trace
+    backend, recording up to ``trace_events`` events per role (default: 32 per table row of a
+    CTA, which covers a work item, its regions and a few ring waits). Launches sharing one must
+    run one at a time in stream order. A graph owner must retire or zero both state and scratch
+    in that stream before the 32-bit epoch repeats (``LaunchEpochs``)."""
+
+    # Bound on first use: leased and private generations may issue the same readiness tag.
+    leased: bool | None = None
+    # Readiness flags in a model's workspace but outside the packed tagged scratch.
+    epoch_flags: tuple[torch.Tensor, ...] = ()
+
+    def __init__(
+        self, op, build, device, trace: str | None = None, trace_events: int | None = None
+    ):
+        device = torch.device(device)
+        self.device = device
+        self.workspace, self.max_ctas = op.work.launch_args(device)
+        self.table = build(op, self.max_ctas).to(device)
+        if trace is not None:
+            if trace_events is None:
+                trace_events = 32 * -(-self.table.shape[0] // self.max_ctas) + 64
+            op = op.with_settings(trace_backend=trace, trace_events_per_role=trace_events)
+            self.workspace = op.work.launch_args(device)[0]  # the traced kernel's stream
+        self.op = op
+        self.offsets, size = scratch_offsets(op.scratch_shapes)
+        self.scratch = torch.zeros(size, device=device, dtype=torch.int64)
+        self.state = torch.zeros(2, device=device, dtype=torch.int32)
+        self.trace_buffer = torch.zeros(1, device=device, dtype=torch.int64)
+
+    def values(self, name: str) -> torch.Tensor:
+        """The fp32 values of tagged buffer ``name``."""
+        offset = self.offsets[name]
+        return tagged_values(self.scratch[offset : offset + self.op.scratch_shapes[name]])
+
+
+class LaunchEpochs:
+    """Bound 32-bit generations across stream-ordered batches of launches, including replays.
+
+    ``per_step`` bounds the advances of each private launch. A leased generation bank starts
+    at ``arange(phases)`` and advances by ``phases`` per step before publishing ``slot + 1``.
+    Reserve outside capture on the launch stream, before each batch. The reset preserves
+    the pointers held by captured graphs.
+    """
+
+    def __init__(
+        self,
+        launches: Iterable[Launch],
+        per_step: int,
+        *,
+        generations: torch.Tensor | None = None,
+        scratch: Iterable[torch.Tensor] = (),
+    ):
+        self.buffers = tuple(scratch) + tuple(
+            buf
+            for launch in dict.fromkeys(launches)
+            for buf in (launch.scratch, launch.state, *launch.epoch_flags)
+        )
+        self.generations = generations
+        phases = 0 if generations is None else generations.numel()
+        # After n steps the largest leased tag is (n + 1) * phases; zero is never a tag.
+        self.capacity = (2**32 - 1 - phases) // max(per_step, phases)
+        self.remaining = self.capacity
+
+    def reserve_steps(self, steps: int) -> None:
+        if not 0 <= steps <= self.capacity:
+            raise ValueError(
+                f"cannot reserve {steps} steps in an epoch lifetime of {self.capacity}"
+            )
+        if steps > self.remaining:
+            for buf in self.buffers:
+                buf.zero_()
+            if self.generations is not None:
+                torch.arange(self.generations.numel(), out=self.generations)
+            self.remaining = self.capacity
+        self.remaining -= steps
