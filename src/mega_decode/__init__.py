@@ -1,1 +1,1 @@
-"""A single-GPU Inkling application built on Attention Gym’s Warpdrive examples."""
+"""Single-GPU Inkling and Qwen4 decoders built on Warpdrive."""

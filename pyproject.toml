@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mega-decode"
 version = "0.1.0"
-description = "Run Inkling 2 Mini and a local Pi coding agent with Warpdrive"
+description = "Run Inkling 2 Mini or Qwen4-35B-A3B with Warpdrive and a local Pi coding agent"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 license = "BSD-3-Clause"
