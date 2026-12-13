@@ -1,4 +1,7 @@
-"""CUDA-graph capturable Qwen4 decode: device-position cache reads and grouped expert GEMMs."""
+"""Batched torch operations and CUDA-graph capturable Qwen4 decode."""
+
+from collections.abc import Callable
+from functools import wraps
 
 import torch
 import torch.nn.functional as F
@@ -7,30 +10,55 @@ from mega_decode.qwen4 import ref
 from mega_decode.qwen4.spec import check_rewind, verify_block
 
 
+def compile_rows(fn: Callable) -> Callable:
+    """Compile GEMMs and pointwise ops with fixed model geometry and a dynamic token axis.
+
+    Tensor arguments are token-major activations; weights are passed in the model dataclasses.
+    """
+    compiled = torch.compile(fn, fullgraph=True, options={"emulate_precision_casts": True})
+
+    @wraps(fn)
+    def call(*args):
+        for arg in args:
+            if isinstance(arg, torch.Tensor):
+                torch._dynamo.maybe_mark_dynamic(arg, 0)
+        return compiled(*args)
+
+    return call
+
+
 def grouped_moe(config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor) -> torch.Tensor:
     """Run only the routed experts, with static-size buffers and no host routing decisions."""
     weights, experts = ref.route(config, w, x)
     tokens, k = experts.shape
-    sorted_experts, order = experts.flatten().sort()
+    # Radix-sort IDs, not wide integers: one byte covers the checkpoint's 256 experts.
+    key_dtype = torch.uint8 if config.num_experts <= 256 else torch.int32
+    sorted_experts, order = experts.flatten().to(key_dtype).sort()
     # The end row of each expert's group (empty groups repeat the preceding offset).
     offsets = torch.searchsorted(
         sorted_experts,
-        torch.arange(config.num_experts, device=x.device),
+        torch.arange(config.num_experts, device=x.device, dtype=key_dtype),
         right=True,
         out_int32=True,
     )
-    token = order // k
-    rows = x[token]
-    gate, up = F.grouped_mm(rows, w.gate_up.transpose(1, 2), offs=offsets).chunk(2, dim=-1)
+    gate, up = F.grouped_mm(x[order // k], w.gate_up.transpose(1, 2), offs=offsets).chunk(
+        2, dim=-1
+    )
     down = F.grouped_mm(F.silu(gate) * up, w.down.transpose(1, 2), offs=offsets)
-    weighted = down * weights.flatten()[order, None]
-    # HF adds one expert at a time in ascending order, rounding each sum to bf16.
-    # A decode step has one token, so its rows are already in that order.
-    if tokens > 1:
-        weighted = weighted[token.argsort(stable=True)]
-    first, *rest = weighted.view(tokens, k, -1).unbind(1)
-    routed = first
-    for contribution in rest:
+    # HF rounds each contribution and adds them in ascending expert order. Sort the k
+    # slots of each token, not the expanded activation matrix, and fuse the gathers/sum.
+    if tokens == 1:
+        contributions = (down * weights.flatten()[order, None]).view(1, k, -1).unbind(1)
+    else:
+        inverse = torch.empty_like(order).scatter_(
+            0, order, torch.arange(order.numel(), device=x.device)
+        )
+        # The row order within each token is also its expert order in the grouped GEMM.
+        rows, slots = inverse.view_as(experts).sort(dim=1)
+        gates = weights.gather(1, slots)
+        contributions = [down[rows[:, i]] * gates[:, i, None] for i in range(k)]
+    routed = contributions[0]
+    for contribution in contributions[1:]:
         routed = routed + contribution
     return routed + ref.shared_expert(w, x)
 

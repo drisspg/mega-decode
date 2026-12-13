@@ -9,7 +9,9 @@ import torch
 from typer.testing import CliRunner
 
 from mega_decode.megakernel.chat import SYNC_EVERY, Chat, ChatOptions, family_module, run_turn
-from mega_decode.qwen4 import chat, fast, mtp, ref
+from mega_decode.qwen4 import chat, fast, mtp, prefill, ref
+
+from .qwen4_tiny import compare_logits, fp32_copy
 
 
 @pytest.fixture
@@ -138,26 +140,70 @@ def test_reply_history_separates_reasoning_from_the_answer(text, thinking, expec
     assert chat.assistant_message(text, thinking) == {"role": "assistant", **expected}
 
 
-@pytest.mark.parametrize("start,count", [(13, 4103), (524000, 277)])
-def test_long_prefill_respects_oracle_workspace_and_cached_prefix(monkeypatch, start, count):
-    # A bounded stand-in for the oracle: writes from the supplied position just as its KV
-    # cache does, and returns a result over the full prefix (not just the final chunk).
-    heads = 16
-    ids = list(range(count))
-    cache = torch.full((start + len(ids),), -1)
+@torch.no_grad()
+def test_batched_prefill_resumes_then_decodes_from_oracle_history(weights, monkeypatch):
+    """Cross chunk, PLE/conv ring and pool group boundaries; then compare eight decode steps."""
+    monkeypatch.setattr(prefill, "CHUNK", 17)
+    cfg = weights.config
+    cache = ref.Qwen4Cache.empty(cfg, 64)
+    eager = ref.Qwen4Cache.empty(cfg, 64)
+    high = fp32_copy(eager)
+    fp32 = fp32_copy(weights)
+    ids = torch.randint(
+        0, cfg.vocab_size, (43,), generator=torch.Generator().manual_seed(19)
+    ).cuda()
+    ids[16] = cfg.eos_token_id  # a 3-gram reset at the chunk boundary
+    backend = chat.Reference(weights, cache)
+    start = 0
+    for chunk in ids.split([39, 4]):
+        logits = backend.prefill(chunk.tolist(), start)
+        expected = ref.forward_tokens(weights, chunk, start, eager)
+        precise = ref.forward_tokens(fp32, chunk, start, high)
+        metrics = compare_logits(logits, expected, precise)
+        assert metrics["passed"], metrics
+        start += len(chunk)
+        # Intermediate GDN states within a prefill chunk aren't consumed; only its tip is.
+        row = (start - 1) % ref.STATE_RING
+        torch.testing.assert_close(cache.tokens[:start], eager.tokens[:start])
+        for got, want in (
+            (cache.conv, eager.conv),
+            (cache.ple_conv, eager.ple_conv),
+            (cache.state[:, row], eager.state[:, row]),
+            (cache.k[:, :, :start], eager.k[:, :, :start]),
+            (cache.v[:, :, :start], eager.v[:, :, :start]),
+            (cache.index_k[:, :start], eager.index_k[:, :start]),
+            (
+                cache.index_groups[:, : start // cfg.index_group],
+                eager.index_groups[:, : start // cfg.index_group],
+            ),
+        ):
+            # BF16 projections after two mixing/sparse sublayers can differ by several ulps.
+            torch.testing.assert_close(
+                got,
+                want,
+                rtol=0,
+                atol=4 * torch.finfo(torch.bfloat16).eps * want.abs().max().item(),
+            )
+    # A nearly tied indexer group can change which four values a decode query reads, so
+    # later logits need not be ulp-close even when the greedy continuation is unchanged.
+    for pos in range(start, start + 8):
+        logits = ref.forward_tokens(weights, logits.argmax().reshape(1), pos, cache)
+        expected = ref.forward_tokens(weights, expected.argmax().reshape(1), pos, eager)
+        assert logits.isfinite().all()
+        assert logits.argmax() == expected.argmax(), (pos, logits.topk(2), expected.topk(2))
 
-    def forward(weights, tokens, pos, cache):
-        assert len(tokens) <= 2048
-        size = heads * len(tokens) * (pos + len(tokens)) * 4
-        assert size <= 2 << 30, "oracle fp32 attention scores exceed the workspace budget"
-        cache[pos : pos + len(tokens)] = tokens
-        return cache[: pos + len(tokens)].sum()
 
-    monkeypatch.setattr(ref, "forward_tokens", forward)
-    config = SimpleNamespace(num_q_heads=heads, index_group=4)
-    backend = chat.Reference(SimpleNamespace(embed=cache, config=config), cache)
-    assert backend.prefill(ids, start).item() == sum(ids) - start
-    assert cache.tolist() == [-1] * start + ids
+@torch.no_grad()
+def test_batched_prefill_compiled_ops_reuse_prompt_length_variants(weights):
+    cache = ref.Qwen4Cache.empty(weights.config, 96)
+    backend = chat.Reference(weights, cache)
+    for length in (15, 37):
+        backend.prefill(list(range(length)), 0)
+    # These lengths change prompt bounds, not model geometry or the algorithms' tiles.
+    with torch.compiler.set_stance("fail_on_recompile"):
+        for length in (19, 41, 53):
+            logits = backend.prefill(list(range(length)), 0)
+            assert logits.isfinite().all()
 
 
 @pytest.fixture(scope="module")
@@ -178,8 +224,11 @@ def tiny_weights() -> ref.Qwen4Weights:
     return ref.random_weights(config, seed=123)
 
 
+@pytest.mark.parametrize(
+    "grouped", [fast.grouped_moe, prefill.KERNELS.moe], ids=["decode", "prefill"]
+)
 @torch.no_grad()
-def test_grouped_experts_keep_bf16_additions_in_expert_order(weights):
+def test_grouped_experts_keep_bf16_additions_in_expert_order(weights, grouped):
     """Small contributions between two large, cancelling experts round away in bf16."""
     h = weights.config.hidden_size
     config = replace(weights.config, experts_per_token=4, moe_intermediate_size=h)
@@ -193,9 +242,7 @@ def test_grouped_experts_keep_bf16_additions_in_expert_order(weights):
         down=scales[:, None, None] * eye,
     )
     x = eye.new_tensor([1, 2, 3])[:, None].expand(-1, h)
-    torch.testing.assert_close(
-        fast.grouped_moe(config, w, x), ref.moe(config, w, x), atol=0, rtol=0
-    )
+    torch.testing.assert_close(grouped(config, w, x), ref.moe(config, w, x), atol=0, rtol=0)
 
 
 @torch.no_grad()
@@ -294,7 +341,7 @@ def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path,
     tokenizer = SimpleNamespace(eos_token_id=0, convert_tokens_to_ids=lambda token: 0)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
     # More than one prefill chunk, including one that starts inside an indexer group.
-    monkeypatch.setattr(chat, "PREFILL_CHUNK", 5)
+    monkeypatch.setattr(prefill, "CHUNK", 5)
     capacity = 64
     options = ChatOptions("spec-torch", max_len=capacity, verify_tokens=None if k == 4 else k)
     model = chat.load_chat_model(tmp_path, options)
@@ -306,12 +353,7 @@ def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path,
     suffix = torch.arange(21, 28, device=device)
 
     def clean_prefill(ids, start):
-        for block in ids.split(5):
-            rows = []
-            logits = ref.forward_tokens(weights, block, start, cache, observe=rows.append)
-            oracle.commit(rows[0], torch.arange(start, start + len(block), device=device))
-            start += len(block)
-        return logits
+        return prefill.prefill_prompt(weights, cache, ids.tolist(), start, oracle.commit)
 
     model.stops = {int(clean_prefill(prompt, 0).argmax())}
     stopped = conversation.generate(prompt.tolist(), 5, 0.0, lambda *_: None)

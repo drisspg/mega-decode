@@ -5,6 +5,7 @@ from dataclasses import asdict
 import pytest
 import torch
 
+from mega_decode.qwen4 import prefill
 from mega_decode.qwen4.ref import (
     CONV_RING,
     Qwen4Cache,
@@ -12,7 +13,7 @@ from mega_decode.qwen4.ref import (
     load_qwen4_weights,
 )
 
-from .qwen4_tiny import save_tiny_checkpoint, tiny_models
+from .qwen4_tiny import compare_logits, fp32_copy, save_tiny_checkpoint, tiny_models
 
 
 @pytest.fixture(scope="module")
@@ -62,6 +63,22 @@ def test_prefill_and_decode_match_hf_bitwise(models, prompt_len, decode_steps, s
         expected = hf(continuation[None], cache=expected.cache, use_cache=True)
         logits = forward_tokens(weights, continuation, pos, cache, all_logits=True)
         torch.testing.assert_close(logits, expected.logits[0].float(), atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_batched_prefill_matches_hf_at_bf16_precision(models, monkeypatch):
+    hf, weights = models
+    cache = Qwen4Cache.empty(weights.config, max_len=128)
+    high = fp32_copy(cache)
+    tokens = torch.randint(
+        2, hf.config.vocab_size, (70,), generator=torch.Generator().manual_seed(7)
+    ).cuda()
+    monkeypatch.setattr(prefill, "CHUNK", 33)
+    logits = prefill.prefill_prompt(weights, cache, tokens.tolist(), 0)
+    eager = hf(tokens[None], use_cache=True).logits[0, -1].float()
+    precise = forward_tokens(fp32_copy(weights), tokens, 0, high)
+    metrics = compare_logits(logits, eager, precise)
+    assert metrics["passed"], metrics
 
 
 def test_checkpoint_loader_matches_hf_weights(models, tmp_path):

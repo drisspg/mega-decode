@@ -89,8 +89,10 @@ class BlockTarget:
         return [call for stage in stages if stage is not None for call in stage.kernels()]
 
     @torch.no_grad()
-    def features_only(self, tokens: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        """Feed the block into the target cache and return the drafter's residual streams."""
+    def __call__(
+        self, tokens: torch.Tensor, pos: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Feed the verify block, returning target logits and the drafter's HC streams."""
         if tokens.shape != (self.tokens,):
             raise ValueError(f"expected {self.tokens} tokens, got shape {tokens.shape}")
         weights, cache = self.weights, self.cache
@@ -126,11 +128,4 @@ class BlockTarget:
                 generation_slot=self.slots[2 * i],
             )
             self.mlp(layer.mlp_hc, layer.moe, other, h, generation_slot=self.slots[2 * i + 1])
-        return h
-
-    @torch.no_grad()
-    def __call__(
-        self, tokens: torch.Tensor, pos: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        features = self.features_only(tokens, pos)
-        return block_logits(self.weights, features), features
+        return block_logits(weights, h), h

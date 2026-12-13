@@ -3,6 +3,7 @@
 
 - ``ref``: the PyTorch oracle (HF's torch paths bit for bit) and checkpoint loading;
   ``fast``: its one-token step made CUDA-graph capturable (the ``torch`` backend);
+- ``prefill``: token-batched target forward and MTP context for every decode backend;
 - ``mtp``: the checkpoint's multi-token predictor; ``spec``: the greedy verification oracle;
   ``block``, ``tma_*``, ``mtp_kernel`` and ``mtp_repair``: the speculative block target,
   single-token MTP head and repair of its cache after verification;

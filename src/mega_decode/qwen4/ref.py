@@ -33,7 +33,7 @@ import json
 import math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import torch
@@ -814,18 +814,26 @@ def recurrent_gated_delta_rule(q, k, v, g, beta, state, *, save_state=None):
     return out.transpose(1, 2).contiguous().to(dtype), state
 
 
-def hyper_connection(config: Qwen4Config, hc: HyperConnection, h: torch.Tensor):
+def hyper_connection(
+    config: Qwen4Config, hc: HyperConnection, h: torch.Tensor, *, joint_projection: bool = False
+):
     """HF's ``GatedResidual`` on the streams ``h`` (tokens, hc_size): the mixed input
     (tokens, hidden) and the per-stream output weights (tokens, hc_count), None without
     ``inject``."""
     n, size = config.hc_count, config.hidden_size
     normed = rms_norm(h, hc.norm, config.rms_eps, group=size)
-    mix = F.silu(F.linear(normed, hc.down) / n)
-    mix = torch.sigmoid(F.linear(mix, hc.up)).unflatten(-1, (n, size))
+    if joint_projection and hc.inject is not None:
+        # The four-row injection GEMM would stream the same wide activation a second time.
+        # Pad output channels for the BF16 GEMM; neither the weights nor the cache change.
+        w = torch.cat((hc.down, hc.inject))
+        both = F.linear(normed, F.pad(w, (0, 0, 0, -w.shape[0] % 16)))
+        down, injection = both[:, : w.shape[0]].split((hc.down.shape[0], n), dim=-1)
+    else:
+        down = F.linear(normed, hc.down)
+        injection = F.linear(normed, hc.inject) if hc.inject is not None else None
+    mix = torch.sigmoid(F.linear(F.silu(down / n), hc.up)).unflatten(-1, (n, size))
     mixed = (mix * normed.unflatten(-1, (n, size))).mean(dim=-2)
-    if hc.inject is None:
-        return mixed, None
-    return mixed, 2 * torch.sigmoid(F.linear(normed, hc.inject) / n)
+    return mixed, None if injection is None else 2 * torch.sigmoid(injection / n)
 
 
 def inject(h: torch.Tensor, out: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
@@ -1063,28 +1071,55 @@ class Kernels:
     names."""
 
     moe: Callable = moe
+    ple: Callable = ple
+    linear_attention: Callable = linear_attention
+    indexed_attention: Callable = indexed_attention
+    hyper_connection: Callable = hyper_connection
+    inject: Callable = inject
 
 
 REFERENCE = Kernels()
 
 
-def decoder_layer(
-    weights, layer: int, cache, h, positions, start, cos, sin, kernels: Kernels, *, recurrent=False
-):
+def decoder_layer(weights, layer: int, cache, h, positions, start, cos, sin, kernels: Kernels):
     config, w = weights.config, weights.layers[layer]
     slot = config.slot(layer)
     if w.ple is not None:
-        h = h + ple(config, w.ple, cache, config.ple_layers.index(layer), h, positions, start)
-    x, weights_out = hyper_connection(config, w.attn_hc, h)
-    if isinstance(w.mixer, LinearAttention):
-        out = linear_attention(
-            config, w.mixer, cache, slot, x, positions, start, recurrent=recurrent
+        h = h + kernels.ple(
+            config, w.ple, cache, config.ple_layers.index(layer), h, positions, start
         )
+    x, weights_out = kernels.hyper_connection(config, w.attn_hc, h)
+    if isinstance(w.mixer, LinearAttention):
+        out = kernels.linear_attention(config, w.mixer, cache, slot, x, positions, start)
     else:
-        out = indexed_attention(config, w.mixer, cache, slot, x, positions, start, cos, sin)
-    h = inject(h, out, weights_out)
-    x, weights_out = hyper_connection(config, w.mlp_hc, h)
-    return inject(h, kernels.moe(config, w.moe, x), weights_out)
+        out = kernels.indexed_attention(
+            config, w.mixer, cache, slot, x, positions, start, cos, sin
+        )
+    h = kernels.inject(h, out, weights_out)
+    x, weights_out = kernels.hyper_connection(config, w.mlp_hc, h)
+    return kernels.inject(h, kernels.moe(config, w.moe, x), weights_out)
+
+
+def hidden_states(
+    weights: Qwen4Weights,
+    tokens: torch.Tensor,
+    positions: torch.Tensor,
+    start: int | None,
+    cache: Qwen4Cache,
+    kernels: Kernels,
+) -> torch.Tensor:
+    """Feed consecutive token IDs and return their final HC streams, before the LM head."""
+    cache.tokens[positions] = tokens
+    cos, sin = rope_cos_sin(weights.config, positions)
+    h = F.embedding(tokens, weights.embed).repeat(1, weights.config.hc_count)
+    for layer in range(weights.config.num_layers):
+        h = decoder_layer(weights, layer, cache, h, positions, start, cos, sin, kernels)
+    return h
+
+
+def project_logits(weights: Qwen4Weights, h: torch.Tensor) -> torch.Tensor:
+    out, _ = hyper_connection(weights.config, weights.final_mixer, h)
+    return F.linear(out, weights.lm_head).float()
 
 
 @torch.no_grad()
@@ -1107,7 +1142,11 @@ def forward_tokens(
     the LM head's mixer (the MTP features). Speculative verification sets ``recurrent``: use
     the recurrent rather than chunked GDN rule and save the state after *each* row, since
     any prefix may be accepted."""
-    config, kernels = weights.config, kernels or REFERENCE
+    kernels = kernels or REFERENCE
+    if recurrent:
+        kernels = replace(
+            kernels, linear_attention=functools.partial(linear_attention, recurrent=True)
+        )
     tokens = tokens.reshape(-1)
     offsets = torch.arange(tokens.numel(), device=tokens.device)
     if isinstance(pos, torch.Tensor):
@@ -1120,15 +1159,8 @@ def forward_tokens(
         raise ValueError(f"positions up to {pos + tokens.numel()} exceed max_len {cache.max_len}")
     else:
         start, positions = pos, pos + offsets
-    cache.tokens[positions] = tokens
-    cos, sin = rope_cos_sin(config, positions)
-    h = F.embedding(tokens, weights.embed).repeat(1, config.hc_count)
-    for layer in range(config.num_layers):
-        h = decoder_layer(
-            weights, layer, cache, h, positions, start, cos, sin, kernels, recurrent=recurrent
-        )
+    h = hidden_states(weights, tokens, positions, start, cache, kernels)
     if observe is not None:
         observe(h)
-    out, _ = hyper_connection(config, weights.final_mixer, h if all_logits else h[-1:])
-    logits = F.linear(out, weights.lm_head).float()
+    logits = project_logits(weights, h if all_logits else h[-1:])
     return logits if all_logits else logits[0]

@@ -1,5 +1,4 @@
-"""Qwen4-35B-A3B text chat. Prefill runs the eager oracle (the megakernel backend feeds short
-prompts through its decode step instead); decode backends:
+"""Qwen4-35B-A3B text chat. All backends share token-batched prompt prefill; decode backends:
 
 - ``megakernel`` (SM100 only): cooperative layer fusion over the oracle's
   position-indexed caches in CUDA graphs. ``visit`` forces one cooperative launch per layer;
@@ -30,19 +29,16 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
-from mega_decode.megakernel.spec import SpecStep, prefill_blocks
+from mega_decode.megakernel.spec import SpecStep
 from mega_decode.qwen4 import fast, geometry, mtp, ref, spec
+from mega_decode.qwen4.prefill import prefill_prompt
 from mega_decode.qwen4.ref import CHECKPOINT_REVISION
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
-
-# Bound both the number of new queries and the oracle's fp32 attention score matrix
-# (query heads, new queries, cached + new keys), including on a long conversation's cache miss.
-PREFILL_CHUNK = 2048
-PREFILL_SCORE_BYTES = 2 << 30
 
 
 class Reference:
     capturable = False
+    prefill_context: mtp.MTPDrafter | None = None
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache):
         self.weights, self.cache = weights, cache
@@ -54,21 +50,8 @@ class Reference:
         return ref.forward_tokens(self.weights, token, int(pos.item()), self.cache)
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        tokens = torch.tensor(ids, device=self.weights.embed.device)
-        group = self.weights.config.index_group
-        bytes_per_score = self.weights.config.num_q_heads * torch.float32.itemsize
-        while tokens.numel():
-            cap = min(PREFILL_CHUNK, tokens.numel())
-            # start + cap is an upper bound on the actual span, even after shrinking the chunk.
-            queries = PREFILL_SCORE_BYTES // (bytes_per_score * (start + cap))
-            count = min(cap, max(group, queries // group * group))
-            logits = self.prefill_chunk(tokens[:count], start)
-            tokens = tokens[count:]
-            start += count
-        return logits
-
-    def prefill_chunk(self, tokens: torch.Tensor, start: int) -> torch.Tensor:
-        return ref.forward_tokens(self.weights, tokens, start, self.cache)
+        commit = self.prefill_context.commit if self.prefill_context is not None else None
+        return prefill_prompt(self.weights, self.cache, ids, start, commit)
 
 
 def check_grouped_mm(device: torch.device) -> None:
@@ -92,26 +75,15 @@ class Torch(Reference):
 
 
 class SpecBackend:
-    """Verify-block width and MTP context prefill shared by the speculative backends."""
+    """Verify-block width selection shared by the speculative backends."""
 
     default_verify_tokens: int
-    prefill_context: mtp.MTPDrafter
 
     @classmethod
     def verify_tokens(cls, value: int | None) -> int:
         width = cls.default_verify_tokens if value is None else value
         geometry.check_verify_tokens(width)
         return width
-
-    def prefill_chunk(self, tokens: torch.Tensor, start: int) -> torch.Tensor:
-        positions = torch.arange(start, start + tokens.numel(), device=tokens.device)
-        return ref.forward_tokens(
-            self.weights,
-            tokens,
-            start,
-            self.cache,
-            observe=partial(self.prefill_context.commit, positions=positions),
-        )
 
 
 class SpecTorch(SpecBackend, Torch):
@@ -136,64 +108,23 @@ class SpecTorch(SpecBackend, Torch):
         self.decode = SpecStep(target, self.drafter)
 
 
-# Keep the oracle for long prompts. On the staged backend, 32 / 256 / 1024 tokens took
-# 0.18 / 1.47 / 5.87 s by step replay and 0.76 / 1.29 / 1.91 s by oracle (GB200, 2026-12-04).
-ORACLE_PREFILL = 200
-
-
 class Megakernel(Reference):
     capturable = True
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, layer_mode=None):
-        # Imported here so that the torch and reference backends never load CuTeDSL.
+        # Other backends don't need the cooperative decode kernels.
         from mega_decode.qwen4.runner import Qwen4Megakernel
 
         super().__init__(weights, cache)
         self.runner = Qwen4Megakernel(weights, cache, layer_mode=layer_mode)
         if self.runner.epochs is not None:
             self.reserve_steps = self.runner.epochs.reserve_steps
-        device = weights.embed.device
-        self.token = torch.zeros(1, device=device, dtype=torch.long)
-        self.pos = torch.zeros(1, device=device, dtype=torch.int32)
-        self.prefill_step: torch.cuda.CUDAGraph | None = None
-        self.logits: torch.Tensor | None = None
 
     def kernels(self) -> list[tuple]:
         return self.runner.kernels()
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return self.runner.step(token, pos)
-
-    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        """Feed up to ``ORACLE_PREFILL`` tokens through the decode step, one CUDA-graph replay
-        per token, so that their caches come from the same kernels as the reply; longer prompts
-        go through the oracle."""
-        if len(ids) > ORACLE_PREFILL:
-            return super().prefill(ids, start)
-        if self.prefill_step is None and self.runner.epochs is not None:
-            # Lazy capture adds a warm-up and a capture beyond Chat.prefill's reservation.
-            # Reserve the whole batch: a reset here would retire that earlier reservation.
-            self.reserve_steps(len(ids) + 2)
-        tokens = torch.tensor(ids, device=self.token.device)
-        for i in range(len(ids)):
-            self.token.copy_(tokens[i : i + 1])
-            self.pos.fill_(start + i)
-            if self.prefill_step is None:
-                self.capture()  # replay idempotently rewrites the first token fed by warm-up
-            self.prefill_step.replay()
-        return self.logits.clone()  # the chat's decode graph overwrites the runner's logits
-
-    def capture(self):
-        """Capture one step on ``self.token`` and ``self.pos`` after an eager warm-up step,
-        which feeds the current token at the current position."""
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            self.runner.step(self.token, self.pos)
-        torch.cuda.current_stream().wait_stream(stream)
-        self.prefill_step = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.prefill_step):
-            self.logits = self.runner.step(self.token, self.pos)
 
 
 class MegakernelSpec(SpecBackend, Reference):
@@ -233,14 +164,6 @@ class MegakernelSpec(SpecBackend, Reference):
 
     def kernels(self) -> list[tuple]:
         return list(dict.fromkeys(self.target.kernels() + self.drafter.kernels()))
-
-    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        if len(ids) > PREFILL_CHUNK:
-            return super().prefill(ids, start)
-        tokens = torch.tensor(ids, device=self.weights.embed.device)
-        return prefill_blocks(
-            self.target, self.drafter, tokens, start, features_only=self.target.features_only
-        )
 
 
 SPEC_BACKENDS = {"spec-torch": SpecTorch, "megakernel-spec": MegakernelSpec}

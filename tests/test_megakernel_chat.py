@@ -289,26 +289,6 @@ def epoch_buffers(device):
     return launch.state, launch.scratch, LaunchEpochs([launch], per_step=3)
 
 
-def test_prefill_retires_launch_epochs_before_feeding_new_tokens():
-    state, scratch, budget = epoch_buffers("cpu")
-    budget.reserve_steps((2**32 - 1) // 3 - 1)  # one step left, but prefill needs two
-    state[0] = -1
-    scratch.fill_(-1)
-
-    def prefill(ids, start):
-        assert not scratch.any(), "prefill must not see tags from a previous generation"
-        state[0].add_(3 * len(ids))
-        return torch.zeros(1)
-
-    chat = Chat.__new__(Chat)
-    chat.cached = [0]
-    chat.model = SimpleNamespace(
-        backend=SimpleNamespace(reserve_steps=budget.reserve_steps), prefill=prefill
-    )
-    chat.prefill([0, 1, 2])
-    assert state[0].item() == 6
-
-
 @needs_cuda
 @pytest.mark.parametrize("phase", ["capture", "replay"])
 def test_chat_retires_launch_epochs_before_generation_reuse(phase):

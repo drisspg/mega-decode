@@ -2,14 +2,12 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
 
 from mega_decode.megakernel.chat import Chat
-from mega_decode.megakernel.spec import prefill_blocks
-from mega_decode.qwen4 import block, chat, mtp, ref
+from mega_decode.qwen4 import chat, mtp, prefill, ref
 
 pytestmark = pytest.mark.usefixtures("requires_sm100")
 
@@ -43,20 +41,15 @@ def make_backends(
 
 @pytest.mark.parametrize("verify_tokens,k", [(None, 3), (4, 4)], ids=["default-T3", "T4"])
 @torch.no_grad()
-def test_spec_graph_matches_host_acceptance_and_padded_prefill(verify_tokens, k):
+def test_spec_graph_matches_host_acceptance_after_batched_prefill(verify_tokens, k):
     live, host = make_backends(verify_tokens)
-    # Chat captures before it prefills. The prompt ends mid-block, so the next step must
-    # overwrite both the draft and target caches rather than consume the padded rows.
+    # Chat captures before prefill and starts the first verify immediately after the prompt.
     conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
     run, input_token, rows = conversation.decoder(0.0)
     assert rows.shape == (1, 1 + k)
     ids = list(range(ref.CONV_RING - 1))
-    # Reference projects every block; chat may omit only the unused intermediate logits.
-    full = prefill_blocks(host.target, host.drafter, torch.tensor(ids, device="cuda"), 0)
-    with patch.object(block, "block_logits", wraps=block.block_logits) as project:
-        logits = live.prefill(ids, 0)
-    project.assert_called_once()
-    assert project.call_args.args[1].shape[0] == k
+    full = host.prefill(ids, 0)
+    logits = live.prefill(ids, 0)
     torch.testing.assert_close(logits, full, rtol=0, atol=0)
     anchor = full.argmax().reshape(1)
     input_token.copy_(logits.argmax())
@@ -98,16 +91,15 @@ def test_spec_graph_matches_host_acceptance_and_padded_prefill(verify_tokens, k)
 
 @torch.no_grad()
 def test_spec_chat_resumes_after_discarding_a_fully_accepted_block(monkeypatch):
-    # Oracle prefill has arbitrary chunk widths, including a three-row tail. The suffix
-    # takes block prefill instead and overwrites the discarded positions.
-    monkeypatch.setattr(chat, "PREFILL_CHUNK", 6)
+    # Cross chunk and pool-group boundaries, then overwrite the discarded positions.
+    monkeypatch.setattr(prefill, "CHUNK", 6)
     live, clean = make_backends(None, tied_head=True)
     resumed, fresh = (
         Chat(SimpleNamespace(max_len=b.cache.max_len, backend=b, prefill=b.prefill, stops={0}))
         for b in (live, clean)
     )
     prompt = list(range(ref.CONV_RING + 1))
-    suffix = [127, 95]  # different from the discarded tokens; prefill pads its final block
+    suffix = [127, 95]  # different from the discarded tokens
     k = live.tokens_per_step
 
     first = resumed.generate(prompt, 1, 0.0, lambda *_: None)
@@ -131,4 +123,9 @@ def test_spec_chat_resumes_after_discarding_a_fully_accepted_block(monkeypatch):
     ):
         torch.testing.assert_close(actual.k[:, :, :rows], expected.k[:, :, :rows], rtol=0, atol=0)
         torch.testing.assert_close(actual.v[:, :, :rows], expected.v[:, :, :rows], rtol=0, atol=0)
-    torch.testing.assert_close(live.cache.state, clean.cache.state, rtol=0, atol=0)
+    # Prefill stores its tip, not one state per token. Only states from that tip through
+    # the last verify row can be read when resuming this conversation.
+    states = torch.arange(len(prompt + suffix) - 1, end, device="cuda") % ref.STATE_RING
+    torch.testing.assert_close(
+        live.cache.state[:, states], clean.cache.state[:, states], rtol=0, atol=0
+    )

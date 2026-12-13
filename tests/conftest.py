@@ -48,6 +48,14 @@ def fp32_bf16_matmul_reductions() -> Iterator[None]:
         matmul.allow_bf16_reduced_precision_reduction = (previous, split_k)
 
 
+@pytest.fixture(scope="module")
+def isolated_model_compiles() -> Iterator[None]:
+    """Exercises with multiple model geometries shouldn't exhaust another model's Dynamo cache."""
+    torch.compiler.reset()
+    yield
+    torch.compiler.reset()
+
+
 @pytest.fixture
 def release_cuda_memory(requires_sm100) -> Iterator[None]:
     """Return these large workspaces to the GPU shared by the xdist workers."""

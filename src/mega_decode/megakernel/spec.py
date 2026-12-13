@@ -19,10 +19,8 @@ follows the target distribution in the rounding of a ``k``-token forward, whatev
 Rejected positions need no undo when the target's caches are indexed by position: the next
 block rewrites them. A target with state that is not (short-convolution rings, recurrent state)
 bounds ``k`` by how far that state can rewind (see ``mega_decode.qwen4.spec``).
-``prefill_blocks`` feeds a prompt through the same block step, committing the drafter's context.
 """
 
-from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -37,8 +35,7 @@ class DraftModel(Protocol):
     int64 device ``positions``, row ``last`` (a one-element int64 device index; None: the last
     row) the most recent committed position, whose features also feed the next proposal; rows
     past ``last`` belong to rejected positions, which the next ``propose`` rewrites before
-    reading. Both ``SpecStep`` and ``prefill_blocks`` always commit a full block, even when
-    only a prefix was accepted or the final prompt block was padded.
+    reading. ``SpecStep`` commits a full block even when only a prefix was accepted.
     ``propose`` returns int64 ``(num_drafts,)`` drafts after the one-element int64 ``anchor`` at
     the one-element device position ``pos``. Neither syncs with the host."""
 
@@ -74,44 +71,6 @@ class TargetBlock(Protocol):
     def __call__(
         self, tokens: torch.Tensor, pos: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-
-def prefill_blocks(
-    target: TargetBlock,
-    drafter: DraftModel,
-    tokens: torch.Tensor,
-    start: int,
-    *,
-    features_only: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
-) -> torch.Tensor:
-    """Feed int64 ``tokens`` at positions ``start ..`` through ``target`` in blocks of
-    ``target.tokens``, committing each block's features to ``drafter``; returns the last
-    token's fp32 ``(vocab,)`` logits (a view of the target's buffer). The last block is padded
-    with copies of the last token: like a speculative step's rejected rows, the padding's
-    positions are written (the caches need ``target.tokens - 1`` positions past the prompt)
-    and rewritten by the next block before anything reads them, and its features are committed
-    with ``last`` at the last token. Block rows must be causal, so the padding changes no
-    earlier row. On all but the last block, ``features_only`` may replace the target call:
-    it writes the same caches and returns just the features, without computing logits."""
-    k, n = target.tokens, tokens.numel()
-    padded = torch.cat([tokens.reshape(-1), tokens.reshape(-1)[-1:].expand(-n % k)])
-    # Device positions and row indices built once: no host-to-device copy (a stream sync) per
-    # block.
-    positions = torch.arange(start, start + padded.numel(), device=tokens.device)
-    rows_of = torch.arange(k, device=tokens.device)
-    last = padded.numel() - k
-    for first in range(0, last, k):
-        block = positions[first : first + k]
-        ids = padded[first : first + k]
-        features = (
-            target(ids, block[:1])[1] if features_only is None else features_only(ids, block[:1])
-        )
-        drafter.commit(features, block)
-    block = positions[last:]
-    logits, features = target(padded[last:], block[:1])
-    rows = n - last
-    drafter.commit(features, block, None if rows == k else rows_of[rows - 1 : rows])
-    return logits[rows - 1]
 
 
 def probabilities(logits: torch.Tensor, temperature: float) -> torch.Tensor:

@@ -184,7 +184,7 @@ class MTPMegakernel:
         self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None
     ) -> None:
         """Repair the whole verify block; rejected rows will be overwritten on rewind.
-        Use ``context.commit`` for arbitrary-length oracle prompt chunks."""
+        Use ``context.commit`` for arbitrary-length prompt chunks."""
         self.repair(features, positions)
 
     @torch.no_grad()

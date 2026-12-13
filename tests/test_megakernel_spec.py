@@ -1,6 +1,6 @@
 """The speculative step (``megakernel.spec.SpecStep``) on a scripted target and drafter: the
 device acceptance against a host reference for every accepted count, eager and replayed from a
-CUDA graph, and ``prefill_blocks`` committing each prompt position."""
+CUDA graph."""
 
 import pytest
 import torch
@@ -10,7 +10,6 @@ from mega_decode.megakernel.spec import (
     SpecStep,
     accept_drafts,
     categorical,
-    prefill_blocks,
     probabilities,
     rejection_sample,
 )
@@ -221,32 +220,3 @@ def test_sampling_replays_draw_fresh_tokens():
     run()
     assert pos.item() == 32
     assert (first[:, 1:] != rows[:, 1:]).any(dim=0).all()
-
-
-@needs_cuda
-@pytest.mark.parametrize("prompt", [3, 4, 8, 9])
-@pytest.mark.parametrize("skip_logits", [False, True])
-@torch.no_grad()
-def test_prefill_blocks_commits_each_prompt_position(prompt, skip_logits):
-    """Blocks of 4 over prompts shorter than and past a block (padded last block):
-    the last token's logits, each prompt position committed once and none past it, and the last
-    one as the drafter's context."""
-    start, tokens = 30, 4
-    drafter = ScriptedDrafter(tokens, [0], max_len=64)
-    ids = torch.arange(7, 7 + prompt, device="cuda")
-    target = ScriptedTarget(tokens)
-    contexts = []
-
-    def features_only(block, pos):
-        contexts.append(block)
-        return target(block, pos)[1]
-
-    logits = prefill_blocks(
-        target, drafter, ids, start, features_only=features_only if skip_logits else None
-    )
-    assert len(contexts) == ((prompt - 1) // tokens if skip_logits else 0)
-    last = start + prompt - 1
-    assert logits.argmax().item() == target_next(ids[-1], torch.tensor(last)).item()
-    committed = drafter.committed.nonzero().flatten().tolist()
-    assert committed == list(range(start, last + 1)) and drafter.committed.max().item() == 1
-    assert drafter.last.item() == last

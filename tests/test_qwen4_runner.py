@@ -10,7 +10,6 @@ import torch
 from mega_decode.megakernel.chat import SYNC_EVERY, Chat
 from mega_decode.qwen4 import chat, fast, ref
 from mega_decode.qwen4.bench_support import capture
-from mega_decode.qwen4.indexed_half import IndexedHalf
 from mega_decode.qwen4.runner import Qwen4Megakernel
 
 from .qwen4_tiny import compare_logits, fp32_copy
@@ -177,40 +176,22 @@ def test_cache_capacity_changes_neither_logits_nor_compiles():
 
 
 @torch.no_grad()
-def test_megakernel_chat_prefills_short_prompts_through_the_step(monkeypatch):
-    """Short prompts replay the captured decode step per token: their logits and caches equal
-    eager steps', for a first turn and a continuation; longer ones take the oracle."""
+def test_plain_step_consumes_batched_prefill_at_a_cached_prefix():
     config = ref.KERNEL_TEST_CONFIG
     weights = ref.random_weights(config, seed=0)
-    caches = [ref.Qwen4Cache.empty(config, 64) for _ in range(2)]
-    backend = chat.Megakernel(weights, caches[0])
-    # Exhaust the leased bank just before lazy prefill capture. That first prompt also
-    # executes a warm-up and must not reuse stale tagged scratch or indexed readiness flags.
-    phases = 2 * config.num_layers
-    bank = backend.runner.embed.epochs
-    bank.fill_(-1)
-    index = next(s for s in backend.runner.stage_runners if isinstance(s, IndexedHalf))
-    flags = index.workspace.buffers["istripes"]
-    flags.fill_(-1)
-    backend.reserve_steps((2**32 - 1) // phases - 2)
-    stepped = Qwen4Megakernel(weights, caches[1])
-    pos = torch.zeros(1, device="cuda", dtype=torch.int32)
-    turns = ([2, 17, 8, 51, 13], [7, 1, 30])
+    cache, eager = (ref.Qwen4Cache.empty(config, 64) for _ in range(2))
+    backend = chat.Megakernel(weights, cache)
     start = 0
-    for ids in turns:
+    for ids in ([2, 17, 8, 51, 13], [7, 1, 30]):
         logits = backend.prefill(ids, start)
-        for i, token in enumerate(ids):
-            pos.fill_(start + i)
-            expected = stepped.step(torch.tensor([token], device="cuda"), pos)
-        torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+        expected = ref.forward_tokens(weights, torch.tensor(ids, device="cuda"), start, eager)
         start += len(ids)
-    # The graph still addresses the original, distinct phase slots. Unused QSA flags must
-    # not retain stale epochs, even though short dense prompts never publish those stripes.
-    assert torch.equal(bank - bank[0], torch.arange(phases, device=bank.device))
-    assert flags.ne(-1).all()
-    torch.testing.assert_close(caches[0].state, caches[1].state, atol=0, rtol=0)
-    torch.testing.assert_close(caches[0].k, caches[1].k, atol=0, rtol=0)
-
-    monkeypatch.setattr(chat, "ORACLE_PREFILL", 2)
-    oracle = ref.forward_tokens(weights, torch.tensor(turns[1], device="cuda"), 5, caches[1])
-    torch.testing.assert_close(backend.prefill(turns[1], 5), oracle, atol=0, rtol=0)
+        # Decode consumes the continuous GDN/conv and indexed-cache history from both routes.
+        token = expected.argmax().reshape(1)
+        assert logits.argmax() == token
+        pos = torch.tensor([start], dtype=torch.int32, device="cuda")
+        actual = backend.step(token, pos)
+        expected = ref.forward_tokens(weights, token, start, eager)
+        atol = 4 * torch.finfo(torch.bfloat16).eps * expected.abs().max().item()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=atol)
+        start += 1

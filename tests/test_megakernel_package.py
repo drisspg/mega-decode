@@ -1,4 +1,4 @@
-"""The vendored model and shared package depend on Warpdrive, not its example models."""
+"""Depend on Attention Gym operators and Warpdrive, not its example models."""
 
 import ast
 from collections.abc import Iterator
@@ -32,7 +32,10 @@ def test_model_import_boundaries():
                 parts = name.split(".")
                 origin = f"{source.relative_to(PACKAGE)} imports {name}"
                 if parts[0] == "attn_gym":
-                    assert parts[1:2] == ["warpdrive"] and parts[2:3] != ["examples"], origin
+                    allowed = (
+                        {"warpdrive", "linear", "sparse"} if family == "qwen4" else {"warpdrive"}
+                    )
+                    assert parts[1] in allowed and "examples" not in parts, origin
                     if parts[-1] == "jit_cache":
                         assert source == PACKAGE / "megakernel/cache.py", origin
                 if family == "megakernel":

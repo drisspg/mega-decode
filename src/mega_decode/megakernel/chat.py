@@ -6,7 +6,7 @@ The checkpoint's ``config.json`` selects the model family (``FAMILIES``). A fami
 caches) and a ``DecodeBackend`` that decodes one token per step, or a ``MultiTokenBackend`` that
 commits a variable number of tokens per step (speculative decoding).
 
-Before the first prompt, the chat compiles the backend's kernels that are not in the compile
+Before the first prompt, the chat compiles the backend's decode kernels that are not in the compile
 cache (``kernels()``; after a code change, all of them), several in parallel worker processes,
 then warms up and captures its decode step, so the first turn starts decoding at once.
 
@@ -68,7 +68,7 @@ class DecodeBackend(Protocol):
     capturable: bool
 
     def kernels(self) -> list[tuple]:
-        """The ``jit_cache`` compile calls ``(compile_fn, *args)`` its steps and prefill launch
+        """The ``jit_cache`` compile calls ``(compile_fn, *args)`` its decode steps launch
         (``attn_gym.warpdrive.cache.precompile_calls``' items); empty without CuTeDSL kernels."""
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor: ...
@@ -287,8 +287,6 @@ class Chat:
         cached, self.cached = self.cached, []
         start = len(cached) if len(ids) > len(cached) and ids[: len(cached)] == cached else 0
         new = ids[start:]
-        if isinstance(self.model.backend, EpochLimitedBackend):
-            self.model.backend.reserve_steps(len(new))  # at most one step per prompt token
         logits = self.model.prefill(new, start)
         self.cached = list(ids)
         return logits, len(new)
