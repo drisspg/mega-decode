@@ -1,0 +1,353 @@
+"""One Gated DeltaNet half over a speculative block, on the batched TMA/HC shell.
+
+Each projection tile streams one 32×K weight tile against all tokens. QKV tiles fetch the
+old convolution taps before the multiply, then exchange the new samples within each channel.
+One CTA owns a value head: it prepares every token in shared memory, walks the recurrence in
+token order (checkpointing every row for rejection), and normalizes its BF16 readouts. Output
+tiles project the gated heads and inject the original streams.
+
+Projections and gated readouts cross CTAs as (value, epoch) words. No CTA reads another's
+ordinary conv or state stores in this launch; the next launch sees them by stream order.
+TMA reads only immutable weights.
+"""
+
+import cutlass
+from attn_gym.warpdrive.cache import make_fake_compact_tensor
+from cutlass import BFloat16, Float32, Int32, Int64, cute
+
+from mega_decode.megakernel.constants import (
+    BACKOFF_NS,
+    COMPUTE_THREADS,
+    MMA_N,
+    ROWS,
+    TILE_K,
+)
+from mega_decode.megakernel.regmath import (
+    fp32_reciprocal,
+    group_sum,
+    load_tile,
+    store_vec,
+)
+from mega_decode.megakernel.ring import load_boxes
+from mega_decode.megakernel.tagged import fetch, publish
+from mega_decode.qwen4 import tma_block_common as bc
+from mega_decode.qwen4.gdn_half import (
+    CHANNELS,
+    GROUPS,
+    PROJ_ROWS,
+    QKV,
+    STATE_COLS,
+    VALUES,
+    VEC,
+    A,
+    B,
+    GdnRows,
+    Z,
+    body_args,
+    column_sums,
+    conv_taps,
+    rounded_madd,
+)
+from mega_decode.qwen4.gdn_kernel import conv_finish
+from mega_decode.qwen4.gdn_state_kernel import (
+    DIM,
+    K_HEADS,
+    V_HEADS,
+    softplus,
+)
+
+PROJ, STATE, OUT = range(4, 7)
+KEY = K_HEADS * DIM
+PER_LANE = DIM // 32
+# One token's FP32 view of A during a STATE row. Pad the scalars to keep V loads aligned.
+Q, K, V, Z_GATE, WEIGHT, RAW = (i * DIM for i in range(6))
+DECAY, BETA = 6 * DIM, 6 * DIM + 1
+PREP_WIDTH = 6 * DIM + 8
+
+
+@cute.jit
+def block_conv(ring, prev, weight, start, col, t, lane, dot, tokens: cutlass.Constexpr):
+    """An eight-lane group combines pre-block history and its own new projection samples."""
+    current = Float32(BFloat16(dot))
+    acc = Float32(0)
+    owner = lane // MMA_N * MMA_N
+    for tap in cutlass.range_constexpr(3):
+        lag = 3 - tap
+        new = cute.arch.shuffle_sync(current, owner + (t - lag) % MMA_N)
+        old = cute.arch.shuffle_sync(prev, owner + (t + tap) % MMA_N)
+        coef = cute.arch.shuffle_sync(weight, owner + tap)
+        acc += cutlass.select_(t < lag, old, new) * coef
+    if t < tokens:
+        ring[(start + t) % ring.shape[0], col] = BFloat16(current)
+    return conv_finish(acc, current, cute.arch.shuffle_sync(weight, owner + 3))
+
+
+@cute.jit
+def gated_value(value, inv_rms, weight, gate):
+    """The gated head rounds at each of normalization, weighting and gating."""
+    normalized = BFloat16(value * inv_rms)
+    weighted = BFloat16(weight * Float32(normalized))
+    return BFloat16(Float32(weighted) * gate)
+
+
+class TmaGdnKernel(bc.TmaBlockKernel):
+    body_names = GdnRows.body_names
+
+    def __init__(self, tokens: int, hidden: int, rank: int, eps: float):
+        super().__init__(tokens, hidden, rank, eps, stages=8, aux_width=VALUES)
+        self.nbody_flags = 0
+
+    def get_name(self):
+        return f"qwen4_tma_gdn_t{self.tokens}_h{self.hidden}_r{self.rank}{self.trace_key()}"
+
+    def body_matrices(self, body):
+        return body[:5]
+
+    @property
+    def body_workspace(self):
+        return {
+            name: (Int64, (self.tokens * n,))
+            for name, n in zip(("qkv", "z", "aa", "bb", "gated"), (*PROJ_ROWS, VALUES))
+        }
+
+    def fake_body(self):
+        f = make_fake_compact_tensor
+        return (
+            *(f(BFloat16, (n, self.hidden)) for n in PROJ_ROWS),
+            f(BFloat16, (self.hidden, VALUES)),
+            f(BFloat16, (CHANNELS, 4)),
+            f(BFloat16, (V_HEADS,)),
+            f(BFloat16, (V_HEADS,)),
+            f(BFloat16, (DIM,)),
+            f(BFloat16, (32, CHANNELS)),
+            f(Float32, (16, V_HEADS, DIM, DIM)),
+            f(Int32, (1,), assumed_align=4),
+        )
+
+    def body_rows(self):
+        return (
+            [[PROJ, tile, m] for m in (A, B, QKV, Z) for tile in range(PROJ_ROWS[m] // ROWS)]
+            + [[STATE, head, 0] for head in range(V_HEADS)]
+            + [[OUT, tile, 0] for tile in range(self.hidden // ROWS)]
+        )
+
+    @cute.jit
+    def load_body(self, p, w, op, tile, b, count, me):
+        if op == PROJ:
+            for m in cutlass.range_constexpr(4):
+                if b == m:
+                    w = load_boxes(
+                        w, p.atoms[2 + m], p.tiles[2 + m], tile, 0, self.hidden // TILE_K, "WS"
+                    )
+        elif op == OUT:
+            w = load_boxes(w, p.atoms[6], p.tiles[6], tile, 0, VALUES // TILE_K, "WS")
+        return w, count
+
+    @cute.jit
+    def prepare_head(self, p, a, head, me):
+        """Two warps per token: one normalizes Q/K, the other prepares V and the gates."""
+        t = me.warp // 2
+        if t < self.tokens:
+            if me.warp % 2 == 0:
+                qbase = t * CHANNELS + head // (V_HEADS // K_HEADS) * DIM
+                inputs = cute.make_rmem_tensor(2 * PER_LANE, Float32)
+                segments = [
+                    (p.qkv, qbase + off + r * 32 + me.lane, 1)
+                    for off in (0, KEY)
+                    for r in range(PER_LANE)
+                ]
+                fetch(segments, inputs, p.epoch, uniform=True, backoff=BACKOFF_NS)
+                qss, kss = Float32(0), Float32(0)
+                for r in cutlass.range_constexpr(PER_LANE):
+                    qss += inputs[r] * inputs[r]
+                    kss += inputs[PER_LANE + r] * inputs[PER_LANE + r]
+                qnorm = cute.math.rsqrt(group_sum(qss, 32) + 1e-6)
+                knorm = cute.math.rsqrt(group_sum(kss, 32) + 1e-6)
+                for r in cutlass.range_constexpr(PER_LANE):
+                    i = r * 32 + me.lane
+                    a[t, Q + i] = (inputs[r] * qnorm) * fp32_reciprocal(DIM**0.5)
+                    a[t, K + i] = inputs[PER_LANE + r] * knorm
+            else:
+                vbase = t * CHANNELS + 2 * KEY + head * DIM
+                zbase = t * VALUES + head * DIM
+                scalar = t * V_HEADS + head
+                inputs = cute.make_rmem_tensor(2 * PER_LANE + 2, Float32)
+                segments = [
+                    (buf, base + r * 32 + me.lane, 1)
+                    for buf, base in ((p.qkv, vbase), (p.z, zbase))
+                    for r in range(PER_LANE)
+                ] + [(p.aa, scalar, 1), (p.bb, scalar, 1)]
+                fetch(segments, inputs, p.epoch, uniform=True, backoff=BACKOFF_NS)
+                for r in cutlass.range_constexpr(PER_LANE):
+                    i = r * 32 + me.lane
+                    a[t, V + i] = inputs[r]
+                    a[t, Z_GATE + i] = 1.0 / (1.0 + cute.math.exp(-inputs[PER_LANE + r]))
+                    a[t, WEIGHT + i] = Float32(p.norm_weight[i])
+                if me.lane == 0:
+                    gate = inputs[2 * PER_LANE] + Float32(p.dt_bias[head])
+                    a[t, DECAY] = cute.math.exp(
+                        -cute.math.exp(Float32(p.a_log[head])) * softplus(gate)
+                    )
+                    a[t, BETA] = Float32(
+                        BFloat16(1.0 / (1.0 + cute.math.exp(-inputs[2 * PER_LANE + 1])))
+                    )
+        self.sync.sync()
+
+    @cute.jit
+    def normalize_head(self, p, a, head, me):
+        t = me.warp
+        if t < self.tokens:
+            vals = cute.make_rmem_tensor(PER_LANE, Float32)
+            squares = Float32(0)
+            for r in cutlass.range_constexpr(PER_LANE):
+                vals[r] = a[t, RAW + r * 32 + me.lane]
+                squares += vals[r] * vals[r]
+            inv_rms = cute.math.rsqrt(group_sum(squares, 32) * (1.0 / DIM) + self.eps)
+            for r in cutlass.range_constexpr(PER_LANE):
+                i = r * 32 + me.lane
+                value = gated_value(vals[r], inv_rms, a[t, WEIGHT + i], a[t, Z_GATE + i])
+                publish(p.gated, t * VALUES + head * DIM + i, value, p.epoch)
+        # All normalization warps must finish reading A before the next STATE or OUT row.
+        self.sync.sync()
+
+    @cute.jit
+    def head(self, p, head, me):
+        k_lanes = 32 // GROUPS
+        klane = me.lane // GROUPS
+        col = me.warp * STATE_COLS + me.lane % GROUPS * VEC
+        start = p.pos[0]
+        slots = p.state_ring.shape[0]
+        # Each lane carries VEC adjacent V columns over its K rows for the entire block.
+        state = cute.make_rmem_tensor((VEC, PER_LANE, GROUPS), Float32)
+        state.fill(0.0)
+        if start > 0:
+            for g in cutlass.range_constexpr(GROUPS):
+                for r in cutlass.range_constexpr(PER_LANE):
+                    ki = r * 32 + g * k_lanes + klane
+                    row = p.state_ring[(start - 1) % slots, head, ki, None]
+                    state[None, r, g].store(load_tile(row, col // VEC, VEC).load())
+        # A holds at least VALUES BF16s per token and has no live GEMV input in a STATE row.
+        a = cute.make_tensor(
+            cute.recast_ptr(p.a.iterator, dtype=Float32),
+            cute.make_layout((self.tokens, PREP_WIDTH), stride=(PREP_WIDTH, 1)),
+        )
+        self.prepare_head(p, a, head, me)
+        for t in cutlass.range(self.tokens, unroll=1):
+            q = cute.make_rmem_tensor((PER_LANE, GROUPS), Float32)
+            k = cute.make_rmem_tensor_like(q)
+            for g in cutlass.range_constexpr(GROUPS):
+                for r in cutlass.range_constexpr(PER_LANE):
+                    ki = r * 32 + g * k_lanes + klane
+                    q[r, g], k[r, g] = a[t, Q + ki], a[t, K + ki]
+            decay, beta = a[t, DECAY], a[t, BETA]
+            v = load_tile(a[t, None], (V + col) // VEC, VEC)
+            dot = cute.make_rmem_tensor((VEC, GROUPS), Float32)
+            dot.fill(0.0)
+            for g in cutlass.range_constexpr(GROUPS):
+                for r in cutlass.range_constexpr(PER_LANE):
+                    state[None, r, g].store(state[None, r, g].load() * decay)
+                    dot[None, g].store(
+                        rounded_madd(dot[None, g], state[None, r, g], k[r, g]).load()
+                    )
+            mem = column_sums(dot)
+            delta = cute.make_rmem_tensor((VEC,), Float32)
+            delta.store((v.load() - mem.load()) * beta)
+            dot.fill(0.0)
+            for g in cutlass.range_constexpr(GROUPS):
+                for r in cutlass.range_constexpr(PER_LANE):
+                    ki = r * 32 + g * k_lanes + klane
+                    row = p.state_ring[(start + t) % slots, head, ki, None]
+                    new = rounded_madd(state[None, r, g], delta, k[r, g])
+                    store_vec(row, col, new, VEC)
+                    state[None, r, g].store(new.load())
+                    dot[None, g].store(rounded_madd(dot[None, g], new, q[r, g]).load())
+            out = column_sums(dot)
+            if klane == 0:
+                for j in cutlass.range_constexpr(VEC):
+                    a[t, RAW + col + j] = Float32(BFloat16(out[j]))
+        self.sync.sync()
+        self.normalize_head(p, a, head, me)
+
+    @cute.jit
+    def compute_body(self, p, w, op, tile, b, count, me):
+        col = tile * ROWS + me.tid // MMA_N
+        t = me.tid % MMA_N
+        if op == PROJ:
+            start = p.pos[0]
+            prev, weight = Float32(0), Float32(0)
+            if b == QKV:
+                prev, weight = conv_taps(p, start, col, me.lane)
+            v, w = self.multiply(p, w, p.x, self.hidden // TILE_K, me)
+            if b == QKV:
+                y = block_conv(p.conv_ring, prev, weight, start, col, t, me.lane, v, self.tokens)
+                if t < self.tokens:
+                    publish(p.qkv, t * CHANNELS + col, y, p.epoch)
+            elif t < self.tokens:
+                if b == Z:
+                    publish(p.z, t * VALUES + col, BFloat16(v), p.epoch)
+                elif b == A:
+                    publish(p.aa, t * V_HEADS + col, BFloat16(v), p.epoch)
+                else:
+                    publish(p.bb, t * V_HEADS + col, BFloat16(v), p.epoch)
+        elif op == STATE:
+            self.head(p, tile, me)
+        elif op == OUT:
+            for j in cutlass.range_constexpr(self.tokens * VALUES // (8 * COMPUTE_THREADS)):
+                idx = me.tid + j * COMPUTE_THREADS
+                vals = cute.make_rmem_tensor((8,), Float32)
+                fetch([(p.gated, idx * 8, 8)], vals, p.epoch, uniform=True, backoff=BACKOFF_NS)
+                token, group = idx // (VALUES // 8), idx % (VALUES // 8)
+                store_vec(p.a[token, None], group * 8, vals, 8)
+            self.sync.sync()
+            v, w = self.multiply(p, w, p.a, VALUES // TILE_K, me)
+            self.wait(p, self.fscale, bc.STREAMS, me)
+            if t < self.tokens:
+                self.inject(p, t, col, Float32(BFloat16(v)))
+        return w, count
+
+
+class BlockGdnHalf:
+    """One stream's TMA GDN block half. Keeps every intermediate conv and recurrent row."""
+
+    def __init__(self, config, tokens: int, *, device="cuda", checked=False, leased=False):
+        if (
+            config.linear_k_heads,
+            config.linear_v_heads,
+            config.linear_k_dim,
+            config.linear_v_dim,
+            config.linear_conv,
+            config.hc_count,
+            config.output_gate,
+        ) != (
+            K_HEADS,
+            V_HEADS,
+            DIM,
+            DIM,
+            4,
+            4,
+            "sigmoid",
+        ):
+            raise ValueError(
+                "TMA GDN requires four streams, 16:32 heads of dim 128 and sigmoid conv4"
+            )
+        op = TmaGdnKernel.get_or_build(
+            tokens,
+            config.hidden_size,
+            config.hc_lowrank,
+            config.rms_eps,
+            checked=checked,
+            alias_check="strict",
+        )
+        self.shell = bc.TmaBlockHalf(op, device=device, leased=leased)
+
+    def kernels(self) -> list[tuple]:
+        return self.shell.kernels()
+
+    def __call__(self, attn_hc, w, conv_ring, state_ring, h, pos, h_out, *, generation_slot=None):
+        self.shell.run(
+            attn_hc,
+            body_args(w, conv_ring, state_ring, pos),
+            h,
+            h_out,
+            generation_slot=generation_slot,
+        )
