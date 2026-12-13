@@ -1,6 +1,7 @@
 {
   "checkpoint_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
-  "attention_gym_revision": "dcc5cef9f82c3cb1d33aa31df47f04b50c62d9d4",
+  "prompt_source_attention_gym_revision": "dcc5cef9f82c3cb1d33aa31df47f04b50c62d9d4",
+  "prefill": "Backend-selected; these four short prompts replay known tokens through the plain and verify-block kernels.",
   "stop_ids": [248044, 248046],
   "cases": {
     "code/off": {

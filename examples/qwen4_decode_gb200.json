@@ -9,12 +9,12 @@
   "benchmark": "bench_qwen4_decode.py",
   "fixture": "qwen4_trajectories.json",
   "source_sha256": {
-    "benchmark": "d7e85ff54c9014b37acff3ecdac26632f6acf4f1a962c9ca7c3f519906201489",
-    "fixture": "55301bb0105add3b3fc18b17a5a15d9629940ee661a26e00ef80b8eb2a195b59"
+    "benchmark": "c5639e922b7fe97e926c4239873872ac5b07fda65a45b982074d75c71a689203",
+    "fixture": "40fef6823e5093eb12404330e45aaaccef5d21104f35b8c1a9454c0a243b7126"
   },
   "git_trees": {
-    "src/mega_decode/megakernel": "a0fb3d2b585c0247bb0b20c12e91b4231045d88a",
-    "src/mega_decode/qwen4": "bc1f1625af26764dab30ae84f01bffa0ba58f557"
+    "src/mega_decode/megakernel": "20a78c1b092ec2a061b3ed74f0a02c93f58f15fc",
+    "src/mega_decode/qwen4": "62a274b9dacc46b82ad5868662f1c653dd039436"
   },
   "warm_trajectories": {
     "plain": {
@@ -969,78 +969,324 @@
   "rounds": [
     {
       "plain": {
-        "seconds": 0.5603184419451281,
+        "seconds": 0.5533868360216729,
         "commits": 256,
         "steps": 256,
-        "ms_per_commit": 2.188743913848157
+        "ms_per_commit": 2.16166732820966
       },
       "spec": {
-        "seconds": 0.44032426201738417,
+        "seconds": 0.42506351799238473,
         "commits": 257,
         "steps": 118,
-        "ms_per_commit": 1.7133239767213393
+        "ms_per_commit": 1.653943649775816
       }
     },
     {
       "plain": {
-        "seconds": 0.5546176960342564,
+        "seconds": 0.5533407289767638,
         "commits": 256,
         "steps": 256,
-        "ms_per_commit": 2.166475375133814
+        "ms_per_commit": 2.1614872225654835
       },
       "spec": {
-        "seconds": 0.42685914802132174,
+        "seconds": 0.42466166301164776,
         "commits": 257,
         "steps": 118,
-        "ms_per_commit": 1.6609305370479446
+        "ms_per_commit": 1.6523800117184737
       }
     },
     {
       "plain": {
-        "seconds": 0.5547651170636527,
+        "seconds": 0.5533067079377361,
         "commits": 256,
         "steps": 256,
-        "ms_per_commit": 2.1670512385298935
+        "ms_per_commit": 2.1613543278817815
       },
       "spec": {
-        "seconds": 0.4266249079373665,
+        "seconds": 0.4246538179577328,
         "commits": 257,
         "steps": 118,
-        "ms_per_commit": 1.6600190970325546
+        "ms_per_commit": 1.6523494862168593
       }
     },
     {
       "plain": {
-        "seconds": 0.5547869120491669,
+        "seconds": 0.5531976770726033,
         "commits": 256,
         "steps": 256,
-        "ms_per_commit": 2.167136375192058
+        "ms_per_commit": 2.1609284260648565
       },
       "spec": {
-        "seconds": 0.4267699319170788,
+        "seconds": 0.4245567610487342,
         "commits": 257,
         "steps": 118,
-        "ms_per_commit": 1.6605833926734583
+        "ms_per_commit": 1.6519718328744522
       }
     },
     {
       "plain": {
-        "seconds": 0.5548228180850856,
+        "seconds": 0.5539600980118848,
         "commits": 256,
         "steps": 256,
-        "ms_per_commit": 2.1672766331448656
+        "ms_per_commit": 2.163906632858925
       },
       "spec": {
-        "seconds": 0.4265739990514703,
+        "seconds": 0.4253442300250754,
         "commits": 257,
         "steps": 118,
-        "ms_per_commit": 1.6598210079823748
+        "ms_per_commit": 1.6550359144944566
       }
     }
   ],
   "median_ms_per_commit": {
-    "plain": 2.167136375192058,
-    "spec": 1.6605833926734583
+    "plain": 2.1614872225654835,
+    "spec": 1.6523800117184737
   },
-  "speedup_plain_over_spec": 1.3050451936069734
+  "speedup_plain_over_spec": 1.3081054038638114,
+  "previous_batched_control": {
+    "source": "c0dbd9e",
+    "rounds": [
+      {
+        "plain": {
+          "seconds": 0.5706479289801791,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.2290934725788247
+        },
+        "spec": {
+          "seconds": 0.4319731160067022,
+          "commits": 260,
+          "steps": 118,
+          "ms_per_commit": 1.6614350615642393
+        }
+      },
+      {
+        "plain": {
+          "seconds": 0.5524233489995822,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.157903707029618
+        },
+        "spec": {
+          "seconds": 0.4274957310408354,
+          "commits": 260,
+          "steps": 118,
+          "ms_per_commit": 1.6442143501570592
+        }
+      },
+      {
+        "plain": {
+          "seconds": 0.5526090090279467,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.158628941515417
+        },
+        "spec": {
+          "seconds": 0.4266190869966522,
+          "commits": 260,
+          "steps": 118,
+          "ms_per_commit": 1.6408426422948161
+        }
+      },
+      {
+        "plain": {
+          "seconds": 0.5520364609546959,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.156392425604281
+        },
+        "spec": {
+          "seconds": 0.4266053860774264,
+          "commits": 260,
+          "steps": 118,
+          "ms_per_commit": 1.64078994645164
+        }
+      },
+      {
+        "plain": {
+          "seconds": 0.5521885929629207,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.156986691261409
+        },
+        "spec": {
+          "seconds": 0.4264249400002882,
+          "commits": 260,
+          "steps": 118,
+          "ms_per_commit": 1.6400959230780314
+        }
+      }
+    ],
+    "median_ms_per_commit": {
+      "plain": 2.157903707029618,
+      "spec": 1.6408426422948161
+    },
+    "speedup_plain_over_spec": 1.3151192267965814
+  },
+  "baseline_controls": {
+    "source": "57c7e0d66e20916b87c1a373d71dd2b694d19702",
+    "contract": "Original committed benchmark and fixture on the same GPU/toolchain. Five interleaved plain/spec rounds per execution. The first execution precedes candidate testing, and an independent second execution followed the final candidate benchmark. No timing samples removed. Differences below a few microseconds here should not be interpreted as a decode optimization.",
+    "runs": [
+      {
+        "rounds": [
+          {
+            "plain": {
+              "seconds": 0.5553177440888248,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.169209937846972
+            },
+            "spec": {
+              "seconds": 0.42659254505997524,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6598931714395924
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.5554156940197572,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.1695925547646766
+            },
+            "spec": {
+              "seconds": 0.4264837090158835,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6594696848867063
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.555397808959242,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.169522691247039
+            },
+            "spec": {
+              "seconds": 0.42673846398247406,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6604609493481481
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.5553097469382919,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.169178698977703
+            },
+            "spec": {
+              "seconds": 0.4267634890275076,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.660558323064232
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.5553780959453434,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.1694456872864976
+            },
+            "spec": {
+              "seconds": 0.4433111330727115,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.7249460430844807
+            }
+          }
+        ],
+        "median_ms_per_commit": {
+          "plain": 2.1694456872864976,
+          "spec": 1.6604609493481481
+        },
+        "benchmark_sha256": "d7e85ff54c9014b37acff3ecdac26632f6acf4f1a962c9ca7c3f519906201489",
+        "fixture_sha256": "55301bb0105add3b3fc18b17a5a15d9629940ee661a26e00ef80b8eb2a195b59"
+      },
+      {
+        "rounds": [
+          {
+            "plain": {
+              "seconds": 0.5542216659523547,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.1649283826263854
+            },
+            "spec": {
+              "seconds": 0.4273128119530156,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6626957663541464
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.554670772049576,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.1666827033186564
+            },
+            "spec": {
+              "seconds": 0.4274851749651134,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6633664395529704
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.5549790889490396,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.167887066207186
+            },
+            "spec": {
+              "seconds": 0.4278315100236796,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6647140467847454
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.5552140280487947,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.1688047970656044
+            },
+            "spec": {
+              "seconds": 0.42782350501511246,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.6646828988914881
+            }
+          },
+          {
+            "plain": {
+              "seconds": 0.5551030660280958,
+              "commits": 256,
+              "steps": 256,
+              "ms_per_commit": 2.168371351672249
+            },
+            "spec": {
+              "seconds": 0.42798723792657256,
+              "commits": 257,
+              "steps": 118,
+              "ms_per_commit": 1.665319991932189
+            }
+          }
+        ],
+        "median_ms_per_commit": {
+          "plain": 2.167887066207186,
+          "spec": 1.6646828988914881
+        },
+        "benchmark_sha256": "d7e85ff54c9014b37acff3ecdac26632f6acf4f1a962c9ca7c3f519906201489",
+        "fixture_sha256": "55301bb0105add3b3fc18b17a5a15d9629940ee661a26e00ef80b8eb2a195b59"
+      }
+    ]
+  }
 }

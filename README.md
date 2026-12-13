@@ -108,8 +108,9 @@ enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 -
 Pi starts with thinking off (the no-tools smoke above also ran with Pi 0.85.1).
 The streaming endpoint at `127.0.0.1:8765` accepts
 the same chat request as Inkling (use `"model":"qwen4-35b-a3b"`), including tool calls
-and `reasoning_effort`. It caches one text conversation at a time; no images, video or
-batching. As with Inkling, start interactive Pi in the workspace you want it to use.
+and `reasoning_effort`. It caches one text conversation at a time. Longer prompts are token-batched within a
+request; independent requests are not. Images and video aren't supported.
+As with Inkling, start interactive Pi in the workspace you want it to use.
 
 **How it decodes.** Unlike Inkling, the [Qwen4 model code](src/mega_decode/qwen4) and its
 [shared megakernel building blocks](src/mega_decode/megakernel) live here, on top of
@@ -120,10 +121,46 @@ to overlap tile loads and compute, and [tagged words](src/mega_decode/megakernel
 to pass intermediate values between thread blocks. Warpdrive's [compile cache](https://github.com/meta-pytorch/attention-gym/blob/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/docs/warpdrive/cache.md)
 keys the compiled kernels on source, target and toolchain.
 
+For short uncached prompts and suffixes, the production megakernel backends (`megakernel`
+and `megakernel-spec`) replay the known tokens through a captured fixed-width CUDA graph
+(`StepPrefill` in [the chat driver](src/mega_decode/qwen4/chat.py)) without proposing drafts
+or sampling (`megakernel-spec` commits the target features to MTP), provided the suffix is
+below the backend's threshold (**48** tokens for `megakernel`, **96** for `megakernel-spec`)
+and any block padding fits in the cache (padded rows are causal and overwritten before use,
+like rejected drafts). Longer suffixes, suffixes too close to the cache end to pad, and all
+developer backends (`reference`, `torch`, `spec-torch`, `staged`, `visit`) use
+[token-batched prefill](src/mega_decode/qwen4/prefill.py) in chunks of up to 16,384 tokens.
+
+In token-batched prefill, dense projections use BF16 matrix multiplies; routed tokens are
+sorted by expert for two grouped GEMMs, and each token's eight routed contributions are
+rounded and added sequentially in ascending expert order in BF16 before adding the shared
+expert (`fast.grouped_moe`, matching HF's addition order). Gated DeltaNet uses Attention
+Gym's chunked rule. Indexed attention uses causal SDPA while all keys are visible, then
+selects key groups in bounded score slabs and runs paged sparse attention in ascending order
+of the selected group IDs. Both mixers update the same caches decode reads. Only the last
+prompt row needs vocabulary logits. Batched prefill follows the same model as the eager HF
+oracle, but not its exact BF16 rounding or arbitrary top-k tie order. GDN state is saved at
+each batched chunk's tip, not at every prompt token. Server preparation warms representative
+batched prefill shapes (including one-token chunk tails), captures the short-prompt replay
+graph on production megakernel backends (adding 2.84 MiB active GPU memory; 66 MiB reserved
+by the PyTorch allocator), and captures decode before serving requests. In the original
+batched-only implementation, preparation after loading took 38.0 s with a cold Inductor
+cache or 10.3 s with a warm one (decode kernels already cached), and the first 30-token user
+prompt took 0.10 s after cold-cache preparation.
+
+**Prefill reproducibility.** With fixed weights, backend and verify width, token IDs, live
+prefix, chunk boundaries, cache geometry, device and software/math settings on the tested
+GB200 stack, batched prefill disables timing-based compiler choices and uses Inductor's
+batch-invariant tiling for persistent reductions, so changing which prompt compiled first or
+populated the Inductor cache does not change the FP32 last-logit bytes. Short-prompt replay
+reuses its fixed-width captured CUDA graph and repeats the same FP32 last-logit bytes across
+calls (whether selected automatically or forced). This is not bitwise equivalence between
+replay and batched prefill, or across chunkings, eager vs batched arithmetic, one-token vs
+block decode, hardware, or toolchains.
+
 The default, `megakernel-spec`, also runs the checkpoint's [multi-token predictor](src/mega_decode/qwen4/mtp_kernel.py)
-(MTP). Prompt suffixes of up to 2,048 tokens run through the target in blocks; only the
-last block needs the LM head. Longer suffixes use chunked PyTorch prefill. Each decode
-graph replay drafts two tokens, verifies the current token and both drafts as a block,
+(MTP). Prefill updates its attention cache from the target's final residual streams. Each
+decode graph replay drafts two tokens, verifies the current token and both drafts as a block,
 then commits the matching prefix plus one target token. The target always
 verifies over the full vocabulary. Speculation is **greedy only** (`--temperature 0`).
 Block arithmetic can round close logits differently from single-token decode. To disable
@@ -133,6 +170,132 @@ MTP or to sample, select the plain backend:
 uv run --locked mega-decode --model qwen4 --backend megakernel generate 'Explain a CUDA graph.'
 ```
 
+**Measuring prefill on GB200.** The [prefill benchmark](examples/bench_qwen4_prefill.py)
+times one fresh `megakernel-spec` request against the resident checkpoint with the full
+524,288-token cache. Inputs are distinct contiguous passages of *Moby-Dick*; each contains an editorial note
+halfway through and ends with a question about it. The timer includes uploading IDs, writing
+the target and drafter caches, and the final vocabulary projection. It excludes loading,
+tokenization, compilation and generation. The benchmark runs the server's startup
+preparation, then warms each exact shape once before timing.
+
+**Current long-prompt check.** The batched-only baseline was measured at `c0dbd9e` before
+the evidence commit was rebased; its runtime source is identical to `9f17896` in this
+history. In the matched six-trial AB/BA sweep, median GB200 input throughput moved from **21,079 → 21,477 tok/s at 2K** (+1.89%;
+per-order medians 21,105 → 21,719 and 21,053 → 21,013), **72,511 → 72,796 at 8K** (+0.39%;
+per-order medians 72,175 → 74,958 and 74,657 → 69,126), **68,313 → 68,219 at 32K** (−0.14%),
+and **53,460 → 53,432 at 128K** (−0.05%). An earlier confirmation showed −3.1% / −2.0% at
+2K / 8K, so there is no consistent long-path penalty or gain: long prompts run the same
+batched arithmetic and produced identical FP32 last-logit hashes at all four lengths. At
+128K the benchmark recovered **Mira Chen**. Because long-prompt math is unchanged from
+`c0dbd9e`, the 2K/8K oracle checks carry forward identically: at 2K the first token matches
+the FP32 reference and differs from BF16 eager (8 of the top 10 IDs overlap); at 8K it
+matches both references (9 of the top 10 overlap with eager).
+
+**Rejected FP32 MoE combine alternatives.** We tested accumulating the eight routed experts
+in FP32 inside batched prefill and retained HF-ordered BF16 unchanged because no candidate
+met both speed and FP32-agreement gates (all five candidates are recorded under
+`current.moe_experiments` in the [raw measurements](examples/qwen4_prefill_gb200.json)). In
+a matched 40-layer epilogue microbenchmark (8K / 32K medians), the shipped ordered combine
+took 4.61 / 17.34 ms: a direct vectorized FP32 reduction took 44.72 / 177.23 ms (8 vs 1,024
+output elements per CTA). Unrolling reached 4.21 / 15.57 ms but flipped the 2K top-1 token.
+Separating the BF16 projections from the FP32 combine kept top-1 but took 4.73 / 17.53 ms;
+whole prefill also slowed from 107.861 to 110.628 ms at 8K and from 478.835 to 479.546 ms
+at 32K (independent AB/BA, six samples per version).
+
+Against the streamed FP32 reference, that split reduced mean error at both lengths but
+worsened 2K KL and 8K max error. These are full-vocabulary last-row comparisons;
+KL is `KL(reference || measured)` in nats, and errors are absolute logit differences.
+
+| Prompt | Prefill combine | Top-1 matches FP32 | KL | Max error | Mean error |
+|---:|---|:---:|---:|---:|---:|
+| 2K | Ordered BF16 (shipped) | yes | 0.00091 | 6.098 | 0.821 |
+| 2K | Split FP32 (rejected) | yes | 0.01327 | 3.437 | 0.526 |
+| 8K | Ordered BF16 (shipped) | yes | 0.04788 | 4.019 | 0.545 |
+| 8K | Split FP32 (rejected) | yes | 0.01321 | 4.293 | 0.519 |
+
+**Historical baseline and roofline.** The table and roofline breakdown below are the original
+batched-prefill measurements, **before** fixing Inductor's compile-order dependence
+(`9f17896`, measured in `c0dbd9e`): three old/batched pairs in alternating order, reported as
+median input tokens/s.
+
+| Prompt | `57c7e0d` (tok/s) | Batched (tok/s) | Speedup | % of dense compute roof | % of stage-model roof |
+|---:|---:|---:|---:|---:|---:|
+| 2K | 921 | 22,751 | 24.7× | 5.4% | 16.8% |
+| 8K | 987 | 71,010 | 71.9× | 17.3% | 36.3% |
+| 32K | 791 | 68,173 | 86.1× | 16.8% | 33.7% |
+| 128K | 318 | 53,089 | 166.9× | 13.3% | 29.5% |
+
+A matched check of the `9f17896` compiler fix alone (`c0dbd9e`) used the same prompts and
+server preparation before and after, with two five-round runs per version in opposite order.
+Median throughput was **76,629 → 76,655 tok/s at 8K** (+0.03%) and **68,581 → 68,698 at 32K**
+(+0.17%). Both changes fall within the observed sample spread.
+
+For the compute ceiling we count **2.824B active projection parameters per input token**
+(including eight routed experts, the shared expert and MTP context); reuse of the MTP hidden
+projection brings this to 2.8365B multiply-adds. Add the GDN recurrence, QK/PV on the selected
+keys, group scoring, and the 513M-parameter head/final mixer on the last token only. This is
+5.95–6.28 GFLOP/token. One [GB200](https://www.nvidia.com/en-us/data-center/gb200-nvl72/)
+has a nominal dense BF16 peak of 2.50 PFLOP/s and 8 TB/s of HBM bandwidth. The measured routes
+visit about 204–219 of 256 experts per layer per chunk: roughly 55–59 GB of BF16 projection
+weights if read once, plus 1.03 GB for the head/mixer once per request. At 2K this gives a
+weight-bandwidth ceiling of 292K tok/s, lower than the 420K compute ceiling; at 8K and above
+the compute ceiling is lower. Only the n-gram rows looked up are compulsory traffic.
+
+The long-prompt path **does not reach 40–50% of dense compute peak**. The stage model sums
+optimistic time estimates for each operation, charging for intermediate activations as well
+as weights and useful FLOPs. At 8K its ceiling is 196K tok/s, versus 411K tok/s for compute
+alone. Routed and shared experts, including routing and gathers, cost 37 ms per 8K prompt; the indexed
+path dominates at longer lengths (54% of measured time at 128K). In a 32K kernel trace,
+selecting groups took 69 ms and attending to those groups took 111 ms. The stage model
+assumes perfect selected-KV reuse, which irregular reads need not achieve. Faster fused
+selection/attention or persistent launches would be additional kernel work. At 128K the
+batched path used about 2.07 GiB above the model and allocated cache (120.79 GiB peak).
+
+**Short chat turns replay through the decode megakernel.** The timings below are warm
+milliseconds to prefill *only the new tokens*, after restoring a 256-token batched prefix
+from the 2K benchmark prompt on the 524,288-token cache (median of five synchronized
+`Chat.prefill` calls via [the short-turn benchmark](examples/bench_qwen4_resume.py)).
+The fixed defaults (**48** tokens on plain `megakernel`, **96** on `megakernel-spec` at the
+default 3-token verify width) are the **first measured lengths** where batched prefill beat
+replay in the threshold-selection sweeps (`sel. replay` vs `sel. batched`), presented beside
+the independent production `auto` confirmation runs:
+
+| New tokens | Plain sel. replay | Plain sel. batched | Plain `auto` | Spec sel. replay | Spec sel. batched | Spec `auto` |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 2.39 | 81.32 | 2.41 | 3.39 | 83.33 | 3.47 |
+| 8 | 17.40 | 92.55 | 17.42 | 9.66 | 95.87 | 9.78 |
+| 16 | 34.57 | 92.52 | 34.62 | 19.07 | 96.60 | 19.19 |
+| 32 | 68.92 | 90.59 | 68.92 | 34.88 | 96.41 | 35.05 |
+| 48 | 103.21 | 90.93 | 106.91 | 50.73 | 94.29 | 50.94 |
+| 64 | 137.54 | 92.62 | 110.79 | 69.71 | 93.12 | 69.92 |
+| 80 | 171.89 | 90.60 | 114.89 | 85.49 | 94.77 | 85.84 |
+| 96 | 206.27 | 91.44 | 107.78 | 101.17 | 94.46 | 107.75 |
+| 128 | 274.92 | 90.57 | 115.55 | 135.81 | 95.53 | 109.73 |
+
+A one-token extension drops from ~81–99 ms (batched) to **2.41 ms** on plain and **3.47 ms**
+on speculative, with zero Dynamo recompilations after server preparation (19 warmed graphs
+on plain, 24 on speculative) and exact FP32 last-logit hash agreement between `auto` and the
+selected forced route at every length. Because batched prefill's host-dispatch latency
+varies across sessions, the fixed 48/96 defaults are measured choices rather than
+universally fastest at the boundary: in the independent confirmation runs, forced batched
+first beat forced replay at **64** on plain (at 48: replay 103.24 vs batched 111.76 ms) and
+at **128** on speculative (at 96: replay 101.49 vs batched 114.93 ms; an earlier speculative
+confirmation also crossed at 128, 101.24 vs 114.13 ms). The tradeoff is a second prefill
+route with megakernel (single-token or block) rounding below the threshold, and batched
+fallback near cache capacity when speculative block padding does not fit. The
+[raw measurements](examples/qwen4_prefill_gb200.json) separate the current sweeps and
+rejected MoE experiments from the historical baseline, profiles and roofline calculation.
+
+To repeat one long-prompt sweep (with last-logit checks at 2K/8K and a continuation at 128K)
+and the 256-token-prefix [short-turn sweep](examples/bench_qwen4_resume.py) (use
+`--backend megakernel` for plain single-token replay):
+
+```bash
+curl -fL 'https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-the-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt' -o 2701-0.txt
+uv run --locked python examples/bench_qwen4_prefill.py /path/to/snapshot 2701-0.txt qwen4-prefill.json --validate
+uv run --locked python examples/bench_qwen4_resume.py /path/to/snapshot 2701-0.txt qwen4-resume.json --backend megakernel-spec
+```
+
 **Measured decode speed on GB200.** One resident checkpoint, four non-stopping 64-token
 replies (English code and prose, each with thinking off/high), a 512-token cache. Times
 are median warm **ms per committed decode token**; speedup is plain time / speculative time.
@@ -140,12 +303,20 @@ are median warm **ms per committed decode token**; speedup is plain time / specu
 | Implementation | Interleaved rounds | Plain | Speculative | Speedup |
 |---|---:|---:|---:|---:|
 | Attention Gym `dcc5cef9` (torch 2.17 nightly) | 7 | 2.149 ms | 1.650 ms | 1.30× |
-| [mega-decode run](examples/qwen4_decode_gb200.json) (torch 2.15.0) | 5 | 2.167 ms | 1.661 ms | 1.305× |
+| mega-decode `57c7e0d`, previous prefill (torch 2.15.0), two controls | 5 each | 2.169 / 2.168 ms | 1.660 / 1.665 ms | 1.307× / 1.302× |
+| mega-decode `c0dbd9e`, batched-only prefill (torch 2.15.0) | 5 | 2.158 ms | 1.641 ms | 1.315× |
+| [mega-decode, short-prompt replay](examples/qwen4_decode_gb200.json) (torch 2.15.0) | 5 | 2.161 ms | 1.652 ms | 1.308× |
 
-Both backends reproduced their respective source token IDs and per-step counts in every
-round. Plain committed 256 tokens in 256 steps; speculation committed 257 in 118 steps.
-Counts include the last replay's overrun, not the first token from prefill. These are
-short-context decode times, not HTTP, prefill or 524K-context latencies. To reproduce the
+All four benchmark prompts are 39–41 tokens, below both backends' short-replay thresholds,
+so each replays them through its megakernel prefill graph. The plain and speculative
+backends started from the same predicted token on all four prompts. Each reproduced its own
+[committed IDs and per-step counts](examples/qwen4_trajectories.json) in every round,
+matching the pre-batch `57c7e0d` trajectories identically; the two decode shapes can produce
+different continuations. Plain committed 256 tokens in 256 steps. Speculation committed
+257 in 118 steps (2.18 tokens/step), matching `57c7e0d` (versus 260 in 118, 2.20
+tokens/step, with `c0dbd9e`'s batched-only prefill). Counts include the last replay's
+overrun, not the first token from prefill. These are short-context decode times, not HTTP,
+prefill or 524K-context latencies. To reproduce the
 [trajectory and speed comparison](examples/bench_qwen4_decode.py) on the same checkpoint:
 
 ```bash

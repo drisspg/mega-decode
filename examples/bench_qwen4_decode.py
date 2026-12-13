@@ -1,4 +1,4 @@
-"""Replay the four 64-token Qwen4 continuations recorded at attention-gym dcc5cef9.
+"""Replay four 64-token Qwen4 continuations from each backend's production prefill.
 
 One checkpoint, two live CUDA graphs, fresh logical conversations and a 512-token cache.
 Time Chat.generate's decode loop, including its readback; exclude the prefill seed and
@@ -23,15 +23,12 @@ FIXTURE = Path(__file__).with_name("qwen4_trajectories.json")
 
 
 @dataclass
-class PretokenizedModel:
-    """Chat.generate's model interface for a prompt that's already been rendered."""
+class PretokenizedModel(chat.Qwen4ChatModel):
+    """Use production prefill and warm-up with shared weights and pre-rendered IDs."""
 
     backend: chat.Megakernel | chat.MegakernelSpec
     stops: set[int]
     max_len: int = 512
-
-    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        return self.backend.prefill(ids, start)
 
 
 def measure(conversation: driver.Chat, ids: list[int]) -> tuple[dict, float]:
@@ -65,7 +62,6 @@ def measure(conversation: driver.Chat, ids: list[int]) -> tuple[dict, float]:
     }, reply.decode_s
 
 
-@torch.inference_mode()
 def main(
     checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
     rounds: Annotated[int, typer.Option(min=1)] = 5,
@@ -95,15 +91,18 @@ def main(
     for label, backend in backends.items():
         assert backend.capturable
         conversation = chats[label] = driver.Chat(PretokenizedModel(backend, stops))
-        for compile_fn, *args in backend.kernels():
-            compile_fn(*args)
-        conversation.decoder(0.0)
+        driver.prepare(conversation, 0.0)
         warm = output["warm_trajectories"][label] = {}
         for name, case in cases.items():
             warm[name], _ = measure(conversation, case["prompt_ids"])
             if warm[name] != case[label]:
-                failures.add(f"{label}/{name}: trajectory differs from dcc5cef9")
+                failures.add(f"{label}/{name}: trajectory differs from {FIXTURE.name}")
         print(f"Warmed {label}; {len(failures)} trajectory mismatches so far", flush=True)
+
+    for name in cases:
+        warm = output["warm_trajectories"]
+        if warm["plain"][name]["prefill_seed"] != warm["spec"][name]["prefill_seed"]:
+            failures.add(f"{name}: plain and speculative prefill seeds differ")
 
     for r in range(rounds):
         summary = {label: {"seconds": 0.0, "commits": 0, "steps": 0} for label in chats}
