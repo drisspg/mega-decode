@@ -105,7 +105,8 @@ Qwen4 defaults to the base checkpoint, no adapter, and a **524,288-token context
 `generate` and `serve`, use `--max-len` for a smaller cache, `--verify-tokens` for the
 speculative block width (2, 3 or 4 tokens, including the anchor), and `--thinking` to
 enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 --verify-tokens 3 --thinking`.
-Pi starts with thinking off. The streaming endpoint at `127.0.0.1:8765` accepts
+Pi starts with thinking off (the no-tools smoke above also ran with Pi 0.85.1).
+The streaming endpoint at `127.0.0.1:8765` accepts
 the same chat request as Inkling (use `"model":"qwen4-35b-a3b"`), including tool calls
 and `reasoning_effort`. It caches one text conversation at a time; no images, video or
 batching. As with Inkling, start interactive Pi in the workspace you want it to use.

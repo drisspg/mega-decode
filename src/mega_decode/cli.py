@@ -140,8 +140,6 @@ def pi(
         (Path(directory) / "models.json").write_text(json.dumps(config))
         args = [
             *command,
-            "--agent-dir",
-            directory,
             "--session-dir",
             str(state / "sessions"),
             "--offline",
@@ -165,7 +163,7 @@ def pi(
         with (
             (state / "serve.log").open("a", buffering=1) as log,
             redirect_stderr(log),
-            subprocess.Popen(args) as client,
+            subprocess.Popen(args, env={**os.environ, "PI_CODING_AGENT_DIR": directory}) as client,
         ):
             try:
                 while client.poll() is None:

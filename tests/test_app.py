@@ -85,11 +85,13 @@ def test_pi_serves_only_its_own_endpoint(
     binary.write_text(
         shebang
         + """
-import json, sys
+import json, os, sys
 from pathlib import Path
 from urllib.request import urlopen
 args = sys.argv
-cfg = Path(args[args.index("--agent-dir") + 1]) / "models.json"
+# Pi releases predating --agent-dir still honor the config directory environment variable.
+assert "--agent-dir" not in args
+cfg = Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json"
 providers = json.loads(cfg.read_text())["providers"]
 provider, = providers.values()
 url = provider["baseUrl"]
