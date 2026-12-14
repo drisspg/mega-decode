@@ -93,6 +93,16 @@ MMA instead of first dequantizing to BF16. The LM head also keeps the checkpoint
 FP32 projection before softcapping instead of rounding it to BF16. Both changes can
 alter logits and continuations compared with `11ab2818`, including greedy output.
 
+The [GB200 fixtures](examples/inkling_decode_gb200.json) check both layers of behavior:
+full FP32 logits, all 49 visit states and cache bytes for six forwards (including changed-input
+CUDA graph replay), and eight 256-token greedy replies at each of verify widths 4 and 8,
+including each step's commit count. To replay them on a GB200 with the unadapted
+[checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9):
+
+```bash
+uv run --locked python examples/replay_inkling_decode.py /path/to/Inkling-2-Mini
+```
+
 The default profile uses 131,072 context tokens, high reasoning effort and the Pi LoRA.
 For a local merged Inkling checkpoint, use `mega-decode --checkpoint DIR pi`. This disables
 the extra adapter and uses a 40,960-token context. Packed weights use the megakernel,
