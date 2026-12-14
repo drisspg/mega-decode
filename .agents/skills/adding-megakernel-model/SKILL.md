@@ -1,0 +1,82 @@
+---
+name: adding-megakernel-model
+description: Adds a model family to mega-decode, from a PyTorch oracle and persistent decode kernels to chat and serving. Use when porting a model or extracting decoder code shared by multiple families.
+---
+
+# Adding a megakernel model
+
+Start with the [shared decoder contracts](../../../src/mega_decode/megakernel/AGENTS.md).
+A family lives under `src/mega_decode/<family>/`: it owns its checkpoint loader, numerics, cache,
+instruction tables and launches. Import shared decoder code from `mega_decode.megakernel` and
+Warpdrive from the Attention Gym revision pinned in `pyproject.toml` and `uv.lock`. Do not import
+Attention Gym examples or kernels from a sibling model. [Inkling](../../../src/mega_decode/inkling)
+is the example for quantized experts and a DSpark drafter; [Qwen4](../../../src/mega_decode/qwen4)
+is the example for a hybrid Gated DeltaNet / indexed-attention model with MTP.
+
+## Establish one-token decode
+
+1. **Geometry and oracle.** Check the actual checkpoint's head dimensions, projection tile sizes,
+   dtypes, cache layout and target GPU against the primitives it uses. Reject unsupported shapes
+   before launch. Write a PyTorch `ref.py` with the model's rounding boundaries and compare it
+   against the upstream eager model on tiny weights and short real prompts. State which results
+   match bitwise and which deliberately differ (for example, activation quantization).
+2. **Capturable baseline.** Keep token, position and mutable state on device; allocate caches
+   and outputs before capture. Verify a second replay with changed inputs against the oracle.
+3. **Kernel and schedule.** Start with one layer's producers and consumers; compare each launch
+   on the same inputs before comparing full-step logits. For cross-CTA polls, establish both
+   co-residency and dependency order; reserve epochs across replays and rewinds. Exercise cache
+   tails filled with NaNs, positions at block boundaries and repeated steps. Cover each shipped
+   specialization and show that runtime-size changes reuse the compile via `cache_info()`.
+4. **Quantized experts, when applicable.** Read the checkpoint's quantization config, including
+   activation scaling and where routing weights enter. Use `megakernel.formats` and `inkling/quant.py`
+   as packing references. Check codes, scales and dequantized block values bitwise. Compare a
+   kernel that decodes into BF16 blocks with its BF16 implementation on those exact blocks;
+   a native block-scaled MMA can round differently. State and test its own error budget instead.
+
+## Integrate the family
+
+- Implement the `ChatModel` and `DecodeBackend` protocols in
+  [`megakernel/chat.py`](../../../src/mega_decode/megakernel/chat.py). `kernels()` lists the
+  actual `jit_cache` calls the backend precompiles; check the list with the `record_compiles`
+  fixture. Test prompt suffix reuse and a changed prefix against a fresh chat.
+- For a drafter, implement `DraftModel` and `TargetBlock` from `megakernel/spec.py` and expose
+  `SpecStep` through `MultiTokenBackend`. Compare eager and graph-replayed commits to a host
+  loop over the **same block verifier**: greedy block logits need not round like one-token
+  logits. Test rejection/rewind for every stateful cache, causal masking of future rows and the
+  default and boundary verify widths. Positive-temperature rejection sampling also needs the
+  conditional distribution used to draw each proposal; otherwise reject positive temperatures.
+- The public `mega-decode` CLI selects a `Profile` in [`runtime.py`](../../../src/mega_decode/runtime.py),
+  not in the shared chat's `FAMILIES` registry. Wire the public model choice, validated options,
+  checkpoint revision and family chat/server there. `FAMILIES` is only for model-type dispatch in
+  the developer chat CLI. Add a provider to `src/mega_decode/models.json` if exposing Pi. Test
+  `generate`, the loopback server (including disconnect and resumed turns) and Pi's no-tools path.
+
+## Validation and shared changes
+
+From the repository root run `uv sync --locked` in this checkout's own environment. Reserve one
+supported GPU and apply a process timeout to GPU commands, for example:
+
+```bash
+gpu-run --timeout 3600 auto -- timeout --kill-after=5s 600s \
+  uv run --locked mega-decode --model qwen4 --checkpoint /path/to/snapshot generate 'What is the capital of France?'
+```
+
+Use the new family's model name and pinned checkpoint for its real smoke. Tests on tiny weights
+do not replace a real prompt; see the [README](../../../README.md#development) for current
+hardware, checkpoint and Transformers requirements. Measure warm ms per committed token at a
+fixed context in both AB and BA order, on the same device. Use `megakernel.bench_support` for
+fixed-position graph replays; report prefill time separately and, for speculation, report
+committed tokens per verification step on the same prompts.
+
+Extract code to `megakernel/` only when it has a current user and no family semantics. Update
+importers, not compatibility aliases. Extend [the import-boundary test](../../../tests/test_megakernel_package.py)
+for a new family and [the compile-key test](../../../tests/test_megakernel_cache.py) for any new
+source dependency. For a device-code move, compare the uncached emitted PTX before and after;
+for a runner change, replay both families on the hardware each supports. Document the family's
+invocation and limits in `README.md` and new shared contracts in the package notes.
+
+```bash
+uv run --locked ruff check src tests examples
+uv run --locked ruff format --check src tests examples
+uv run --locked pytest -n 6 tests/test_megakernel_package.py tests/test_megakernel_cache.py tests/test_app.py
+```
