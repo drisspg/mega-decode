@@ -45,21 +45,41 @@ def test_local_profiles(tmp_path, files, backend):
     assert settings.backend == backend
     assert settings.adapter is None and settings.temperature == 0.0
     assert settings.parallel_prefill == (backend == "megakernel-spec")
-    provider = cli.pi_config(selected, 9876)["providers"]["inkling"]
+    config, _ = cli.pi_config(selected, 9876)
+    provider = config["providers"]["inkling"]
     assert provider["baseUrl"] == "http://127.0.0.1:9876/v1"
     model = provider["models"][0]
     assert model["maxTokens"] <= model["contextWindow"] == settings.max_len
 
 
 @pytest.mark.parametrize(
-    "args, model, thinking, context, temperature",
+    "args, options, model, thinking, wire_effort, context, temperature",
     [
-        ([], "inkling/inkling-2-mini", "high", 131072, 1.0),
-        (["--model", "qwen4"], "qwen4/qwen4-35b-a3b", "off", 524288, 0.0),
+        ([], [], "inkling/inkling-2-mini", "high", "high", 131072, 1.0),
+        (
+            ["--reasoning-effort", "0.25"],
+            ["--max-len", "4096"],
+            "inkling/inkling-2-mini",
+            "high",
+            "0.25",
+            4096,
+            1.0,
+        ),
+        (["--model", "qwen4"], [], "qwen4/qwen4-35b-a3b", "off", "off", 524288, 0.0),
+        (["--model", "qwen4"], ["--thinking"], "qwen4/qwen4-35b-a3b", "high", "high", 524288, 0.0),
     ],
 )
 def test_pi_serves_only_its_own_endpoint(
-    tmp_path, monkeypatch, sm100_host, args, model, thinking, context, temperature
+    tmp_path,
+    monkeypatch,
+    sm100_host,
+    args,
+    options,
+    model,
+    thinking,
+    wire_effort,
+    context,
+    temperature,
 ):
     # Exercise the real client launch, request and teardown without loading weights.
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -109,13 +129,14 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(cli, "endpoint", endpoint)
-    result = CliRunner().invoke(cli.app, [*args, "pi", "--no-tools", "Hi"])
+    result = CliRunner().invoke(cli.app, [*args, "pi", *options, "--no-tools", "Hi"])
     assert result.exit_code == 0, result.output
     client = json.loads(Path("client.json").read_text())
     assert client["model"] == model and client["thinking"] == thinking
     provider, model_id = model.split("/")
     (entry,) = client["providers"][provider]["models"]
     assert entry["id"] == model_id and entry["contextWindow"] == context
+    assert entry["thinkingLevelMap"][thinking] == wire_effort
     if provider == "qwen4":
         efforts = {EFFORTS.get(e, e) for e in entry["thinkingLevelMap"].values()}
         assert efforts == {"off", "low", "high", "xhigh"}
@@ -124,42 +145,163 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     assert client["url"].startswith("http://127.0.0.1:")
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"]])
-def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(
-    monkeypatch, sm100_host, command
-):
+@pytest.fixture
+def launch(monkeypatch, sm100_host):
+    """Invoke the CLI up to the point where it would load real weights."""
+
     class ReachedLoad(Exception):
         pass
 
-    def load(family, checkpoint, options):
-        assert family is chat and checkpoint == serve.MODEL
-        assert (
-            options.temperature == 0.7 and options.parallel_prefill and options.verify_tokens == 4
-        )
-        raise ReachedLoad
+    def load(family, checkpoint, options, **_):
+        raise ReachedLoad(family, checkpoint, options)
 
     monkeypatch.setattr(driver, "load_chat", load)
-    result = CliRunner().invoke(cli.app, ["--temperature", "0.7", *command])
-    assert isinstance(result.exception, ReachedLoad), (result.output, result.exception)
+    monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
+
+    def invoke(args):
+        result = CliRunner().invoke(cli.app, args)
+        assert isinstance(result.exception, ReachedLoad), (result.output, result.exception)
+        return result.exception.args
+
+    return invoke
 
 
 @pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"]])
-def test_qwen4_capacity_thinking_and_verify_width_reach_the_backend(
-    monkeypatch, sm100_host, command
-):
-    class ReachedLoad(Exception):
-        pass
+def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch, command):
+    family, checkpoint, options = launch(["--temperature", "0.7", *command])
+    assert family is chat and checkpoint == serve.MODEL
+    assert options.temperature == 0.7 and options.parallel_prefill and options.verify_tokens == 4
 
-    def load(family, checkpoint, options, *, revision):
-        assert options.max_len == 128 and options.thinking and options.verify_tokens == 4
-        raise ReachedLoad
 
-    monkeypatch.setattr(driver, "load_chat", load)
-    result = CliRunner().invoke(
-        cli.app,
-        ["--model", "qwen4", *command, "--max-len", "128", "--verify-tokens", "4", "--thinking"],
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+def test_inkling_launch_overrides_reach_resident_chat(launch, tmp_path, command):
+    terminal = command[0] in {"generate", "chat"}
+    _, _, options = launch(
+        [
+            "--adapter",
+            str(tmp_path),
+            "--no-parallel-prefill",
+            "--reasoning-effort",
+            "none",
+            *command,
+            "--max-len",
+            "4096",
+            "--verify-tokens",
+            "2",
+            *(["--show-thinking"] if terminal else []),
+        ],
     )
-    assert isinstance(result.exception, ReachedLoad), (result.output, result.exception)
+    assert options.verify_tokens == 2 and options.max_len == 4096
+    assert options.adapter == str(tmp_path) and options.reasoning_effort == "none"
+    assert options.parallel_prefill is False and options.show_thinking == terminal
+
+
+@pytest.mark.parametrize(
+    "effort, level", [("none", "off"), ("0", "off"), ("0.0", "off"), ("max", "xhigh")]
+)
+def test_pi_preserves_named_levels_at_effort_extremes(effort, level):
+    config, selected = cli.pi_config(profile("inkling", reasoning_effort=effort), 8765)
+    levels = config["providers"]["inkling"]["models"][0]["thinkingLevelMap"]
+    assert selected == level and levels["high"] == "high"
+    assert chat.parse_effort(levels[level]) == chat.parse_effort(effort)
+
+
+def test_target_only_inkling_disables_drafter_and_can_override_loops(launch):
+    _, _, options = launch(
+        ["--backend", "megakernel", "--loops", "2", "--adapter", "", "generate", "Hi"]
+    )
+    assert options.backend == "megakernel" and options.verify_tokens is None
+    assert options.loops == 2 and options.adapter is None
+
+
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"]])
+def test_qwen4_capacity_thinking_and_verify_width_reach_the_backend(launch, command):
+    _, _, options = launch(
+        ["--model", "qwen4", *command, "--max-len", "128", "--verify-tokens", "4", "--thinking"]
+    )
+    assert options.max_len == 128 and options.thinking and options.verify_tokens == 4
+
+
+@pytest.mark.parametrize(
+    "args, error",
+    [
+        (["generate", "Hi", "--verify-tokens", "3"], "[2, 4, 8]"),
+        (["--backend", "megakernel", "generate", "Hi", "--verify-tokens", "2"], "speculative"),
+        (["--backend", "megakernel", "--loops", "0", "serve"], "positive"),
+        (["--loops", "2", "pi"], "target-only"),
+        (
+            ["--backend", "megakernel", "--parallel-prefill", "chat"],
+            "requires --backend megakernel-spec",
+        ),
+        (["--backend", "megakernel", "--no-parallel-prefill", "pi"], "megakernel-spec"),
+        (["serve", "--max-len", "0"], "cannot hold"),
+        (["serve", "--max-len", "65"], "multiple of 64"),
+        (["--reasoning-effort", "1.2", "chat"], "0-0.99"),
+        (["--model", "qwen4", "chat", "--show-thinking"], "--model inkling"),
+        (["--model", "qwen4", "--no-parallel-prefill", "pi"], "--model inkling"),
+        (["--model", "qwen4", "--adapter", "", "serve"], "--model inkling"),
+        (["--model", "qwen4", "--loops", "1", "generate", "Hi"], "--model inkling"),
+        (["--model", "qwen4", "--reasoning-effort", "low", "serve"], "--model inkling"),
+        (["pi", "--thinking"], "--model qwen4"),
+        (["serve", "--show-thinking"], "No such option"),
+    ],
+)
+def test_invalid_launch_settings_do_not_load(monkeypatch, sm100_host, args, error):
+    monkeypatch.setattr(driver, "download", lambda *_: pytest.fail("downloaded invalid model"))
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 2 and error in result.output, (result.output, result.exception)
+
+
+def test_spark_rejects_oversize_verify_block(monkeypatch, sm100_host):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 1))
+    monkeypatch.setattr(
+        cli, "pi_command", lambda: pytest.fail("looked for Pi before checking width")
+    )
+    result = CliRunner().invoke(cli.app, ["pi", "--verify-tokens", "8"])
+    assert result.exit_code == 2 and "DGX Spark" in result.output
+
+
+@pytest.mark.parametrize(
+    "packed, missing", [(False, "hf_quant_config.json"), (True, "mtp.safetensors")]
+)
+def test_explicit_inkling_backend_requires_its_checkpoint_files(tmp_path, packed, missing):
+    (tmp_path / "config.json").touch()
+    if packed:
+        (tmp_path / "hf_quant_config.json").touch()
+    result = CliRunner().invoke(
+        cli.app, ["--checkpoint", str(tmp_path), "--backend", "megakernel-spec", "serve"]
+    )
+    assert result.exit_code == 2 and missing in result.output
+
+
+@pytest.mark.parametrize("model, cap", [("inkling", None), ("qwen4", 3)])
+def test_chat_keeps_one_conversation_and_recovers_when_full(monkeypatch, sm100_host, model, cap):
+    def load(*_, **__):
+        messages = []
+
+        def reply(prompt, max_tokens, temperature, on_token):
+            assert max_tokens == cap and prompt != "after exit"
+            if len(messages) == 2:
+                raise driver.CacheFull("too many turns")
+            messages.append(prompt)
+            return driver.Reply([len(messages)], 1, 0.0, 0.0, True)
+
+        return SimpleNamespace(
+            model=SimpleNamespace(
+                max_len=128,
+                label=model,
+                reply_decoder=lambda: lambda ids, _: f"turn {ids[0]}" if ids else "",
+            ),
+            reply=reply,
+            restart=messages.clear,
+        )
+
+    monkeypatch.setattr(driver, "load_chat", load)
+    args = ["--model", model, "chat"] + ([] if cap is None else ["--max-tokens", str(cap)])
+    end = "\nafter exit\n" if cap is None else ""
+    result = CliRunner().invoke(cli.app, args, input="Hi\nAgain\nNext\n" + end)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert result.output.count("turn 1") == 2 and "turn 2" in result.output
 
 
 @pytest.mark.parametrize(

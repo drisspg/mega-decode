@@ -1,4 +1,4 @@
-"""Generate with Inkling or Qwen4, serve a streaming endpoint, or launch Pi on one GPU."""
+"""Generate or chat with Inkling or Qwen4, serve a streaming endpoint, or launch Pi on one GPU."""
 
 import json
 import os
@@ -13,14 +13,19 @@ from typing import Annotated
 
 import typer
 
+from .inkling.chat import parse_effort
 from .runtime import Backend, Model, Profile, profile
 
-app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
+app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
 HERE = Path(__file__).parent
 
-MaxLen = Annotated[int | None, typer.Option(help="Qwen4 cache capacity in tokens.")]
-VerifyTokens = Annotated[int | None, typer.Option(help="Qwen4 verify width (anchor + drafts).")]
+MaxLen = Annotated[int | None, typer.Option(help="Cache capacity in tokens.")]
+VerifyTokens = Annotated[
+    int | None,
+    typer.Option(help="Speculative width including the anchor: Inkling 2/4/8; Qwen4 2/3/4."),
+]
 Thinking = Annotated[bool | None, typer.Option(help="Enable Qwen4 thinking (default off).")]
+ShowThinking = Annotated[bool, typer.Option("--show-thinking", help="Display Inkling reasoning.")]
 
 
 @app.callback()
@@ -33,14 +38,17 @@ def configure(
             exists=True,
             file_okay=False,
             resolve_path=True,
-            help="Local checkpoint directory (merged weights without a Pi adapter for Inkling).",
+            help="Local checkpoint directory (no extra Inkling adapter by default).",
         ),
     ] = None,
     temperature: Annotated[
         float | None, typer.Option(min=0, help="Inkling defaults to 1.0; Qwen4 to 0 (greedy).")
     ] = None,
     backend: Annotated[
-        Backend | None, typer.Option(help="Qwen4 decode backend (default: megakernel-spec).")
+        Backend | None,
+        typer.Option(
+            help="Use megakernel for target-only decode; otherwise speculate when available."
+        ),
     ] = None,
     draft_vocab: Annotated[
         Path | None,
@@ -52,8 +60,39 @@ def configure(
             help="Qwen4 megakernel-spec draft IDs as a JSON array (default: full vocabulary).",
         ),
     ] = None,
+    loops: Annotated[int | None, typer.Option(help="Inkling target-only core pass count.")] = None,
+    parallel_prefill: Annotated[
+        bool | None,
+        typer.Option(
+            help="Use parallel PyTorch prefill for long Inkling speculative prompts (default on); "
+            "disable to use verify blocks only."
+        ),
+    ] = None,
+    adapter: Annotated[
+        str | None,
+        typer.Option(
+            help="Inkling LoRA directory or Hub repo; pass '' to disable the default adapter."
+        ),
+    ] = None,
+    reasoning_effort: Annotated[
+        str | None,
+        typer.Option(
+            help="Inkling effort: none, minimal, low, medium, high (default), xhigh, max or 0–0.99."
+        ),
+    ] = None,
 ):
-    ctx.obj = partial(profile, model, checkpoint, temperature, backend, draft_vocab)
+    ctx.obj = partial(
+        profile,
+        model,
+        checkpoint,
+        temperature,
+        backend,
+        draft_vocab,
+        loops=loops,
+        parallel_prefill=parallel_prefill,
+        adapter=adapter,
+        reasoning_effort=reasoning_effort,
+    )
 
 
 @app.command()
@@ -64,10 +103,38 @@ def generate(
     max_len: MaxLen = None,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
+    show_thinking: ShowThinking = False,
 ):
     """Stream one answer and print prefill and decode statistics."""
-    selected: Profile = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
+    selected: Profile = ctx.obj(
+        max_len=max_len,
+        verify_tokens=verify_tokens,
+        thinking=thinking,
+        show_thinking=show_thinking,
+    )
     selected.generate(prompt, max_tokens)
+
+
+@app.command()
+def chat(
+    ctx: typer.Context,
+    max_tokens: Annotated[
+        int | None,
+        typer.Option(min=1, help="Limit each reply (default: until stop or full cache)."),
+    ] = None,
+    max_len: MaxLen = None,
+    verify_tokens: VerifyTokens = None,
+    thinking: Thinking = None,
+    show_thinking: ShowThinking = False,
+):
+    """Chat interactively, keeping the conversation between turns. Empty line or Ctrl-D quits."""
+    selected: Profile = ctx.obj(
+        max_len=max_len,
+        verify_tokens=verify_tokens,
+        thinking=thinking,
+        show_thinking=show_thinking,
+    )
+    selected.chat(max_tokens)
 
 
 def endpoint(selected: Profile, port: int) -> HTTPServer:
@@ -89,7 +156,8 @@ def serve(
         httpd.serve_forever()
 
 
-def pi_config(selected: Profile, port: int) -> dict:
+def pi_config(selected: Profile, port: int) -> tuple[dict, str]:
+    """The temporary models.json and Pi thinking level for this server's launch settings."""
     providers = json.loads((HERE / "models.json").read_text())["providers"]
     provider = providers[selected.provider]
     context = selected.settings.max_len
@@ -97,7 +165,22 @@ def pi_config(selected: Profile, port: int) -> dict:
     model = provider["models"][0]
     model["contextWindow"] = context
     model["maxTokens"] = min(model["maxTokens"], context)
-    return {"providers": {selected.provider: provider}}
+    level = "high" if selected.settings.thinking else "off"
+    effort = selected.settings.reasoning_effort
+    if effort is not None:
+        # Pi only selects named levels. Use its existing map when possible; bind a slot for
+        # Inkling's max and numeric efforts so the client sends the exact requested value.
+        levels = model["thinkingLevelMap"]
+        normalized = parse_effort(effort)
+        if normalized == 0:
+            level = "off"
+        else:
+            level = next(
+                (k for k, v in levels.items() if v == normalized),
+                "xhigh" if normalized == "max" else "high",
+            )
+        levels[level] = str(normalized)
+    return {"providers": {selected.provider: provider}}, level
 
 
 def pi_command() -> list[str]:
@@ -125,15 +208,18 @@ def pi(
     ctx: typer.Context,
     prompt: Annotated[str | None, typer.Argument()] = None,
     no_tools: bool = False,
+    max_len: MaxLen = None,
+    verify_tokens: VerifyTokens = None,
+    thinking: Thinking = None,
 ):
     """Start Pi here, or answer a single prompt in print mode."""
-    selected: Profile = ctx.obj()
+    selected: Profile = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
     command = pi_command()
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mega-decode"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
     with endpoint(selected, 0) as httpd, TemporaryDirectory() as directory:
-        config = pi_config(selected, httpd.server_port)
+        config, level = pi_config(selected, httpd.server_port)
         model = config["providers"][selected.provider]["models"][0]
         (Path(directory) / "models.json").write_text(json.dumps(config))
         args = [
@@ -151,7 +237,7 @@ def pi(
             "--model",
             f"{selected.provider}/{model['id']}",
             "--thinking",
-            selected.pi_thinking,
+            level,
         ]
         if no_tools:
             args.append("--no-tools")

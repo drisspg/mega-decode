@@ -27,6 +27,23 @@ uv sync --locked
 uv run --locked mega-decode generate 'Explain speculative decoding in two sentences.'
 ```
 
+### Chat in the terminal
+
+`mega-decode chat` keeps the model and conversation in memory between turns; no Pi or
+HTTP client is needed. Press Enter on an empty line or Ctrl-D to quit. `generate` answers
+one prompt (up to 512 output tokens by default); `chat` decodes until a stop token or full
+cache by default. Both accept `--max-tokens` to cap each reply.
+
+```bash
+uv run --locked mega-decode chat
+uv run --locked mega-decode --reasoning-effort low generate 'What is 7 × 8?' --show-thinking
+uv run --locked mega-decode --backend megakernel --loops 2 chat --max-len 4096
+```
+
+Inkling reasoning is hidden in the terminal by default. `--show-thinking` displays it
+between `[thinking]` and `[/thinking]`; it does not change generation or remove reasoning
+from the conversation history. HTTP and Pi receive reasoning separately from answer text.
+
 ### Use it as a coding agent
 
 Install Pi on your PATH (tested with Pi 1.10.0 and Node 22.19.0). For npm Pi, set `PI_NODE`
@@ -66,7 +83,8 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 
 This endpoint serves one conversation at a time and always streams SSE. It has no
 authentication. Don't expose it to the network. Temperature is fixed at startup, not
-per request. Use `mega-decode --temperature 0 serve` for greedy decoding.
+per request. Use `mega-decode --temperature 0 serve` for greedy decoding. Requests can
+override the launch-time reasoning effort with `reasoning_effort`.
 
 ## How Inkling uses Warpdrive
 
@@ -123,11 +141,33 @@ logits at the median, respectively. All nine disagreements with old margins abov
 came *after* the old response's first stop: through that stop, agreement was 1,204/1,224
 and 1,180/1,214. This measures agreement on fixed inputs, not answer accuracy.
 
-The default profile uses 131,072 context tokens, high reasoning effort and the Pi LoRA.
-For a local merged Inkling checkpoint, use `mega-decode --checkpoint DIR pi`. This disables
-the extra adapter and uses a 40,960-token context. Packed weights use the megakernel,
-with speculative decoding when `mtp.safetensors` is present. Unpacked weights use the
-PyTorch reference backend. All profiles require CUDA.
+**Inkling launch options** (before `generate`, `chat`, `serve` or `pi`):
+
+- `--backend megakernel` selects the target alone (one token per step). `megakernel-spec`
+  uses DSpark. `--loops N` overrides the checkpoint's number of core passes; `N` must be
+  positive and DSpark's fixed feature visits do not support an override. Use target-only
+  decode for Varloop, e.g. `--checkpoint DIR --backend megakernel --loops 2` for packed weights.
+- `--parallel-prefill` (default for `megakernel-spec`) uses parallel PyTorch prefill for
+  suffixes of **512 or more** tokens, ending with one verify block. `--no-parallel-prefill`
+  uses verify blocks throughout. These modes can round differently.
+- `--adapter DIR_OR_HUB_REPO` merges an attention LoRA into the weights. `--adapter ''`
+  disables the built-in Pi adapter. `--reasoning-effort` sets the template's effort:
+  `none`, `minimal`, `low`, `medium`, `high` (default), `xhigh`, `max`, or a number
+  from `0` to `0.99`. Pi starts at the requested effort.
+
+**After the command**, use `--max-len N` to set the token cache capacity (a multiple of
+64 for Inkling megakernels). `--verify-tokens K` sets the speculative block width,
+including the anchor: **2, 4 (default), or 8**. Use 2 or 4 on DGX Spark. Width 1 uses
+`--backend megakernel`, not `--verify-tokens`. For example:
+
+```bash
+uv run --locked mega-decode --temperature 0 --no-parallel-prefill serve --verify-tokens 2 --max-len 8192
+```
+
+The built-in profile uses 131,072 context tokens. For a local merged Inkling checkpoint,
+`mega-decode --checkpoint DIR pi` defaults to no extra adapter and a 40,960-token cache.
+Packed weights use the megakernel, speculating when `mtp.safetensors` is present.
+Unpacked weights automatically use the PyTorch reference backend. All profiles require CUDA.
 
 ## Qwen4-35B-A3B
 
@@ -144,9 +184,9 @@ uv run --locked mega-decode --model qwen4 serve
 ```
 
 Qwen4 defaults to the base checkpoint, no adapter, and a **524,288-token context**. On
-`generate` and `serve`, use `--max-len` for a smaller cache, `--verify-tokens` for the
-speculative block width (2, 3 or 4 tokens, including the anchor), and `--thinking` to
-enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 --verify-tokens 3 --thinking`.
+`generate`, `chat`, `serve` and `pi`, use `--max-len` for a smaller cache, `--verify-tokens`
+for the speculative block width (2, 3 or 4 tokens, including the anchor), and `--thinking`
+to enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 --verify-tokens 3 --thinking`.
 Pi starts with thinking off (the no-tools smoke above also ran with Pi 0.85.1).
 The streaming endpoint at `127.0.0.1:8765` accepts
 the same chat request as Inkling (use `"model":"qwen4-35b-a3b"`), including tool calls
@@ -395,7 +435,7 @@ uv run --locked python examples/draft_vocab/choose_vocab.py --target completions
 
 ```bash
 uv run --locked pytest tests/test_app.py -q  # CLI and Pi launcher, no model or GPU needed
-uv run --locked pytest -n 6 -q
+uv run --locked pytest tests -n 6 -q
 uv run --locked ruff check src tests examples
 uv run --locked ruff format --check src tests examples
 ```

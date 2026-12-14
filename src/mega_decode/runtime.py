@@ -29,7 +29,6 @@ class Profile(ABC):
     checkpoint: str
     settings: driver.ChatOptions
     provider: ClassVar[Model]
-    pi_thinking: ClassVar[str]
     server: ClassVar[type[serve.Server]]
 
     @abstractmethod
@@ -38,13 +37,15 @@ class Profile(ABC):
     def generate(self, prompt: str, max_tokens: int) -> None:
         driver.run_turn(self.load(), prompt, max_tokens, self.settings.temperature)
 
+    def chat(self, max_tokens: int | None) -> None:
+        driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.temperature)
+
     def handler(self) -> type[BaseHTTPRequestHandler]:
         return serve.make_handler(self.server(self.load(), self.settings.temperature))
 
 
 class Inkling(Profile):
     provider = "inkling"
-    pi_thinking = "high"
     server = inkling_serve.Server
 
     def load(self) -> driver.Chat:
@@ -58,7 +59,6 @@ class Inkling(Profile):
 
 class Qwen4(Profile):
     provider = "qwen4"
-    pi_thinking = "off"
     server = Qwen4Server
 
     def load(self) -> driver.Chat:
@@ -78,10 +78,24 @@ def profile(
     max_len: int | None = None,
     verify_tokens: int | None = None,
     thinking: bool | None = None,
+    loops: int | None = None,
+    parallel_prefill: bool | None = None,
+    adapter: str | None = None,
+    reasoning_effort: str | None = None,
+    show_thinking: bool = False,
 ) -> Profile:
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     if model == "qwen4":
+        for name, value in (
+            ("--loops", loops),
+            ("--parallel-prefill", parallel_prefill),
+            ("--adapter", adapter),
+            ("--reasoning-effort", reasoning_effort),
+            ("--show-thinking", show_thinking or None),
+        ):
+            if value is not None:
+                raise typer.BadParameter(f"{name} applies only to --model inkling")
         model_id = str(checkpoint or QWEN4_MODEL)
         settings = qwen4_chat.check_options(
             model_id,
@@ -94,31 +108,49 @@ def profile(
         )
         return Qwen4(model_id, settings)
 
-    for name, value in (
-        ("--backend", backend),
-        ("--draft-vocab", draft_vocab),
-        ("--max-len", max_len),
-        ("--verify-tokens", verify_tokens),
-        ("--thinking", thinking),
-    ):
+    for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
         if value is not None:
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
-    temperature = 1.0 if temperature is None else temperature
-    driver.check_temperature(temperature)
-    inkling_backend = "megakernel-spec"
+    available = "megakernel-spec"
     if checkpoint is not None:
         if not (checkpoint / "hf_quant_config.json").is_file():
-            inkling_backend = "reference"
+            available = "reference"
         elif not (checkpoint / "mtp.safetensors").is_file():
-            inkling_backend = "megakernel"
-    speculative = inkling_backend == "megakernel-spec"
+            available = "megakernel"
+    if backend is not None and available == "reference":
+        raise typer.BadParameter(
+            f"--backend {backend} needs packed weights (hf_quant_config.json)"
+        )
+    if backend == "megakernel-spec" and available != backend:
+        raise typer.BadParameter("--backend megakernel-spec needs mtp.safetensors in --checkpoint")
+    selected = backend or available
+    if selected == "megakernel-spec":
+        if verify_tokens is None:
+            verify_tokens = inkling_chat.SPEC_TOKENS
+        if parallel_prefill is None:
+            parallel_prefill = True
+    elif parallel_prefill is not None:
+        raise typer.BadParameter("selecting a prefill mode requires --backend megakernel-spec")
+    if adapter is None and checkpoint is None:
+        adapter = inkling_serve.PI_ADAPTER
+    if max_len is None:
+        max_len = 131072 if checkpoint is None else 40960
     settings = driver.ChatOptions(
-        backend=inkling_backend,
-        max_len=131072 if checkpoint is None else 40960,
-        adapter=inkling_serve.PI_ADAPTER if checkpoint is None else None,
-        reasoning_effort="high",
-        temperature=temperature,
-        verify_tokens=4 if speculative else None,
-        parallel_prefill=speculative,
+        backend=selected,
+        max_len=max_len,
+        adapter=adapter or None,
+        reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
+        temperature=1.0 if temperature is None else temperature,
+        verify_tokens=verify_tokens,
+        parallel_prefill=bool(parallel_prefill),
+        loops=loops,
+        show_thinking=show_thinking,
     )
+    inkling_chat.check_options(settings)
+    if (
+        settings.verify_tokens == 8
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (12, 1)
+    ):
+        raise typer.BadParameter("--verify-tokens 8 exceeds DGX Spark shared memory; use 2 or 4")
     return Inkling(str(checkpoint or inkling_serve.MODEL), settings)
