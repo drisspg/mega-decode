@@ -31,6 +31,7 @@ from typing import Any
 
 import cutlass
 from attn_gym.warpdrive.cache import compile_tvm_ffi
+from attn_gym.warpdrive.cache.jit import EXPORT_FUNCTION_NAME
 from attn_gym.warpdrive.cache.tvm_ffi import CrossCompiledKernel
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, scf
@@ -278,9 +279,11 @@ def prefetch_code(
 class _NativeObject:
     data: bytes
 
-    def export_to_c(self, object_file_path: str, function_name: str = "func") -> None:
-        if function_name != "func" or Path(object_file_path).suffix != ".o":
-            raise ValueError("prefetch supports only native .o exports with entry point 'func'")
+    def export_to_c(
+        self, object_file_path: str, function_name: str = EXPORT_FUNCTION_NAME
+    ) -> None:
+        if function_name != EXPORT_FUNCTION_NAME or Path(object_file_path).suffix != ".o":
+            raise ValueError(f"prefetch requires a native .o export of {EXPORT_FUNCTION_NAME!r}")
         Path(object_file_path).write_bytes(self.data)
 
 
@@ -292,6 +295,6 @@ def compile_with_prefetch(entrypoint: Any, *args: Any, **kwargs: Any) -> Any:
         return compiled  # checked builds and kernels without prefetch use Warpdrive unchanged
     with tempfile.TemporaryDirectory() as directory:
         obj = Path(directory) / "kernel.o"
-        compiled.export_to_c(object_file_path=str(obj), function_name="func")
+        compiled.export_to_c(object_file_path=str(obj), function_name=EXPORT_FUNCTION_NAME)
         patched = patch_object_cubins(obj.read_bytes(), expected_tables=tables)
     return CrossCompiledKernel(_NativeObject(patched))
