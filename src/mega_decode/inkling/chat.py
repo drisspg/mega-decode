@@ -391,7 +391,9 @@ def merge_lora(weights, adapter: str | Path):
         raise ValueError(f"{adapter}: only plain LoRA adapters merge")
     scale = config["lora_alpha"] / config["r"]
     merged = 0
-    with safe_open(str(path / "adapter_model.safetensors"), "pt", device="cuda") as f:
+    with safe_open(
+        str(path / "adapter_model.safetensors"), "pt", device=str(weights.embed.device)
+    ) as f:
         for name in f.keys():  # noqa: SIM118 (safe_open is not a dict)
             if not (match := LORA_A.search(name)):
                 if "lora_B" not in name:

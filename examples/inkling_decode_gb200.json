@@ -12,6 +12,7 @@
         "agreement_per_256_token_request": [255, 250, 250, 252, 252, 254, 252, 249],
         "agreement_total": [2014, 2048], "agreement_through_stop": [1204, 1224],
         "reference_margin_on_disagreements_p50_p95_max": [0.173562, 3.817079, 4.842190],
+        "disagreements_with_reference_margin_above_2": 4,
         "reference_margin_on_disagreements_through_stop_p50_p95_max": [0.173562, 0.408093, 0.490253],
         "absolute_logit_difference_mean_max": [0.583791, 15.025515],
         "kl_mean_max": [0.01219214, 2.78446982], "kl_through_stop_mean_max": [0.00643972, 0.33098408]
@@ -27,6 +28,7 @@
         "agreement_per_256_token_request": [245, 246, 252, 248, 245, 242, 247, 245],
         "agreement_total": [1970, 2048], "agreement_through_stop": [1180, 1214],
         "reference_margin_on_disagreements_p50_p95_max": [0.160028, 2.343586, 9.598974],
+        "disagreements_with_reference_margin_above_2": 5,
         "reference_margin_on_disagreements_through_stop_p50_p95_max": [0.192957, 1.155965, 1.286791],
         "absolute_logit_difference_mean_max": [0.489440, 14.866335],
         "kl_mean_max": [0.01953909, 6.55908491], "kl_through_stop_mean_max": [0.00886151, 0.38655921]

@@ -470,8 +470,8 @@ class MlpHalf:
     def mlp_atoms(self, router, w13, w2, s13, s2):
         """TMA ``(atom, tensor)`` pairs of the router's 32 x 256 bf16 tiles, then of the
         experts (``fake_expert_args``), boxed as ``mlp_targets``. bf16: the gate/up rows as
-        ``((gate | up), row, expert)`` (a tile holds 16 (gate, up) pairs, interleaved like
-        ``qwen_megakernel``'s packed weights) and the down rows. Quantized: weight stages of the
+        ``((gate | up), row, expert)`` (a tile holds 16 interleaved gate/up pairs) and the
+        down rows. Quantized: weight stages of the
         gate/up and down rows and each row tile's scales."""
         h, width, e = self.hidden, self.width, self.experts
         sources = [router, w13, w2, s13, s2]

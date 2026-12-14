@@ -22,10 +22,10 @@ its experts' rows, while the compute warps still finish attention rows or wait f
 residual. At layer 0 (``embed_input``) every CTA recomputes the embedding row h in both
 prologues; CTA 0 also stores it for later launches.
 
-Roles of one CTA (9 warps), as ``qwen_megakernel``: warp 8 ``load`` streams 32 x 256 weight
-stages and 64 x 128 KV blocks through one ring, warps 0-7 ``compute`` run ``gemv_tile`` over
-the stages and publish tagged words ``(fp32 value, launch epoch)``; consumers spin on relaxed
-loads until every word carries the epoch. The host deals the rows to CTAs in dependency order
+Warp 8 (``load``) streams 32 x 256 weight stages and 64 x 128 KV blocks through one ring.
+Warps 0–7 (``compute``) run ``gemv_tile`` over the stages and publish tagged words
+``(fp32 value, launch epoch)``; consumers spin on relaxed loads until every word carries the
+epoch. Two padding warps can prefetch the visit's code into L2. The host deals the rows to CTAs in dependency order
 (``megakernel.build_visit_table``) for ``StaticPersistent``; with every CTA resident, the
 earliest unfinished row always has its producers finished (the MLP prologue's producers are
 attention rows, which precede every MLP row of every CTA). The launch is cooperative, so the

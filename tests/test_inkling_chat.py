@@ -112,6 +112,24 @@ def test_checkpoint_download_takes_the_backends_files(monkeypatch, tmp_path, bac
     assert len(calls) == 1
 
 
+def test_merge_adapter_onto_resident_projection_weights(tmp_path):
+    from safetensors.torch import save_file
+
+    (tmp_path / "adapter_config.json").write_text('{"r": 1, "lora_alpha": 2}')
+    tensors = {}
+    layer = SimpleNamespace()
+    a, b = torch.tensor([[1.0, 2.0]]), torch.tensor([[3.0], [4.0]])
+    for name in "qkvo":
+        prefix = f"language_model.layers.0.self_attn.{name}_proj.linear"
+        tensors[f"{prefix}.lora_A.weight"] = a.clone()
+        tensors[f"{prefix}.lora_B.weight"] = b.clone()
+        setattr(layer, f"w{name}", torch.ones(2, 2, dtype=torch.bfloat16))
+    save_file(tensors, tmp_path / "adapter_model.safetensors")
+    chat.merge_lora(SimpleNamespace(embed=torch.empty(0), layers=[layer]), tmp_path)
+    for weights in vars(layer).values():
+        torch.testing.assert_close(weights, torch.tensor([[7, 13], [9, 17]], dtype=torch.bfloat16))
+
+
 @pytest.mark.parametrize("backend", ["megakernel-spec", "spec-torch"])
 def test_speculative_backends_allow_sampling(backend):
     check_options(ChatOptions(backend, temperature=1.0))
