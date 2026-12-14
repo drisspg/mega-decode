@@ -103,6 +103,26 @@ including each step's commit count. To replay them on a GB200 with the unadapted
 uv run --locked python examples/replay_inkling_decode.py /path/to/Inkling-2-Mini
 ```
 
+**Decode speed on GB200.** On those eight fixed prompts, three old/new process pairs
+(AB, BA, AB) ran on one GPU. Each process warmed all eight replies, restarted each chat,
+and timed only the captured decode loop and readback. Times below are median milliseconds
+per committed token, including the final replay's overrun but excluding the prefill seed.
+At width 8, faster steps outweighed the additional steps needed on these continuations.
+
+| Verify width | `11ab2818` ms/commit | Local ms/commit | Old/local speedup | Accepted drafts / verify steps (old → local) |
+|---:|---:|---:|---:|---:|
+| 4 | 2.147 | 1.410 | 1.52× | 1,219 / 848 → 1,197 / 856 |
+| 8 | 2.306 | 1.875 | 1.23× | 1,425 / 644 → 1,108 / 944 |
+
+To isolate numerical differences from diverging continuations, we fed both targets the
+same `11ab2818` greedy tokens at their original verify positions. Across the full 256
+positions per prompt, top-1 agreed on **2,014/2,048 (98.34%)** at width 4 and
+**1,970/2,048 (96.19%)** at width 8. Mean full-vocabulary KL(old ∥ local) was 0.0122 and
+0.0195 nats. On disagreements, the old top-1 minus runner-up margin was 0.174 and 0.160
+logits at the median, respectively. All nine disagreements with old margins above 2 logits
+came *after* the old response's first stop: through that stop, agreement was 1,204/1,224
+and 1,180/1,214. This measures agreement on fixed inputs, not answer accuracy.
+
 The default profile uses 131,072 context tokens, high reasoning effort and the Pi LoRA.
 For a local merged Inkling checkpoint, use `mega-decode --checkpoint DIR pi`. This disables
 the extra adapter and uses a 40,960-token context. Packed weights use the megakernel,
@@ -198,7 +218,15 @@ the target and drafter caches, and the final vocabulary projection. It excludes 
 tokenization, compilation and generation. The benchmark runs the server's startup
 preparation, then warms each exact shape once before timing.
 
-**Current long-prompt check.** The batched-only baseline was measured at `c0dbd9e` before
+**Attention Gym pin check.** With the same GB200 reserved for six old/new pairs (three
+warmed trials per process), 8K prefill ran at **71,706 → 70,306 input tok/s** and 32K at
+**67,983 → 67,977 input tok/s** (`907c570` → this pin). At 8K the pooled median fell 1.95%,
+but four of six pair medians favored the new pin, so these measurements do not establish
+a repeatable change at that length. All six 32K pairs were within 0.42%. Both versions
+produced identical full-vocabulary last-logit hashes at 2K, 8K, 32K and 128K. See
+`attention_gym_main_pin` in the [raw measurements](examples/qwen4_prefill_gb200.json).
+
+**Short-replay rollout.** The batched-only baseline was measured at `c0dbd9e` before
 the evidence commit was rebased; its runtime source is identical to `9f17896` in this
 history. In the matched six-trial AB/BA sweep, median GB200 input throughput moved from **21,079 → 21,477 tok/s at 2K** (+1.89%;
 per-order medians 21,105 → 21,719 and 21,053 → 21,013), **72,511 → 72,796 at 8K** (+0.39%;

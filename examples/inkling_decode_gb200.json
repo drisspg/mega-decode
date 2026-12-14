@@ -2,6 +2,42 @@
   "checkpoint_revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
   "kernel_reference": "0cac2080e81451a1e0d7b007fcf6fd43a1f6d21d",
   "hardware": "GB200, SM100, 152 SMs",
+  "previous_pin_comparison": {
+    "reference": "11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9",
+    "order": ["reference/local", "local/reference", "reference/local"],
+    "workload": "Eight GSM8K prompts, 256 emitted tokens each, 32768 cache capacity, low effort, greedy, no adapter or stop IDs. Warm all eight requests before timing Chat.generate's decode loop. Include readback and every raw commit on the last replay; exclude prefill and its seed.",
+    "teacher_forced_method": "Matched 11ab2818 greedy continuations on one GB200: original verify boundaries, prefill seed and only emitted rows, no drafter or sampling. The reference reproduced all 4096 IDs. Score 200058 unpadded logits at each position; KL(reference || local) at temperature 1 in nats. Stop slice includes the first reference stop (or all 256 rows if none).",
+    "t4": {
+      "teacher_forced": {
+        "agreement_per_256_token_request": [255, 250, 250, 252, 252, 254, 252, 249],
+        "agreement_total": [2014, 2048], "agreement_through_stop": [1204, 1224],
+        "reference_margin_on_disagreements_p50_p95_max": [0.173562, 3.817079, 4.842190],
+        "reference_margin_on_disagreements_through_stop_p50_p95_max": [0.173562, 0.408093, 0.490253],
+        "absolute_logit_difference_mean_max": [0.583791, 15.025515],
+        "kl_mean_max": [0.01219214, 2.78446982], "kl_through_stop_mean_max": [0.00643972, 0.33098408]
+      },
+      "reference_ms_per_raw_commit": [2.146279, 2.148827, 2.146810],
+      "local_ms_per_raw_commit": [1.409269, 1.409562, 1.413660],
+      "reference_commits_steps": [2067, 848],
+      "local_commits_steps": [2053, 856],
+      "first_different_emitted_token_zero_based": [68, 4, 57, 92, 20, 46, 79, 11]
+    },
+    "t8": {
+      "teacher_forced": {
+        "agreement_per_256_token_request": [245, 246, 252, 248, 245, 242, 247, 245],
+        "agreement_total": [1970, 2048], "agreement_through_stop": [1180, 1214],
+        "reference_margin_on_disagreements_p50_p95_max": [0.160028, 2.343586, 9.598974],
+        "reference_margin_on_disagreements_through_stop_p50_p95_max": [0.192957, 1.155965, 1.286791],
+        "absolute_logit_difference_mean_max": [0.489440, 14.866335],
+        "kl_mean_max": [0.01953909, 6.55908491], "kl_through_stop_mean_max": [0.00886151, 0.38655921]
+      },
+      "reference_ms_per_raw_commit": [2.304195, 2.307340, 2.305900],
+      "local_ms_per_raw_commit": [1.875454, 1.872201, 1.876029],
+      "reference_commits_steps": [2069, 644],
+      "local_commits_steps": [2052, 944],
+      "first_different_emitted_token_zero_based": [2, 4, 75, 25, 125, 8, 79, 8]
+    }
+  },
   "software": {
     "attention-gym": "f08d50c05b97aec0e47678ba146f576cbe7d06a4",
     "torch": "2.15.0",

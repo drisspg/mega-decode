@@ -1,4 +1,30 @@
 {
+  "attention_gym_main_pin": {
+    "baseline": "mega-decode 907c570, attention-gym 11ab2818",
+    "candidate": "mega-decode 5389216, attention-gym f08d50c0",
+    "contract": "Both arms ran on one reserved GB200 with current.checkpoint, corpus and the 524288-token cache, megakernel-spec at verify width 3. Each process prepared the server, warmed every exact length, then performed three timed forward/reverse/forward sweeps of 2K, 8K, 32K and 128K. Times are synchronized prefill wall ms excluding compile, load and tokenization. Four pairs plus two follow-up pairs because the initial 8K medians differed by >2%. All full-vocabulary logit hashes matched the baseline at all four lengths; 128K continuation recovered Mira Chen.",
+    "fresh_process_order": ["old", "new", "new", "old", "old", "new", "new", "old", "new", "old", "old", "new"],
+    "8192": {
+      "logits_sha256": "ef3768713258d434cdf6bd115a458c79a8060a2791b5807833d7018facb92037",
+      "ms_by_process": [
+        [113.812, 110.176, 120.404], [117.618, 110.044, 111.184], [132.604, 124.321, 118.138], [116.630, 110.876, 110.958],
+        [114.312, 114.481, 109.756], [128.353, 126.109, 139.820], [107.248, 110.516, 109.076], [109.324, 131.404, 133.663],
+        [131.708, 113.642, 115.420], [117.061, 128.287, 120.079], [114.178, 110.618, 110.451], [144.307, 110.487, 108.806]
+      ],
+      "pooled_median_old_new_ms": [114.245, 116.519],
+      "median_old_new_input_tok_s": [71706, 70306]
+    },
+    "32768": {
+      "logits_sha256": "e2a80d6e01bbfda04cec8e3f4c9a044319dfe2c4b4859d3b48bc99a5e8f83006",
+      "ms_by_process": [
+        [482.801, 480.599, 484.336], [481.984, 480.414, 481.571], [483.414, 483.222, 483.428], [481.188, 482.049, 481.414],
+        [481.088, 481.820, 481.955], [482.818, 481.462, 482.582], [481.931, 481.066, 482.884], [481.688, 479.963, 483.257],
+        [482.152, 480.659, 481.684], [482.413, 617.927, 483.249], [483.407, 480.645, 482.258], [482.117, 481.919, 482.105]
+      ],
+      "pooled_median_old_new_ms": [482.002, 482.045],
+      "median_old_new_input_tok_s": [67983, 67977]
+    }
+  },
   "current": {
     "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
     "corpus_url": "https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-the-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt",
