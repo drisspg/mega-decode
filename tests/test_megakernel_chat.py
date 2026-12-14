@@ -70,6 +70,10 @@ def test_failed_incremental_prefill_invalidates_prefix():
     assert starts == [2, 0] and count == 3
 
 
+def test_low_temperature_samples_only_maxima():
+    assert chat_module.sample(torch.tensor([1.0, 2.0]), 1e-39).item() == 1
+
+
 @needs_cuda
 def test_stop_incremental_prefill_and_graph_rebuild():
     model = FakeModel(stop_at=12)

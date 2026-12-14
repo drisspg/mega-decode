@@ -10,12 +10,17 @@ import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
-from typing import TYPE_CHECKING
+from queue import Empty, SimpleQueue
+from threading import Event, Thread
+from typing import TYPE_CHECKING, BinaryIO
 
 from jinja2 import TemplateError
 
 if TYPE_CHECKING:
     from .chat import Chat
+
+KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
+COMMENT = b": \n\n"  # SSE comment, not a model delta
 
 
 def parse_json(text: str | None) -> dict:
@@ -92,6 +97,13 @@ class Server(ABC):
     def parser(self, body: dict) -> StreamingReply:
         """A new reply parser in the state left by this request's generation prompt."""
 
+    def save_prompt(self) -> None:
+        """A family may snapshot rolling state here, after prefill but before decode."""
+
+    def rewind(self, ids: list[int], prefilled: int) -> None:
+        """Recover a disconnected request. Without a snapshot, rebuild on the next prefill."""
+        self.chat.cached = []
+
     def prompt_ids(self, body: dict) -> list[int]:
         ids = self.render(body, template_messages(body["messages"]), generation_prompt=True)
         return self.echo.restore(ids) if self.echo else ids
@@ -114,8 +126,25 @@ class Server(ABC):
         self.echo = None
 
 
+def write_events(output: BinaryIO, events: SimpleQueue[bytes | None], disconnected: Event) -> None:
+    """One socket writer, independent of the GPU thread even during prefill."""
+    try:
+        while True:
+            try:
+                chunk = events.get(timeout=KEEPALIVE_S)
+            except Empty:
+                chunk = COMMENT
+            if chunk is None:
+                return
+            output.write(chunk)
+            output.flush()
+    except OSError:
+        disconnected.set()
+
+
 def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 60  # a stalled socket must not hold the only conversation indefinitely
         protocol_version = "HTTP/1.0"  # the stream ends when the connection closes
 
         def log_message(self, *_):
@@ -153,10 +182,12 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
 
+            events: SimpleQueue[bytes | None] = SimpleQueue()
+            disconnected = Event()
+
             def send(choice: dict | None = None, **extra):
                 event = {"object": "chat.completion.chunk", "choices": [choice] if choice else []}
-                self.wfile.write(f"data: {json.dumps({**event, **extra})}\n\n".encode())
-                self.wfile.flush()
+                events.put(f"data: {json.dumps({**event, **extra})}\n\n".encode())
 
             def send_deltas(deltas: list[dict], count: int):
                 # The running count lets Pi show decode speed (mega_decode/tok_s.ts).
@@ -164,33 +195,29 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
                 for delta in deltas:
                     send({"index": 0, "delta": delta}, usage=usage)
 
+            def on_prefill() -> bool:
+                server.save_prompt()
+                return not disconnected.is_set()
+
             def on_token(out: list[int], _elapsed: float) -> bool:
-                try:
-                    deltas = parser.deltas(out)
-                    send_deltas(deltas, len(out))
-                    if not deltas:  # a comment, so a closed connection fails mid tool call too
-                        self.wfile.write(b": \n\n")
-                        self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):  # the client cancelled
+                if disconnected.is_set():
                     return False
+                deltas = parser.deltas(out)
+                send_deltas(deltas, len(out))
+                if not deltas:  # detect a closed connection mid tool call too
+                    events.put(COMMENT)
                 return True
 
-            reply = server.chat.generate(ids, cap, server.temperature, on_token)
-            final_deltas = parser.finish()
-            message = parser.message
-            if reply.stopped:
-                server.remember(body, ids, reply.tokens, message)
-            else:  # a cut reply may end inside a tool call the client will not run
-                server.echo = None
-            finish = "tool_calls" if "tool_calls" in message else "stop"
-            cached = len(ids) - reply.prompt_tokens
-            print(
-                f"prompt {len(ids)} ({cached} cached, prefill {reply.prefill_s:.2f} s), "
-                f"{len(reply.tokens)} tokens in {reply.decode_s:.2f} s",
-                file=sys.stderr,
-            )
+            writer = Thread(target=write_events, args=(self.wfile, events, disconnected))
+            writer.start()
             try:
-                send_deltas(final_deltas, len(reply.tokens))
+                reply = server.chat.generate(
+                    ids, cap, server.temperature, on_token, on_prefill=on_prefill
+                )
+                cached = len(ids) - reply.prompt_tokens
+                send_deltas(parser.finish(), len(reply.tokens))
+                message = parser.message
+                finish = "tool_calls" if "tool_calls" in message else "stop"
                 send(
                     {
                         "index": 0,
@@ -200,8 +227,22 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
                 )
                 usage = {"prompt_tokens": len(ids), "completion_tokens": len(reply.tokens)}
                 send(usage={**usage, "prompt_tokens_details": {"cached_tokens": cached}})
-                self.wfile.write(b"data: [DONE]\n\n")
-            except (BrokenPipeError, ConnectionResetError):
-                pass
+                events.put(b"data: [DONE]\n\n")
+            finally:
+                events.put(None)
+                writer.join()
+
+            # Even the final write may fail. Keep the previous complete echo on disconnect.
+            if disconnected.is_set():
+                server.rewind(ids, reply.prompt_tokens)
+            elif reply.stopped:
+                server.remember(body, ids, reply.tokens, message)
+            else:  # a cut reply may end inside a tool call the client will not run
+                server.echo = None
+            print(
+                f"prompt {len(ids)} ({cached} cached, prefill {reply.prefill_s:.2f} s), "
+                f"{len(reply.tokens)} tokens in {reply.decode_s:.2f} s",
+                file=sys.stderr,
+            )
 
     return Handler

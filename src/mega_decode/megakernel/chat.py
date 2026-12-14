@@ -138,6 +138,10 @@ class ChatOptions:
     thinking: bool = False
     verify_tokens: int | None = None  # speculative verify block (anchor + drafts)
     draft_token_ids: tuple[int, ...] | None = None
+    reasoning_effort: str | None = None
+    loops: int | None = None
+    adapter: str | None = None
+    parallel_prefill: bool | None = None
 
 
 def quiet_libraries():
@@ -573,11 +577,14 @@ def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: f
     )
 
 
-def load_chat(family, model: str, options: ChatOptions, *, revision: str) -> Chat:
+def load_chat(family, model: str, options: ChatOptions, *, revision: str | None = None) -> Chat:
     """The chat on ``family``'s model ``model`` (a Hub repo or checkpoint directory), its
     kernels compiled and its decode step captured (``prepare``)."""
     # Before the spinner (it garbles bars); the backend chooses the checkpoint files.
-    checkpoint = download(model, partial(family.checkpoint_dir, revision=revision))
+    resolve = partial(family.checkpoint_dir, options=options)
+    if revision is not None:
+        resolve = partial(resolve, revision=revision)
+    checkpoint = download(model, resolve)
     with console.status(f"loading {model} for the {options.backend} backend"):
         chat_model = family.load_chat_model(checkpoint, options)
         torch.cuda.synchronize()

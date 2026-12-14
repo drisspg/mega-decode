@@ -240,7 +240,17 @@ BACKENDS = {
     "visit": partial(Megakernel, layer_mode="visit"),
 }
 DEFAULT_BACKEND = "megakernel-spec"
-checkpoint_dir = ref.checkpoint_dir
+
+
+def checkpoint_dir(
+    path_or_repo: str | Path,
+    tqdm_class: type | None = None,
+    *,
+    options: ChatOptions,
+    revision: str = CHECKPOINT_REVISION,
+) -> Path:
+    # All Qwen4 backends use the same checkpoint files.
+    return ref.checkpoint_dir(path_or_repo, tqdm_class, revision=revision)
 
 
 def read_draft_vocab(path: Path, model: str, revision: str) -> tuple[int, ...]:

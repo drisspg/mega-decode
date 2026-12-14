@@ -63,9 +63,11 @@ class ScriptedChat(Chat):
         self.model, self.cached = FakeModel(), []
         self.reply = list(reply)
 
-    def generate(self, ids, cap, temperature, on_token):
+    def generate(self, ids, cap, temperature, on_token, *, on_prefill=None):
         self.model.temperatures.append(temperature)
         _, prefilled = self.prefill(ids)
+        if on_prefill is not None and on_prefill() is False:
+            return Reply([], prefilled, 0.1, 0.0, False)
         tokens = self.reply[:cap]
         for i in range(1, len(tokens) + 1):
             assert on_token(tokens[:i], 0.01 * i)
