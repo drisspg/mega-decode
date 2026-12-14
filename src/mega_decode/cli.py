@@ -13,7 +13,7 @@ from typing import Annotated
 
 import typer
 
-from .runtime import Backend, Inkling, Model, Qwen4, profile
+from .runtime import Backend, Model, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, help=__doc__)
 HERE = Path(__file__).parent
@@ -66,13 +66,11 @@ def generate(
     thinking: Thinking = None,
 ):
     """Stream one answer and print prefill and decode statistics."""
-    selected: Inkling | Qwen4 = ctx.obj(
-        max_len=max_len, verify_tokens=verify_tokens, thinking=thinking
-    )
+    selected: Profile = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
     selected.generate(prompt, max_tokens)
 
 
-def endpoint(selected: Inkling | Qwen4, port: int) -> HTTPServer:
+def endpoint(selected: Profile, port: int) -> HTTPServer:
     return HTTPServer(("127.0.0.1", port), selected.handler())
 
 
@@ -91,7 +89,7 @@ def serve(
         httpd.serve_forever()
 
 
-def pi_config(selected: Inkling | Qwen4, port: int) -> dict:
+def pi_config(selected: Profile, port: int) -> dict:
     providers = json.loads((HERE / "models.json").read_text())["providers"]
     provider = providers[selected.provider]
     context = selected.settings.max_len
@@ -129,7 +127,7 @@ def pi(
     no_tools: bool = False,
 ):
     """Start Pi here, or answer a single prompt in print mode."""
-    selected: Inkling | Qwen4 = ctx.obj()
+    selected: Profile = ctx.obj()
     command = pi_command()
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mega-decode"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)

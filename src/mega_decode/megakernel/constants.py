@@ -21,5 +21,6 @@ LOG2E = 1.4426950408889634
 # Geometry shared by the multi-token GEMVs, TMA boxes and shared-memory plans.
 MMA_N = 8  # tokens per MMA
 BOX = 64  # bf16 columns per swizzled box (128 bytes)
+QBOX = 32  # packed 32-bit words per swizzled box (128 bytes)
 X_PAD = 8  # bf16 elements after each GEMV input row: rows 4 mod 32 words apart
 DBUF_FLOATS = 4 * 32 * MMA_N  # ``multi_gemv.finish``'s partial tiles: quarter, row, token

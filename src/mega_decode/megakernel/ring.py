@@ -4,7 +4,8 @@ whole or as ``multi_gemv``'s swizzled boxes, into a ``Ring`` the compute warps c
 
 import cutlass
 from attn_gym.warpdrive import unchecked
-from cutlass import Int64, cute
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+from cutlass import BFloat16, Int64, cute
 from cutlass.cute.nvgpu import cpasync
 
 from .constants import (
@@ -13,6 +14,7 @@ from .constants import (
     EVICT_FIRST,
     HEAD_DIM,
     MAX_STAGES,
+    QBOX,
     ROWS,
     SMEM_BYTES,
     SMEM_HEADROOM,
@@ -109,17 +111,18 @@ def load_boxes(w, atom, tiles, row, k0, count: cutlass.Constexpr, buffer: cutlas
     return w
 
 
-def box_layout(stages: int | None = None):
-    """Swizzled BF16 TMA box of 128-byte rows (``S<3, 4, 3>`` on byte addresses).
-    With ``stages``, group the boxes into the weight ring's 16 KB stages."""
-    shape = (ROWS, BOX) if stages is None else (ROWS, BOX, TILE_K // BOX, stages)
+def box_layout(stages: int | None = None, *, dtype=BFloat16):
+    """Swizzled TMA box of 128-byte rows of bf16 values or packed 32-bit words.
+    With ``stages``, group four boxes into each 16 KB weight stage."""
+    box = BOX if dtype is BFloat16 else QBOX
+    shape = (ROWS, box) if stages is None else (ROWS, box, TILE_K // BOX, stages)
     layout = cute.make_ordered_layout(shape, order=(1, 0, 2, 3)[: len(shape)])
     return cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, layout)
 
 
-def swizzled_atom(src) -> tuple:
-    """TMA ``(atom, tensor)`` loading BF16 tiles of ``src`` into swizzled boxes."""
-    smem = box_layout()
+def swizzled_atom(src, dtype=BFloat16) -> tuple:
+    """TMA ``(atom, tensor)`` loading tiles of ``src`` into ``box_layout`` boxes."""
+    smem = box_layout(dtype=dtype)
     return cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), src, smem, smem.shape)
 
 
@@ -128,10 +131,4 @@ def tma_partition(atom, smem, gtensor, box: tuple[int, ...]) -> tuple:
     and ``gtensor``'s ``box`` tiles, ``(TMA, tile coordinates...)``."""
     rank = len(box)
     tiles = cute.local_tile(gtensor, box, (None,) * rank)
-    return cpasync.tma_partition(
-        atom,
-        0,
-        cute.make_layout(1),
-        cute.group_modes(smem, 0, rank),
-        cute.group_modes(tiles, 0, rank),
-    )
+    return tma_partition_tiles(atom, smem, tiles, rank)

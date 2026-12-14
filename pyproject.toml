@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12,<3.14"
 license = "BSD-3-Clause"
 dependencies = [
-    "attn-gym[linear] @ git+https://github.com/meta-pytorch/attention-gym.git@11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9",
+    "attn-gym[linear] @ git+https://github.com/meta-pytorch/attention-gym.git@f08d50c05b97aec0e47678ba146f576cbe7d06a4",
     "torch==2.15.0",
     "transformers==5.24.1",
     "safetensors>=0.7",
@@ -27,7 +27,12 @@ dependencies = [
 mega-decode = "mega_decode.cli:app"
 
 [dependency-groups]
-dev = ["pytest", "pytest-xdist", "ruff"]
+dev = [
+    "pyelftools>=0.33",
+    "pytest",
+    "pytest-xdist",
+    "ruff",
+]
 
 [tool.uv]
 environments = ["sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')"]

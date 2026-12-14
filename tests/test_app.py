@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from attn_gym.warpdrive.examples.inkling_megakernel import chat, serve
 from typer.testing import CliRunner
 
 from mega_decode import cli
+from mega_decode.inkling import chat, serve
 from mega_decode.megakernel import chat as driver
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4.serve import EFFORTS
@@ -122,6 +122,25 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     assert not Path(client["config"]).exists()
     assert (tmp_path / "mega-decode").stat().st_mode & 0o077 == 0
     assert client["url"].startswith("http://127.0.0.1:")
+
+
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"]])
+def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(
+    monkeypatch, sm100_host, command
+):
+    class ReachedLoad(Exception):
+        pass
+
+    def load(family, checkpoint, options):
+        assert family is chat and checkpoint == serve.MODEL
+        assert (
+            options.temperature == 0.7 and options.parallel_prefill and options.verify_tokens == 4
+        )
+        raise ReachedLoad
+
+    monkeypatch.setattr(driver, "load_chat", load)
+    result = CliRunner().invoke(cli.app, ["--temperature", "0.7", *command])
+    assert isinstance(result.exception, ReachedLoad), (result.output, result.exception)
 
 
 @pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"]])

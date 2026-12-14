@@ -33,14 +33,13 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
 from mega_decode.megakernel import launch
-from mega_decode.megakernel.cache import jit_cache
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     BOX,

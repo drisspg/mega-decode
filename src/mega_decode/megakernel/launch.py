@@ -48,10 +48,11 @@ def tagged_values(words: torch.Tensor) -> torch.Tensor:
 
 
 class Launch:
-    """One kernel's launch state as a one-launch dependency chain (``tagged.advance_epoch``):
-    its instruction table (``build(op, ctas)``), tagged scratch (``op.scratch_shapes``: words
-    per buffer), ``[epoch, finished CTAs]`` state and a placeholder trace buffer argument, which
-    a traced runner replaces with its session's. ``trace``: compile ``op`` with that trace
+    """One kernel's instruction table (``build(op, ctas)``), tagged scratch
+    (``op.scratch_shapes``: words per buffer), generation state and placeholder trace buffer,
+    which a traced runner replaces with its session's. The default two state words hold
+    ``[epoch, finished CTAs]`` for ``tagged.advance_epoch``; a fixed-grid Inkling visit owns
+    one generation per CTA (``epoch_per_cta``). ``trace``: compile ``op`` with that trace
     backend, recording up to ``trace_events`` events per role (default: 32 per table row of a
     CTA, which covers a work item, its regions and a few ring waits). Launches sharing one must
     run one at a time in stream order. A graph owner must retire or zero both state and scratch
@@ -63,7 +64,14 @@ class Launch:
     epoch_flags: tuple[torch.Tensor, ...] = ()
 
     def __init__(
-        self, op, build, device, trace: str | None = None, trace_events: int | None = None
+        self,
+        op,
+        build,
+        device,
+        trace: str | None = None,
+        trace_events: int | None = None,
+        *,
+        epoch_per_cta: bool = False,
     ):
         device = torch.device(device)
         self.device = device
@@ -77,7 +85,9 @@ class Launch:
         self.op = op
         self.offsets, size = scratch_offsets(op.scratch_shapes)
         self.scratch = torch.zeros(size, device=device, dtype=torch.int64)
-        self.state = torch.zeros(2, device=device, dtype=torch.int32)
+        self.state = torch.zeros(
+            self.max_ctas if epoch_per_cta else 2, device=device, dtype=torch.int32
+        )
         self.trace_buffer = torch.zeros(1, device=device, dtype=torch.int64)
 
     def values(self, name: str) -> torch.Tensor:

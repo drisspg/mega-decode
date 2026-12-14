@@ -26,17 +26,14 @@ def test_model_import_boundaries():
     # The developer CLI's model_type dispatch is the one intended dynamic family import.
     for entry_point in FAMILIES.values():
         assert entry_point == "mega_decode.qwen4.chat", entry_point
-    for family in ("megakernel", "qwen4"):
-        for source in (PACKAGE / family).rglob("*.py"):
-            for name in imports(source):
-                parts = name.split(".")
-                origin = f"{source.relative_to(PACKAGE)} imports {name}"
-                if parts[0] == "attn_gym":
-                    allowed = (
-                        {"warpdrive", "linear", "sparse"} if family == "qwen4" else {"warpdrive"}
-                    )
-                    assert parts[1] in allowed and "examples" not in parts, origin
-                    if parts[-1] == "jit_cache":
-                        assert source == PACKAGE / "megakernel/cache.py", origin
-                if family == "megakernel":
-                    assert parts[:2] != ["mega_decode", "qwen4"], origin
+    families = {"qwen4", "inkling"}
+    for source in PACKAGE.rglob("*.py"):
+        owner = source.relative_to(PACKAGE).parts[0]
+        for name in imports(source):
+            parts = name.split(".")
+            origin = f"{source.relative_to(PACKAGE)} imports {name}"
+            if parts[0] == "attn_gym":
+                allowed = {"warpdrive", "linear", "sparse"} if owner == "qwen4" else {"warpdrive"}
+                assert parts[1] in allowed and "examples" not in parts, origin
+            if owner in {"megakernel", *families} and len(parts) > 1 and parts[0] == "mega_decode":
+                assert parts[1] not in families or owner == parts[1], origin

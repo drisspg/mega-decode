@@ -11,10 +11,9 @@ stream order between tokens.
 """
 
 import cutlass
-from attn_gym.warpdrive.cache import make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, cute
 
-from mega_decode.megakernel.cache import jit_cache
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     COMPUTE_WARPS,

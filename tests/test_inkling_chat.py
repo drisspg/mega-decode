@@ -1,0 +1,327 @@
+"""Inkling chat options and history: the files, cache capacities and decoding modes a backend
+takes, and a parsed reply re-rendering to the tokens the model generated."""
+
+import io
+import json
+import sys
+from contextlib import nullcontext
+from dataclasses import dataclass
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+import typer
+
+from mega_decode import runtime
+from mega_decode.inkling import chat, serve
+from mega_decode.inkling.chat import (
+    SPEC_TOKENS,
+    assistant_message,
+    check_options,
+    checkpoint_dir,
+    reasoning_effort,
+    reply_parts,
+    verify_tokens,
+)
+from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel import serve as http
+from mega_decode.megakernel.chat import ChatOptions
+
+from .test_megakernel_chat import epoch_buffers
+
+MODEL = "thinkingmachines/Inkling-2-Mini"
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    transformers = pytest.importorskip("transformers")
+    try:
+        return transformers.AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
+    except OSError:
+        pytest.skip(f"{MODEL} tokenizer is not in the local Hugging Face cache")
+
+
+def test_reply_parts_stream():
+    text = "<|message_model|><|content_thinking|>hm<|end_message|><|message_model|><|content_text|>Par"
+    assert reply_parts(text) == [("thinking", "hm", True), ("text", "Par", False)]
+
+
+def test_parsed_reply_rerenders_to_its_tokens(tokenizer):
+    user = [{"role": "user", "content": "Capital of France?"}]
+    prompt = tokenizer.apply_chat_template(user, tokenize=False, add_generation_prompt=True)
+    reply = (
+        "<|message_model|><|content_thinking|>Simple question.<|end_message|>"
+        "<|message_model|><|content_text|>Paris.<|end_message|>"
+    )
+    stop = "<|content_model_end_sampling|>"  # the stop token: sampled, never fed
+    ids = tokenizer(prompt + reply, add_special_tokens=False).input_ids
+    message = assistant_message(reply)
+    assert message == {
+        "role": "assistant",
+        "content": "Paris.",
+        "reasoning_content": "Simple question.",
+    }
+    history = tokenizer.apply_chat_template(user + [message], tokenize=False)
+    rendered = tokenizer(history, add_special_tokens=False).input_ids
+    assert rendered[: len(ids)] == ids
+    assert history[len(prompt + reply) :].startswith(stop)
+
+
+@pytest.mark.parametrize(
+    ("given", "effort"), [(None, "low"), ("high", "high"), ("0.5", 0.5), ("0", 0.0)]
+)
+def test_reasoning_effort_accepts_levels_and_numbers(given, effort):
+    assert reasoning_effort(ChatOptions("reference", reasoning_effort=given)) == effort
+
+
+@pytest.mark.parametrize("given", ["", "nan", "1", "medium-ish"])
+def test_reasoning_effort_rejects_other_values(given):
+    with pytest.raises(typer.BadParameter):
+        reasoning_effort(ChatOptions("reference", reasoning_effort=given))
+
+
+def test_megakernel_backends_take_kv_block_capacities():
+    check_options(ChatOptions("reference", max_len=1000))
+    check_options(ChatOptions("megakernel", max_len=1024))
+    for backend in ("megakernel-bf16", "megakernel-spec"):
+        with pytest.raises(typer.BadParameter, match="multiple of 64"):
+            check_options(ChatOptions(backend, max_len=1000))
+
+
+@pytest.mark.parametrize(("backend", "drafter"), [("megakernel", False), ("spec-torch", True)])
+def test_checkpoint_download_takes_the_backends_files(monkeypatch, tmp_path, backend, drafter):
+    """A Hub download fetches the drafter with the target, in one snapshot, only for a
+    speculative backend; a local directory is used as it is, without the Hub."""
+    hub = pytest.importorskip("huggingface_hub")
+    calls = []
+
+    def snapshot_download(repo, allow_patterns, tqdm_class=None):
+        calls.append((repo, allow_patterns))
+        return str(tmp_path)
+
+    monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
+    options = ChatOptions(backend)
+    assert checkpoint_dir(MODEL, options=options) == tmp_path
+    [(repo, patterns)] = calls
+    assert repo == MODEL and "model*.safetensors" in patterns
+    assert ("mtp.safetensors" in patterns) == drafter
+    assert checkpoint_dir(tmp_path, options=options) == tmp_path
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("backend", ["megakernel-spec", "spec-torch"])
+def test_speculative_backends_allow_sampling(backend):
+    check_options(ChatOptions(backend, temperature=1.0))
+
+
+@pytest.mark.parametrize(
+    ("backend", "given", "k"),
+    [("spec-torch", None, SPEC_TOKENS), ("spec-torch", 8, 8), ("megakernel-spec", 2, 2)],
+)
+def test_verify_tokens_pick_the_block(backend, given, k):
+    options = ChatOptions(backend, verify_tokens=given)
+    check_options(options)
+    assert verify_tokens(options) == k
+
+
+@pytest.mark.parametrize(
+    ("backend", "given"),
+    [("spec-torch", 1), ("spec-torch", 9), ("megakernel-spec", 5), ("megakernel", 4)],
+)
+def test_verify_tokens_rejects_other_blocks_and_backends(backend, given):
+    with pytest.raises(typer.BadParameter, match="--verify-tokens"):
+        check_options(ChatOptions(backend, verify_tokens=given))
+
+
+@pytest.mark.parametrize("backend", ["megakernel", "spec-torch", "megakernel-spec-bf16"])
+def test_parallel_prefill_requires_quantized_megakernel_spec(backend):
+    with pytest.raises(typer.BadParameter, match="--parallel-prefill.*megakernel-spec"):
+        check_options(ChatOptions(backend, parallel_prefill=True))
+
+
+@pytest.mark.parametrize(
+    "parallel, remaining", [(False, 512), (True, 4)], ids=["blocks", "parallel"]
+)
+def test_speculative_prefill_routes_the_final_block(tmp_path, monkeypatch, parallel, remaining):
+    options = ChatOptions("megakernel-spec", parallel_prefill=parallel)
+
+    # Exercise the real routing decision without loading the decoder or running GPU kernels.
+    monkeypatch.setattr(chat.MegakernelSpec, "__init__", chat.Speculative.__init__)
+    weights = SimpleNamespace(embed=torch.empty(0))
+    backend = chat.MegakernelSpec.from_options(weights, None, tmp_path, options)
+    blocks = Mock()
+    monkeypatch.setattr(backend, "prefill_blocks", blocks)
+    if parallel:
+        monkeypatch.setattr(f"{chat.__package__}.prefill.prefill_chunk", Mock())
+    else:
+        # The default path must not import the compiled prefill implementation.
+        monkeypatch.setitem(sys.modules, f"{chat.__package__}.prefill", None)
+    ids = list(range(512))
+    assert backend.prefill(ids, 31) is blocks.return_value
+    blocks.assert_called_once_with(ids[-remaining:], 31 + len(ids) - remaining)
+
+
+def test_prompt_retires_launch_epochs_before_wrapping():
+    state, scratch, epochs = epoch_buffers("cpu")
+    epochs.reserve_steps(epochs.capacity - 1)
+    scratch.fill_(-1)
+    state.fill_(-1)
+
+    def prefill(ids, start):
+        assert not scratch.any() and not state.any(), "prefill cannot reuse live epoch tags"
+        return torch.tensor(ids[-1])
+
+    model = chat.InklingChatModel.__new__(chat.InklingChatModel)
+    model.backend = SimpleNamespace(reserve_steps=epochs.reserve_steps, prefill=prefill)
+    assert model.prefill([4, 5], 3) == 5
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
+def test_server_uses_profile_temperature_for_requests(monkeypatch, temperature):
+    profile = runtime.profile("inkling", temperature=temperature)
+    session = Mock()
+    session.tokens_per_step.return_value = 8
+    session.room.return_value = 1
+    session.generate.return_value = driver.Reply([2], 1, 0.0, 0.0, stopped=False)
+    monkeypatch.setattr(type(profile), "load", lambda _: session)
+    monkeypatch.setattr(serve.ref, "chat_prompt_ids", Mock(return_value=[1]))
+    post(profile.handler(), Mock(), temperature=0.25)
+    assert session.generate.call_args.args[2] == temperature
+
+
+def test_server_rejects_nonfinite_temperature_before_loading():
+    with pytest.raises(typer.BadParameter, match="must be finite"):
+        runtime.profile("inkling", temperature=float("nan"))
+
+
+def post(handler_type, write, **options):
+    handler = handler_type.__new__(handler_type)
+    body = json.dumps({"messages": [], "stream": True, **options}).encode()
+    handler.rfile = io.BytesIO(body)
+    handler.headers = {"Content-Length": str(len(body))}
+    handler.send_response = handler.send_header = handler.end_headers = Mock()
+    handler.wfile = SimpleNamespace(write=write, flush=lambda: None)
+    handler.do_POST()
+
+
+def cpu_server(monkeypatch, prompt, rings, prefill):
+    """Two replays wrap every ring, then stop. Keep the original addresses like a graph."""
+    stream = SimpleNamespace(synchronize=lambda: None)
+    cuda = SimpleNamespace(
+        current_stream=lambda *_: stream, stream=nullcontext, synchronize=stream.synchronize
+    )
+    monkeypatch.setattr(
+        driver, "torch", SimpleNamespace(cuda=cuda, empty_like=lambda t, **_: t.clone())
+    )
+    session = driver.Chat.__new__(driver.Chat)
+    cache = chat.InklingCache(torch.empty(0), torch.empty(0), *rings)
+    backend = SimpleNamespace(capturable=True, tokens_per_step=4, decode=Mock(), kernels=Mock())
+    session.model = SimpleNamespace(
+        backend=backend,
+        cache=cache,
+        tokenizer=SimpleNamespace(
+            decode=lambda out, **_: "<|message_model|><|content_text|>" + "x" * len(out)
+        ),
+        max_len=128,
+        stops={9},
+        prefill=prefill,
+    )
+    session.cached = prompt[:6]
+    session.pos = torch.zeros(1, dtype=torch.int32)
+    rows = torch.tensor([[4, 1, 2, 3, 4]] * 2)
+
+    def replay():
+        positions = session.pos + torch.arange(1, 9)
+        for ring in rings:
+            ring[positions % len(ring)] = -1
+        session.pos.add_(8)
+        if session.pos >= len(prompt) + 15:
+            rows[-1, -1] = 9
+
+    session.decoder = lambda _: (replay, torch.zeros(1, dtype=torch.long), rows)
+    server = serve.Server(session, temperature=0.0)
+    # The previous tool call re-renders as [99] instead of its six generated tokens.
+    server.echo = http.EchoedReply([99], prompt[:6])
+    server.render = lambda body, messages, *, generation_prompt: (
+        [99, *prompt[6:]] + ([] if generation_prompt else [9])
+    )
+    return server
+
+
+@pytest.mark.parametrize("disconnect", ["prefill", "decode", "done", None])
+def test_server_stream_and_prompt_reuse(monkeypatch, disconnect):
+    monkeypatch.setattr(http, "KEEPALIVE_S", 0.01)
+    comments = Event()
+    chunks = []
+
+    def write(chunk):
+        chunks.append(chunk)
+        if chunk.startswith(b":") and len(chunks) == 2:
+            comments.set()
+            if disconnect == "prefill":
+                raise BrokenPipeError
+        if disconnect == "decode" and chunk.startswith(b"data:"):
+            raise ConnectionResetError
+        if disconnect == "done" and chunk == b"data: [DONE]\n\n":
+            raise BrokenPipeError
+
+    def prefill(ids, start):
+        if disconnect in ("prefill", None):
+            assert comments.wait(timeout=2), "SSE comments must arrive during prefill"
+        for ring in rings:
+            ring.add_(1)
+        return torch.tensor([1.0])
+
+    # Six cached tokens, four full verify blocks and a final full or padded block.
+    prompt = list(range(26 if disconnect == "decode" else 23))
+    rings = [torch.arange(chat.CONV_RING) + i for i in range(4)]
+    expected = [ring + 1 for ring in rings]
+    server = cpu_server(monkeypatch, prompt, rings, prefill)
+    post(http.make_handler(server), write)
+
+    if disconnect is None:
+        assert chunks[-1] == b"data: [DONE]\n\n"
+        events = [json.loads(chunk[6:]) for chunk in chunks[:-1] if chunk.startswith(b"data:")]
+        assert "".join(e["choices"][0]["delta"]["content"] for e in events[:-2]) == "x" * 16
+        assert events[-1]["usage"] == {
+            "prompt_tokens": len(prompt),
+            "completion_tokens": 16,
+            "prompt_tokens_details": {"cached_tokens": 6},
+        }
+        assert events[-2]["choices"][0]["finish_reason"] == "stop"
+        assert server.echo.generated == server.chat.cached + [9]
+        return
+
+    retry = server.prompt_ids({"messages": []})
+    assert retry == prompt
+    assert all(torch.equal(old, live) for old, live in zip(expected, rings))
+    _, count = server.chat.prefill(retry + [42])
+    assert count == len(prompt) - 22 + 1  # last full or padded block, then the new token
+    _, count = server.chat.prefill([77, *retry])
+    assert count == len(retry) + 1  # an earlier edit still requires a full prefill
+
+
+def test_target_core_loop_override():
+    check_options(ChatOptions("megakernel", loops=2))
+    with pytest.raises(typer.BadParameter, match="positive"):
+        check_options(ChatOptions("megakernel", loops=0))
+    with pytest.raises(typer.BadParameter, match="fixed feature visits"):
+        check_options(ChatOptions("megakernel-spec", loops=2))
+
+
+@pytest.mark.parametrize(("loops", "visits"), [(None, 48), (2, 36), (50, 612)])
+def test_target_cache_and_backend_share_loop_schedule(tmp_path, monkeypatch, loops, visits):
+    transformers = pytest.importorskip("transformers")
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", Mock(return_value=Mock()))
+
+    @dataclass(frozen=True)
+    class Weights:
+        config: chat.ref.InklingConfig
+
+    monkeypatch.setattr(chat, "load_inkling_weights", lambda _: Weights(chat.ref.InklingConfig()))
+    allocate = chat.InklingCache.empty
+    monkeypatch.setattr(chat.InklingCache, "empty", lambda c, n: allocate(c, n, device="meta"))
+    model = chat.InklingChatModel(tmp_path, ChatOptions("reference", loops=loops))
+    assert model.backend.weights.config.num_visits == model.backend.cache.k.shape[0] == visits

@@ -14,11 +14,10 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 
-from mega_decode.megakernel.cache import jit_cache
 from mega_decode.megakernel.regmath import as_bits
 from mega_decode.qwen4 import geometry
 

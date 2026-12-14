@@ -1,0 +1,126 @@
+"""Inkling rendering, streamed tool calls, and prompt recovery for the OpenAI-compatible server.
+
+    mega-decode --model inkling serve
+    mega-decode --model inkling pi
+
+The family recognizes Inkling reply parts and checkpoints just the rolling convolution state;
+shared serving code owns the HTTP stream, echoed replies, and cancellation.
+"""
+
+import json
+import re
+import uuid
+
+from mega_decode.inkling import ref
+from mega_decode.inkling.chat import PART
+from mega_decode.megakernel import serve
+from mega_decode.megakernel.chat import Chat
+
+MODEL = "thinkingmachines/Inkling-2-Mini"
+# A LoRA of MODEL's attention trained with RL for pi at reasoning effort high.
+PI_ADAPTER = "harness-hub/Inkling-2-Mini-pi-adapted"
+
+# The opening of a tool call body in the chat template's form.
+CALL_PREFIX = re.compile(r'\{"name":\s*"([^"]*)",\s*"args":\s*')
+
+
+class ReplyParser(serve.StreamingReply):
+    """OpenAI deltas of a growing reply decoded with its special tokens."""
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self.sent: dict[int, int] = {}  # text part index -> characters sent
+        self.calls: dict[int, tuple[int, dict]] = {}  # tool part index -> (position, call)
+        self.message = {"role": "assistant", "content": None}
+
+    def deltas(self, tokens: list[int]) -> list[dict]:
+        decoded = self.tokenizer.decode(tokens, skip_special_tokens=False)
+        deltas = []
+        for index, match in enumerate(PART.finditer(decoded)):
+            name, kind, body, closed = match[1] or "", match[2], match[3], bool(match[4])
+            # A multi-byte character split across tokens decodes as U+FFFD until complete.
+            body = body if closed else body.rstrip("\ufffd")
+            if kind in ("thinking", "text"):
+                new = body[self.sent.get(index, 0) :]
+                if new:
+                    self.sent[index] = len(body)
+                    key = "content" if kind == "text" else "reasoning_content"
+                    self.message[key] = (self.message.get(key) or "") + new
+                    deltas.append({key: new})
+            elif kind == "invoke_tool_json" and (
+                delta := self.tool_delta(index, name, body, closed)
+            ):
+                deltas.append({"tool_calls": [delta]})
+        return deltas
+
+    def tool_delta(self, index: int, name: str, body: str, closed: bool) -> dict | None:
+        """The call's next arguments, streamed as the model writes them: the body is the
+        template's ``{"name":NAME,"args":ARGS}``, so ARGS streams minus the last character,
+        which may be the closing brace. A closed body in another form is sent whole."""
+        prefix = CALL_PREFIX.match(body)
+        parsed = {} if prefix else serve.parse_json(body)
+        if index not in self.calls:
+            if prefix is None and not closed:
+                return None  # the name is still being written
+            calls = self.message.setdefault("tool_calls", [])
+            function = {
+                "name": (prefix[1] if prefix else parsed.get("name")) or name.strip(),
+                "arguments": "",
+            }
+            call = {
+                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "type": "function",
+                "function": function,
+            }
+            calls.append(call)
+            self.calls[index] = (len(calls) - 1, call)
+            delta = {"index": len(calls) - 1, **call, "function": dict(function)}
+        else:
+            position, call = self.calls[index]
+            delta = {"index": position, "function": {}}
+        if prefix:
+            args = body[prefix.end() :].rstrip()[:-1]  # without the call's closing brace
+        else:
+            args = parsed["args"] if isinstance(parsed.get("args"), dict) else {"_unparsed": body}
+            args = json.dumps(args)
+        sent = call["function"]["arguments"]
+        call["function"]["arguments"] = args
+        delta["function"]["arguments"] = args[len(sent) :]
+        return delta if delta["function"]["arguments"] or "id" in delta else None
+
+
+class Server(serve.Server):
+    def __init__(self, chat: Chat, temperature: float):
+        super().__init__(chat, temperature)
+        cache = chat.model.cache
+        self.rings = (cache.conv_k, cache.conv_v, cache.conv_attn, cache.conv_mlp)
+        self.saved = tuple(ring.new_empty(ring.shape) for ring in self.rings)
+
+    def save_prompt(self) -> None:
+        """Only the convolution rings wrap; target and draft K/V are position-indexed."""
+        for saved, ring in zip(self.saved, self.rings):
+            saved.copy_(ring)
+
+    def rewind(self, ids: list[int], prefilled: int) -> None:
+        """Restore the captured rings in place, keeping the previous completed echo.
+
+        Refeed the final block of the *new* prompt tokens for its logits and the drafter's
+        last-row state. Including padding, this undoes at most one verify block.
+        """
+        for ring, saved in zip(self.rings, self.saved):
+            ring.copy_(saved)
+        last = (prefilled - 1) % self.chat.tokens_per_step() + 1
+        self.chat.cached = ids[:-last]
+
+    def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
+        effort = body.get("reasoning_effort") or self.chat.model.effort
+        return ref.chat_prompt_ids(
+            self.tokenizer,
+            messages,
+            effort,
+            body.get("tools") or None,
+            generation_prompt=generation_prompt,
+        )
+
+    def parser(self, body: dict) -> ReplyParser:
+        return ReplyParser(self.tokenizer)

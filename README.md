@@ -2,8 +2,12 @@
 
 Run [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) or
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) locally with
-[Warpdrive](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive).
+[Warpdrive](https://github.com/meta-pytorch/attention-gym/tree/f08d50c05b97aec0e47678ba146f576cbe7d06a4/attn_gym/warpdrive).
 Use either model from a terminal, a streaming HTTP client, or [Pi](https://pi.dev).
+
+mega-decode owns [Inkling](src/mega_decode/inkling), [Qwen4](src/mega_decode/qwen4),
+and their [shared decoder](src/mega_decode/megakernel). Attention Gym is pinned to
+`f08d50c0` on `main` for Warpdrive and its attention kernels.
 
 This is a single-user example for one GPU. The model runs in the same Python process as
 the HTTP server. Pi is the client, so you can try the same decoder with or without an agent.
@@ -66,20 +70,28 @@ per request. Use `mega-decode --temperature 0 serve` for greedy decoding.
 
 ## How Inkling uses Warpdrive
 
-[The runtime](src/mega_decode/runtime.py) configures Attention Gym's Inkling backend.
-[The CLI](src/mega_decode/cli.py) connects it to the shell, HTTP and Pi. Inkling's kernels
-and driver come from the pinned [Attention Gym implementation](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples).
+[The runtime](src/mega_decode/runtime.py) configures the [Inkling backend](src/mega_decode/inkling)
+for the shell, HTTP and Pi.
 
 1. **Prefill.** Reuse the cached prompt prefix. Fewer than 512 new tokens take the
-   verify path; larger suffixes use [parallel PyTorch prefill](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples/inkling_megakernel/prefill.py)
+   verify path; larger suffixes use [parallel PyTorch prefill](src/mega_decode/inkling/prefill.py)
    in chunks of at most 2,048 tokens, with FlexAttention and batched expert projections.
    Editing old messages or compacting a session can require a full prefill.
-2. **Draft and verify.** The [DSpark drafter](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples/inkling_megakernel/draft.py)
-   proposes three tokens. The [Inkling megakernel](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples/inkling_megakernel/megakernel.py)
+2. **Draft and verify.** The [DSpark drafter](src/mega_decode/inkling/draft.py)
+   proposes three tokens. The [Inkling megakernel](src/mega_decode/inkling/megakernel.py)
    verifies the current token and all three proposals together. The default is temperature
-   1.0 with [rejection sampling](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples/megakernel/spec.py), inside a CUDA graph.
-3. **Stream.** The [single-conversation server](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples/inkling_megakernel/serve.py)
-   emits text, tool calls and token counts. Pi shows decode speed in the footer.
+   1.0 with [rejection sampling](src/mega_decode/megakernel/spec.py), inside a CUDA graph.
+3. **Stream.** The [single-conversation server](src/mega_decode/inkling/serve.py) emits text,
+   tool calls and token counts. If the client disconnects, it restores the prompt's convolution
+   rings so a retry can reuse the prefill. Pi shows decode speed in the footer.
+
+**Which Inkling numerics?** The model uses the optimized kernels from
+[Attention Gym `0cac2080`](https://github.com/meta-pytorch/attention-gym/commit/0cac2080),
+with the sampled verifier and parallel prefill from `11ab2818`. On supported GPUs,
+compatible multi-token expert projections apply their scales inside native block-scaled
+MMA instead of first dequantizing to BF16. The LM head also keeps the checkpoint's
+FP32 projection before softcapping instead of rounding it to BF16. Both changes can
+alter logits and continuations compared with `11ab2818`, including greedy output.
 
 The default profile uses 131,072 context tokens, high reasoning effort and the Pi LoRA.
 For a local merged Inkling checkpoint, use `mega-decode --checkpoint DIR pi`. This disables
@@ -112,13 +124,11 @@ and `reasoning_effort`. It caches one text conversation at a time. Longer prompt
 request; independent requests are not. Images and video aren't supported.
 As with Inkling, start interactive Pi in the workspace you want it to use.
 
-**How it decodes.** Unlike Inkling, the [Qwen4 model code](src/mega_decode/qwen4) and its
-[shared megakernel building blocks](src/mega_decode/megakernel) live here, on top of
-Attention Gym's Warpdrive. The [plain decoder](src/mega_decode/qwen4/runner.py) splits
+**How it decodes.** The [Qwen4 plain decoder](src/mega_decode/qwen4/runner.py) splits
 each layer into two cooperative launches: Gated DeltaNet or indexed attention, then a
-mixture-of-experts MLP. The launches use Warpdrive [warp roles](https://github.com/meta-pytorch/attention-gym/blob/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/docs/warpdrive/roles.md)
+mixture-of-experts MLP. The launches use Warpdrive [warp roles](https://github.com/meta-pytorch/attention-gym/blob/f08d50c05b97aec0e47678ba146f576cbe7d06a4/docs/warpdrive/roles.md)
 to overlap tile loads and compute, and [tagged words](src/mega_decode/megakernel/tagged.py)
-to pass intermediate values between thread blocks. Warpdrive's [compile cache](https://github.com/meta-pytorch/attention-gym/blob/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/docs/warpdrive/cache.md)
+to pass intermediate values between thread blocks. Warpdrive's [compile cache](https://github.com/meta-pytorch/attention-gym/blob/f08d50c05b97aec0e47678ba146f576cbe7d06a4/docs/warpdrive/cache.md)
 keys the compiled kernels on source, target and toolchain.
 
 For short uncached prompts and suffixes, the production megakernel backends (`megakernel`
@@ -357,9 +367,8 @@ The Qwen4 developer CLI exposes all seven backends, including `reference`, `torc
 for the options; omit `--prompt` for an interactive session. Use `--revision` there to
 override the default Hub snapshot. Use `mega-decode --model qwen4 serve` for HTTP.
 
-Only the BF16 device helpers are vendored here. A future move of Inkling onto the shared
-driver must re-vendor its quantization and flash-decoding helpers and their tests; see
-[the shared package notes](src/mega_decode/megakernel/AGENTS.md).
+The [shared package notes](src/mega_decode/megakernel/AGENTS.md) describe the BF16 and quantized
+GEMVs, launch epochs, cache keys and speculative driver used by the model packages.
 
 Qwen4 kernel tests require an SM100 GPU. Tests that compare against Hugging Face also need
 Transformers with `qwen4_moe` (tested with source revision `cff9901b` on `PYTHONPATH` and

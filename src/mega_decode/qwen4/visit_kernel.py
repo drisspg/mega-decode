@@ -6,7 +6,8 @@ inject publishes its residual features and the MLP mixer waits on those features
 grid barrier. PLE (when present) precedes this launch and the final mixer/head follow it.
 """
 
-from mega_decode.megakernel.cache import jit_cache
+from attn_gym.warpdrive.cache import jit_cache
+
 from mega_decode.qwen4 import common, gdn_half, indexed_half, mlp_half
 
 

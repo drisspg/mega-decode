@@ -1,17 +1,17 @@
 """Select a checkpoint, decode backend and matching chat/server driver for a conversation."""
 
 import os
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 import torch
 import typer
-from attn_gym.warpdrive.examples.inkling_megakernel import chat as inkling_chat
-from attn_gym.warpdrive.examples.inkling_megakernel import serve as inkling_serve
-from attn_gym.warpdrive.examples.megakernel import chat as inkling_driver
 
+from .inkling import chat as inkling_chat
+from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
 from .qwen4 import chat as qwen4_chat
@@ -23,46 +23,49 @@ Backend = Literal["megakernel", "megakernel-spec"]
 
 
 @dataclass(frozen=True)
-class Inkling:
+class Profile(ABC):
+    """One resident chat, exposed through the same terminal and HTTP drivers for both models."""
+
     checkpoint: str
-    settings: inkling_driver.ChatOptions
-    provider = "inkling"
-    pi_thinking = "high"
+    settings: driver.ChatOptions
+    provider: ClassVar[Model]
+    pi_thinking: ClassVar[str]
+    server: ClassVar[type[serve.Server]]
+
+    @abstractmethod
+    def load(self) -> driver.Chat: ...
 
     def generate(self, prompt: str, max_tokens: int) -> None:
-        inkling_driver.run_turn(self.load(), prompt, max_tokens, self.settings.temperature)
+        driver.run_turn(self.load(), prompt, max_tokens, self.settings.temperature)
 
-    def load(self) -> inkling_driver.Chat:
+    def handler(self) -> type[BaseHTTPRequestHandler]:
+        return serve.make_handler(self.server(self.load(), self.settings.temperature))
+
+
+class Inkling(Profile):
+    provider = "inkling"
+    pi_thinking = "high"
+    server = inkling_serve.Server
+
+    def load(self) -> driver.Chat:
         if not torch.cuda.is_available():
             raise typer.BadParameter("Inkling requires a CUDA GPU")
         if torch.cuda.get_device_capability() == (12, 1):
             os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
-        inkling_driver.quiet_libraries()
-        return inkling_driver.load_chat(inkling_chat, self.checkpoint, self.settings)
-
-    def handler(self) -> type[BaseHTTPRequestHandler]:
-        session = inkling_serve.Server(self.load(), self.settings.temperature)
-        return inkling_serve.make_handler(session)
+        driver.quiet_libraries()
+        return driver.load_chat(inkling_chat, self.checkpoint, self.settings)
 
 
-@dataclass(frozen=True)
-class Qwen4:
-    checkpoint: str
-    settings: driver.ChatOptions
+class Qwen4(Profile):
     provider = "qwen4"
     pi_thinking = "off"
-
-    def generate(self, prompt: str, max_tokens: int) -> None:
-        driver.run_turn(self.load(), prompt, max_tokens, self.settings.temperature)
+    server = Qwen4Server
 
     def load(self) -> driver.Chat:
         driver.quiet_libraries()
         return driver.load_chat(
             qwen4_chat, self.checkpoint, self.settings, revision=qwen4_chat.CHECKPOINT_REVISION
         )
-
-    def handler(self) -> type[BaseHTTPRequestHandler]:
-        return serve.make_handler(Qwen4Server(self.load(), self.settings.temperature))
 
 
 def profile(
@@ -75,7 +78,7 @@ def profile(
     max_len: int | None = None,
     verify_tokens: int | None = None,
     thinking: bool | None = None,
-) -> Inkling | Qwen4:
+) -> Profile:
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     if model == "qwen4":
@@ -101,7 +104,7 @@ def profile(
         if value is not None:
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
     temperature = 1.0 if temperature is None else temperature
-    inkling_driver.check_temperature(temperature)
+    driver.check_temperature(temperature)
     inkling_backend = "megakernel-spec"
     if checkpoint is not None:
         if not (checkpoint / "hf_quant_config.json").is_file():
@@ -109,7 +112,7 @@ def profile(
         elif not (checkpoint / "mtp.safetensors").is_file():
             inkling_backend = "megakernel"
     speculative = inkling_backend == "megakernel-spec"
-    settings = inkling_driver.ChatOptions(
+    settings = driver.ChatOptions(
         backend=inkling_backend,
         max_len=131072 if checkpoint is None else 40960,
         adapter=inkling_serve.PI_ADAPTER if checkpoint is None else None,

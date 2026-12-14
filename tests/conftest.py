@@ -49,7 +49,7 @@ def fp32_bf16_matmul_reductions() -> Iterator[None]:
 
 
 @pytest.fixture
-def release_cuda_memory(requires_sm100) -> Iterator[None]:
+def release_cuda_memory(requires_cuda) -> Iterator[None]:
     """Return these large workspaces to the GPU shared by the xdist workers."""
     yield
     gc.collect()
