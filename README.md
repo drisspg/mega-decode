@@ -104,8 +104,8 @@ for the shell, HTTP and Pi.
    rings so a retry can reuse the prefill. Pi shows decode speed in the footer.
 
 **Which Inkling numerics?** The model uses the optimized kernels from
-[Attention Gym `0cac2080`](https://github.com/meta-pytorch/attention-gym/commit/0cac2080),
-with the sampled verifier and parallel prefill from `11ab2818`. On supported GPUs,
+Attention Gym `0cac2080` (an unmerged branch, since deleted; this repository is now its home),
+with the sampled verifier and parallel prefill from `11ab2818` (likewise). On supported GPUs,
 compatible multi-token expert projections apply their scales inside native block-scaled
 MMA instead of first dequantizing to BF16. The LM head also keeps the checkpoint's
 FP32 projection before softcapping instead of rounding it to BF16. Both changes can
@@ -457,4 +457,4 @@ fixed-position decode step instead of a generated reply, run
 on an SM100 with the checkpoint.
 
 The Pi model template and token-rate extension are adapted from
-[Attention Gym](https://github.com/meta-pytorch/attention-gym/tree/11ab2818cb5e9d55abf1a38ba4a9d04c20b362c9/attn_gym/warpdrive/examples/inkling_megakernel/pi) under the [BSD 3-Clause license](LICENSE).
+[Attention Gym](https://github.com/meta-pytorch/attention-gym/tree/f08d50c05b97aec0e47678ba146f576cbe7d06a4/attn_gym/warpdrive/examples/inkling_megakernel/pi) under the [BSD 3-Clause license](LICENSE).
