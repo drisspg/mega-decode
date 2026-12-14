@@ -30,7 +30,7 @@ from mega_decode.megakernel import serve as http
 from mega_decode.megakernel.chat import ChatOptions
 
 from .test_megakernel_chat import epoch_buffers
-from .test_megakernel_serve import post
+from .test_megakernel_serve import listening, post, request
 
 MODEL = "thinkingmachines/Inkling-2-Mini"
 
@@ -47,6 +47,64 @@ def tokenizer():
 def test_reply_parts_stream():
     text = "<|message_model|><|content_thinking|>hm<|end_message|><|message_model|><|content_text|>Par"
     assert reply_parts(text) == [("thinking", "hm", True), ("text", "Par", False)]
+
+
+@pytest.mark.parametrize(
+    "options, reasoning",
+    [
+        (ChatOptions("reference"), ""),
+        (ChatOptions("reference", show_thinking=True), "[thinking]café"),
+    ],
+    ids=["hidden", "shown"],
+)
+def test_terminal_stream_preserves_unmarked_text_and_private_history(options, reasoning):
+    model = chat.InklingChatModel.__new__(chat.InklingChatModel)
+    model.show_thinking = options.show_thinking
+    model.tokenizer = SimpleNamespace(decode=lambda ids, **_: bytes(ids).decode(errors="replace"))
+    decode = model.reply_decoder()
+    tokens, shown = [], ""
+    for raw, expected in [
+        ("<|é! ", "<|é! "),
+        ("<|message_model|>Still here. ", "Still here. "),
+        ("<|content_thinking|>café", reasoning),
+        ("<|end_message|>", "[/thinking]\n" if reasoning else ""),
+        ('<|message_model|>lookup<|content_invoke_tool_json|>{"args":{}}<|end_message|>', ""),
+        (
+            "<|message_model|>Yes: <|content_text|>World.<|end_message|> 2 < 3",
+            "Yes: World. 2 < 3",
+        ),
+    ]:
+        before = shown
+        for byte in raw.encode():
+            tokens.append(byte)
+            shown += decode([byte], False)
+            assert (before + expected).startswith(shown)
+        assert shown == before + expected
+    # At the token cap a possible control-token prefix is ordinary text after all.
+    tail = list(b"<|content_")
+    assert decode(tail, False) == ""
+    assert decode([], True) == "<|content_"
+    assert model.reply_text(tokens + tail) == shown + "<|content_"
+    assert model.assistant_message(tokens + tail) == {
+        "role": "assistant",
+        "reasoning_content": "café",
+        "content": "<|é! Still here. Yes: World. 2 < 3<|content_",
+    }
+
+
+def test_http_keeps_reasoning_and_structured_tool_calls(tokenizer):
+    parser = serve.ReplyParser(tokenizer)
+    reply = (
+        "<|content_thinking|>why<|end_message|><|content_text|>answer<|end_message|>"
+        '<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"x":1}}<|end_message|>'
+    )
+    tokens = tokenizer.encode(reply, add_special_tokens=False)
+    deltas = [delta for end in range(1, len(tokens) + 1) for delta in parser.deltas(tokens[:end])]
+    assert "".join(d.get("reasoning_content", "") for d in deltas) == "why"
+    assert "".join(d.get("content", "") for d in deltas) == "answer"
+    calls = [call for d in deltas for call in d.get("tool_calls", [])]
+    assert calls[0]["function"]["name"] == "lookup"
+    assert json.loads("".join(c["function"]["arguments"] for c in calls)) == {"x": 1}
 
 
 def test_parsed_reply_rerenders_to_its_tokens(tokenizer):
@@ -236,6 +294,27 @@ def test_server_uses_profile_temperature_for_requests(monkeypatch, temperature):
     monkeypatch.setattr(serve.ref, "chat_prompt_ids", Mock(return_value=[1]))
     post(profile.handler(), Mock(), temperature=0.25)
     assert session.generate.call_args.args[2] == temperature
+
+
+@pytest.mark.parametrize("request_effort, expected", [(None, "high"), ("0.25", 0.25), (0, 0.0)])
+def test_server_renders_requested_effort_or_launch_default(tokenizer, request_effort, expected):
+    model = SimpleNamespace(cache=Mock(), tokenizer=tokenizer, effort="high")
+    server = serve.Server(SimpleNamespace(model=model), temperature=0.0)
+    messages = [{"role": "user", "content": "Hello"}]
+    body = {} if request_effort is None else {"reasoning_effort": request_effort}
+    assert server.render(body, messages, generation_prompt=True) == chat.ref.chat_prompt_ids(
+        tokenizer, messages, expected
+    )
+
+
+@pytest.mark.parametrize("effort", ["1.2", "", True])
+def test_server_rejects_invalid_effort_before_generating(effort):
+    model = SimpleNamespace(cache=Mock(), tokenizer=Mock(), effort="high")
+    with (
+        listening(serve.Server(SimpleNamespace(model=model), 0.0)) as port,
+        request(port, [], reasoning_effort=effort) as response,
+    ):
+        assert response.status == 400 and b"reasoning effort" in response.read()
 
 
 def test_server_rejects_nonfinite_temperature_before_loading():

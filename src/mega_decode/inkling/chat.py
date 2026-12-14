@@ -41,8 +41,8 @@ The other backends load bf16 experts. Every backend computes the experts' numeri
 checkpoint declares (``ref.ExpertQuant``: quantized inputs, as vLLM's SM100 kernels), not HF's.
 
 Replies are sequences of ``<|message_model|><|content_X|>...<|end_message|>`` parts, ``X`` being
-``thinking`` or ``text``, closed by ``<|content_model_end_sampling|>``; the reply shows thinking
-parts between ``[thinking]`` markers and keeps both for the next turn's history.
+``thinking`` or ``text``, closed by ``<|content_model_end_sampling|>``. The terminal hides thinking
+unless ``--show-thinking`` is set. Both parts and any unmarked text remain in the turn history.
 """
 
 import json
@@ -72,7 +72,13 @@ from mega_decode.inkling.spec import (
     DecoderTargetBlock,
     TorchTargetBlock,
 )
-from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions, EpochLimitedBackend
+from mega_decode.megakernel.chat import (
+    SYNC_EVERY,
+    ChatOptions,
+    EpochLimitedBackend,
+    check_room,
+    check_temperature,
+)
 from mega_decode.megakernel.constants import BLOCK
 from mega_decode.megakernel.spec import SpecStep
 
@@ -83,6 +89,15 @@ EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 PART = re.compile(
     r"(?:<\|message_model\|>([^<]*))?<\|content_(\w+)\|>(.*?)(<\|end_message\|>|$)", re.DOTALL
 )
+# Only a tool call consumes its name. Whitespace after a message marker begins ordinary prose.
+TOOL_HEADER = r"<\|message_model\|>[^<\s]*"
+PART_BOUNDARY = re.compile(
+    rf"(?:{TOOL_HEADER}(?=<\|content_invoke_tool_))?"
+    r"<\|(?:content_model_end_sampling|content_(\w+)|end_message)\|>|\Z",
+    re.ASCII,
+)
+# Neither a possible tool name nor a partial ASCII control token is safe to print yet.
+PENDING_HEADER = re.compile(rf"(?:{TOOL_HEADER})?(?:<(?:\|\w*\|?)?)?\Z", re.ASCII)
 
 
 class Backend:
@@ -348,18 +363,25 @@ BACKENDS = {
 }
 
 
-def reply_parts(text: str) -> list[tuple[str, str, bool]]:
-    """``(kind, text, closed)`` parts of a reply decoded with its special tokens, kind
-    ``thinking`` or ``text``; only the last part may be unclosed (still streaming)."""
-    parts = [(match[2], match[3], bool(match[4])) for match in PART.finditer(text)]
-    return [part for part in parts if part[0] in ("thinking", "text")]
+def reply_parts(text: str, *, final: bool = True) -> list[tuple[str, str, bool]]:
+    """Terminal/history parts as (kind, body, closed). Outside a tagged part, text is an answer."""
+    if not final:
+        text = PENDING_HEADER.sub("", text)
+    parts = []
+    start, kind = 0, None
+    for boundary in PART_BOUNDARY.finditer(text):
+        body = text[start : boundary.start()].replace("<|message_model|>", "")
+        if kind in ("text", "thinking") or (kind is None and body):
+            parts.append((kind or "text", body, bool(boundary[0])))
+        start, kind = boundary.end(), boundary[1]
+    return parts
 
 
 def assistant_message(text: str) -> dict:
     """The chat-template message of a reply decoded with its special tokens. The template keeps
     one thinking and one text part per message, so a reply with several parts of a kind
-    re-renders them joined (and thinking first); the chat then rebuilds its caches. Otherwise the
-    rendering reproduces the reply's tokens and the next turn reuses their cache entries."""
+    re-renders them joined (and thinking first). Unmarked text re-renders as a tagged text part.
+    The next turn reuses the cache when the rendered tokens match, and rebuilds it otherwise."""
     parts = reply_parts(text)
     message = {"role": "assistant", "content": "".join(t for k, t, _ in parts if k == "text")}
     thinking = "".join(t for k, t, _ in parts if k == "thinking")
@@ -433,6 +455,7 @@ class InklingChatModel:
         self.backend = backend.from_options(self.weights, self.cache, checkpoint, options)
         self.label = f"the {options.backend} backend"
         self.effort = reasoning_effort(options)
+        self.show_thinking = options.show_thinking
         self.stops = ref.stop_tokens(self.tokenizer)
 
     def prompt_ids(self, messages: list[dict]) -> list[int]:
@@ -447,16 +470,15 @@ class InklingChatModel:
             self.backend.reserve_steps(len(ids))
         return self.backend.prefill(ids, start)
 
-    def reply_text(self, ids: list[int]) -> str:
-        """Thinking between markers; the closing marker waits for the part's end, so each
-        text extends the previous one (the chat streams the difference)."""
+    def reply_text(self, ids: list[int], *, final: bool = True) -> str:
+        """Render the terminal reply without changing the assistant message kept in history."""
+        decoded = self.tokenizer.decode(ids, skip_special_tokens=False)
         shown = []
-        for kind, text, closed in reply_parts(
-            self.tokenizer.decode(ids, skip_special_tokens=False)
-        ):
-            if kind == "thinking":
-                text = f"[thinking]{text}" + ("[/thinking]\n" if closed else "")
-            shown.append(text)
+        for kind, text, closed in reply_parts(decoded, final=final):
+            if kind == "text":
+                shown.append(text)
+            elif self.show_thinking:
+                shown.append(f"[thinking]{text}" + ("[/thinking]\n" if closed else ""))
         return "".join(shown)
 
     def reply_decoder(self) -> Callable[[list[int], bool], str]:
@@ -466,7 +488,7 @@ class InklingChatModel:
         def decode(new: list[int], final: bool) -> str:
             nonlocal shown
             ids.extend(new)
-            text = self.reply_text(ids)
+            text = self.reply_text(ids, final=final)
             if not final:
                 text = text.rstrip("\ufffd")  # an incomplete multibyte token sequence can change
             delta, shown = text[shown:], len(text)
@@ -486,6 +508,8 @@ def checkpoint_dir(path_or_repo: str | Path, tqdm_class=None, *, options: ChatOp
 
 
 def check_options(options: ChatOptions):
+    check_temperature(options.temperature)
+    check_room(options.max_len)
     if options.backend not in BACKENDS:
         raise typer.BadParameter(f"Inkling backends: {sorted(BACKENDS)}, got {options.backend!r}")
     check_loops(options)
@@ -526,16 +550,26 @@ def verify_tokens(options: ChatOptions) -> int:
 def reasoning_effort(options: ChatOptions) -> str | float:
     """The chat template's ``reasoning_effort``: a level name or a number in [0, 0.99]
     (``DEFAULT_EFFORT`` when not given)."""
-    effort = DEFAULT_EFFORT if options.reasoning_effort is None else options.reasoning_effort
+    try:
+        return parse_effort(
+            DEFAULT_EFFORT if options.reasoning_effort is None else options.reasoning_effort
+        )
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--reasoning-effort") from error
+
+
+def parse_effort(effort: str | float) -> str | float:
+    """Normalize a CLI or HTTP effort for the template, which expects numbers as numbers."""
     if effort in EFFORTS:
         return effort
     try:
         value = float(effort)
-    except ValueError:
-        value = -1.0
-    if not 0 <= value <= 0.99:
-        raise typer.BadParameter(f"--reasoning-effort: one of {EFFORTS} or 0-0.99")
-    return value
+    except (TypeError, ValueError):
+        pass
+    else:
+        if not isinstance(effort, bool) and 0 <= value <= 0.99:
+            return value
+    raise ValueError(f"reasoning effort must be one of {EFFORTS} or 0-0.99")
 
 
 def load_chat_model(checkpoint: Path, options: ChatOptions) -> InklingChatModel:

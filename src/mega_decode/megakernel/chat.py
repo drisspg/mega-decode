@@ -142,6 +142,7 @@ class ChatOptions:
     loops: int | None = None
     adapter: str | None = None
     parallel_prefill: bool | None = None
+    show_thinking: bool = False  # Inkling terminal display only; does not change generation
 
 
 def quiet_libraries():
@@ -575,6 +576,32 @@ def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: f
     console.print(
         stats_line(len(reply.tokens), reply.decode_s, reply.prompt_tokens, reply.prefill_s)
     )
+
+
+def run_chat(chat: Chat, model: str, max_new_tokens: int | None, temperature: float) -> None:
+    """Stream terminal turns against one resident conversation."""
+    max_len = chat.model.max_len
+    console.print(
+        f"[bold]{model}[/] on {chat.model.label}, {max_len} tokens. Empty line or Ctrl-D to quit."
+    )
+    while True:
+        try:
+            text = console.input("[bold cyan]you>[/] ")
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not text.strip():
+            break
+        try:
+            run_turn(chat, text, max_new_tokens, temperature)
+        except CacheFull:
+            console.print(
+                f"[yellow]The conversation filled max_len = {max_len}: starting over.[/]"
+            )
+            chat.restart()
+            try:
+                run_turn(chat, text, max_new_tokens, temperature)
+            except CacheFull as error:
+                console.print(f"[red]{error}[/]")
 
 
 def load_chat(family, model: str, options: ChatOptions, *, revision: str | None = None) -> Chat:

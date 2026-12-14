@@ -12,7 +12,7 @@ import re
 import uuid
 
 from mega_decode.inkling import ref
-from mega_decode.inkling.chat import PART
+from mega_decode.inkling.chat import PART, parse_effort
 from mega_decode.megakernel import serve
 from mega_decode.megakernel.chat import Chat
 
@@ -113,11 +113,11 @@ class Server(serve.Server):
         self.chat.cached = ids[:-last]
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
-        effort = body.get("reasoning_effort") or self.chat.model.effort
+        effort = body.get("reasoning_effort")
         return ref.chat_prompt_ids(
             self.tokenizer,
             messages,
-            effort,
+            self.chat.model.effort if effort is None else parse_effort(effort),
             body.get("tools") or None,
             generation_prompt=generation_prompt,
         )

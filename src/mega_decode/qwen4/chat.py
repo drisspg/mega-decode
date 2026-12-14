@@ -445,27 +445,7 @@ def main(
     if prompt is not None:
         driver.run_turn(chat, prompt, max_new_tokens, temperature)
         return
-    driver.console.print(
-        f"[bold]{model}[/] on {chat.model.label}, {max_len} tokens. Empty line or Ctrl-D to quit."
-    )
-    while True:
-        try:
-            text = driver.console.input("[bold cyan]you>[/] ")
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not text.strip():
-            break
-        try:
-            driver.run_turn(chat, text, max_new_tokens, temperature)
-        except driver.CacheFull:
-            driver.console.print(
-                f"[yellow]The conversation filled max_len = {max_len}: starting over.[/]"
-            )
-            chat.restart()
-            try:
-                driver.run_turn(chat, text, max_new_tokens, temperature)
-            except driver.CacheFull as error:
-                driver.console.print(f"[red]{error}[/]")
+    driver.run_chat(chat, model, max_new_tokens, temperature)
 
 
 if __name__ == "__main__":
