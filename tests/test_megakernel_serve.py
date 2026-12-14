@@ -1,15 +1,18 @@
 """Stream a scripted reply over HTTP and feed the client's message back as a tool-loop turn."""
 
+import io
 import json
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import HTTPServer
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from mega_decode.megakernel.chat import Chat, Reply
-from mega_decode.megakernel.serve import make_handler
+from mega_decode.megakernel.serve import EchoedReply, make_handler
 from mega_decode.qwen4.serve import Qwen4Server
 
 
@@ -85,6 +88,39 @@ def listening(server):
         finally:
             httpd.shutdown()
             thread.join()
+
+
+def post(handler_type, write, **options):
+    """Drive one POST with a controlled socket writer, including failures on the final event."""
+    handler = handler_type.__new__(handler_type)
+    body = json.dumps({"messages": [], "stream": True, **options}).encode()
+    handler.rfile = io.BytesIO(body)
+    handler.headers = {"Content-Length": str(len(body))}
+    handler.send_response = handler.send_header = handler.end_headers = Mock()
+    handler.wfile = SimpleNamespace(write=write, flush=lambda: None)
+    handler.do_POST()
+
+
+def test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo():
+    chat = ScriptedChat([ord("x")])
+    server = Qwen4Server(chat)
+    server.echo = previous = EchoedReply([0], [1])
+    body = {
+        "messages": [{"role": "user", "content": "Ready?"}],
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    }
+    ids = server.prompt_ids(body)
+    chat.cached = ids[:-1]
+
+    def close_on_done(chunk):
+        if chunk == b"data: [DONE]\n\n":
+            raise BrokenPipeError
+
+    post(make_handler(server), close_on_done, **body)
+    assert chat.model.prefills == [(len(ids) - 1, ids[-1:])]
+    assert server.echo is previous
+    chat.prefill(ids + [42])
+    assert chat.model.prefills[-1] == (0, ids + [42])
 
 
 @pytest.fixture

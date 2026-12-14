@@ -26,6 +26,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -277,7 +278,18 @@ def prefetch_code(
 
 @dataclass(frozen=True)
 class _NativeObject:
+    """Export checked bytes in compile workers; load those same bytes on first launch."""
+
     data: bytes
+    ir_module: Any
+    artifacts: Any
+
+    @cached_property
+    def _launch(self) -> CrossCompiledKernel:
+        return CrossCompiledKernel(self)
+
+    def __call__(self, *args: Any) -> Any:
+        return self._launch(*args)
 
     def export_to_c(
         self, object_file_path: str, function_name: str = EXPORT_FUNCTION_NAME
@@ -297,4 +309,6 @@ def compile_with_prefetch(entrypoint: Any, *args: Any, **kwargs: Any) -> Any:
         obj = Path(directory) / "kernel.o"
         compiled.export_to_c(object_file_path=str(obj), function_name=EXPORT_FUNCTION_NAME)
         patched = patch_object_cubins(obj.read_bytes(), expected_tables=tables)
-    return CrossCompiledKernel(_NativeObject(patched))
+    return _NativeObject(
+        patched, getattr(compiled, "ir_module", None), getattr(compiled, "artifacts", None)
+    )

@@ -1,4 +1,4 @@
-"""The multi-token Inkling 2 Mini visit launch (``inkling_megakernel.multi_kernel``, a runner
+"""The multi-token Inkling 2 Mini visit launch (``mega_decode.inkling.multi_kernel``, a runner
 with ``tokens`` > 1) on quantized experts against the oracle over a block of consecutive tokens:
 its attention half against ``ref.attention_block`` (``start=None``; causal inside the block, the
 block's new keys crossing a 64-key block and the sliding window, convolutions reaching back into

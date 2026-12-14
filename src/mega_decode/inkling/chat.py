@@ -109,7 +109,7 @@ class Backend:
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """Feed ``ids`` at positions ``start ..`` into the caches with one oracle forward pass
         (``quant.forward_tokens``); the last token's logits."""
-        tokens = torch.tensor(ids, device="cuda")
+        tokens = torch.tensor(ids, device=self.weights.embed.device)
         return quant.forward_tokens(self.weights, tokens, start, self.cache)
 
 
@@ -170,8 +170,8 @@ class Megakernel(Backend):
         the last token's logits."""
         if len(ids) > ORACLE_PREFILL:
             return super().prefill(ids, start)
-        tokens = torch.tensor(ids, device="cuda")
-        pos = torch.empty(1, device="cuda", dtype=torch.int32)
+        tokens = torch.tensor(ids, device=self.weights.embed.device)
+        pos = torch.empty(1, device=tokens.device, dtype=torch.int32)
         for i in range(len(ids)):
             pos.fill_(start + i)
             logits = self.decoder(tokens[i : i + 1], pos, self.cache)
@@ -244,11 +244,11 @@ class SpecTorch(Speculative):
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """The oracle's prefill of ``ids`` at ``start ..``, also committing their drafter
         features; the last token's logits."""
-        tokens = torch.tensor(ids, device="cuda")
+        tokens = torch.tensor(ids, device=self.weights.embed.device)
         logits, features = target_forward(
             self.weights, tokens, start, self.cache, self.visits, all_logits=False
         )
-        self.drafter.commit(features, torch.arange(start, start + len(ids), device="cuda"))
+        self.drafter.commit(features, torch.arange(start, start + len(ids), device=tokens.device))
         return logits
 
 

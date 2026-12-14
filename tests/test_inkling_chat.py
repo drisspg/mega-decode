@@ -1,11 +1,11 @@
 """Inkling chat options and history: the files, cache capacities and decoding modes a backend
 takes, and a parsed reply re-rendering to the tokens the model generated."""
 
-import io
 import json
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -30,6 +30,7 @@ from mega_decode.megakernel import serve as http
 from mega_decode.megakernel.chat import ChatOptions
 
 from .test_megakernel_chat import epoch_buffers
+from .test_megakernel_serve import post
 
 MODEL = "thinkingmachines/Inkling-2-Mini"
 
@@ -163,6 +164,34 @@ def test_speculative_prefill_routes_the_final_block(tmp_path, monkeypatch, paral
     blocks.assert_called_once_with(ids[-remaining:], 31 + len(ids) - remaining)
 
 
+@pytest.mark.parametrize("backend_type", [chat.Backend, chat.Megakernel, chat.SpecTorch])
+def test_secondary_prefill_uses_weight_device(backend_type, monkeypatch):
+    weights = SimpleNamespace(embed=torch.empty(0))
+    backend = backend_type.__new__(backend_type)
+    chat.Backend.__init__(backend, weights, None, Path())
+    seen = []
+
+    def record(ids, pos):
+        assert ids.device == pos.device == weights.embed.device
+        seen.extend(zip(ids.tolist(), pos.tolist(), strict=True))
+        return ids[-1]
+
+    if backend_type is chat.Megakernel:
+        backend.decoder = lambda ids, pos, _: record(ids, pos)
+    elif backend_type is chat.SpecTorch:
+        backend.visits = ()
+        backend.drafter = SimpleNamespace(commit=record)
+        monkeypatch.setattr(chat, "target_forward", lambda _, ids, *args, **kw: (ids[-1], ids))
+    else:
+        monkeypatch.setattr(
+            chat.quant,
+            "forward_tokens",
+            lambda _, ids, start, cache: record(ids, torch.arange(start, start + len(ids))),
+        )
+    assert backend.prefill([3, 4], 12).item() == 4
+    assert seen == [(3, 12), (4, 13)]
+
+
 def test_prompt_retires_launch_epochs_before_wrapping():
     state, scratch, epochs = epoch_buffers("cpu")
     epochs.reserve_steps(epochs.capacity - 1)
@@ -194,16 +223,6 @@ def test_server_uses_profile_temperature_for_requests(monkeypatch, temperature):
 def test_server_rejects_nonfinite_temperature_before_loading():
     with pytest.raises(typer.BadParameter, match="must be finite"):
         runtime.profile("inkling", temperature=float("nan"))
-
-
-def post(handler_type, write, **options):
-    handler = handler_type.__new__(handler_type)
-    body = json.dumps({"messages": [], "stream": True, **options}).encode()
-    handler.rfile = io.BytesIO(body)
-    handler.headers = {"Content-Length": str(len(body))}
-    handler.send_response = handler.send_header = handler.end_headers = Mock()
-    handler.wfile = SimpleNamespace(write=write, flush=lambda: None)
-    handler.do_POST()
 
 
 def cpu_server(monkeypatch, prompt, rings, prefill):

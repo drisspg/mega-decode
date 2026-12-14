@@ -121,15 +121,17 @@ class HeadNormKernel(InklingKernel):
 @jit_cache
 def compile_head_norm(norm: HeadNormKernel, gpu_arch: str):
     """The same final normalization as a block verify, without launching its LM head."""
-    states = make_fake_compact_tensor(BFloat16, (norm.tokens * norm.hidden,), assumed_align=2)
+
+    def states():
+        return make_fake_compact_tensor(BFloat16, (norm.tokens * norm.hidden,), assumed_align=2)
+
     return compile_tvm_ffi(
         norm,
-        states,
-        *([states] * MAX_BLOCKS),
+        *(states() for _ in range(1 + MAX_BLOCKS)),  # hidden state and block residuals
         Int32(1),
         make_fake_compact_tensor(Float32, (1, norm.hidden), assumed_align=4),
         make_fake_compact_tensor(BFloat16, (1, norm.hidden), assumed_align=2),
-        states,
+        states(),  # normalized output
         gpu_arch=gpu_arch,
     )
 

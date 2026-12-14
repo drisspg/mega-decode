@@ -12,6 +12,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from elftools.elf.elffile import ELFFile
 
+from mega_decode.megakernel import code_prefetch
 from mega_decode.megakernel._prefetch_cubin import (
     _EM_CUDA,
     _SINK_SYM,
@@ -156,8 +157,18 @@ def compile_probe():
 def test_prefetch_survives_disk_reload(prefetch_capability, tmp_path, monkeypatch):
     """Fresh and disk-cached launches read the exported native extent and first instruction."""
     monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
+    # A precompile worker only publishes the object; it must never instantiate its loader.
+    loads = []
+    load_native = code_prefetch.CrossCompiledKernel
+
+    def record_load(obj):
+        loads.append(obj)
+        return load_native(obj)
+
+    monkeypatch.setattr(code_prefetch, "CrossCompiledKernel", record_load)
     compile_probe.cache_clear()
     built = compile_probe()
+    assert not loads
     compile_probe.cache_clear()
     loaded = compile_probe()
     assert compile_probe.cache_info().hits == 1
@@ -175,7 +186,7 @@ def test_prefetch_survives_disk_reload(prefetch_capability, tmp_path, monkeypatc
         _check_prefetch_images(cubin)
 
     out = torch.empty(4, dtype=torch.int64, device="cuda")
-    for launch in (built, loaded):
+    for launch in (built, built, loaded):
         launch(out)
         got_base, got_end, got_word, initial_scratch = out.tolist()
         assert got_base != 0
@@ -188,6 +199,7 @@ def test_prefetch_survives_disk_reload(prefetch_capability, tmp_path, monkeypatc
         else:
             assert got_end - got_base == expected_size
             assert (got_word & 0xFFFFFFFF) == expected_word
+    assert len(loads) == 1  # only the first call of the uncached object needs the loader
 
 
 @pytest.mark.parametrize(
