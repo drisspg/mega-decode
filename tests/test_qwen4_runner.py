@@ -176,7 +176,8 @@ def test_cache_capacity_changes_neither_logits_nor_compiles():
 
 
 @torch.no_grad()
-def test_plain_step_consumes_batched_prefill_at_a_cached_prefix():
+def test_plain_step_consumes_batched_prefill_at_a_cached_prefix(monkeypatch):
+    monkeypatch.setattr(chat.Megakernel, "BATCH_PREFILL_MIN_TOKENS", 0)
     config = ref.KERNEL_TEST_CONFIG
     weights = ref.random_weights(config, seed=0)
     cache, eager = (ref.Qwen4Cache.empty(config, 64) for _ in range(2))
@@ -195,3 +196,33 @@ def test_plain_step_consumes_batched_prefill_at_a_cached_prefix():
         atol = 4 * torch.finfo(torch.bfloat16).eps * expected.abs().max().item()
         torch.testing.assert_close(actual, expected, rtol=0, atol=atol)
         start += 1
+
+
+@torch.no_grad()
+def test_plain_short_prompt_matches_decode_steps_across_the_batch_threshold(monkeypatch):
+    monkeypatch.setattr(chat.Megakernel, "BATCH_PREFILL_MIN_TOKENS", 5)
+    cfg = ref.KERNEL_TEST_CONFIG
+    weights = ref.random_weights(cfg)
+    live, control = (chat.Megakernel(weights, ref.Qwen4Cache.empty(cfg, 64)) for _ in range(2))
+    start = 0
+    for ids, bad_start in (([], 0), ([2], -1), ([2, 3], 63)):
+        with pytest.raises(ValueError, match="out-of-bounds prefill"):
+            live.prefill(ids, bad_start)
+    saved = []
+    for ids in ([2, 17, 8], [51, 13, 7, 1, 30], [19, 6]):
+        actual = live.prefill(ids, start)
+        if len(ids) == 5:
+            expected = control.batched_prefill(ids, start)
+        else:
+            control.reserve_steps(len(ids))
+            for i, token in enumerate(ids):
+                expected = control.step(
+                    torch.tensor([token], device="cuda"),
+                    torch.tensor([start + i], device="cuda", dtype=torch.int32),
+                )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        torch.testing.assert_close(vars(live.cache), vars(control.cache), atol=0, rtol=0)
+        saved.append((actual, expected.clone()))
+        start += len(ids)
+    for actual, expected in saved:  # Later replays must not overwrite returned logits.
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)

@@ -15,9 +15,8 @@ pytestmark = pytest.mark.usefixtures("requires_sm100")
 
 
 def make_backends(
-    verify_tokens: int | None, *, tied_head: bool = False
+    verify_tokens: int | None, *, tied_head: bool = False, capacity: int = 64
 ) -> tuple[chat.MegakernelSpec, ...]:
-    capacity = 64
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
     weights = ref.random_weights(cfg, seed=17)
     if tied_head:
@@ -45,6 +44,7 @@ def make_backends(
 @torch.no_grad()
 def test_spec_graph_matches_host_acceptance_after_batched_prefill(verify_tokens, k, monkeypatch):
     monkeypatch.setattr(prefill, "CHUNK", 17)
+    monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", 0)
     live, host = make_backends(verify_tokens)
     # Chat captures before prefill and starts the first verify immediately after the prompt.
     conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
@@ -99,9 +99,47 @@ def test_spec_graph_matches_host_acceptance_after_batched_prefill(verify_tokens,
 
 
 @torch.no_grad()
-def test_spec_chat_resumes_after_discarding_a_fully_accepted_block(monkeypatch):
+def test_spec_short_prompt_repairs_mtp_and_hands_its_caches_to_batched_prefill(monkeypatch):
+    monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", 5)
+    live, host = make_backends(3, capacity=16)
+    model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
+    model.backend, model.max_len = live, live.cache.max_len
+    torch.compiler.reset()
+    model.warm_prefill()
+    monkeypatch.setattr(live, "_prompt_step", lambda: pytest.fail("capturing during user turn"))
+    cache = ref.Qwen4Cache.empty(live.weights.config, 16)
+    oracle = mtp.MTPDrafter(live.drafter.context.weights, cache.tokens, 2)
+    start = 0
+    for count in (6, 4, 5, 1):
+        ids = torch.arange(start + 1, start + count + 1, device="cuda")
+        graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+        with torch.compiler.set_stance("fail_on_recompile"):
+            actual = live.prefill(ids.tolist(), start)
+        assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
+        if count == 4:
+            # Two blocks, one real row on the last. Change the padding tokens: neither the
+            # returned row nor the next turn's usable caches should depend on them.
+            host.reserve_steps(2)
+            for i, block in enumerate(torch.cat([ids, ids.new_tensor([91, 92])]).split(3)):
+                positions = torch.arange(3, device="cuda") + start + i * 3
+                logits, features = host.target(block, positions[:1])
+                host.drafter.commit(features, positions)
+            expected = logits[0]
+        else:
+            # At the threshold, or too near the cache end to pad, use a real batched call.
+            expected = host.batched_prefill(ids.tolist(), start)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        prefill_mtp_oracle(live.weights, ids, start, cache, oracle)
+        start += count
+        assert_mtp_prefix_close(live.drafter.context, oracle, start)
+
+
+@pytest.mark.parametrize("threshold", [0, 3], ids=["batched", "replayed-suffix"])
+@torch.no_grad()
+def test_spec_chat_resumes_after_discarding_a_fully_accepted_block(monkeypatch, threshold):
     # Cross chunk and pool-group boundaries, then overwrite the discarded positions.
     monkeypatch.setattr(prefill, "CHUNK", 6)
+    monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", threshold)
     live, clean = make_backends(None, tied_head=True)
     resumed, fresh = (
         Chat(SimpleNamespace(max_len=b.cache.max_len, backend=b, prefill=b.prefill, stops={0}))

@@ -1,4 +1,5 @@
-"""Qwen4-35B-A3B text chat. All backends share token-batched prompt prefill; decode backends:
+"""Qwen4-35B-A3B text chat. The production megakernels replay short prompts; longer prompts
+and the developer backends use token-batched prefill. Decode backends:
 
 - ``megakernel`` (SM100 only): cooperative layer fusion over the oracle's
   position-indexed caches in CUDA graphs. ``visit`` forces one cooperative launch per layer;
@@ -36,8 +37,7 @@ from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
 
 class Reference:
-    """Eager reference *decode*. Prompt tokens use the same batched bf16 prefill as every
-    backend; that path checkpoints GDN state at chunk tips, not at every prompt token."""
+    """Eager reference decode with batched BF16 prefill (GDN state saved at chunk tips)."""
 
     capturable = False
     prefill_context: mtp.MTPDrafter | None = None
@@ -51,10 +51,12 @@ class Reference:
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return ref.forward_tokens(self.weights, token, int(pos.item()), self.cache)
 
-    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
+    def batched_prefill(self, ids: list[int], start: int) -> torch.Tensor:
         context = self.prefill_context
         commit = context.prefill_commit if context is not None else None
         return prefill.prefill_prompt(self.weights, self.cache, ids, start, commit)
+
+    prefill = batched_prefill
 
 
 def check_grouped_mm(device: torch.device) -> None:
@@ -111,15 +113,68 @@ class SpecTorch(SpecBackend, Torch):
         self.decode = SpecStep(target, self.drafter)
 
 
-class Megakernel(Reference):
+class StepPrefill(Reference):
+    """Feed known tokens through a fixed-width CUDA graph without proposing or sampling."""
+
+    # GB200 crossovers with a 256-token cached prefix: examples/qwen4_prefill_gb200.json.
+    BATCH_PREFILL_MIN_TOKENS: int
+    reserve_steps: Callable[[int], None]
+
+    def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, width: int):
+        super().__init__(weights, cache)
+        self.prompt_tokens = cache.tokens.new_zeros(width)
+        self.prompt_pos = cache.tokens.new_zeros(1, dtype=torch.int32)
+        self.prompt_graph: tuple[torch.cuda.CUDAGraph, torch.Tensor] | None = None
+
+    def _prompt_step(self) -> torch.Tensor:
+        return self.step(self.prompt_tokens, self.prompt_pos).view(1, -1)
+
+    @torch.no_grad()
+    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
+        count, width = len(ids), self.prompt_tokens.numel()
+        padding = -count % width
+        # Padded verify rows are like rejected drafts: causal, overwritten before use, but
+        # they still need physical cache slots. The batched path never needs that extra room.
+        if not (
+            0 < count < self.BATCH_PREFILL_MIN_TOKENS
+            and 0 <= start
+            and start + count + padding <= self.cache.max_len
+        ):
+            return self.batched_prefill(ids, start)
+        blocks = self.prompt_tokens.new_tensor(ids + [ids[-1]] * padding).view(-1, width)
+        self.reserve_steps(len(blocks) + (2 if self.prompt_graph is None else 0))
+        for i, block in enumerate(blocks.unbind()):
+            self.prompt_tokens.copy_(block)
+            self.prompt_pos.fill_(start + i * width)
+            if self.prompt_graph is None:
+                # Also safe on an unprepared, live prefix: warm-up rewrites this first block
+                # at its real position, without touching the preceding recurrence/feature.
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    self._prompt_step()
+                torch.cuda.current_stream().wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    logits = self._prompt_step()
+                self.prompt_graph = (graph, logits)
+            graph, logits = self.prompt_graph
+            graph.replay()
+        return logits[width - padding - 1].clone()  # independent of the next replay
+
+
+class Megakernel(StepPrefill):
     capturable = True
+    BATCH_PREFILL_MIN_TOKENS = 48
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, layer_mode=None):
         # Other backends don't need the cooperative decode kernels.
         from mega_decode.qwen4.runner import Qwen4Megakernel
 
-        super().__init__(weights, cache)
+        super().__init__(weights, cache, 1)
         self.runner = Qwen4Megakernel(weights, cache, layer_mode=layer_mode)
+        if any(mode != "halves" for mode in self.runner.layer_modes):  # unmeasured schedules
+            self.BATCH_PREFILL_MIN_TOKENS = 0
         if self.runner.epochs is not None:
             self.reserve_steps = self.runner.epochs.reserve_steps
 
@@ -130,12 +185,13 @@ class Megakernel(Reference):
         return self.runner.step(token, pos)
 
 
-class MegakernelSpec(SpecBackend, Reference):
+class MegakernelSpec(SpecBackend, StepPrefill):
     """Capture draft, block verify and device acceptance together; stream after every step."""
 
     capturable = True
     max_replay_steps = 1
     default_verify_tokens = 3  # Two drafts repay the sequential MTP head on the chat workload.
+    BATCH_PREFILL_MIN_TOKENS = 96
 
     def __init__(
         self,
@@ -150,8 +206,8 @@ class MegakernelSpec(SpecBackend, Reference):
         from mega_decode.qwen4.block import BlockTarget
         from mega_decode.qwen4.mtp_kernel import MTPMegakernel
 
-        super().__init__(weights, cache)
         self.tokens_per_step = self.verify_tokens(tokens_per_step)
+        super().__init__(weights, cache, self.tokens_per_step)
         self.target = BlockTarget(weights, cache, self.tokens_per_step)
         self.drafter = MTPMegakernel(
             draft_weights, cache.tokens, self.tokens_per_step - 1, draft_token_ids=draft_token_ids
@@ -167,6 +223,11 @@ class MegakernelSpec(SpecBackend, Reference):
 
     def kernels(self) -> list[tuple]:
         return list(dict.fromkeys(self.target.kernels() + self.drafter.kernels()))
+
+    def _prompt_step(self) -> torch.Tensor:
+        logits, features = self.target(self.prompt_tokens, self.prompt_pos)
+        self.drafter.commit(features, (self.prompt_pos + self.target.offsets).long())
+        return logits
 
 
 SPEC_BACKENDS = {"spec-torch": SpecTorch, "megakernel-spec": MegakernelSpec}
@@ -299,19 +360,22 @@ class Qwen4ChatModel:
         return self.backend.prefill(ids, start)
 
     def warm_prefill(self) -> None:
-        """Warm token-batched kernels outside the first user turn. None of these tokens
-        enter the conversation: its first request rebuilds the caches from position zero."""
+        """Warm batched kernels and short-prompt replay before the first request rebuilds
+        the caches from position zero."""
         # Warm dense, mixed and sparse-only attention, including one-token resumes. At eight
         # experts per token the short and full chunks also straddle grouped MoE's 4096-row
         # specialization (8 * rows < 32767) when capacity permits.
         cap = self.max_len
         end = min(prefill.CHUNK, cap - 1)
-        self.prefill([0] * end, 0)
-        self.prefill([0], end)
+        batch = self.backend.batched_prefill  # Even a long batched request may end in one row.
+        batch([0] * end, 0)
+        batch([0], end)
         first = min(32, cap - 2)
-        self.prefill([0] * first, 0)
-        self.prefill([0], first)
-        self.prefill([0] * min(prefill.CHUNK, cap - first - 1), first + 1)
+        batch([0] * first, 0)
+        batch([0], first)
+        batch([0] * min(prefill.CHUNK, cap - first - 1), first + 1)
+        if isinstance(self.backend, StepPrefill) and self.backend.BATCH_PREFILL_MIN_TOKENS > 1:
+            self.prefill([0], 0)
 
     def reply_decoder(self) -> Callable[[list[int], bool], str]:
         decoder = ReplyTextDecoder(self.tokenizer)
