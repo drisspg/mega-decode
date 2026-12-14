@@ -26,6 +26,7 @@ import math
 import os
 import sys
 import time
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -150,7 +151,19 @@ def quiet_libraries():
     unauthenticated-requests notice on every run) and transformers' config warnings (loading the
     tokenizer of a composite checkpoint such as Inkling 2's warns that its ``model_type`` is not
     the tokenizer config's). Errors still print; ``HF_HUB_VERBOSITY`` and
-    ``TRANSFORMERS_VERBOSITY`` set by the user win."""
+    ``TRANSFORMERS_VERBOSITY`` set by the user win.
+
+    Also pin Triton's FP fusion to its current default (on), which keeps the Triton kernels'
+    numerics when Triton 3.10 flips the default and silences its reminder, and hide warpdrive's
+    unverified-TMA reports for Attention Gym's linear-attention kernels (``gdn_*``/``kda_*``,
+    used by Qwen4 prefill): they are tested upstream and not actionable here. Reports for this
+    package's own kernels still print."""
+    os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+    warnings.filterwarnings(
+        "ignore",
+        message=r"warpdrive: TMA check could not verify .* at (gdn|kda)_\w+\.py:",
+        category=UserWarning,
+    )
     os.environ.setdefault("HF_HUB_VERBOSITY", "error")
     os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
     for name, var in (

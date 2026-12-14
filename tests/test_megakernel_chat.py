@@ -1,5 +1,7 @@
 """Cache recovery, launch epoch reservation and streamed decode across merged chat paths."""
 
+import os
+import warnings
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
@@ -50,6 +52,27 @@ class FakeModel:
 
     def assistant_message(self, ids):
         return {"role": "assistant", "ids": list(ids)}
+
+
+@pytest.mark.parametrize("preset", [None, "0"])
+def test_quiet_libraries_pins_fp_fusion_and_hides_linear_tma_reports(monkeypatch, preset):
+    monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "unset")  # records the original for undo
+    if preset is None:
+        monkeypatch.delenv("TRITON_DEFAULT_FP_FUSION")
+    else:
+        monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", preset)
+    unverified = "warpdrive: TMA check could not verify channel(s) ['k'] (no error raised; see "
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        chat_module.quiet_libraries()
+        warnings.warn(
+            f"{unverified}describe()): k: unverified (bytes of k[i] acquire at gdn_tinv.py:270)"
+        )
+        warnings.warn(
+            f"{unverified}describe()): k: unverified (bytes of k[i] acquire at kernel.py:12)"
+        )
+    assert [str(w.message).endswith("kernel.py:12)") for w in record] == [True]
+    assert os.environ["TRITON_DEFAULT_FP_FUSION"] == (preset or "1")
 
 
 def test_failed_incremental_prefill_invalidates_prefix():
