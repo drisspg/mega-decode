@@ -21,14 +21,14 @@ from typing import Annotated
 import torch
 import typer
 
-from mega_decode.qwen4 import fast, geometry, prefill, ref
-from mega_decode.qwen4.bench_support import (
+from mega_decode.megakernel.bench_support import (
     benchmark_cuda_graph_stats,
     capture,
     provenance,
     replay_timed,
     settle,
 )
+from mega_decode.qwen4 import fast, geometry, prefill, ref
 from mega_decode.qwen4.runner import Qwen4Megakernel
 
 

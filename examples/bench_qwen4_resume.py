@@ -12,8 +12,8 @@ import typer
 from bench_qwen4_prefill import CAPACITY, prompts
 
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.bench_support import provenance
 from mega_decode.qwen4 import chat
-from mega_decode.qwen4.bench_support import provenance
 
 PREFIX = 256
 LENGTHS = (1, 8, 16, 32, 48, 64, 80, 96, 128)

@@ -17,8 +17,8 @@ import typer
 from transformers import PreTrainedTokenizerBase
 
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.bench_support import provenance
 from mega_decode.qwen4 import chat, ref
-from mega_decode.qwen4.bench_support import provenance
 
 LENGTHS = [2048, 8192, 32768, 131072]
 CAPACITY = 524288

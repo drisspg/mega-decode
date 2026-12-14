@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mega_decode.megakernel.bench_support import capture
 from mega_decode.megakernel.chat import SYNC_EVERY, Chat
 from mega_decode.qwen4 import chat, fast, ref
-from mega_decode.qwen4.bench_support import capture
 from mega_decode.qwen4.runner import Qwen4Megakernel
 
 from .qwen4_tiny import compare_logits, fp32_copy

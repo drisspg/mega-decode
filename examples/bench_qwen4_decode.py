@@ -16,8 +16,8 @@ import torch
 import typer
 
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.bench_support import provenance
 from mega_decode.qwen4 import chat, geometry, mtp, ref
-from mega_decode.qwen4.bench_support import provenance
 
 FIXTURE = Path(__file__).with_name("qwen4_trajectories.json")
 

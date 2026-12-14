@@ -5,8 +5,8 @@ from dataclasses import replace
 import pytest
 import torch
 
+from mega_decode.megakernel.bench_support import capture
 from mega_decode.qwen4 import mtp, ref
-from mega_decode.qwen4.bench_support import capture
 from mega_decode.qwen4.mtp_kernel import MTPMegakernel
 from mega_decode.qwen4.mtp_repair import MTPRepair
 

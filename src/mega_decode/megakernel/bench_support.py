@@ -6,12 +6,14 @@ import importlib.metadata
 import os
 import subprocess
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
 import torch
+
+ROUND_SETTLE_SECONDS = 1.0
 
 
 def settle(graphs: Iterable[torch.cuda.CUDAGraph], seconds: float) -> None:
@@ -209,3 +211,22 @@ def capture(fn: Callable[[], object], reps: int, warmup: int = 3) -> Captured:
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
     return Captured(graph, reps, fn, output)
+
+
+def graph_rounds(graphs: dict[str, Captured], rounds: int) -> Iterator[tuple[int, str, Captured]]:
+    """Settle the GPU, then rotate which graph goes first in each round."""
+    settle((c.graph for c in graphs.values()), ROUND_SETTLE_SECONDS)
+    names = list(graphs)
+    for r in range(rounds):
+        start = r % len(names)
+        for name in names[start:] + names[:start]:
+            yield r, name, graphs[name]
+
+
+def time_graphs(graphs: dict[str, Captured], rounds: int, iters: int) -> dict[str, list[float]]:
+    """Each graph's median in each interleaved round, in microseconds per call."""
+    medians = {name: [] for name in graphs}
+    for _, name, captured in graph_rounds(graphs, rounds):
+        stats = benchmark_cuda_graph_stats(captured.graph, num_iters=iters, warmup_iters=5)
+        medians[name].append(stats.median_us / captured.reps)
+    return medians
