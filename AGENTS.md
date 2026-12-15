@@ -10,5 +10,6 @@ There is no hosted CI: these commands are the CI, run locally from the repositor
 |---|---|---|
 | `host [--transformers-src DIR]` | lockfile, ruff and every CPU test, GPUs hidden (about a minute; `host --help` lists what it needs); given DIR, the Hugging Face parity tests must run rather than skip | before every commit |
 | `device [TESTS]` | tests on one reserved SM100 GPU, where any skip fails but one for other hardware: GB10, a 148-SM B200 or a second GPU (`device --help` lists what a full run needs) | after changing code that a GPU test reaches |
+| `real [--model M]` | a scripted conversation with a real Inkling or Qwen4 checkpoint's server: resume, tool call, edit, disconnect; evidence in `agent_space/evidence/` | after changing chat, serving or the CLI |
 
 A change to numerics needs the GB200 fixture replays in `examples/` and a statement of what moved; a performance claim needs the skill's measurement definitions.

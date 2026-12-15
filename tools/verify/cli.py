@@ -23,6 +23,7 @@ from .gpu import (
     process_group,
     remove_bytecode,
 )
+from .real import real
 from .reservations import NO_LOCKS, NO_RESERVATIONS, RESERVATION
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
@@ -165,3 +166,6 @@ def device(
     elif code == 124:
         typer.echo(f"The test run passed {minutes} minutes and was killed.", err=True)
     raise typer.Exit(code)
+
+
+app.command()(real)

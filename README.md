@@ -277,8 +277,8 @@ Fused Qwen4 tests run on SM100 or GB10; some staged tests require SM100.
 The Qwen4 Hugging Face comparisons need the `src` directory of Transformers at revision
 `cff9901b` (`--transformers-src` for `tools.verify host` or `device`), and the tokenizer
 tests need each family's tokenizer and chat template in the Hugging Face cache; the CLI
-tests need neither, nor real weights. For a real-checkpoint smoke test, use the no-tools
-Pi commands above.
+tests need neither, nor real weights. For a real-checkpoint smoke test, run
+`tools.verify real` (Inkling, Qwen4) or the no-tools Pi commands above (Glimmer).
 
 <details>
 <summary>Checkpoints, benchmarks and replay checks</summary>

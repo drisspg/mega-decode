@@ -80,9 +80,10 @@ gpu-run --timeout 3600 auto -- timeout --kill-after=5s 600s \
   uv run --locked mega-decode --model qwen4 --checkpoint /path/to/snapshot generate 'What is the capital of France?'
 ```
 
-Use the new family's model name and pinned checkpoint for its real smoke. Tests on tiny weights
-do not replace a real prompt; see the [README](../../../README.md#development) for current
-hardware, checkpoint and Transformers requirements.
+Use the new family's model name and pinned checkpoint for its real smoke, and add the family to
+`tools/verify/real.py` so that `real` scripts its conversation. Tests on tiny weights do not
+replace a real prompt; see the [README](../../../README.md#development) for current hardware,
+checkpoint and Transformers requirements.
 
 Use `megakernel.bench_support` for warm fixed-position graph replays in both AB and BA
 order on the same device. Compare **ms per step** at short and long contexts with the same

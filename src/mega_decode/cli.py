@@ -178,7 +178,7 @@ def endpoint(selected: Profile, port: int) -> HTTPServer:
 @app.command()
 def serve(
     ctx: typer.Context,
-    port: int = typer.Option(8765, min=1, max=65535),
+    port: int = typer.Option(8765, min=0, max=65535, help="0 picks a free port."),
     max_len: MaxLen = None,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
@@ -186,7 +186,8 @@ def serve(
     """Serve one conversation on loopback. Requests cannot override the startup sampling options."""
     selected = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
     with endpoint(selected, port) as httpd:
-        typer.echo(f"Listening on http://127.0.0.1:{port}/v1/chat/completions", err=True)
+        url = f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions"
+        typer.echo(f"Listening on {url}", err=True)
         httpd.serve_forever()
 
 

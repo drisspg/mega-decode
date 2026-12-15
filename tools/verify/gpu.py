@@ -1,5 +1,6 @@
-"""Owned process groups for verify's subprocesses, the environment its gates run the sources
-in, and GPU commands that gpu-run reserves for their lifetime, under a process timeout."""
+"""Owned process groups and scratch directories for verify's subprocesses, the environment of
+every child a gate starts, and GPU commands that gpu-run reserves for their lifetime, under a
+process timeout."""
 
 import os
 import shutil
@@ -7,8 +8,8 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -153,7 +154,8 @@ def gate_environment(root: Path, **overrides: str) -> dict[str, str]:
 
 @dataclass
 class Cancellation:
-    """Unwind on the first signal, but never interrupt acquisition or release of a group."""
+    """Unwind on the first signal, but never interrupt acquisition or release of a group, or of
+    a scratch directory that ``owned`` holds."""
 
     signum: int = 0
     count: int = 0
@@ -194,6 +196,21 @@ def cancellation() -> Cancellation:
     """The handler command_signals installed, or an inert one outside a verify command."""
     handler = signal.getsignal(signal.SIGTERM)
     return handler if isinstance(handler, Cancellation) else Cancellation()
+
+
+@contextmanager
+def owned[**P, T](
+    factory: Callable[P, AbstractContextManager[T]], *args: P.args, **kwargs: P.kwargs
+) -> Iterator[T]:
+    """Create, enter and exit ``factory(*args, **kwargs)`` whole, as a constructor such as
+    TemporaryDirectory's already acquires: a signal unwinds only the body between them."""
+    cancel = cancellation()
+    with (
+        cancel.delivery(interruptible=False),
+        factory(*args, **kwargs) as value,
+        cancel.delivery(interruptible=True),
+    ):
+        yield value
 
 
 # Exec in place only after the watchdog joins the group. If verify dies before arming it,

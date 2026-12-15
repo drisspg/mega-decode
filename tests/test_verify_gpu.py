@@ -2,6 +2,7 @@
 
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from tools.verify.cli import app
-from tools.verify.gpu import on_one_gpu, process_group
+from tools.verify.gpu import on_one_gpu, owned, process_group
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = """\
@@ -35,6 +36,27 @@ def verify_probe(mode: str, tmp: str) -> None:
     @app.command()
     def probe() -> None:
         with tempfile.TemporaryDirectory(dir=tmp):
+            if mode in ("acquisition", "removal"):
+
+                class Scratch:
+                    """Made by its constructor, as TemporaryDirectory is."""
+
+                    def __init__(self) -> None:
+                        self.path = Path(tmp) / "scratch"
+                        self.path.mkdir()
+                        if mode == "acquisition":
+                            os.kill(os.getpid(), signal.SIGTERM)  # arrives once it exists
+
+                    def __enter__(self) -> Path:
+                        return self.path
+
+                    def __exit__(self, *_) -> None:
+                        if mode == "removal":
+                            os.kill(os.getpid(), signal.SIGTERM)  # arrives as removal starts
+                        shutil.rmtree(self.path)
+
+                with owned(Scratch):
+                    return
             if mode == "between":
                 with process_group(["true"]) as worker:
                     assert worker.wait() == 0
@@ -183,6 +205,18 @@ def test_a_signal_after_a_group_ends_still_stops_the_command(tmp_path):
         code = caller.wait(timeout=5)
         assert not list(tmp_path.iterdir())
         assert code == 143
+
+
+@pytest.mark.parametrize("stage", ["acquisition", "removal"])
+def test_a_signal_while_scratch_is_made_or_removed_lets_that_finish(tmp_path, stage):
+    """A cancelled verify command must not leave its scratch directory behind, even one its
+    constructor had just made when the signal arrived."""
+    with process_group(
+        [sys.executable, __file__, stage, str(tmp_path)],
+        env=os.environ | {"PYTHONPATH": str(ROOT)},
+    ) as probe:
+        assert probe.wait(timeout=10) == 143
+    assert not list(tmp_path.iterdir())
 
 
 def test_cancel_inside_popen_reaps_the_child_that_has_not_execed(tmp_path):

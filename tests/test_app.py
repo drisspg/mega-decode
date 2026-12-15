@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,7 @@ from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import EFFORTS
 from mega_decode.runtime import profile
+from tools.verify import real
 
 from .test_megakernel_serve import ScriptedChat, post
 
@@ -247,6 +249,32 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     assert not Path(client["config"]).exists()
     assert (tmp_path / "mega-decode").stat().st_mode & 0o077 == 0
     assert client["url"].startswith("http://127.0.0.1:")
+
+
+@pytest.mark.parametrize("pick", ["requested", "free"])
+def test_serve_listens_on_the_port_it_reports(monkeypatch, pick):
+    """``--port 0`` must report the port it bound, in the line ``tools.verify real`` reads to
+    connect."""
+    from http.server import BaseHTTPRequestHandler
+
+    from mega_decode.runtime import Profile
+
+    bound = []
+    monkeypatch.setattr(Profile, "handler", lambda self: BaseHTTPRequestHandler)
+    monkeypatch.setattr(
+        cli.HTTPServer, "serve_forever", lambda self: bound.append(self.server_port)
+    )
+    port = 0
+    if pick == "requested":
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+    result = CliRunner().invoke(cli.app, ["serve", "--port", str(port)])
+    assert result.exit_code == 0, result.output
+    (listening,) = bound
+    reported = real.LISTENING.search(result.output.encode())
+    assert reported is not None, result.output
+    assert port in (0, listening) and int(reported[1]) == listening
 
 
 @pytest.fixture
