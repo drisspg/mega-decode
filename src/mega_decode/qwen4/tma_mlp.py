@@ -1,15 +1,19 @@
 """Qwen4 verified block MLP with a warp-specialized TMA weight ring.
 
-A cooperative CTA runs one dependency-ordered instruction list. Warp 8 streams 32 × 256 bf16
-weight stages; warps 0–7 multiply them by all tokens using mma.sync. LOW normalizes each
-HC stream and MIX produces pairs of tiles. The router publishes logits with their epoch;
-before its first routed item each CTA ranks the same logits and shares its compact expert
-union with its load warp. The shared expert needs no routing decision.
+A cooperative CTA runs one dependency-ordered instruction list. Warp 8 streams 32 × 256 BF16
+weights per stage, or 32 × 512 packed E4M3 weights for SM100 routed experts. Warps 0–7
+multiply weights and activations for all tokens using mma.sync: BF16, or for SM100 routed
+experts (W8A8) E4M3 PTX operands against per-token dynamically quantized inputs. LOW
+normalizes each HC stream and MIX produces pairs of tiles. The router publishes logits with
+their epoch; before its first routed item each CTA ranks the same logits and shares its
+compact expert union with its load warp. The shared expert needs no routing decision.
 
 GU activations and DOWN terms cross CTAs as (bf16-rounded value, epoch) words. Only the
 first routed GU item publishes the token-to-slot map and routing weights for INJECT. It
 releases their flag after both roles join; INJECT acquires it and visits a token's slots
-in ascending expert order, rounding each weighted contribution and addition to bf16.
+in ascending expert order, rounding each weighted contribution to bf16. BF16 also rounds after
+every addition; W8A8 sums the routed contributions in FP32, then rounds once before the BF16
+shared-expert addition.
 """
 
 import cutlass
@@ -24,10 +28,11 @@ from mega_decode.megakernel.constants import (
     TILE_K,
 )
 from mega_decode.megakernel.multi_gemv import finish, lane_units, mma_unit, tile_rows
-from mega_decode.megakernel.regmath import bf16_round, load_frag, load_words16
+from mega_decode.megakernel.regmath import bf16_round, load_frag, load_vec, load_words16
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.megakernel.tagged import fetch, publish
-from mega_decode.qwen4 import mlp_half
+from mega_decode.qwen4 import geometry, mlp_half
+from mega_decode.qwen4.block_fp8 import STAGE_K, multiply_fp8, store_fp8_chunk
 from mega_decode.qwen4.moe_kernel import (
     route_slot,
     shared_gate_weight,
@@ -50,8 +55,12 @@ class TmaMlpKernel(TmaBlockKernel):
     body_names = mlp_half.MlpRows.body_names
     fake_body = mlp_half.MlpRows.fake_body_args
 
-    def __init__(self, tokens, hidden, rank, width, experts, k, eps, stages, fp8):
-        self.fp8 = fp8
+    def __init__(
+        self, tokens, hidden, rank, width, experts, k, eps, stages, fp8, stream_fp8=False
+    ):
+        if stream_fp8 and not fp8:
+            raise ValueError("stream_fp8 needs E4M3 routed weights")
+        self.fp8, self.stream_fp8 = fp8, stream_fp8
         super().__init__(tokens, hidden, rank, eps, stages, aux_width=width)
         if (
             width < TILE_K
@@ -70,18 +79,28 @@ class TmaMlpKernel(TmaBlockKernel):
         self.union_ready = NamedBarrier(threads=COMPUTE_THREADS + 32)
         self.smem_plan.buffer("picks", Int32, align=16)
         self.smem_plan.buffer("experts", Int32, align=16)
+        if stream_fp8:
+            self.smem_plan.buffer("qx", Int32, align=16)
+            self.smem_plan.buffer("sx", Float32, align=16)
 
     def body_layouts(self):
-        return {
+        layouts = {
             "picks": cute.make_layout(self.tokens * self.k),
             "experts": cute.make_layout(self.slots),
         }
+        if self.stream_fp8:
+            n = max(self.hidden, self.width)
+            layouts["qx"] = cute.make_layout((self.tokens, n // 4), stride=(n // 4 + 4, 1))
+            layouts["sx"] = cute.make_ordered_layout((self.tokens, n // FP8_BLOCK), order=(1, 0))
+        return layouts
 
     def get_name(self):
         name = f"qwen4_tma_mlp_t{self.tokens}_h{self.hidden}_e{self.experts}_{self.k}_s{self.w.n}"
-        return name + "_fp8" if self.fp8 else name
+        return name + mlp_half.fp8_suffix(self)
 
     def body_rows(self):
+        # The round-robin deal preserves this order per CTA. W8A8 shares one code/scale
+        # buffer: all mixed-input GU reads must finish before DOWN stores SwiGLU codes.
         i, h = self.width, self.hidden
         return (
             [[ROUTER, row, 0] for row in range(self.nrouter)]
@@ -153,6 +172,20 @@ class TmaMlpKernel(TmaBlockKernel):
             cute.arch.store(p.flags.iterator + self.fbody, p.epoch, sem="release", scope="gpu")
 
     @cute.jit
+    def load_routed(self, w, p, matrix: cutlass.Constexpr, row, columns: cutlass.Constexpr):
+        stage_k = STAGE_K if self.stream_fp8 else TILE_K
+        return load_boxes(
+            w,
+            p.atoms[matrix],
+            p.tiles[matrix],
+            row,
+            0,
+            cute.ceil_div(columns, stage_k),
+            "WS",
+            pad_k=columns % stage_k != 0,
+        )
+
+    @cute.jit
     def load_body(self, p, w, op, tile, u, count, me):
         if op == ROUTER:
             w = load_boxes(w, p.atoms[2], p.tiles[2], tile, 0, self.hidden // TILE_K, "WS")
@@ -160,7 +193,7 @@ class TmaMlpKernel(TmaBlockKernel):
             if (u > 0) & (count < 0):
                 self.union_ready.sync()
                 count = self.buffer("experts")[0]
-            if (u == 0) | ((u <= count) & (not self.fp8)):
+            if (u == 0) | ((u <= count) & (self.stream_fp8 or not self.fp8)):
                 e = Int32(0)
                 if u > 0:
                     e = self.buffer("experts")[u]
@@ -174,18 +207,8 @@ class TmaMlpKernel(TmaBlockKernel):
                         )
                     else:
                         tile0 = e * (2 * self.width // ROWS) + tile
-                        w = load_boxes(
-                            w, p.atoms[3], p.tiles[3], tile0, 0, self.hidden // TILE_K, "WS"
-                        )
-                        w = load_boxes(
-                            w,
-                            p.atoms[3],
-                            p.tiles[3],
-                            tile0 + self.width // ROWS,
-                            0,
-                            self.hidden // TILE_K,
-                            "WS",
-                        )
+                        w = self.load_routed(w, p, 3, tile0, self.hidden)
+                        w = self.load_routed(w, p, 3, tile0 + self.width // ROWS, self.hidden)
                 else:
                     for j in cutlass.range_constexpr(DOWN_TILES):
                         row = tile * DOWN_TILES + j
@@ -194,14 +217,8 @@ class TmaMlpKernel(TmaBlockKernel):
                                 w, p.atoms[-1], p.tiles[-1], row, 0, self.width // TILE_K, "WS"
                             )
                         else:
-                            w = load_boxes(
-                                w,
-                                p.atoms[4],
-                                p.tiles[4],
-                                e * (self.hidden // ROWS) + row,
-                                0,
-                                self.width // TILE_K,
-                                "WS",
+                            w = self.load_routed(
+                                w, p, 4, e * (self.hidden // ROWS) + row, self.width
                             )
         return w, count
 
@@ -220,7 +237,26 @@ class TmaMlpKernel(TmaBlockKernel):
                     backoff=BACKOFF_NS,
                 )
                 dest = cute.local_tile(p.a[vec // vectors, None], (8,), (vec % vectors,))
-                dest.store(values.load().to(BFloat16))
+                if cutlass.const_expr(self.stream_fp8):
+                    if u > 0:
+                        store_fp8_chunk(self.buffer("qx"), self.buffer("sx"), vec // vectors,
+                                        vec % vectors * 8, values, me.lane)  # fmt: skip
+                    else:
+                        dest.store(values.load().to(BFloat16))
+                else:
+                    dest.store(values.load().to(BFloat16))
+        self.sync.sync()
+
+    @cute.jit
+    def quantize_mixed(self, p, me):
+        # Each CTA receives all its GU items before its DOWN items: DOWN can reuse qx and sx.
+        vectors = self.hidden // 8
+        for j in cutlass.range_constexpr(cute.ceil_div(self.tokens * vectors, COMPUTE_THREADS)):
+            vec = me.tid + j * COMPUTE_THREADS
+            if vec < self.tokens * vectors:
+                t, col = vec // vectors, vec % vectors * 8
+                values = load_vec(p.x[t, None], col, 8)
+                store_fp8_chunk(self.buffer("qx"), self.buffer("sx"), t, col, values, me.lane)
         self.sync.sync()
 
     @cute.jit
@@ -246,14 +282,33 @@ class TmaMlpKernel(TmaBlockKernel):
         fetch(segments, terms, p.epoch, uniform=True, backoff=BACKOFF_NS)
         total = Float32(0)
         for s in cutlass.range_constexpr(self.k + 1):
-            total = bf16_round(total + bf16_round(terms[s] * cute.arch.shuffle_sync(weight, s)))
+            term = bf16_round(terms[s] * cute.arch.shuffle_sync(weight, s))
+            if cutlass.const_expr(self.stream_fp8 and s < self.k):
+                total += term
+                if cutlass.const_expr(s == self.k - 1):
+                    total = bf16_round(total)
+            else:
+                total = bf16_round(total + term)
         self.inject(p, token, col, total)
 
     @cute.jit
     def expert_tile(self, p, w, x, u, tile, me, gate_up: cutlass.Constexpr):
-        """Routed FP8 weights bypass TMA but use gemv_bf16's exact lane and MMA order."""
+        """Streamed W8A8 tiles multiply the quantized inputs in qx and sx. The direct W8A16
+        schedule uses gemv_bf16's exact lane and MMA order."""
         tiles = (self.hidden if gate_up else self.width) // TILE_K
-        if cutlass.const_expr(self.fp8):
+        if cutlass.const_expr(self.stream_fp8):
+            value = Float32(0)
+            if u > 0:
+                expert = self.buffer("experts")[u]
+                scales = p.gate_up_scale if gate_up else p.down_scale
+                value, w = multiply_fp8(
+                    w, self.buffer("qx"), self.buffer("sx"),
+                    scales[expert, tile * ROWS // FP8_BLOCK, None],
+                    tiles * TILE_K, p.db, self.sync, me,
+                )  # fmt: skip
+            else:
+                value, w = self.multiply(p, w, x, tiles, me)
+        elif cutlass.const_expr(self.fp8):
             value = Float32(0)
             if u > 0:
                 if cutlass.const_expr(gate_up):
@@ -294,6 +349,9 @@ class TmaMlpKernel(TmaBlockKernel):
             if (u > 0) & (count < 0):
                 self.route(p, (op == GU) & (u == 1) & (tile == 0), me)
                 count = self.buffer("experts")[0]
+                if cutlass.const_expr(self.stream_fp8):  # noqa: SIM102 -- W8A8-only buffers
+                    if op == GU:
+                        self.quantize_mixed(p, me)
             if (u == 0) | (u <= count):
                 if op == GU:
                     g, w = self.expert_tile(p, w, p.x, u, tile, me, True)
@@ -318,7 +376,7 @@ class TmaMlpKernel(TmaBlockKernel):
 
     def body_matrices(self, body):
         router, gu, down, sg, su, sd, _scalar = body[:7]
-        if self.fp8:
+        if self.fp8 and not self.stream_fp8:
             return router, sg, su, sd
         gu = cute.make_tensor(
             gu.iterator,
@@ -330,6 +388,11 @@ class TmaMlpKernel(TmaBlockKernel):
             down.iterator,
             cute.make_layout((self.experts * self.hidden, self.width), stride=(self.width, 1)),
         )
+        if self.stream_fp8:
+            # TMA moves pairs of E4M3 codes as BF16 cells, preserving the ring's swizzle
+            # and fixed 16 KiB transaction. Only the consumer interprets the codes.
+            gu = cute.recast_tensor(gu, BFloat16)
+            down = cute.recast_tensor(down, BFloat16)
         return router, gu, down, sg, su, sd
 
     @property
@@ -360,6 +423,10 @@ class BlockMlpHalf(TmaBlockHalf):
         pairs = tokens * config.experts_per_token
         fixed = input_bytes(tokens, config.hidden_size, config.moe_intermediate_size)
         fixed += 4 * (pairs + min(config.num_experts, pairs) + 1)
+        stream_fp8 = fp8 and geometry.streams_fp8(device)
+        if stream_fp8:  # qx (padded rows of codes) and sx
+            n = max(config.hidden_size, config.moe_intermediate_size)
+            fixed += 4 * tokens * (n // 4 + 4 + n // FP8_BLOCK)
         op = TmaMlpKernel.get_or_build(
             tokens,
             config.hidden_size,
@@ -370,6 +437,7 @@ class BlockMlpHalf(TmaBlockHalf):
             config.rms_eps,
             block_stages(device, fixed),
             fp8,
+            stream_fp8,
             checked=checked,
             alias_check="strict",
         )

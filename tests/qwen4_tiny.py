@@ -116,17 +116,62 @@ def tiny_weights() -> ref.Qwen4Weights:
     return ref.random_weights(config, seed=123)
 
 
+def fp8_layer(layer: ref.LayerWeights) -> ref.LayerWeights:
+    def pack(weight):
+        e, m, k = weight.shape
+        scale = torch.linspace(0.5, 1.5, m * k // ref.FP8_BLOCK**2, device=weight.device)
+        scale = scale.view(1, m // ref.FP8_BLOCK, k // ref.FP8_BLOCK).repeat(e, 1, 1) / 256
+        return (weight * 256).to(torch.float8_e4m3fn), scale
+
+    w, ple = layer.moe, layer.ple
+    gate, gs = pack(w.gate_up)
+    down, ds = pack(w.down)
+    moe = replace(w, gate_up=gate, gate_up_scale=gs, down=down, down_scale=ds)
+    if ple is not None:
+        ple = replace(
+            ple,
+            table=(ple.table * 16).to(torch.float8_e4m3fn),
+            table_scale=ple.table.new_full((1,), 1 / 16),
+        )
+    return replace(layer, moe=moe, ple=ple)
+
+
+def sparse_fp8_projection(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """One signed E4M3 code per output row plus nonuniform 128×128 scales. Every dot is
+    exact in any summation order, exposing weight/scale address errors in both decode shapes."""
+    experts, rows, cols = w.shape
+    row = torch.arange(rows, device=w.device)[None, :]
+    expert = torch.arange(experts, device=w.device)[:, None]
+    col = (37 * row + 173 * expert) % cols
+    codes = torch.zeros_like(w, dtype=torch.bfloat16)
+    codes.scatter_(2, col[..., None], ((3 * row + expert) % 11 - 5).bfloat16()[..., None])
+    scales = torch.rand((experts, rows // ref.FP8_BLOCK, cols // ref.FP8_BLOCK), device=w.device)
+    return codes.to(torch.float8_e4m3fn), scales + 0.25
+
+
+def poison_unselected_experts(moe: ref.Moe, indices: torch.Tensor) -> None:
+    unused = torch.ones(moe.gate_up.shape[0], device=indices.device, dtype=torch.bool)
+    unused[indices.long()] = False
+    for t in (moe.gate_up, moe.down):
+        t.view(torch.uint8).masked_fill_(unused[:, None, None], 0x7F)  # E4M3 NaN
+    for t in (moe.gate_up_scale, moe.down_scale):
+        t.masked_fill_(unused[:, None, None], float("nan"))
+
+
 def prefill_mtp_oracle(
     weights: ref.Qwen4Weights,
     tokens: torch.Tensor,
     start: int,
     cache: ref.Qwen4Cache,
     drafter: mtp.MTPDrafter,
+    *,
+    kernels: ref.Kernels | None = None,
 ) -> None:
     rows = start + torch.arange(tokens.numel(), device=tokens.device)
     ref.forward_tokens(
-        weights, tokens, start, cache, observe=lambda features: drafter.commit(features, rows)
-    )
+        weights, tokens, start, cache, kernels=kernels,
+        observe=lambda features: drafter.commit(features, rows),
+    )  # fmt: skip
 
 
 def assert_mtp_prefix_close(actual: mtp.MTPDrafter, oracle: mtp.MTPDrafter, end: int) -> None:

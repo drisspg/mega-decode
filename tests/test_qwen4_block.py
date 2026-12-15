@@ -6,25 +6,32 @@ from dataclasses import replace
 import pytest
 import torch
 
-from mega_decode.qwen4 import ref
+from mega_decode.qwen4 import fp8_experts, ref
 from mega_decode.qwen4.block import BlockTarget
 
-from .qwen4_tiny import compare_logits, fp32_copy
+from .qwen4_tiny import compare_logits, fp8_layer, fp32_copy
 
 pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
 
 
-@pytest.mark.parametrize("tokens", [2, 3, 4])
+@pytest.mark.parametrize("tokens,packed", [(2, False), (3, False), (4, False), (3, True)])
 @torch.no_grad()
-def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, record_compiles):
+def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, packed, record_compiles):
     # All experts participate: avoid an unrelated near tie in the MoE's discrete top-k while
     # checking the composed block against FP32. The per-half tests check sparse expert unions.
     c = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
     weights = ref.random_weights(c, seed=24)
+    kernels = ref.REFERENCE
+    if packed:
+        if torch.cuda.get_device_capability() != (10, 0):
+            pytest.skip("W8A8 verification is specific to SM100")
+        weights = replace(weights, layers=tuple(fp8_layer(layer) for layer in weights.layers))
+        kernels = fp8_experts.KERNELS
     first = ref.CONV_RING - 1
     prompt = torch.arange(first, device="cuda", dtype=torch.long)
     caches = [ref.Qwen4Cache.empty(c, 64) for _ in range(2)]
     for cache in caches:
+        # Batched prompt uses W8A16; only the subsequent verify rows use W8A8 on SM100.
         ref.forward_tokens(weights, prompt, 0, cache)
     baseline, actual_cache = caches
     ids = torch.arange(tokens, device="cuda", dtype=torch.long) + 37
@@ -43,7 +50,14 @@ def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, record
     def oracle(w, cache):
         streams = []
         logits = ref.forward_tokens(
-            w, ids, first, cache, all_logits=True, recurrent=True, observe=streams.append
+            w,
+            ids,
+            first,
+            cache,
+            all_logits=True,
+            recurrent=True,
+            observe=streams.append,
+            kernels=kernels,
         )
         return logits, streams[0]
 

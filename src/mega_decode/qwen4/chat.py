@@ -415,10 +415,13 @@ class Qwen4ChatModel:
         from transformers import AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(ref.tokenizer_dir(checkpoint))
-        if options.backend not in {"spark", "megakernel", "megakernel-spec"} and json.loads(
-            (checkpoint / "config.json").read_text()
-        ).get("quantization_config"):
-            raise ValueError("Qwen4 FP8 checkpoints require a megakernel or spark")
+        if options.backend not in {
+            "spark",
+            "megakernel",
+            "megakernel-spec",
+            "visit",
+        } and ref.is_fp8_checkpoint(json.loads((checkpoint / "config.json").read_text())):
+            raise ValueError("Qwen4 FP8 requires a fused megakernel, SM100 visit or GB10 spark")
         weights = ref.load_qwen4_weights(checkpoint)
         config = weights.config
         # After discarding a chat replay, prefill at L needs the conv inputs back to L - lookback

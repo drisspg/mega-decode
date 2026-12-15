@@ -79,11 +79,13 @@ class Qwen4Megakernel:
                 f"expected one of {get_args(LayerMode)} for each of {c.num_layers} layers"
             )
 
-        fp8 = weights.fp8
-        if (fp8 or torch.cuda.get_device_capability(device) == (12, 1)) and (
-            set(self.layer_modes) != {"halves"} or kernel_stages is not None
+        fp8, modes = weights.fp8, set(self.layer_modes)
+        if torch.cuda.get_device_capability(device) == (12, 1) and (
+            modes != {"halves"} or kernel_stages is not None
         ):
-            raise ValueError("GB10 and FP8 require fused halves with all kernel stages")
+            raise ValueError("GB10 requires fused halves with all kernel stages")
+        if fp8 and (not modes <= {"halves", "visit"} or kernel_stages is not None):
+            raise ValueError("FP8 requires fused halves or visits with all kernel stages")
 
         self.linear = {
             layer: (cache.conv[i], cache.state[i]) for i, layer in enumerate(c.linear_layers)
@@ -140,7 +142,9 @@ class Qwen4Megakernel:
                 self.attention_halves.update(dict.fromkeys(fused, half))
             fused = [i for i in layer_ids if self.layer_modes[i] == "visit"]
             if fused:
-                visit = visit_kernel.Visit(c, linear=linear, max_len=cache.max_len, device=device)
+                visit = visit_kernel.Visit(
+                    c, linear=linear, max_len=cache.max_len, device=device, fp8=fp8
+                )
                 self.stage_runners.append(visit)
                 self.visits.update(dict.fromkeys(fused, visit))
         self.h, self.other = buffer(c.hc_size), buffer(c.hc_size)

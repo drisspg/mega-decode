@@ -46,7 +46,8 @@ def sm100_host(monkeypatch):
 def test_qwen4_spark_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 1))
-    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    monkeypatch.setenv("CUTE_DSL_ARCH", "unset")  # records the original for undo
+    monkeypatch.delenv("CUTE_DSL_ARCH")
     monkeypatch.setattr(
         driver, "model_config", lambda *a, **kw: pytest.fail("unexpected Hub lookup")
     )
