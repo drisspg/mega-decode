@@ -45,6 +45,7 @@ from mega_decode.megakernel.launch import (
     device_smem_bytes,
     table_of,
 )
+from mega_decode.megakernel.sampling import Sampling
 
 __all__ = ["DSparkMegakernel", "MegakernelDrafter", "rope_table"]
 
@@ -269,14 +270,15 @@ class DSparkMegakernel:
         return self.markov(anchor)
 
     def sample(
-        self, anchor: torch.Tensor, pos: torch.Tensor, temperature: float
+        self,
+        anchor: torch.Tensor,
+        pos: torch.Tensor,
+        sampling: Sampling,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The fused greedy head returns only argmaxes. Reuse the backbone's mask states
         # (already stripped of the anchor) with the torch head for rejection sampling.
         hidden = self.block_states(anchor, pos)[: self.num_drafts]
-        drafts, probabilities = markov_proposal(
-            self.weights, self.f_rnn, hidden, anchor, temperature
-        )
+        drafts, probabilities = markov_proposal(self.weights, self.f_rnn, hidden, anchor, sampling)
         return drafts, torch.stack(probabilities)
 
     def draft(

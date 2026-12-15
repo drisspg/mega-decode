@@ -91,7 +91,7 @@ def continue_from_prefill(conversation: driver.Chat, logits: torch.Tensor, lengt
     stops = conversation.model.stops
     while len(reply) < 32 and not stops.intersection(reply):
         conversation.model.backend.reserve_steps(1)
-        conversation.steps(token, rows, 0.0)
+        conversation.steps(token, rows, driver.Sampling())
         count, *ids = rows[0].tolist()
         if not 1 <= count <= len(ids):
             raise ValueError(f"invalid speculative commit count {count}")
@@ -120,7 +120,7 @@ def main(
     )
     model = chat.load_chat_model(checkpoint, options)
     conversation = driver.Chat(model)
-    driver.prepare(conversation, 0.0)
+    driver.prepare(conversation, options.sampling)
     cases = prompts(model.tokenizer, corpus.read_text(encoding="utf-8-sig"), lengths)
     output = provenance(
         {"benchmark": Path(__file__), "chat": Path(chat.__file__)},

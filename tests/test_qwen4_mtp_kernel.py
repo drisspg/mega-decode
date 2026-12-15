@@ -6,6 +6,7 @@ import pytest
 import torch
 import triton
 
+from mega_decode.megakernel.sampling import Sampling
 from mega_decode.qwen4 import (
     head_kernel,
     indexed_half,
@@ -121,28 +122,43 @@ def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compil
 
 @torch.no_grad()
 @pytest.mark.parametrize("allowed", [None, [51, 17, 43, 9, 35]])
-def test_sample_replays_conditional_full_vocab_probabilities(draft, allowed):
+@pytest.mark.parametrize(
+    "sampling", [Sampling(0.7), Sampling(0.7, top_k=2)], ids=["plain", "top-k"]
+)
+def test_sample_replays_conditional_full_vocab_probabilities(draft, allowed, sampling):
     ids, features, positions = target_history(draft, 48)
     decoder = MTPMegakernel(draft, ids, 2, draft_token_ids=allowed)
     decoder.context.commit(features[:12], positions[:12])
     anchor, pos = ids[12:13].clone(), positions[12:13].clone()
-    decoder.sample(anchor, pos, 0.7)
+    decoder.sample(anchor, pos, sampling)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        tokens, q = decoder.sample(anchor, pos, 0.7)
+        tokens, q = decoder.sample(anchor, pos, sampling)
     for start in (12, 11):
         anchor.copy_(ids[start : start + 1])
         pos.fill_(start)
-        graph.replay()
+        with torch.random.fork_rng(devices=[anchor.device]):
+            torch.cuda.manual_seed(start)
+            graph.replay()
+        rng = torch.Generator(device=anchor.device).manual_seed(start)
         hidden, token = features[start - 1 : start], anchor
         for i in range(2):
             scores, hidden = decoder.draft_step(hidden, token, (pos - 1 + i).int())
-            if allowed is not None:
-                dense = scores.new_full((draft.decoder.config.vocab_size,), -torch.inf)
-                dense[sorted(allowed)] = scores
-                scores = dense
-            torch.testing.assert_close(q[i], (scores / 0.7).softmax(0))
+            if sampling.top_k:
+                kth = scores.topk(sampling.top_k).values[-1]
+                scores = scores.masked_fill(scores < kth, -torch.inf)
+            expected = (scores / sampling.temperature).softmax(0)
             token = tokens[i : i + 1]
+            if not sampling.top_k:
+                # Preserve temperature-only draws, including the compact shortlist's RNG shape.
+                noise = torch.empty_like(scores, dtype=torch.float64).exponential_(generator=rng)
+                index = (expected / noise).argmax().item()
+                assert token.item() == (index if allowed is None else sorted(allowed)[index])
+            if allowed is not None:
+                dense = scores.new_zeros((draft.decoder.config.vocab_size,))
+                dense[sorted(allowed)] = expected
+                expected = dense
+            torch.testing.assert_close(q[i], expected)
             assert q[i, token] > 0
 
 

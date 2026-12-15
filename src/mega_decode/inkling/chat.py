@@ -76,8 +76,9 @@ from mega_decode.megakernel.chat import (
     SYNC_EVERY,
     ChatOptions,
     EpochLimitedBackend,
+    Sampling,
     check_room,
-    check_temperature,
+    check_sampling,
     download,
 )
 from mega_decode.megakernel.constants import BLOCK
@@ -237,9 +238,13 @@ class Speculative(Backend):
         return cache.max_len + draft.config.block_size
 
     def decode(
-        self, token: torch.Tensor, pos: torch.Tensor, out: torch.Tensor, temperature: float
+        self,
+        token: torch.Tensor,
+        pos: torch.Tensor,
+        out: torch.Tensor,
+        sampling: Sampling,
     ) -> None:
-        self.spec(token, pos, out, temperature)
+        self.spec(token, pos, out, sampling)
 
 
 class SpecTorch(Speculative):
@@ -515,7 +520,7 @@ def checkpoint_dir(path_or_repo: str | Path, tqdm_class=None, *, options: ChatOp
 
 
 def check_options(options: ChatOptions):
-    check_temperature(options.temperature)
+    check_sampling(options.sampling)
     check_room(options.max_len)
     if options.backend not in BACKENDS:
         raise typer.BadParameter(f"Inkling backends: {sorted(BACKENDS)}, got {options.backend!r}")

@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, BinaryIO
 
 from jinja2 import TemplateError
 
+from .sampling import GREEDY, Sampling
+
 if TYPE_CHECKING:
     from .chat import Chat
 
@@ -84,9 +86,9 @@ class Server(ABC):
     """One conversation's endpoint: a family supplies its template (``render``) and its reply
     reader (``parser``); ``echo`` holds the last reply that ended at a stop token."""
 
-    def __init__(self, chat: "Chat", temperature: float = 0.0):
+    def __init__(self, chat: "Chat", sampling: Sampling = GREEDY):
         self.chat, self.tokenizer = chat, chat.model.tokenizer
-        self.temperature = temperature
+        self.sampling = sampling
         self.echo: EchoedReply | None = None
 
     @abstractmethod
@@ -212,7 +214,7 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
             writer.start()
             try:
                 reply = server.chat.generate(
-                    ids, cap, server.temperature, on_token, on_prefill=on_prefill
+                    ids, cap, server.sampling, on_token, on_prefill=on_prefill
                 )
                 cached = len(ids) - reply.prompt_tokens
                 send_deltas(parser.finish(), len(reply.tokens))

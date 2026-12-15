@@ -25,6 +25,16 @@ from typing import Protocol, runtime_checkable
 
 import torch
 
+from .sampling import (
+    GREEDY,
+    Sampling,
+    categorical,
+    probabilities,
+    sampling_region,
+    tiled_categorical,
+    use_tiles,
+)
+
 
 class DraftModel(Protocol):
     """A drafter on the device (e.g. ``mega_decode.qwen4.mtp_kernel.MTPMegakernel``).
@@ -51,7 +61,10 @@ class DraftModel(Protocol):
 @runtime_checkable
 class SamplingDrafter(Protocol):
     def sample(
-        self, anchor: torch.Tensor, pos: torch.Tensor, temperature: float
+        self,
+        anchor: torch.Tensor,
+        pos: torch.Tensor,
+        sampling: Sampling,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample drafts and return them with the fp32 (num_drafts, vocab) conditional
         probabilities used to draw them, each conditioned on the preceding draws."""
@@ -73,27 +86,8 @@ class TargetBlock(Protocol):
     ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
-def probabilities(logits: torch.Tensor, temperature: float) -> torch.Tensor:
-    """Softmax at positive temperature, including temperatures below the fp32 range."""
-    if temperature == 1.0:
-        return logits.softmax(-1)
-    if temperature < 1e-30:
-        # Avoid overflow or a zero divisor before softmax subtracts the maximum.
-        logits = logits.double()
-        logits = logits - logits.amax(-1, keepdim=True)
-        temperature = max(temperature, torch.finfo(torch.float64).tiny)
-    return (logits / temperature).softmax(-1).float()
-
-
-def categorical(weights: torch.Tensor) -> torch.Tensor:
-    """Draw from nonnegative, unnormalized weights by an exponential race, without host sync."""
-    # CUDA's fp32 exponential floor can make rare tokens impossible to draw.
-    noise = torch.empty_like(weights, dtype=torch.float64).exponential_()
-    return (weights / noise).argmax(-1)
-
-
 def rejection_sample(
-    drafts: torch.Tensor, q: torch.Tensor, p: torch.Tensor
+    drafts: torch.Tensor, q: torch.Tensor, p: torch.Tensor, *, tiled: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the accepted prefix length and that prefix plus one target draw (fixed capacity).
 
@@ -112,9 +106,19 @@ def rejection_sample(
     residual = p.index_select(0, row)
     proposal = q.index_select(0, row.clamp_max(drafts.numel() - 1))
     residual.sub_(proposal * (accepted < drafts.numel())).clamp_min_(0)
-    next_token = categorical(residual)
+    next_token = tiled_categorical(residual) if tiled else categorical(residual)
     tokens = torch.cat([drafts, next_token]).scatter(0, row, next_token)
     return accepted, tokens
+
+
+def accept_sampled(logits, drafts, q, token, pos, out, sampling: Sampling):
+    p = probabilities(logits, *sampling)
+    accepted, tokens = rejection_sample(drafts, q, p, tiled=use_tiles(logits, sampling.top_k))
+    out[0].copy_(accepted + 1)
+    out[1:].copy_(tokens)
+    token.copy_(tokens.index_select(0, accepted.reshape(1)))
+    pos.add_(accepted + 1)
+    return accepted
 
 
 def greedy_prefix(
@@ -175,24 +179,24 @@ class SpecStep:
         )
 
     def __call__(
-        self, token: torch.Tensor, pos: torch.Tensor, out: torch.Tensor, temperature: float = 0.0
+        self,
+        token: torch.Tensor,
+        pos: torch.Tensor,
+        out: torch.Tensor,
+        sampling: Sampling = GREEDY,
     ) -> None:
         positions = pos.reshape(1) + self.offsets
         anchor_pos = positions[:1]
-        if temperature > 0:
+        if sampling.temperature > 0:
             if not isinstance(self.drafter, SamplingDrafter):
                 raise ValueError("this speculative backend decodes greedily only (temperature 0)")
-            drafts, q = self.drafter.sample(token, anchor_pos, temperature)
+            drafts, q = self.drafter.sample(token, anchor_pos, sampling)
         else:
             drafts = self.drafter.propose(token, anchor_pos)
         logits, features = self.target(torch.cat([token.reshape(1), drafts]), anchor_pos)
-        if temperature > 0:
-            p = probabilities(logits, temperature)
-            accepted, verified = rejection_sample(drafts, q, p)
-            out[0].copy_(accepted + 1)
-            out[1:].copy_(verified)
-            token.copy_(verified.index_select(0, accepted.reshape(1)))
-            pos.add_(accepted + 1)
+        if sampling.temperature > 0:
+            accept = sampling_region(accept_sampled, logits, sampling)
+            accepted = accept(logits, drafts, q, token, pos, out, sampling)
         else:
             accepted = self.accept(logits, drafts, token, pos, out, self.offsets, split=self.split)
         self.drafter.commit(features, positions, last=accepted)

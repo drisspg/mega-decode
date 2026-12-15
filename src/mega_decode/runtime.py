@@ -36,13 +36,13 @@ class Profile(ABC):
     def load(self) -> driver.Chat: ...
 
     def generate(self, prompt: str, max_tokens: int) -> None:
-        driver.run_turn(self.load(), prompt, max_tokens, self.settings.temperature)
+        driver.run_turn(self.load(), prompt, max_tokens, self.settings.sampling)
 
     def chat(self, max_tokens: int | None) -> None:
-        driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.temperature)
+        driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.sampling)
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
-        return serve.make_handler(self.server(self.load(), self.settings.temperature))
+        return serve.make_handler(self.server(self.load(), self.settings.sampling))
 
 
 def prepare_runtime() -> None:
@@ -79,6 +79,8 @@ def profile(
     backend: Backend | None = None,
     draft_vocab: Path | None = None,
     *,
+    top_k: int | None = None,
+    top_p: float | None = None,
     max_len: int | None = None,
     verify_tokens: int | None = None,
     thinking: bool | None = None,
@@ -88,8 +90,6 @@ def profile(
     reasoning_effort: str | None = None,
     show_thinking: bool = False,
 ) -> Profile:
-    if temperature is None:
-        temperature = 1.0
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     if model == "qwen4":
@@ -113,6 +113,8 @@ def profile(
             backend=backend,
             max_len=max_len,
             temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
             thinking=bool(thinking),
             verify_tokens=verify_tokens,
             draft_vocab=draft_vocab,
@@ -154,7 +156,11 @@ def profile(
         max_len=max_len,
         adapter=adapter or None,
         reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
-        temperature=temperature,
+        sampling=driver.Sampling(
+            1.0 if temperature is None else temperature,
+            0 if top_k is None else top_k,
+            1.0 if top_p is None else top_p,
+        ),
         verify_tokens=verify_tokens,
         parallel_prefill=bool(parallel_prefill),
         loops=loops,

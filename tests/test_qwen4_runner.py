@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from mega_decode.megakernel.bench_support import capture
-from mega_decode.megakernel.chat import SYNC_EVERY, Chat
+from mega_decode.megakernel.chat import SYNC_EVERY, Chat, Sampling
 from mega_decode.qwen4 import chat, fast, ref
 from mega_decode.qwen4.runner import Qwen4Megakernel
 
@@ -121,7 +121,9 @@ def test_plain_chat_decodes_through_a_generation_reset():
     conversation = Chat(model)
 
     def decode():
-        return conversation.generate([2, 17, 8], 3 * SYNC_EVERY, 0.0, lambda *_: None).tokens
+        return conversation.generate(
+            [2, 17, 8], 3 * SYNC_EVERY, Sampling(), lambda *_: None
+        ).tokens
 
     expected = decode()
     expected_logits = backend.runner.logits.clone()

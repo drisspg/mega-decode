@@ -1,13 +1,15 @@
 """A captured megakernel MTP step vs a host decision on the identical block forward."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from mega_decode.megakernel.chat import Chat
-from mega_decode.qwen4 import chat, mtp, mtp_kernel, prefill, ref
+from mega_decode.megakernel import sampling as sampling_ops
+from mega_decode.megakernel.chat import Chat, Sampling, prepare
+from mega_decode.qwen4 import chat, mtp, prefill, ref
 
 from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
 
@@ -40,7 +42,8 @@ def make_backends(
     tied_head: bool = False,
     capacity: int = 64,
     fp8: bool = False,
-    draft_token_ids=None,
+    draft_token_ids: Sequence[int] | None = None,
+    copies: int = 2,
 ) -> tuple[chat.MegakernelSpec, ...]:
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
     weights = ref.random_weights(cfg, seed=17)
@@ -67,8 +70,51 @@ def make_backends(
             verify_tokens,
             draft_token_ids=draft_token_ids,
         )
-        for _ in range(2)
+        for _ in range(copies)
     )
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(
+    "shortlist,count", [(None, 3), ((99, 98, 97), 1)], ids=["accept-all", "reject-first"]
+)
+def test_sampled_mtp_replays_seed_across_lazy_capture_and_cache_rewind(shortlist, count):
+    (live,) = make_backends(3, tied_head=True, draft_token_ids=shortlist, copies=1)
+    # Uniform heads: either both have the same four-token nucleus, or they are disjoint.
+    model = SimpleNamespace(max_len=64, backend=live, stops=set(), prefill=live.prefill)
+    conversation = Chat(model)
+    sampling = Sampling(1.0, 20, 3.5 / live.weights.config.vocab_size)
+
+    def draw(seed):
+        conversation.restart()
+        torch.cuda.manual_seed(seed)
+        reply = conversation.generate([5, 6, 7], 38, sampling, lambda *_: None)
+        assert conversation.decoder(sampling)[2][0, 0].item() == count
+        return reply.tokens
+
+    with torch.random.fork_rng(devices=[live.weights.embed.device]):
+        first = draw(17)  # captures the graph; the other calls reuse it
+        assert set(first) == {0, 1, 2, 3}
+        assert draw(29) != first
+        assert draw(17) == first
+
+
+@torch.no_grad()
+def test_prepare_warms_full_vocab_sampling_with_shortlisted_drafter():
+    torch.compiler.reset()
+    (live,) = make_backends(3, tied_head=True, draft_token_ids=(99, 98, 97), copies=1)
+    model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
+    model.backend, model.max_len, model.stops = live, live.cache.max_len, set()
+    conversation = Chat(model)
+    sampling = Sampling(1.0, 20, 3.5 / live.weights.config.vocab_size)
+    with torch.random.fork_rng(devices=[live.weights.embed.device]):
+        prepare(conversation, sampling)
+        torch.cuda.manual_seed(17)
+        graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+        with torch.compiler.set_stance("fail_on_recompile"):
+            reply = conversation.generate([5, 6, 7], 8, sampling, lambda *_: None)
+        assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
+        assert len(reply.tokens) == 8 and set(reply.tokens) <= {0, 1, 2, 3}
 
 
 @pytest.mark.parametrize(
@@ -88,7 +134,7 @@ def test_spec_graph_matches_host_acceptance_after_batched_prefill(
     live, host = make_backends(verify_tokens, fp8=fp8)
     # Chat captures before prefill and starts the first verify immediately after the prompt.
     conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
-    run, input_token, rows = conversation.decoder(0.0)
+    run, input_token, rows = conversation.decoder(Sampling())
     assert rows.shape == (1, 1 + k)
     ids = torch.arange(33 if fp8 else ref.CONV_RING - 1, device="cuda")
     logits = live.prefill(ids.tolist(), 0)
@@ -145,9 +191,9 @@ def test_sampled_chat_accepts_then_rejects_shortlist_drafts(monkeypatch):
     live, _ = make_backends(3, tied_head=True, draft_token_ids=range(vocab - 1, 0, -2))
     draws = torch.tensor([[0.25], [0.75]], device="cuda")
     monkeypatch.setattr(torch, "rand_like", lambda _: draws)
-    monkeypatch.setattr(mtp_kernel, "categorical", lambda q: q.new_full((), 2, dtype=torch.long))
+    monkeypatch.setattr(sampling_ops, "categorical", lambda q: q.new_full((), 2, dtype=torch.long))
     conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
-    run, anchor, rows = conversation.decoder(1.0)
+    run, anchor, rows = conversation.decoder(Sampling(1.0))
     live.prefill([1, 2, 3], 0)
     conversation.pos.fill_(2)
     anchor.fill_(4)
@@ -210,18 +256,18 @@ def test_spec_chat_resumes_after_discarding_a_fully_accepted_block(monkeypatch, 
     suffix = [127, 95]  # different from the discarded tokens
     k = live.tokens_per_step
 
-    first = resumed.generate(prompt, 1, 0.0, lambda *_: None)
+    first = resumed.generate(prompt, 1, Sampling(), lambda *_: None)
     assert first.stopped and first.tokens == [] and resumed.cached == prompt
-    assert resumed.decoder(0.0)[2].tolist() == [[k] + [0] * k]
+    assert resumed.decoder(Sampling())[2].tolist() == [[k] + [0] * k]
     assert resumed.pos.item() == len(prompt) - 1 + k
 
     # The clean branch sees the prompt but none of the discarded drafts. Compare after the
     # next replay, not just after prefill: both the target and MTP read the repaired history.
-    fresh.decoder(0.0)
+    fresh.decoder(Sampling())
     fresh.prefill(prompt)
     for conversation in (resumed, fresh):
         conversation.model.stops.clear()
-        reply = conversation.generate(prompt + suffix, 2, 0.0, lambda *_: None)
+        reply = conversation.generate(prompt + suffix, 2, Sampling(), lambda *_: None)
         assert reply.prompt_tokens == len(suffix) and reply.tokens == [0, 0]
     end = resumed.pos.item() + 1
     assert fresh.pos.item() + 1 == end

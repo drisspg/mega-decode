@@ -30,7 +30,7 @@ def main(
     options = chat.check_options(str(checkpoint), backend, CAPACITY, 0.0, False, None, None)
     model = chat.load_chat_model(checkpoint, options)
     conversation = driver.Chat(model)
-    driver.prepare(conversation, 0.0)
+    driver.prepare(conversation, options.sampling)
     ids = prompts(model.tokenizer, corpus.read_text(encoding="utf-8-sig"), [2048])[2048]
     threshold = model.backend.BATCH_PREFILL_MIN_TOKENS
     # The forced replay cutoff still leaves the common 256-token prefix on the batched path.

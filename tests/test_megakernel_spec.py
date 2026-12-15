@@ -2,17 +2,14 @@
 device acceptance against a host reference for every accepted count, eager and replayed from a
 CUDA graph."""
 
+from functools import partial
+
 import pytest
 import torch
 import torch.nn.functional as F
 
-from mega_decode.megakernel.spec import (
-    SpecStep,
-    accept_drafts,
-    categorical,
-    probabilities,
-    rejection_sample,
-)
+from mega_decode.megakernel.sampling import Sampling, categorical, probabilities
+from mega_decode.megakernel.spec import SpecStep, accept_drafts, rejection_sample
 
 needs_cuda = pytest.mark.usefixtures("requires_cuda")
 
@@ -59,7 +56,7 @@ class ScriptedDrafter:
             drafts.append(token)
         return torch.cat(drafts)
 
-    def sample(self, anchor, pos, temperature):
+    def sample(self, anchor, pos, sampling):
         drafts = self.propose(anchor, pos)
         return drafts, F.one_hot(drafts, VOCAB).float()
 
@@ -106,25 +103,88 @@ def test_tiny_temperature_keeps_tied_maxima():
     logits = torch.tensor([[1.0, 2.0, 2.0], [1.0, 0.0, 1.0]])
     expected = torch.tensor([[0.0, 0.5, 0.5], [0.5, 0.0, 0.5]])
     torch.testing.assert_close(probabilities(logits, 1e-39), expected)
+    # Nucleus mass reaches exactly 0.5 at the first of the tied maxima.
+    expected = torch.tensor([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]])
+    torch.testing.assert_close(probabilities(logits, 1e-320, 1, 0.5), expected)
 
 
-def test_rejection_sampling_preserves_target_distribution():
-    # The two distributions overlap on 30% of their mass. On rejection the two
-    # possible replacement tokens must be drawn in a 25:45 ratio, not from p.
-    p = torch.tensor([[0.10, 0.40, 0.50], [0.0, 1.0, 0.0]])
-    q = torch.tensor([[0.80, 0.15, 0.05]])
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_disabled_filters_preserve_plain_softmax(temperature):
+    logits = torch.tensor([[2.5, -3.75, 0.5], [0.0, 0.5, 1.0]]).T
+    expected = (logits / temperature).softmax(-1)
+    assert torch.equal(probabilities(logits, temperature), expected)
+    assert torch.equal(probabilities(logits, temperature, 999, 1.0), expected)
+
+
+def test_top_k_keeps_ties_before_top_p_breaks_them_by_id():
+    logits = torch.tensor([[2, 4, 2, 1, 2], [2, 1, 2, 2, 4]]).float().log()
+    top_k = torch.tensor([[2, 4, 2, 0, 2], [2, 0, 2, 2, 4]]) / 10
+    torch.testing.assert_close(probabilities(logits, 1.0, 2), top_k)
+    # The first tied ID brings the surviving mass from 0.4 to 0.6. Applying top-p
+    # before top-k would need another tied ID since the original mass sums to 11.
+    nucleus = torch.tensor([[2, 4, 0, 0, 0], [2, 0, 0, 0, 4]]) / 6
+    torch.testing.assert_close(probabilities(logits, 1.0, 2, 0.59), nucleus)
+
+
+def test_temperature_sets_the_mass_used_for_nucleus_selection():
+    logits = torch.tensor([1.0, 16.0, 4.0, 9.0]).log()
+    # Temperature 2 takes square roots: the top token now holds only 4/10, not 16/30.
+    expected = torch.tensor([0, 4, 0, 3]) / 7
+    torch.testing.assert_close(probabilities(logits, 2.0, 0, 0.44), expected)
+
+
+@pytest.mark.parametrize(
+    ("top_k", "top_p", "target", "overlap"),
+    [(0, 1.0, [0.1, 0.4, 0.5], 0.3), (2, 0.9, [0, 4 / 9, 5 / 9], 3 / 19)],
+    ids=["unfiltered", "different-filtered-supports"],
+)
+@pytest.mark.parametrize("tiled", [True, False])
+def test_rejection_sampling_preserves_target_distribution(top_k, top_p, target, overlap, tiled):
+    # Without filters the two replacements must have a 25:45 ratio, not p's 40:50.
+    # With filters only token 1 can be accepted: q gives it 3/19, p gives it 4/9.
+    p = probabilities(torch.tensor([[0.1, 0.4, 0.5], [0.0, 1.0, 0.0]]).log(), 1, top_k, top_p)
+    q = probabilities(torch.tensor([[0.8, 0.15, 0.05]]).log(), 1, top_k, top_p)
     n = 8192
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(17)
         drafts = categorical(q.expand(n, 1, -1))
         accepted, tokens = torch.vmap(
-            rejection_sample, in_dims=(0, None, None), randomness="different"
+            partial(rejection_sample, tiled=tiled), in_dims=(0, None, None), randomness="different"
         )(drafts, q, p)
     assert (tokens[accepted == 1, 1] == 1).all()  # bonus
     # Six standard errors even for the largest binomial variance, p = 0.5.
     atol = 3 / n**0.5
-    assert abs(accepted.float().mean() - 0.30) < atol
-    torch.testing.assert_close(tokens[:, 0].bincount(minlength=3) / n, p[0], atol=atol, rtol=0)
+    assert abs(accepted.float().mean() - overlap) < atol
+    frequencies = tokens[:, 0].bincount(minlength=3) / n
+    torch.testing.assert_close(frequencies, torch.tensor(target), atol=atol, rtol=0)
+
+
+def test_two_conditional_drafts_and_bonus_have_the_correct_joint_mass():
+    # Each row depends on the last token. Enumerate the three possible commit lengths:
+    # a common prefix contributes min(p, q), a replacement (p-q)+ and a bonus p.
+    p = torch.tensor([[0.75, 0.25], [0.2, 0.8]])
+    q = torch.tensor([[0.4, 0.6], [0.6, 0.4]])
+    n = 16384
+    generator = torch.Generator().manual_seed(21)
+    first = torch.multinomial(q[0], n, replacement=True, generator=generator)
+    second = torch.multinomial(q[first], 1, generator=generator).flatten()
+    drafts = torch.stack([first, second], 1)
+    qs = torch.stack([q[0].expand(n, -1), q[first]], 1)
+    ps = torch.stack([p[0].expand(n, -1), p[first], p[second]], 1)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(29)
+        accepted, tokens = torch.vmap(rejection_sample, randomness="different")(drafts, qs, ps)
+    # Encode each emitted prefix followed by an end sentinel (2); ignore any unused rows.
+    prefix = torch.where(torch.arange(3) <= accepted[:, None], tokens, 2)
+    actual = (prefix @ torch.tensor([9, 3, 1])).bincount(minlength=27).view(3, 3, 3) / n
+    common = torch.minimum(p, q)
+    residual = (p - q).clamp_min(0)
+    expected = torch.zeros_like(actual)
+    expected[:2, 2, 2] = residual[0]
+    expected[:2, :2, 2] = common[0, :, None] * residual
+    expected[:2, :2, :2] = common[0, :, None, None] * common[:, :, None] * p
+    assert actual[expected == 0].sum() == 0
+    torch.testing.assert_close(actual, expected, rtol=0, atol=3 / n**0.5)
 
 
 @needs_cuda
@@ -153,8 +213,10 @@ def test_device_accept_matches_host_reference(graph, temperature, compile_accept
         drafter.calls.zero_()
         drafter.committed.zero_()
 
+    sampling = Sampling(temperature)
+
     def decode(token, pos, out):
-        step(token, pos, out, temperature)
+        step(token, pos, out, sampling)
 
     step_runner(decode, token, pos, rows, graph, reset)()
     counts, expected = reference_steps(anchor, start_pos, schedule, steps)
@@ -189,34 +251,46 @@ def test_chunked_verify_argmax_ties_padding_and_nans():
 
 @needs_cuda
 def test_sampling_replays_draw_fresh_tokens():
-    # Matching uniform proposals and target: all drafts accepted, bonus sampled too.
-    class UniformTarget:
+    # Top-k keeps 64 tied maxima, then top-p keeps the first 32. Matching proposals
+    # and target accept every draft, and the bonus must use the same filters.
+    logits = (torch.arange(VOCAB, device="cuda") < 64).float()
+
+    class Target:
         tokens = 4
 
         def __call__(self, tokens, pos):
-            return torch.zeros(4, VOCAB, device="cuda"), tokens
+            return logits.expand(4, -1), tokens
 
-    class UniformDrafter:
+    class Drafter:
         num_drafts = 3
-
-        def sample(self, anchor, pos, temperature):
-            q = torch.full((3, VOCAB), 1 / VOCAB, device="cuda")
-            return categorical(q), q
 
         def commit(self, features, positions, last=None):
             pass
 
-    step = SpecStep(UniformTarget(), UniformDrafter())
+        def sample(self, anchor, pos, sampling):
+            q = probabilities(logits.expand(3, -1), *sampling)
+            return categorical(q), q
+
+    step = SpecStep(Target(), Drafter())
     token = torch.zeros(1, device="cuda", dtype=torch.long)
     pos = torch.zeros_like(token)
     rows = torch.empty(4, 5, device="cuda", dtype=torch.long)
 
+    sampling = Sampling(1.0, 20, 0.5)
+
     def decode(token, pos, out):
-        step(token, pos, out, 1.0)
+        step(token, pos, out, sampling)
 
     run = step_runner(decode, token, pos, rows, True, pos.zero_)
-    run()
-    first = rows.clone()
-    run()
-    assert pos.item() == 32
-    assert (first[:, 1:] != rows[:, 1:]).any(dim=0).all()
+    with torch.random.fork_rng(devices=[token.device]):
+        torch.cuda.manual_seed(41)
+        run()
+        first = rows.clone()
+        run()
+        assert pos.item() == 32
+        assert first[:, 1:].max() < 32 and rows[:, 1:].max() < 32
+        assert (first[:, 1:] != rows[:, 1:]).any(dim=0).all()
+        # Replaying after reseeding reproduces both the drafts and the bonus.
+        torch.cuda.manual_seed(41)
+        run()
+        assert torch.equal(rows, first)

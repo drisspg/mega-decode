@@ -14,6 +14,7 @@ import pytest
 from attn_gym.warpdrive.cache._key import module_closure
 
 from mega_decode.inkling import ref
+from mega_decode.megakernel.chat import Sampling
 
 CONFIG = ref.InklingConfig()
 
@@ -495,7 +496,7 @@ def test_speculative_decode_compiles_for_each_requested_device(host_inkling_weig
                 decoder(token, pos, cache)
                 # The first prefill block runs the norm-only head; the last projects logits.
                 backend.prefill_blocks([1, 2, 3], 0)
-                backend.decode(token, pos, torch.zeros(3, dtype=torch.long), temperature=0.0)
+                backend.decode(token, pos, torch.zeros(3, dtype=torch.long), Sampling())
                 assert not compiled  # every launch found its precompiled binary
                 assert launched == expected
                 launched.clear()

@@ -21,6 +21,7 @@ from mega_decode.inkling.dspark import (
     random_weights,
 )
 from mega_decode.inkling.ref import InklingConfig, rms_norm
+from mega_decode.megakernel import sampling
 
 from .inkling_tiny import (
     assert_relative_rms_within,
@@ -168,30 +169,37 @@ def test_backbone_stages_match_torch(weights):
 
 @torch.no_grad()
 def test_sample_conditions_next_draft_on_draw(weights, monkeypatch):
-    from mega_decode.inkling import dspark
-
     _, kernels = committed_pair(weights, 24, 3)
     anchor, pos = device_int(17), device_int(24)
 
-    def proposal(first):
-        draws = iter([first, 5, 6])
+    # Teacher-force the filtered draws through the unfiltered chain. Each returned
+    # conditional must describe a draw given the actual preceding tokens.
+    with torch.random.fork_rng(devices=[anchor.device]):
+        torch.cuda.manual_seed(17)
+        tokens, filtered = kernels.sample(anchor, pos, sampling.Sampling(0.7, 16, 0.7))
+    assert (filtered.gather(1, tokens[:, None]) > 0).all()
+
+    def proposal(ids):
+        draws = iter(ids)
         distributions = []
 
         def draw(weights):
             distributions.append(weights)
             return device_int(next(draws)).reshape(())
 
-        monkeypatch.setattr(dspark, "categorical", draw)
-        tokens, q = kernels.sample(anchor, pos, 0.7)
+        monkeypatch.setattr(sampling, "categorical", draw)
+        tokens, q = kernels.sample(anchor, pos, sampling.Sampling(0.7))
         assert torch.equal(q, torch.stack(distributions))
-        assert tokens.tolist() == [first, 5, 6]
+        assert tokens.tolist() == ids
         assert q.shape == (3, VOCAB)
         torch.testing.assert_close(q.sum(-1), torch.ones(3, device="cuda"))
         return q
 
-    a, b = proposal(7), proposal(8)
+    ids = tokens.tolist()
+    a, b = proposal(ids), proposal([(ids[0] + 1) % VOCAB, *ids[1:]])
     assert torch.equal(a[0], b[0])
     assert not torch.equal(a[1], b[1])
+    torch.testing.assert_close(filtered, sampling.probabilities(a.log(), 1.0, 16, 0.7))
 
 
 @torch.no_grad()

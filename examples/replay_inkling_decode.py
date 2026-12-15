@@ -85,21 +85,21 @@ def check_replies(checkpoint: Path, cases: list[dict], width: int) -> None:
     )
     session = driver.load_chat(chat, str(checkpoint), options)
     session.model.stops.clear()  # The fixture ignores EOS for fixed 256-token replies.
-    replay, token, rows = session.decoder(0.0)
+    replay, token, rows = session.decoder(options.sampling)
     counts: list[torch.Tensor] = []
 
     def observe() -> None:
         replay()
         counts.append(rows[:, 0].clone())
 
-    session.graphs[0.0] = observe, token, rows
+    session.graphs[options.sampling] = observe, token, rows
     if len(cases) != 8:
         raise ValueError("Expected all eight greedy requests")
     for i, case in enumerate(cases):
         session.restart()
         counts.clear()
         expected = case[f"t{width}"]
-        reply = session.generate(case["prompt_ids"], 256, 0.0, lambda *_: None)
+        reply = session.generate(case["prompt_ids"], 256, options.sampling, lambda *_: None)
         if (
             reply.tokens != expected["tokens"]
             or torch.cat(counts).tolist() != expected["step_counts"]

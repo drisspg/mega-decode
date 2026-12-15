@@ -8,14 +8,17 @@ and the developer backends use token-batched prefill. Decode backends:
 - ``spark``: chunked batched prefill and graphed single-token PyTorch decode on GB10;
 - ``torch``: ``fast.decode_step``, captured by the chat's CUDA graphs. Its grouped expert
   GEMMs are capturable on SM90-SM110 only (elsewhere ``grouped_mm`` syncs);
-- ``spec-torch``: greedy speculative decoding with the checkpoint's MTP head, a captured torch
+- ``spec-torch``: speculative decoding with the checkpoint's MTP head, a captured torch
   verify block (``--verify-tokens``) and device-side acceptance.
   Like ``torch`` it requires SM90–SM110. Near ties may round differently than in one-token decode;
-- ``megakernel-spec`` (default): sampled or greedy block verification on SM100 and GB10, one MTP draft/verify/accept step
-  per graph replay. ``--draft-vocab`` optionally restricts MTP to a JSON array of token IDs;
+- ``megakernel-spec`` (default): sampled or greedy block verification on SM100 and GB10, one MTP
+  draft/verify/accept step per graph replay. ``--draft-vocab`` restricts MTP to a JSON array of IDs;
   verification always uses the full vocabulary. Like ``spec-torch``, its greedy decisions
   are in block-forward rounding;
 - ``reference``: eager oracle steps (a host sync per step).
+
+Both pinned checkpoints sample by default. Both speculative backends use rejection sampling
+with the filtered draft and target distributions; ``--temperature 0`` selects greedy decode.
 
     python -m mega_decode.qwen4.chat --backend reference --prompt Hi
 """
@@ -33,7 +36,6 @@ from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
 from mega_decode.megakernel.spec import SpecStep
 from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
-from mega_decode.qwen4.ref import CHECKPOINT_REVISION
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
 
@@ -119,7 +121,7 @@ class SpecBackend:
 
 
 class SpecTorch(SpecBackend, Torch):
-    """Greedy block decoding. Prefill (including rewound turns) restores both models' caches."""
+    """Block decoding. Prefill (including rewound turns) restores both models' caches."""
 
     default_verify_tokens = geometry.MAX_VERIFY_TOKENS
 
@@ -309,20 +311,58 @@ def read_draft_vocab(path: Path, model: str, revision: str) -> tuple[int, ...]:
     return tuple(ids)
 
 
+def checkpoint_sampling(model: str, revision: str) -> driver.Sampling:
+    """Read the checkpoint's generation policy; a missing file retains greedy decoding."""
+    filename = "generation_config.json"
+    try:
+        config = driver.checkpoint_json(model, filename, revision=revision)
+        if config is None:
+            return driver.Sampling()
+        # HF generate fills both missing and null fields from its generation defaults.
+        data = {key: value for key, value in config.items() if value is not None}
+        do_sample = data.get("do_sample", False)
+        if not isinstance(do_sample, bool):
+            raise TypeError("do_sample must be a boolean")
+        sampling = driver.check_sampling(
+            driver.Sampling(
+                data.get("temperature", 1.0), data.get("top_k", 50), data.get("top_p", 1.0)
+            )
+        )
+        if sampling.temperature < 0:
+            raise ValueError("temperature must be nonnegative")
+        return sampling if do_sample else sampling._replace(temperature=0.0)
+    except (OSError, TypeError, ValueError, typer.BadParameter) as error:
+        raise typer.BadParameter(f"{filename} in {model!r}: {error}") from error
+
+
 def check_options(
     model: str,
     backend: str,
     max_len: int,
-    temperature: float,
+    temperature: float | None,
     thinking: bool,
     verify_tokens: int | None,
     draft_vocab: Path | None,
     *,
-    revision: str = CHECKPOINT_REVISION,
+    top_k: int | None = None,
+    top_p: float | None = None,
+    revision: str | None = None,
 ) -> ChatOptions:
     """Validate the CLI inputs before downloading or loading the checkpoint weights."""
-    driver.check_temperature(temperature)
+
+    def with_overrides(defaults: driver.Sampling) -> driver.Sampling:
+        return driver.check_sampling(
+            driver.Sampling(
+                defaults.temperature if temperature is None else temperature,
+                defaults.top_k if top_k is None else top_k,
+                defaults.top_p if top_p is None else top_p,
+            )
+        )
+
+    if revision is None:
+        revision = ref.checkpoint_revision(model)
     driver.check_room(max_len)
+    sampling = with_overrides(driver.Sampling())
     if backend not in BACKENDS:
         raise typer.BadParameter(f"Qwen4 backends: {sorted(BACKENDS)}, got {backend!r}")
     draft_ids = None
@@ -331,8 +371,6 @@ def check_options(
             raise typer.BadParameter("--draft-vocab applies only to megakernel-spec")
         draft_ids = read_draft_vocab(draft_vocab, model, revision)
     if backend in SPEC_BACKENDS:
-        if backend == "spec-torch" and temperature != 0:
-            raise typer.BadParameter(f"{backend} decodes greedily only (--temperature 0)")
         try:
             SPEC_BACKENDS[backend].verify_tokens(verify_tokens)
             if backend == "spec-torch":
@@ -356,7 +394,10 @@ def check_options(
         raise typer.BadParameter("the spark backend requires a GB10 GPU (SM121)")
     elif max_len % group:
         raise typer.BadParameter(f"--max-len must be a multiple of {group}")
-    return ChatOptions(backend, max_len, temperature, thinking, verify_tokens, draft_ids)
+    # Explicit greedy (or a complete sampling policy) needs no Hub lookup.
+    if temperature is None or (temperature > 0 and (top_k is None or top_p is None)):
+        sampling = with_overrides(checkpoint_sampling(model, revision))
+    return ChatOptions(backend, max_len, sampling, thinking, verify_tokens, draft_ids)
 
 
 def assistant_message(text: str, thinking: bool) -> dict[str, str]:
@@ -413,18 +454,18 @@ class Qwen4ChatModel:
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         return self.backend.prefill(ids, start)
 
-    def warm_prefill(self) -> None:
+    def warm_prefill(self) -> torch.Tensor:
         """Warm batched kernels and short-prompt replay before the first request rebuilds
         the caches from position zero."""
         if self.backend.gb10:
             end = min(self.max_len, self.backend.weights.config.index_budget + 64)
-            self.backend.batched_prefill([0] * end, 0)
+            logits = self.backend.batched_prefill([0] * end, 0)
             if self.backend.prefill_context is not None:
                 # Dynamo specializes a single-row MTP projection separately.
-                self.backend.batched_prefill([0], 0)
+                logits = self.backend.batched_prefill([0], 0)
             if isinstance(self.backend, StepPrefill):
-                self.prefill([0], 0)
-            return
+                return self.prefill([0], 0)
+            return logits
         # Warm dense, mixed and sparse-only attention, including one-token resumes. At eight
         # experts per token the short and full chunks also straddle grouped MoE's 4096-row
         # specialization (8 * rows < 32767) when capacity permits.
@@ -436,9 +477,10 @@ class Qwen4ChatModel:
         first = min(32, cap - 2)
         batch([0] * first, 0)
         batch([0], first)
-        batch([0] * min(prefill.CHUNK, cap - first - 1), first + 1)
+        logits = batch([0] * min(prefill.CHUNK, cap - first - 1), first + 1)
         if isinstance(self.backend, StepPrefill) and self.backend.BATCH_PREFILL_MIN_TOKENS > 1:
-            self.prefill([0], 0)
+            return self.prefill([0], 0)
+        return logits
 
     def reply_decoder(self) -> Callable[[list[int], bool], str]:
         decoder = ReplyTextDecoder(self.tokenizer)
@@ -476,7 +518,15 @@ def main(
     max_new_tokens: int | None = typer.Option(
         None, help="cap on tokens per reply; default: until a stop token or full caches"
     ),
-    temperature: float = typer.Option(0.0, help="0: greedy"),
+    temperature: float | None = typer.Option(
+        None, min=0, help="0: greedy; otherwise sample (checkpoint default)."
+    ),
+    top_k: int | None = typer.Option(
+        None, help="Top-k filter before top-p (0: off; default: checkpoint)."
+    ),
+    top_p: float | None = typer.Option(
+        None, help="Nucleus probability (1: off; default: checkpoint)."
+    ),
     thinking: bool = typer.Option(False, help="Qwen4 thinking mode"),
     verify_tokens: int | None = typer.Option(None, help="verify block size (anchor + drafts)"),
     draft_vocab: Annotated[Path | None, typer.Option(help="MTP draft IDs as a JSON array")] = None,
@@ -493,14 +543,16 @@ def main(
         thinking,
         verify_tokens,
         draft_vocab,
+        top_k=top_k,
+        top_p=top_p,
         revision=revision,
     )
     family = driver.family_module(model, revision=revision)
     chat = driver.load_chat(family, model, options, revision=revision)
     if prompt is not None:
-        driver.run_turn(chat, prompt, max_new_tokens, temperature)
+        driver.run_turn(chat, prompt, max_new_tokens, options.sampling)
         return
-    driver.run_chat(chat, model, max_new_tokens, temperature)
+    driver.run_chat(chat, model, max_new_tokens, options.sampling)
 
 
 if __name__ == "__main__":

@@ -34,13 +34,15 @@ class PretokenizedModel(chat.Qwen4ChatModel):
 def measure(conversation: driver.Chat, ids: list[int]) -> tuple[dict, float]:
     ends = []
     conversation.restart()
-    reply = conversation.generate(ids, 64, 0.0, lambda tokens, elapsed: ends.append(len(tokens)))
+    reply = conversation.generate(
+        ids, 64, driver.Sampling(), lambda tokens, elapsed: ends.append(len(tokens))
+    )
     if reply.stopped or len(reply.tokens) != 64 or reply.prompt_tokens != len(ids):
         raise ValueError("expected a fresh non-stopping 64-token continuation")
 
     # No instrumentation inside the graph. The callbacks count visible IDs including the
     # prefill seed. Only the final replay can overrun; its complete rows still live on device.
-    rows = conversation.decoder(0.0)[2].tolist()
+    rows = conversation.decoder(driver.Sampling())[2].tolist()
     total = int(conversation.pos.item()) - (len(ids) - 1)
     boundaries = [0, *(end - 1 for end in ends[:-1]), total]
     per_replay = [b - a for a, b in pairwise(boundaries)]
@@ -91,7 +93,7 @@ def main(
     for label, backend in backends.items():
         assert backend.capturable
         conversation = chats[label] = driver.Chat(PretokenizedModel(backend, stops))
-        driver.prepare(conversation, 0.0)
+        driver.prepare(conversation, driver.Sampling())
         warm = output["warm_trajectories"][label] = {}
         for name, case in cases.items():
             warm[name], _ = measure(conversation, case["prompt_ids"])

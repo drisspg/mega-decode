@@ -6,6 +6,14 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import typer
+from huggingface_hub.errors import (
+    GatedRepoError,
+    HFValidationError,
+    LocalEntryNotFoundError,
+    RemoteEntryNotFoundError,
+    RepositoryNotFoundError,
+)
 from torch._inductor.utils import fresh_cache
 from typer.testing import CliRunner
 
@@ -76,7 +84,6 @@ def test_chat_defaults_to_speculation_and_forwards_the_draft_vocab(
         (["--backend", "megakernel-spec", "--verify-tokens", "5"], (10, 0), "must be in 2 .. 4"),
         (["--backend", "megakernel-spec"], (9, 0), "SM100"),
         (["--backend", "spec-torch", "--verify-tokens", "1"], (10, 0), "must be in 2 .. 4"),
-        (["--backend", "spec-torch", "--temperature", "0.5"], (10, 0), "greedily only"),
         (["--backend", "spec-torch"], (8, 0), "SM90-SM110"),
         (
             ["--backend", "spec-torch", "--draft-vocab", "ids.json"],
@@ -96,6 +103,177 @@ def test_cli_rejects_qwen4_options_before_loading(
 
 
 @pytest.mark.parametrize(
+    "backend, args, expected",
+    [
+        ("megakernel-spec", [], (0.6, 7, 0.85)),
+        ("spec-torch", ["--prompt", "Hi", "--top-k", "0"], (0.6, 0, 0.85)),
+        ("reference", ["--temperature", "0.4", "--top-p", "1"], (0.4, 7, 1.0)),
+    ],
+)
+def test_dev_cli_uses_resolved_sampling_for_each_turn(
+    checkpoint, monkeypatch, backend, args, expected
+):
+    (checkpoint / "generation_config.json").write_text(
+        json.dumps({"do_sample": True, "temperature": 0.6, "top_k": 7, "top_p": 0.85})
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+    # Keep real load_chat policy display and forwarding, without loading weights or graphs.
+    monkeypatch.setattr(chat, "load_chat_model", lambda path, options: options)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(chat.driver, "Chat", lambda model: SimpleNamespace(model=model))
+    prepared = []
+    monkeypatch.setattr(
+        chat.driver, "prepare", lambda session, sampling: prepared.append(sampling)
+    )
+    turns = []
+
+    def run(session, model_or_prompt, max_tokens, sampling):
+        turns.append(sampling)
+
+    monkeypatch.setattr(chat.driver, "run_turn" if "--prompt" in args else "run_chat", run)
+    result = CliRunner().invoke(
+        chat.app, ["--model", str(checkpoint), "--backend", backend, *args]
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert prepared == turns == [chat.driver.Sampling(*expected)]
+    temperature, top_k, top_p = expected
+    assert result.output.count(f"Sampling: T={temperature:g}, top-k={top_k}, top-p={top_p:g}") == 1
+
+
+@pytest.mark.parametrize(
+    "document, error",
+    [
+        ("[", "Expecting value"),
+        ("[]", "object"),
+        ('{"do_sample": "false"}', "do_sample"),
+        ('{"do_sample": true, "temperature": "1"}', "temperature"),
+        ('{"do_sample": false, "temperature": -1}', "temperature"),
+        ('{"top_k": true}', "top-k"),
+        ('{"top_p": 1.1}', "top-p"),
+    ],
+)
+def test_malformed_generation_config_is_not_a_greedy_fallback(checkpoint, document, error):
+    (checkpoint / "generation_config.json").write_text(document)
+    with pytest.raises(typer.BadParameter) as exc:
+        chat.check_options(str(checkpoint), "reference", 128, None, False, None, None)
+    assert "generation_config.json" in str(exc.value) and error in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "data, expected",
+    [
+        ({"do_sample": True}, (1.0, 50, 1.0)),
+        ({"do_sample": True, "temperature": None, "top_k": None, "top_p": None}, (1.0, 50, 1.0)),
+        ({"do_sample": True, "top_k": 0}, (1.0, 0, 1.0)),
+        ({}, (0.0, 50, 1.0)),
+        ({"do_sample": None, "temperature": 0.4}, (0.0, 50, 1.0)),
+    ],
+    ids=["unset", "null", "explicit-no-top-k", "default-greedy", "null-do-sample"],
+)
+def test_hf_generation_defaults_for_local_checkpoint_file(checkpoint, data, expected):
+    (checkpoint / "generation_config.json").write_text(json.dumps(data))
+    assert chat.checkpoint_sampling(str(checkpoint / "config.json"), "local") == expected
+
+
+def test_only_confirmed_missing_local_config_falls_back(checkpoint):
+    config = checkpoint / "generation_config.json"
+    assert chat.checkpoint_sampling(str(checkpoint), "local") == (0.0, 0, 1.0)
+    config.symlink_to(checkpoint / "missing-blob")
+    with pytest.raises(typer.BadParameter, match="generation_config.json"):
+        chat.checkpoint_sampling(str(checkpoint), "local")
+
+
+def test_model_family_requires_a_model_config_object(tmp_path):
+    with pytest.raises(typer.BadParameter, match="config.json"):
+        family_module(str(tmp_path))
+    (tmp_path / "config.json").write_text("[]")
+    with pytest.raises(typer.BadParameter, match="object"):
+        family_module(str(tmp_path))
+
+
+@pytest.mark.parametrize("missing_file", [True, False], ids=["absent", "offline-cache-miss"])
+def test_only_confirmed_missing_hub_config_falls_back(monkeypatch, missing_file):
+    def download(repo, filename, *, revision):
+        assert (repo, filename, revision) == (
+            chat.MODEL,
+            "generation_config.json",
+            ref.CHECKPOINT_REVISION,
+        )
+        if missing_file:
+            raise RemoteEntryNotFoundError(
+                "file not found", response=SimpleNamespace(headers={}, request=None)
+            )
+        raise LocalEntryNotFoundError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    if missing_file:
+        settings = chat.check_options(chat.MODEL, "reference", 128, None, False, None, None)
+        assert settings.sampling == (0.0, 0, 1.0)
+    else:
+        with pytest.raises(typer.BadParameter, match="offline"):
+            chat.check_options(chat.MODEL, "reference", 128, None, False, None, None)
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [
+        (GatedRepoError, "request access"),
+        (RepositoryNotFoundError, "neither a checkpoint directory nor a Hub repo"),
+        (HFValidationError, "neither a checkpoint directory nor a Hub repo"),
+    ],
+)
+def test_model_config_reports_hub_access_and_invalid_repo_errors(monkeypatch, error, expected):
+    def download(*_, **__):
+        if error is HFValidationError:
+            raise error("invalid repo ID")
+        raise error("request access", response=SimpleNamespace(headers={}, request=None))
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
+    with pytest.raises(typer.BadParameter, match=expected):
+        family_module("user/fork", revision="candidate")
+
+
+@pytest.mark.parametrize("filters", [{"top_k": -1}, {"top_p": 0.0}])
+def test_invalid_filter_does_not_contact_hub(monkeypatch, filters):
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
+    )
+    with pytest.raises(typer.BadParameter, match="--top-"):
+        chat.check_options(chat.MODEL, "reference", 128, None, False, None, None, **filters)
+
+
+@pytest.mark.parametrize(
+    "temperature, filters, expected",
+    [
+        (0.0, {}, (0.0, 0, 1.0)),
+        (-1.0, {}, (-1.0, 0, 1.0)),
+        (0.5, {"top_k": 0, "top_p": 0.8}, (0.5, 0, 0.8)),
+    ],
+    ids=["greedy", "negative-greedy", "complete-sampled-policy"],
+)
+def test_explicit_policy_needs_no_generation_config(monkeypatch, temperature, filters, expected):
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
+    )
+    settings = chat.check_options(
+        chat.MODEL, "reference", 128, temperature, False, None, None, **filters
+    )
+    assert settings.sampling == expected
+
+
+def test_checkpoint_do_sample_controls_default_temperature(checkpoint):
+    (checkpoint / "generation_config.json").write_text(
+        '{"do_sample": false, "temperature": 0.9, "top_k": 3}'
+    )
+    for override, expected in ((None, 0.0), (0.4, 0.4)):
+        settings = chat.check_options(
+            str(checkpoint), "reference", 128, override, False, None, None
+        )
+        assert settings.sampling == (expected, 3, 1.0)
+
+
+@pytest.mark.parametrize(
     "model,args,pin",
     [
         ("user/fork", ["--revision", "candidate"], "candidate"),
@@ -107,8 +285,12 @@ def test_dev_cli_uses_the_requested_revision_for_config_and_weights(
 ):
     import huggingface_hub
 
+    (checkpoint / "generation_config.json").write_text('{"do_sample": true}')
+    files = []
+
     def config(repo, filename, *, revision):
-        assert (repo, filename, revision) == (model, "config.json", pin)
+        assert (repo, revision) == (model, pin)
+        files.append(filename)
         return str(checkpoint / filename)
 
     class Resolved(Exception):
@@ -122,6 +304,7 @@ def test_dev_cli_uses_the_requested_revision_for_config_and_weights(
     monkeypatch.setattr(huggingface_hub, "snapshot_download", weights)
     result = CliRunner().invoke(chat.app, ["--backend", "reference", "--model", model, *args])
     assert isinstance(result.exception, Resolved), (result.output, result.exception)
+    assert set(files) == {"config.json", "generation_config.json"}
 
 
 def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(capsys):
@@ -137,14 +320,14 @@ def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(c
     model.tokenizer = SimpleNamespace(decode=decode)
     raw = b"x" * 128 + "✨</think>answer".encode() + b"\xff"
 
-    def reply(prompt, cap, temperature, on_token):
+    def reply(prompt, cap, sampling, on_token):
         tokens = []
         for byte in raw:
             tokens.append(byte)
             on_token(tokens, 0.1)
         return SimpleNamespace(tokens=tokens, prompt_tokens=2, decode_s=0.1, prefill_s=0.01)
 
-    run_turn(SimpleNamespace(model=model, reply=reply), "Hi", None, 0.0)
+    run_turn(SimpleNamespace(model=model, reply=reply), "Hi", None, chat.driver.Sampling())
     assert capsys.readouterr().out.splitlines()[0] == "<think>" + raw.decode(errors="replace")
     assert decoded < 2 * len(raw), "stream work should scale with new tokens, not reply length"
 
@@ -268,7 +451,7 @@ def test_prepared_chat_prefills_new_turns_without_compiling(requires_sm100):
         ref.random_weights(cfg), ref.Qwen4Cache.empty(cfg, model.max_len)
     )
     conversation = Chat(model)
-    prepare(conversation, 0.0)
+    prepare(conversation, chat.driver.Sampling())
     graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
     ids = [i % cfg.vocab_size for i in range(5001)]
     with torch.compiler.set_stance("fail_on_recompile"):
@@ -467,9 +650,10 @@ def test_spark_fp8_matches_expanded_weights_across_replay(requires_cuda):
             replace(source, layers=tuple(layers)), ref.Qwen4Cache.empty(cfg, 64)
         )
         conversation = Chat(model)
-        prepare(conversation, 0.0)
-        first = conversation.generate([2, 17, 8], 5, 0.0, lambda *_: None)
-        second = conversation.generate(conversation.cached + [9], 5, 0.0, lambda *_: None)
+        greedy = chat.driver.Sampling()
+        prepare(conversation, greedy)
+        first = conversation.generate([2, 17, 8], 5, greedy, lambda *_: None)
+        second = conversation.generate(conversation.cached + [9], 5, greedy, lambda *_: None)
         assert second.prompt_tokens == 1
         return first.tokens, second.tokens
 
@@ -498,8 +682,10 @@ def test_prefill_rewinds_after_eight_discarded_steps(weights):
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("k", [2, 3, 4])
-def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path, monkeypatch):
+@pytest.mark.parametrize("k,temperature", [(2, 0.0), (3, 0.0), (4, 0.0), (3, 1.0)])
+def test_speculative_chat_resumes_after_a_discarded_replay(
+    weights, k, temperature, checkpoint, monkeypatch
+):
     """Stop at prefill's prediction, discard the graph's overrun, then extend the prefix.
     Compare the next turn to a clean, host-accepted greedy loop with the same verify shape.
     """
@@ -528,9 +714,11 @@ def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path,
     monkeypatch.setattr(prefill, "CHUNK", 5)
     capacity = 64
     options = ChatOptions("spec-torch", max_len=capacity, verify_tokens=None if k == 4 else k)
-    model = chat.load_chat_model(tmp_path, options)
+    model = chat.load_chat_model(checkpoint, options)
     assert model.backend.tokens_per_step == k
+    # A nucleus below 1/vocab selects just the lowest-ID maximum, even in a tie.
     conversation = Chat(model)
+    sampling = chat.driver.Sampling(temperature, top_p=0.5 / c.vocab_size)
     cache = ref.Qwen4Cache.empty(c, capacity)
     oracle = mtp.MTPDrafter(draft_weights, cache.tokens, k - 1, kernels=fast.FAST)
     host = chat.SpecTorch(weights, ref.Qwen4Cache.empty(c, capacity), draft_weights, k)
@@ -539,7 +727,7 @@ def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path,
 
     prefill_mtp_oracle(weights, prompt, 0, cache, oracle)
     model.stops = {int(host.prefill(prompt.tolist(), 0).argmax())}
-    stopped = conversation.generate(prompt.tolist(), 5, 0.0, lambda *_: None)
+    stopped = conversation.generate(prompt.tolist(), 5, sampling, lambda *_: None)
     assert stopped.stopped and stopped.tokens == []
     assert conversation.cached == prompt.tolist()
     model.stops.clear()
@@ -551,7 +739,7 @@ def test_speculative_chat_resumes_after_a_discarded_replay(weights, k, tmp_path,
     reply = conversation.generate(
         torch.cat([prompt, suffix]).tolist(),
         6,
-        0.0,
+        sampling,
         lambda *_: None,
         on_prefill=lambda: assert_mtp_prefix_close(model.backend.drafter, oracle, pos),
     )

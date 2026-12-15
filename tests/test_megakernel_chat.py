@@ -5,12 +5,14 @@ import warnings
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+import typer
 
 from mega_decode.megakernel import chat as chat_module
-from mega_decode.megakernel.chat import SYNC_EVERY, Chat
+from mega_decode.megakernel.chat import SYNC_EVERY, Chat, Sampling
 
 needs_cuda = pytest.mark.usefixtures("requires_cuda")
 VOCAB, STOP = 64, 63
@@ -93,26 +95,82 @@ def test_failed_incremental_prefill_invalidates_prefix():
     assert starts == [2, 0] and count == 3
 
 
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        Sampling(top_k=-2),
+        Sampling(top_p=float("nan")),
+        Sampling(temperature=True),
+        Sampling(top_k=True),
+        Sampling(top_p=True),
+        Sampling(temperature=float("inf")),
+    ],
+)
+@pytest.mark.parametrize("entry", ["generate", "prepare"])
+def test_invalid_sampling_fails_before_work(sampling, entry):
+    chat = Chat.__new__(Chat)
+    chat.model = SimpleNamespace(max_len=128)
+    with pytest.raises(typer.BadParameter, match="--(temperature|top-)"):
+        if entry == "generate":
+            chat.generate([1], 1, sampling, lambda *_: None)
+        else:
+            chat_module.prepare(chat, sampling)
+
+
+def test_sampling_is_immutable_and_accepts_numpy_float64():
+    sampling = Sampling(np.float64(0.7), 3, np.float64(0.8))
+    normalized = chat_module.check_sampling(sampling)
+    assert normalized == sampling == (0.7, 3, 0.8)
+    assert type(normalized.temperature) is type(normalized.top_p) is float
+    with pytest.raises(AttributeError):
+        sampling.top_k = 4
+
+
 def test_low_temperature_samples_only_maxima():
-    assert chat_module.sample(torch.tensor([1.0, 2.0]), 1e-39).item() == 1
+    assert chat_module.sample(torch.tensor([1.0, 2.0]), Sampling(1e-39)).item() == 1
 
 
 @needs_cuda
 def test_stop_incremental_prefill_and_graph_rebuild():
     model = FakeModel(stop_at=12)
     chat = Chat(model)
-    turn = chat.reply("hi", None, 0.0, lambda *_: None)
+    turn = chat.reply("hi", None, Sampling(), lambda *_: None)
     # Prompt positions 0-2; the prefill samples 3, then steps feed 3, 4, ... until the stop.
     assert turn.tokens == list(range(3, 13))
     assert model.prefills == [(0, 3)]
 
     model.backend.stop_at.fill_(20)
-    turn = chat.reply("again", None, 0.0, lambda *_: None)
+    turn = chat.reply("again", None, Sampling(), lambda *_: None)
     assert model.prefills[-1] == (13, 3), "same graph: only the new prompt is prefilled"
     assert turn.tokens == list(range(16, 21))
 
-    chat.reply("hot", 3, 0.5, lambda *_: None)  # a new graph: warm-up ran at positions 1-8
+    chat.reply(
+        "hot", 3, Sampling(0.5), lambda *_: None
+    )  # a new graph: warm-up ran at positions 1-8
     assert model.prefills[-1][0] == 0, "the cached prefix must be rebuilt after warm-up"
+
+
+@needs_cuda
+def test_filtered_policies_at_same_temperature_have_independent_seeded_graphs():
+    model = FakeModel(stop_at=1000)
+    logits = torch.tensor([0.0, 1.0, 2.0, 3.0], device="cuda")
+    model.backend.step = lambda token, pos: logits
+    model.prefill = lambda ids, start: logits
+    model.stops = set()
+    chat = Chat(model)
+    top_one = Sampling(1.0, 1, 1.0)
+    nucleus = Sampling(np.float64(1.0), 0, np.float64(0.8))
+
+    def generate(sampling):
+        chat.restart()
+        torch.manual_seed(43)
+        return chat.generate([0], 64, sampling, lambda *_: None).tokens
+
+    assert generate(top_one) == [3] * 64
+    sampled = generate(nucleus)
+    assert set(sampled) == {2, 3}, "the second policy must not reuse top-k=1's graph"
+    assert generate(top_one) == [3] * 64
+    assert generate(nucleus) == sampled, "lazy capture and warmed replay preserve the seed"
 
 
 class SpecCountingBackend(CountingBackend):
@@ -127,8 +185,8 @@ class SpecCountingBackend(CountingBackend):
         self.calls = torch.zeros((), device="cuda", dtype=torch.long)
         self.written = torch.zeros(1024, device="cuda", dtype=torch.bool)
 
-    def decode(self, token, pos, out, temperature):
-        self.temperature = temperature
+    def decode(self, token, pos, out, sampling):
+        self.sampling = sampling
         count = self.counts.index_select(0, (self.calls % self.counts.numel()).reshape(1))[0]
         self.calls += 1
         fed = pos.long() + 1 + torch.arange(self.tokens_per_step, device="cuda")
@@ -148,21 +206,22 @@ def test_multi_token_steps_commit_variable_counts():
     model = FakeModel(stop_at=7)
     model.backend = backend = SpecCountingBackend(7, [1, 3, 2])
     chat = Chat(model)
-    turn = chat.reply("hi", None, 0.0, lambda *_: None)  # stops in a run's first step
+    sampling = Sampling(0.0, 3, 0.8)
+    turn = chat.reply("hi", None, sampling, lambda *_: None)  # stops in a run's first step
     assert turn.tokens == list(range(3, 8))
     assert len(chat.cached) == 8
     assert not backend.written[len(chat.cached) + SYNC_EVERY :].any()
 
     backend.stop_at.fill_(100)
     backend.calls.zero_()
-    turn = chat.reply("again", 4, 0.0, lambda *_: None)  # the first run commits 1 + 3 tokens
+    turn = chat.reply("again", 4, sampling, lambda *_: None)  # the first run commits 1 + 3 tokens
     assert model.prefills[-1] == (8, 3)
     assert turn.tokens == [11, 12, 13, 14]
-    chat.reply("more", 2, 0.0, lambda *_: None)
+    chat.reply("more", 2, sampling, lambda *_: None)
     assert model.prefills[-1] == (15, 3), "the reply's 4 tokens were all fed"
 
-    chat.reply("hot", 3, 0.5, lambda *_: None)
-    assert backend.temperature == 0.5
+    chat.reply("hot", 3, Sampling(0.5, 3, 0.8), lambda *_: None)
+    assert backend.sampling == Sampling(0.5, 3, 0.8)
 
 
 @pytest.mark.parametrize("capturable", [True, False], ids=["replay", "eager"])
@@ -215,7 +274,7 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
     chat.pos, chat.cached = torch.zeros(1), [0]
     chat.decoder = lambda _: (run, torch.zeros(1, dtype=torch.long), rows)
     chat.prefill = lambda _: (torch.tensor([1.0]), 1)
-    assert chat.generate([0], 4, 0.0, on_token).tokens == [0, 1, 2, 3]
+    assert chat.generate([0], 4, Sampling(), on_token).tokens == [0, 1, 2, 3]
     assert current is other
 
     def cancel(*args):
@@ -223,7 +282,7 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
         return False
 
     current = saved
-    chat.generate([0], 4, 0.0, cancel)
+    chat.generate([0], 4, Sampling(), cancel)
     assert current is other
     assert not saved, "the next turn may reuse the buffers on the callback's stream"
 
@@ -233,7 +292,7 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
 
     current = saved
     with pytest.raises(RuntimeError, match="interrupted"):
-        chat.generate([0], 4, 0.0, abort)
+        chat.generate([0], 4, Sampling(), abort)
     assert not saved, "an exception must also wait for the in-flight replay"
 
 
@@ -270,7 +329,7 @@ def test_failed_callback_rebuilds_rolling_cache(monkeypatch, capturable):
 
     prompt = [7, 8, 9, 10]
     with pytest.raises(RuntimeError, match="callback interrupted"):
-        chat.generate(prompt, 32, 0.0, interrupt)
+        chat.generate(prompt, 32, Sampling(), interrupt)
     extended = [*prompt, 11]
     resumed, _ = chat.prefill(extended)
     assert torch.equal(resumed, prefill(extended, 0)), "extension must match a fresh prefill"
@@ -298,7 +357,7 @@ def test_disconnected_prefill_can_checkpoint_and_keep_the_prompt(monkeypatch):
 
     prompt = [1, 2, 3]
     reply = chat.generate(
-        prompt, 4, 0.0, lambda *_: pytest.fail("streamed"), on_prefill=save_and_cancel
+        prompt, 4, Sampling(), lambda *_: pytest.fail("streamed"), on_prefill=save_and_cancel
     )
     assert reply.prompt_tokens == 3 and reply.tokens == [] and not reply.stopped
     assert saved == chat.cached == prompt
@@ -331,13 +390,13 @@ def test_chat_retires_launch_epochs_before_generation_reuse(phase):
 
     model.backend.step = advance
     if phase == "replay":
-        run, _, _ = chat.decoder(0.0)
+        run, _, _ = chat.decoder(Sampling())
     # Fast-forward right to the last usable generation without billions of launches.
     budget.reserve_steps((2**32 - 1) // 3 - (2 * SYNC_EVERY if phase == "replay" else 0))
     state[0] = -1
     scratch.fill_(-1)
     if phase == "capture":
-        chat.decoder(0.0)
+        chat.decoder(Sampling())
     else:
         run()
     assert not scratch.any()
