@@ -19,7 +19,7 @@ from typing import Annotated
 import typer
 
 from .inkling.chat import parse_effort
-from .runtime import Backend, Model, Profile, profile
+from .runtime import Backend, Model, Precision, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
 HERE = Path(__file__).parent
@@ -46,6 +46,12 @@ def configure(
             file_okay=False,
             resolve_path=True,
             help="Local checkpoint directory (no extra Inkling adapter by default).",
+        ),
+    ] = None,
+    precision: Annotated[
+        Precision | None,
+        typer.Option(
+            help="Qwen4 Hub checkpoint: fp8 (default, the official FP8 release) or bf16."
         ),
     ] = None,
     temperature: Annotated[
@@ -109,6 +115,7 @@ def configure(
         temperature,
         backend,
         draft_vocab,
+        precision=precision,
         top_k=top_k,
         top_p=top_p,
         loops=loops,

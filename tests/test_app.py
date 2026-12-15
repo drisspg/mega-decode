@@ -71,7 +71,7 @@ def test_qwen4_spark_profile(monkeypatch, tmp_path):
     selected.load()
 
 
-@pytest.mark.parametrize("capability", [(10, 0), (12, 1)], ids=["gb200-bf16", "gb10-fp8"])
+@pytest.mark.parametrize("capability", [(10, 0), (12, 1)], ids=["gb200", "gb10"])
 def test_qwen4_profile_is_greedy_for_missing_policy_or_explicit_zero(monkeypatch, capability):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
@@ -88,6 +88,34 @@ def test_qwen4_profile_is_greedy_for_missing_policy_or_explicit_zero(monkeypatch
         "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
     )
     assert profile("qwen4", temperature=0.0).settings.sampling == driver.Sampling()
+
+
+@pytest.mark.parametrize(
+    "precision, model, revision, sampling",
+    [
+        (None, "Qwen/Qwen4-35B-A3B-FP8", qwen4_ref.FP8_REVISION, driver.Sampling(0.65, 4, 0.75)),
+        ("fp8", "Qwen/Qwen4-35B-A3B-FP8", qwen4_ref.FP8_REVISION, driver.Sampling(0.65, 4, 0.75)),
+        (
+            "bf16",
+            "Qwen/Qwen4-35B-A3B",
+            qwen4_ref.CHECKPOINT_REVISION,
+            driver.Sampling(0.8, 9, 0.9),
+        ),
+    ],
+)
+def test_qwen4_precision_selects_pinned_checkpoint(
+    monkeypatch, sm100_host, precision, model, revision, sampling
+):
+    selected = profile("qwen4", precision=precision)
+    assert selected.checkpoint == model
+    assert selected.settings.sampling == sampling
+    assert selected.settings.max_len == 524288
+
+    def load(family, checkpoint, settings, *, revision):
+        return checkpoint, revision
+
+    monkeypatch.setattr(driver, "load_chat", load)
+    assert selected.load() == (model, revision)
 
 
 def test_default_profile():
@@ -163,7 +191,9 @@ def test_pi_serves_only_its_own_endpoint(
     def endpoint(selected, port):
         assert port == 0 and selected.settings.max_len == context
         assert selected.settings.sampling == (
-            driver.Sampling(0.8, 9, 0.9) if selected.provider == "qwen4" else driver.Sampling(1.0)
+            driver.Sampling(0.65, 4, 0.75)
+            if selected.provider == "qwen4"
+            else driver.Sampling(1.0)
         )
         return HTTPServer(("127.0.0.1", port), Handler)
 
@@ -239,6 +269,13 @@ def launch(monkeypatch, sm100_host):
     return invoke
 
 
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+def test_qwen4_precision_reaches_every_command(launch, command):
+    family, checkpoint, options = launch(["--model", "qwen4", "--precision", "bf16", *command])
+    assert family is qwen4_chat and checkpoint == "Qwen/Qwen4-35B-A3B"
+    assert options.sampling == driver.Sampling(0.8, 9, 0.9)
+
+
 @pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"], ["pi"]])
 def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch, command):
     family, checkpoint, options = launch(["--temperature", "0.7", *command])
@@ -311,7 +348,7 @@ def test_qwen4_launch_overrides_reach_resident_chat(launch, command):
             "--thinking",
         ]
     )
-    assert options.sampling == driver.Sampling(0.8, 0, 0.75)
+    assert options.sampling == driver.Sampling(0.65, 0, 0.75)
     assert options.max_len == 128 and options.thinking and options.verify_tokens == 4
 
 
@@ -374,7 +411,7 @@ def test_chat_keeps_one_conversation_and_recovers_when_full(monkeypatch, sm100_h
 
         def reply(prompt, max_tokens, sampling, on_token):
             assert sampling == (
-                driver.Sampling(1.0) if model == "inkling" else driver.Sampling(0.8, 9, 0.9)
+                driver.Sampling(1.0) if model == "inkling" else driver.Sampling(0.65, 4, 0.75)
             )
             assert max_tokens == cap and prompt != "after exit"
             if len(messages) == 2:
@@ -458,7 +495,7 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
         args += ["--temperature", "0.7"]
 
     expected = {
-        None: driver.Sampling(0.8, 9, 0.9),
+        None: driver.Sampling(0.65, 4, 0.75),
         "megakernel-spec": driver.Sampling(),
         "megakernel": driver.Sampling(0.7),
     }[backend]
@@ -471,7 +508,7 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
 
     def load(family, checkpoint, settings, *, revision):
         assert family is qwen4_chat
-        assert checkpoint == (str(tmp_path) if backend else "Qwen/Qwen4-35B-A3B")
+        assert checkpoint == (str(tmp_path) if backend else "Qwen/Qwen4-35B-A3B-FP8")
         assert settings.backend == (backend or "megakernel-spec")
         assert settings.sampling == expected
         assert settings.verify_tokens is None  # the Qwen4 backend selects its own width
@@ -569,6 +606,8 @@ def test_public_commands_use_and_display_loaded_sampling(
         (["--draft-vocab"], "--model qwen4"),
         (["--model", "qwen4"], "SM100"),
         (["--backend", "spark"], "--model qwen4"),
+        (["--precision", "bf16"], "--model qwen4"),
+        (["--model", "qwen4", "--precision", "fp8", "--checkpoint"], "--precision"),
     ],
 )
 def test_cli_rejects_before_downloading_weights(tmp_path, monkeypatch, args, message):
@@ -579,6 +618,9 @@ def test_cli_rejects_before_downloading_weights(tmp_path, monkeypatch, args, mes
         vocab = tmp_path / "ids.json"
         vocab.write_text("[10]")
         args = [*args, str(vocab)]
+    if args[-1] == "--checkpoint":
+        (tmp_path / "config.json").write_text("{}")
+        args = [*args, str(tmp_path)]
     result = CliRunner().invoke(cli.app, [*args, "generate", "Hi"])
     assert result.exit_code == 2, (result.output, result.exception)
     assert message in result.output

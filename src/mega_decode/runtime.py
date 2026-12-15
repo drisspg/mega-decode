@@ -21,6 +21,7 @@ from .qwen4.serve import Qwen4Server
 
 Model = Literal["inkling", "qwen4"]
 Backend = Literal["megakernel", "megakernel-spec", "spark"]
+Precision = Literal["fp8", "bf16"]
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ def profile(
     backend: Backend | None = None,
     draft_vocab: Path | None = None,
     *,
+    precision: Precision | None = None,
     top_k: int | None = None,
     top_p: float | None = None,
     max_len: int | None = None,
@@ -102,12 +104,16 @@ def profile(
         ):
             if value is not None:
                 raise typer.BadParameter(f"{name} applies only to --model inkling")
+        if checkpoint is not None and precision is not None:
+            raise typer.BadParameter(
+                "--precision selects a Hub checkpoint; omit it with --checkpoint"
+            )
         spark = torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
         if backend is None:
             backend = qwen4_chat.DEFAULT_BACKEND
         if max_len is None:
             max_len = 32768 if spark else 524288
-        model_id = str(checkpoint or (qwen4_ref.FP8_MODEL if spark else QWEN4_MODEL))
+        model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
         settings = qwen4_chat.check_options(
             model_id,
             backend=backend,
@@ -122,7 +128,11 @@ def profile(
         )
         return Qwen4(model_id, settings)
 
-    for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
+    for name, value in (
+        ("--draft-vocab", draft_vocab),
+        ("--thinking", thinking),
+        ("--precision", precision),
+    ):
         if value is not None:
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
     if backend == "spark":

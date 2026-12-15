@@ -190,14 +190,15 @@ DeltaNet recurrence and paged sparse attention beyond the dense window.
 Use `--backend megakernel` for single-token Warpdrive decode or
 `--backend spark` for the slower PyTorch comparison.
 
-On **SM100**, the BF16 checkpoint alone is about 106 GB; leave GPU memory for the caches
-and workspace as well. Use the same `uv sync --locked` setup as above. The first SM100 run
-fetches the [pinned BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb)
-and compiles the kernels. To use the official FP8 snapshot instead, put its local directory
-before `generate`, `chat`, `serve` or `pi`:
+On **SM100** the CLI also selects the official FP8 checkpoint by default, with a
+524,288-token context. Use the same `uv sync --locked` setup as above; the first run downloads
+the checkpoint and compiles the kernels. For the
+[pinned BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb)
+(about 106 GB; leave GPU memory for the caches and workspace as well), put `--precision bf16`
+before `generate`, `chat`, `serve` or `pi`. `--checkpoint DIR` selects a local snapshot instead:
 
 ```bash
-uv run --locked mega-decode --model qwen4 --checkpoint /path/to/Qwen4-35B-A3B-FP8 generate 'Explain speculative decoding in two sentences.'
+uv run --locked mega-decode --model qwen4 --precision bf16 generate 'Explain speculative decoding in two sentences.'
 ```
 
 **GB200 decode uses W8A8 for the routed experts.** The plain decoder, speculative verifier
@@ -238,7 +239,7 @@ uv run --locked mega-decode --model qwen4 serve
 ```
 
 **Qwen4 samples by default**, using the selected checkpoint's `generation_config.json`.
-Both pinned checkpoints (BF16 on GB200 and FP8 on GB10) enable sampling at temperature
+Both pinned checkpoints (FP8 and BF16) enable sampling at temperature
 **1.0**, **top-k 20**, **top-p 0.95**. `--temperature 0`
 selects greedy decoding on either backend. With a positive temperature, top-k keeps tokens at
 or above the kth logit; top-p then keeps the smallest highest-probability prefix reaching the
