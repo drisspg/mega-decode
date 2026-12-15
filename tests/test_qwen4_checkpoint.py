@@ -79,7 +79,10 @@ def test_fp8_expert_and_embedding_shards(tmp_path):
             shape = (256, 128) if part == "down" else (128, 256)
             data[key] = torch.full(shape, 1 + i + j).to(fp8)
             data[key + "_scale_inv"] = torch.tensor([0.25, 0.5]).view(shape[0] // 128, -1)
-    save_file({ref.TEXT_PREFIX + k: v for k, v in data.items()}, tmp_path / "weights.safetensors")
+    # Split projections and scales across files, not at layer boundaries.
+    for shard in range(2):
+        items = list(data.items())[shard::2]
+        save_file({ref.TEXT_PREFIX + k: v for k, v in items}, tmp_path / f"{shard}.safetensors")
     loaded = ref._load_text_state(tmp_path, cfg, "cpu", fp8=True)
     assert loaded[table + "ngram_embedding.weight_scale"].shape == (1,)
     actual = loaded[table + "ngram_embedding.weight"]

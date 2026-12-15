@@ -95,11 +95,14 @@ def _load_mtp_state(
         with safe_open(str(shard), framework="pt") as source:
             for key in ref.checkpoint_keys(source):
                 if key.startswith("mtp."):
-                    state[key.removeprefix("mtp.")] = source.get_tensor(key).to(device)
+                    value = source.get_tensor(key)
+                    state[key.removeprefix("mtp.")] = (
+                        value if fp8 and ".mlp.experts." in key else value.to(device)
+                    )
     if fp8:
         # Only the routed experts are FP8. Expand this one layer once for BF16 MlpHalf.
         prefix = "layers.0.mlp.experts."
-        ref._pack_fp8_experts(state, prefix, config)
+        ref._pack_fp8_experts(state, prefix, config, device)
         for key in (prefix + "gate_up_proj", prefix + "down_proj"):
             state[key] = ref.expert_matrix(state[key], state.pop(key + "_scale_inv"))
     return state

@@ -91,7 +91,8 @@ def test_local_profiles(tmp_path, files, backend):
             "0.25",
             4096,
         ),
-        (["--model", "qwen4"], [], "qwen4/qwen4-35b-a3b", "off", "off", 131072),
+        (["--model", "qwen4"], [], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
+        (["--model", "qwen4"], ["--no-thinking"], "qwen4/qwen4-35b-a3b", "off", "off", 131072),
         (["--model", "qwen4"], ["--thinking"], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
     ],
 )

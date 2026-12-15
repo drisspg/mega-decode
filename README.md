@@ -202,7 +202,7 @@ a **524,288-token context**. On
 `generate`, `chat`, `serve` and `pi`, use `--max-len` for a smaller cache, `--verify-tokens`
 for the speculative block width (2, 3 or 4 tokens, including the anchor), and `--thinking`
 to enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 --verify-tokens 3 --thinking`.
-Pi starts with thinking off (the no-tools smoke above also ran with Pi 0.85.1).
+Pi starts at `high` reasoning effort. Use `pi --no-thinking` to disable reasoning.
 The streaming endpoint at `127.0.0.1:8765` accepts
 the same chat request as Inkling (use `"model":"qwen4-35b-a3b"`), including tool calls
 and `reasoning_effort`. It caches one text conversation at a time. Longer prompts are token-batched within a

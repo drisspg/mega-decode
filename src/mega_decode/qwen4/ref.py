@@ -602,15 +602,21 @@ def _load_text_state(
                 if (name := name_of(key)) is None:
                     continue
                 value = source.get_tensor(key)
+                if fp8 and ".mlp.experts." in name:
+                    # Keep file-backed views until the whole projection can be packed.
+                    state[name] = value
+                    continue
                 if stage:
                     value = value.pin_memory()
                 if match := SHARD.match(name):
                     start = row_starts[match[1]][int(match[2])]
-                    tables[match[1]][start : start + value.shape[0]].copy_(value)
+                    tables[match[1]][start : start + value.shape[0]].copy_(
+                        value, non_blocking=stage
+                    )
                 elif name.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes")):
                     head_bounds[name] = value
                 else:
-                    state[name] = value.to(device)
+                    state[name] = value.to(device, non_blocking=stage)
 
     heads = (config.ngram_size - 1) * config.heads_per_ngram
     for layer in config.ple_layers:
@@ -633,12 +639,15 @@ def _load_text_state(
                 raise ValueError(f"{table}: expected one FP8 embedding scale")
             state[f"{table}.weight_scale"] = scale.view(1)
         for i in range(config.num_layers):
-            _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config)
+            _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config, device)
     return state
 
 
-def _pack_fp8_experts(state: dict[str, torch.Tensor], prefix: str, config: Qwen4Config) -> None:
+def _pack_fp8_experts(
+    state: dict[str, torch.Tensor], prefix: str, config: Qwen4Config, device: str | torch.device
+) -> None:
     """Pack separate HF projections and their scales in the decoder's expert-major order."""
+    stage = torch.device(device).type == "cuda"
     h, m = config.hidden_size, config.moe_intermediate_size
     for output, parts, rows, cols in (
         ("gate_up_proj", ("gate", "up"), m, h),
@@ -658,8 +667,12 @@ def _pack_fp8_experts(state: dict[str, torch.Tensor], prefix: str, config: Qwen4
                 if value is None or value.shape != shape or value.dtype != dtype:
                     raise ValueError(f"{key}{suffix}: expected {dtype} {shape}")
                 tensors.append(value)
-            state[prefix + output + suffix] = torch.stack(tensors).view(
-                config.num_experts, -1, shape[1]
+            packed = torch.empty(
+                (len(tensors), *shape), device="cpu", dtype=dtype, pin_memory=stage
+            )
+            torch.stack(tensors, out=packed)
+            state[prefix + output + suffix] = packed.view(config.num_experts, -1, shape[1]).to(
+                device, non_blocking=stage
             )
 
 

@@ -24,7 +24,9 @@ VerifyTokens = Annotated[
     int | None,
     typer.Option(help="Speculative width including the anchor: Inkling 2/4/8; Qwen4 2/3/4."),
 ]
-Thinking = Annotated[bool | None, typer.Option(help="Enable Qwen4 thinking (default off).")]
+Thinking = Annotated[
+    bool | None, typer.Option(help="Enable Qwen4 thinking (Pi defaults to high; otherwise off).")
+]
 ShowThinking = Annotated[bool, typer.Option("--show-thinking", help="Display Inkling reasoning.")]
 
 
@@ -214,6 +216,8 @@ def pi(
     thinking: Thinking = None,
 ):
     """Start Pi here, or answer a single prompt in print mode."""
+    if thinking is None and ctx.parent.params["model"] == "qwen4":
+        thinking = True
     selected: Profile = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
     command = pi_command()
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mega-decode"
