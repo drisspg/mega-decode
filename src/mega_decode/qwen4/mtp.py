@@ -21,7 +21,7 @@ import torch
 import torch.nn.functional as F
 
 from mega_decode.megakernel.sampling import Sampling, sample_logits
-from mega_decode.qwen4 import fast, ref
+from mega_decode.qwen4 import fast, geometry, ref
 
 
 @dataclass(frozen=True)
@@ -64,9 +64,9 @@ def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
     config = replace(
         target.config, layer_types=(ref.INDEXED,), ple_layers=(), rope_theta=mtp["rope_theta"]
     )
-    state = _load_mtp_state(
-        checkpoint, config, target.embed.device, fp8=bool(cfg.get("quantization_config"))
-    )
+    device = target.embed.device
+    compact = target.fp8 and geometry.streams_fp8(device)
+    state = _load_mtp_state(checkpoint, config, device, fp8=target.fp8, compact=compact)
     state["embed_tokens.weight"] = target.embed
     state["lm_head.weight"] = target.lm_head
     return MTPWeights(
@@ -79,31 +79,17 @@ def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
 
 
 def _load_mtp_state(
-    checkpoint: Path, config: ref.Qwen4Config, device: torch.device, *, fp8: bool
+    checkpoint: Path,
+    config: ref.Qwen4Config,
+    device: torch.device,
+    *,
+    fp8: bool,
+    compact: bool = False,
 ) -> dict[str, torch.Tensor]:
-    from safetensors import safe_open
-
-    index = checkpoint / "model.safetensors.index.json"
-    if index.is_file():
-        names = json.loads(index.read_text())["weight_map"]
-        shards = [
-            checkpoint / f for f in sorted({v for k, v in names.items() if k.startswith("mtp.")})
-        ]
-    else:
-        shards = sorted(checkpoint.glob("*.safetensors"))
-    state = {}
-    for shard in shards:
-        with safe_open(str(shard), framework="pt") as source:
-            for key in ref.checkpoint_keys(source):
-                if key.startswith("mtp."):
-                    value = source.get_tensor(key)
-                    state[key.removeprefix("mtp.")] = (
-                        value if fp8 and ".mlp.experts." in key else value.to(device)
-                    )
-    if fp8:
-        # Only the routed experts are FP8. Expand this one layer once for BF16 MlpHalf.
+    state = ref._load_text_state(checkpoint, config, device, fp8=fp8, prefix="mtp.")
+    if fp8 and not compact:
+        # GB10 expands this one routed layer once at load. The SM100 half streams its codes.
         prefix = "layers.0.mlp.experts."
-        ref._pack_fp8_experts(state, prefix, config, device)
         for key in (prefix + "gate_up_proj", prefix + "down_proj"):
             state[key] = ref.expert_matrix(state[key], state.pop(key + "_scale_inv"))
     return state

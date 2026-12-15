@@ -22,7 +22,8 @@ def small_config():
     )  # fmt: skip
 
 
-def test_fp8_mtp_shards_expand_routed_experts_without_loading_target(tmp_path):
+@pytest.mark.parametrize("compact", [False, True])
+def test_fp8_mtp_shards_expand_or_pack_routed_experts_without_loading_target(tmp_path, compact):
     from safetensors.torch import save_file
 
     cfg = replace(small_config(), hidden_size=128, moe_intermediate_size=128, num_experts=2)
@@ -38,7 +39,13 @@ def test_fp8_mtp_shards_expand_routed_experts_without_loading_target(tmp_path):
         save_file(tensors, tmp_path / shard)
         index.update(dict.fromkeys(tensors, shard))
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
-    state = mtp._load_mtp_state(tmp_path, cfg, torch.device("cpu"), fp8=True)
+    state = mtp._load_mtp_state(tmp_path, cfg, torch.device("cpu"), fp8=True, compact=compact)
+    if compact:
+        for key in (prefix + "gate_up_proj", prefix + "down_proj"):
+            weight = state[key]
+            scale = state.pop(key + "_scale_inv")
+            assert weight.dtype == torch.float8_e4m3fn and scale.dtype == torch.float32
+            state[key] = ref.expert_matrix(weight, scale)
     assert set(state) == {prefix + "gate_up_proj", prefix + "down_proj"}
     gate, up = state[prefix + "gate_up_proj"].chunk(2, dim=1)
     for factor, matrix in enumerate((gate, up, state[prefix + "down_proj"]), 1):

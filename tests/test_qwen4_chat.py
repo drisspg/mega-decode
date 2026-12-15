@@ -30,6 +30,7 @@ from mega_decode.qwen4 import chat, fast, mtp, prefill, ref
 from .qwen4_tiny import (
     assert_mtp_prefix_close,
     compare_logits,
+    fp8_layer,
     fp32_copy,
     prefill_mtp_oracle,
     tiny_weights,
@@ -396,6 +397,47 @@ def test_batched_prefill_resumes_then_decodes_from_oracle_history(weights, monke
         expected = ref.forward_tokens(weights, expected.argmax().reshape(1), pos, eager)
         assert logits.isfinite().all()
         assert logits.argmax() == expected.argmax(), (pos, logits.topk(2), expected.topk(2))
+
+
+@torch.no_grad()
+def test_fp8_batched_prefill_matches_bf16_weights_on_short_chunks(requires_sm100, monkeypatch):
+    cfg = replace(
+        tiny_weights().config, layer_types=(ref.INDEXED,), ple_layers=(), hidden_size=256,
+        moe_intermediate_size=128, num_experts=8,
+    )  # fmt: skip
+    source = ref.random_weights(cfg)
+    layer = source.layers[0]
+    packed = fp8_layer(layer).moe
+
+    def expand(w, scale):
+        full = scale.repeat_interleave(ref.FP8_BLOCK, 1).repeat_interleave(ref.FP8_BLOCK, 2)
+        return (w.float() * full).bfloat16()
+
+    dense = replace(
+        layer.moe,
+        gate_up=expand(packed.gate_up, packed.gate_up_scale),
+        down=expand(packed.down, packed.down_scale),
+    )
+    monkeypatch.setattr(prefill, "CHUNK", 7)
+
+    def run(moe):
+        weights = replace(source, layers=(replace(layer, moe=moe),))
+        backend = chat.Reference(weights, ref.Qwen4Cache.empty(cfg, 16))
+        # Full chunk, two-row last chunk, then a resumed singleton on that live cache.
+        return backend.prefill(list(range(9)), 0), backend.prefill([2], 9)
+
+    torch.testing.assert_close(run(packed), run(dense), atol=0, rtol=0)
+
+    # A data-dependent active expert count would read back to the host during capture.
+    x = source.embed[:2].clone()
+    prefill.KERNELS.moe(cfg, packed, x)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        result = prefill.KERNELS.moe(cfg, packed, x)
+    for rows in (source.embed[2:4], source.embed[4:6]):
+        x.copy_(rows)
+        graph.replay()
+        torch.testing.assert_close(result, prefill.KERNELS.moe(cfg, dense, x), atol=0, rtol=0)
 
 
 @torch.no_grad()

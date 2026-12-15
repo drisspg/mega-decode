@@ -8,6 +8,7 @@ import triton
 
 from mega_decode.megakernel.sampling import Sampling
 from mega_decode.qwen4 import (
+    fp8_experts,
     head_kernel,
     indexed_half,
     mixer_kernel,
@@ -22,7 +23,7 @@ from mega_decode.qwen4.mtp_kernel import (
     draft_argmax,
 )
 
-from .qwen4_tiny import compare_logits, fp32_copy
+from .qwen4_tiny import compare_logits, fp8_layer, fp32_copy
 
 pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu", "fp32_bf16_matmul_reductions")
 
@@ -98,7 +99,16 @@ def test_draft_argmax_ties_and_partial_tiles_reuse_kernels(triton_compiles):
 
 
 @torch.no_grad()
-def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compiles):
+@pytest.mark.parametrize("compact_fp8", [False, True])
+def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compiles, compact_fp8):
+    oracle, kernels = draft, ref.REFERENCE
+    if compact_fp8:
+        if torch.cuda.get_device_capability() != (10, 0):
+            pytest.skip("only SM100 keeps the draft layer packed")
+        layer = fp8_layer(draft.decoder.layers[0])
+        draft = replace(draft, decoder=replace(draft.decoder, layers=(layer,)))
+        # Model SM100's W8A8 draft experts, including in the FP32 control.
+        oracle, kernels = draft, fp8_experts.KERNELS
     ids, features, positions = target_history(draft, 48)
     decoder = MTPMegakernel(draft, ids, 1)
     declared = set(decoder.kernels())
@@ -112,8 +122,10 @@ def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compil
     )
     hidden, token = features[now : now + 1], ids[now + 1 : now + 2]
     actual = decoder.draft_step(hidden, token, positions[now : now + 1].int())
-    low = mtp.forward_tokens(draft, hidden, token, now, oracle_cache)
-    high = mtp.forward_tokens(fp32_copy(draft), hidden.float(), token, now, high_cache)
+    low = mtp.forward_tokens(oracle, hidden, token, now, oracle_cache, kernels=kernels)
+    high = mtp.forward_tokens(
+        fp32_copy(oracle), hidden.float(), token, now, high_cache, kernels=kernels
+    )
     assert calls == declared
     for got, expected, reference in zip(actual, low, high):
         metrics = compare_logits(got.flatten(), expected.flatten(), reference.flatten())

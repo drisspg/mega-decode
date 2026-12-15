@@ -9,31 +9,11 @@ import torch
 
 from mega_decode.megakernel import sampling as sampling_ops
 from mega_decode.megakernel.chat import Chat, Sampling, prepare
-from mega_decode.qwen4 import chat, mtp, prefill, ref
+from mega_decode.qwen4 import chat, fp8_experts, geometry, mtp, prefill, ref
 
-from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
+from .qwen4_tiny import assert_mtp_prefix_close, fp8_layer, prefill_mtp_oracle
 
 pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
-
-
-def fp8_layer(layer: ref.LayerWeights) -> ref.LayerWeights:
-    def pack(weight):
-        e, m, k = weight.shape
-        scale = torch.linspace(0.5, 1.5, m * k // ref.FP8_BLOCK**2, device=weight.device)
-        scale = scale.view(1, m // ref.FP8_BLOCK, k // ref.FP8_BLOCK).repeat(e, 1, 1) / 256
-        return (weight * 256).to(torch.float8_e4m3fn), scale
-
-    w, ple = layer.moe, layer.ple
-    gate, gs = pack(w.gate_up)
-    down, ds = pack(w.down)
-    moe = replace(w, gate_up=gate, gate_up_scale=gs, down=down, down_scale=ds)
-    if ple is not None:
-        ple = replace(
-            ple,
-            table=(ple.table * 16).to(torch.float8_e4m3fn),
-            table_scale=ple.table.new_full((1,), 1 / 16),
-        )
-    return replace(layer, moe=moe, ple=ple)
 
 
 def make_backends(
@@ -52,6 +32,8 @@ def make_backends(
     if tied_head:
         weights.lm_head.zero_()  # Both real heads pick token zero; hidden states still vary.
     draft = ref.random_weights(replace(cfg, layer_types=(ref.INDEXED,), ple_layers=()), seed=11)
+    if fp8 and torch.cuda.get_device_capability() == (10, 0):
+        draft = replace(draft, layers=tuple(map(fp8_layer, draft.layers)))
     h = cfg.hidden_size
     # Use nonzero checkpoint-shaped projections without another weight bank.
     attn = draft.layers[0].mixer
@@ -126,8 +108,6 @@ def test_prepare_warms_full_vocab_sampling_with_shortlisted_drafter():
 def test_spec_graph_matches_host_acceptance_after_batched_prefill(
     verify_tokens, k, fp8, monkeypatch
 ):
-    if fp8 and torch.cuda.get_device_capability() != (12, 1):
-        pytest.skip("GB10 FlexGEMM prefill")
     monkeypatch.setattr(prefill, "SPARK_CHUNK", 32)
     monkeypatch.setattr(prefill, "CHUNK", 17)
     monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", 0)
@@ -206,9 +186,10 @@ def test_sampled_chat_accepts_then_rejects_shortlist_drafts(monkeypatch):
 
 
 @torch.no_grad()
-def test_spec_short_prompt_repairs_mtp_and_hands_its_caches_to_batched_prefill(monkeypatch):
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_spec_short_prompt_repairs_mtp_and_hands_its_caches_to_batched_prefill(monkeypatch, fp8):
     monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", 5)
-    live, host = make_backends(3, capacity=16)
+    live, host = make_backends(3, capacity=16, fp8=fp8)
     model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
     model.backend, model.max_len = live, live.cache.max_len
     torch.compiler.reset()
@@ -236,7 +217,12 @@ def test_spec_short_prompt_repairs_mtp_and_hands_its_caches_to_batched_prefill(m
             # At the threshold, or too near the cache end to pad, use a real batched call.
             expected = host.batched_prefill(ids.tolist(), start)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        prefill_mtp_oracle(live.weights, ids, start, cache, oracle)
+        kernels = (
+            fp8_experts.KERNELS
+            if count == 4 and fp8 and geometry.streams_fp8(ids.device)
+            else None
+        )
+        prefill_mtp_oracle(live.weights, ids, start, cache, oracle, kernels=kernels)
         start += count
         assert_mtp_prefix_close(live.drafter.context, oracle, start)
 

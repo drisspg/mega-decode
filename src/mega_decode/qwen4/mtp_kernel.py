@@ -155,7 +155,7 @@ class MTPMegakernel:
         self.inputs = MTPInputs(weights)
         config, device = decoder.config, decoder.embed.device
         self.attention = IndexedHalf(config, max_len=cache.max_len, device=device)
-        self.mlp = MlpHalf(config, device=device)
+        self.mlp = MlpHalf(config, device=device, fp8=decoder.fp8)
         self.mixer = Mixer(config, device=device)
         self.head = Head(config, device=device)
         self.kv = cache.k[0], cache.v[0], cache.index_k[0], cache.index_groups[0]
