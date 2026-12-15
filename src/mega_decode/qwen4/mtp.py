@@ -20,7 +20,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from mega_decode.qwen4 import fast, ref
+from mega_decode.megakernel.sampling import Sampling, sample_logits
+from mega_decode.qwen4 import fast, geometry, ref
 
 
 @dataclass(frozen=True)
@@ -63,9 +64,9 @@ def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
     config = replace(
         target.config, layer_types=(ref.INDEXED,), ple_layers=(), rope_theta=mtp["rope_theta"]
     )
-    state = _load_mtp_state(
-        checkpoint, config, target.embed.device, fp8=bool(cfg.get("quantization_config"))
-    )
+    device = target.embed.device
+    compact = target.fp8 and geometry.streams_fp8(device)
+    state = _load_mtp_state(checkpoint, config, device, fp8=target.fp8, compact=compact)
     state["embed_tokens.weight"] = target.embed
     state["lm_head.weight"] = target.lm_head
     return MTPWeights(
@@ -78,31 +79,17 @@ def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
 
 
 def _load_mtp_state(
-    checkpoint: Path, config: ref.Qwen4Config, device: torch.device, *, fp8: bool
+    checkpoint: Path,
+    config: ref.Qwen4Config,
+    device: torch.device,
+    *,
+    fp8: bool,
+    compact: bool = False,
 ) -> dict[str, torch.Tensor]:
-    from safetensors import safe_open
-
-    index = checkpoint / "model.safetensors.index.json"
-    if index.is_file():
-        names = json.loads(index.read_text())["weight_map"]
-        shards = [
-            checkpoint / f for f in sorted({v for k, v in names.items() if k.startswith("mtp.")})
-        ]
-    else:
-        shards = sorted(checkpoint.glob("*.safetensors"))
-    state = {}
-    for shard in shards:
-        with safe_open(str(shard), framework="pt") as source:
-            for key in ref.checkpoint_keys(source):
-                if key.startswith("mtp."):
-                    value = source.get_tensor(key)
-                    state[key.removeprefix("mtp.")] = (
-                        value if fp8 and ".mlp.experts." in key else value.to(device)
-                    )
-    if fp8:
-        # Only the routed experts are FP8. Expand this one layer once for BF16 MlpHalf.
+    state = ref._load_text_state(checkpoint, config, device, fp8=fp8, prefix="mtp.")
+    if fp8 and not compact:
+        # GB10 expands this one routed layer once at load. The SM100 half streams its codes.
         prefix = "layers.0.mlp.experts."
-        ref._pack_fp8_experts(state, prefix, config, device)
         for key in (prefix + "gate_up_proj", prefix + "down_proj"):
             state[key] = ref.expert_matrix(state[key], state.pop(key + "_scale_inv"))
     return state
@@ -227,18 +214,35 @@ class MTPDrafter:
         groups = ref.touched_groups(rows, group, self.cache.max_len // group)
         ref.pool_index_groups(cfg, self.weights.decoder.layers[0].mixer, self.cache, 0, groups)
 
-    @torch.no_grad()
     def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        drafts, _ = self._draft(anchor, pos, None)
+        return drafts
+
+    def sample(
+        self, anchor: torch.Tensor, pos: torch.Tensor, sampling: Sampling
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        drafts, rows = self._draft(anchor, pos, sampling)
+        return drafts, torch.stack(rows)
+
+    @torch.no_grad()
+    def _draft(
+        self, anchor: torch.Tensor, pos: torch.Tensor, sampling: Sampling | None
+    ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Draft after the unfed ``anchor`` at target position ``pos``. The first MTP row is
-        one position earlier. Later rows consume the preceding MTP row's output streams."""
+        one position earlier. Later rows consume the preceding MTP streams and token draw."""
         pos = pos.reshape(1).long() - 1
         h = self.features[pos % self.features.shape[0]]
         token = anchor.reshape(1)
-        drafts = []
+        drafts, rows = [], []
         for i in range(self.num_drafts):
             logits, h = forward_tokens(
                 self.weights, h, token, pos + i, self.cache, kernels=self.kernels
             )
-            token = logits.argmax(-1)
+            if sampling is None:
+                token = logits.argmax(-1)
+            else:
+                token, q = sample_logits(logits[0], sampling)
+                token = token.reshape(1)
+                rows.append(q)
             drafts.append(token)
-        return torch.cat(drafts)
+        return torch.cat(drafts), rows

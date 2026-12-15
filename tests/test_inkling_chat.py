@@ -221,7 +221,7 @@ def test_merge_adapter_onto_resident_projection_weights(tmp_path):
 
 @pytest.mark.parametrize("backend", ["megakernel-spec", "spec-torch"])
 def test_speculative_backends_allow_sampling(backend):
-    check_options(ChatOptions(backend, temperature=1.0))
+    check_options(ChatOptions(backend, sampling=driver.Sampling(1.0)))
 
 
 @pytest.mark.parametrize(
@@ -315,22 +315,24 @@ def test_prompt_retires_launch_epochs_before_wrapping():
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
-def test_server_uses_profile_temperature_for_requests(monkeypatch, temperature):
-    profile = runtime.profile("inkling", temperature=temperature)
-    session = Mock()
-    session.tokens_per_step.return_value = 8
-    session.room.return_value = 1
-    session.generate.return_value = driver.Reply([2], 1, 0.0, 0.0, stopped=False)
+def test_server_uses_profile_sampling_for_requests(monkeypatch, temperature):
+    profile = runtime.profile("inkling", temperature=temperature, top_k=7, top_p=0.8)
+    rings = [torch.zeros(chat.CONV_RING) for _ in range(4)]
+    session = cpu_session(
+        monkeypatch, [1], rings, lambda *_: torch.ones(3), sampling=profile.settings.sampling
+    )
     monkeypatch.setattr(type(profile), "load", lambda _: session)
     monkeypatch.setattr(serve.ref, "chat_prompt_ids", Mock(return_value=[1]))
-    post(profile.handler(), Mock(), temperature=0.25)
-    assert session.generate.call_args.args[2] == temperature
+    sample = Mock(wraps=driver.sample)
+    monkeypatch.setattr(driver, "sample", sample)
+    post(profile.handler(), Mock(), max_tokens=1, temperature=0.25, top_k=1, top_p=0.1)
+    assert sample.call_args.args[1:] == (profile.settings.sampling,)
 
 
 @pytest.mark.parametrize("request_effort, expected", [(None, "high"), ("0.25", 0.25), (0, 0.0)])
 def test_server_renders_requested_effort_or_launch_default(tokenizer, request_effort, expected):
     model = SimpleNamespace(cache=Mock(), tokenizer=tokenizer, effort="high")
-    server = serve.Server(SimpleNamespace(model=model), temperature=0.0)
+    server = serve.Server(SimpleNamespace(model=model), sampling=driver.Sampling())
     messages = [{"role": "user", "content": "Hello"}]
     body = {} if request_effort is None else {"reasoning_effort": request_effort}
     assert server.render(body, messages, generation_prompt=True) == chat.ref.chat_prompt_ids(
@@ -342,7 +344,7 @@ def test_server_renders_requested_effort_or_launch_default(tokenizer, request_ef
 def test_server_rejects_invalid_effort_before_generating(effort):
     model = SimpleNamespace(cache=Mock(), tokenizer=Mock(), effort="high")
     with (
-        listening(serve.Server(SimpleNamespace(model=model), 0.0)) as port,
+        listening(serve.Server(SimpleNamespace(model=model), driver.Sampling())) as port,
         request(port, [], reasoning_effort=effort) as response,
     ):
         assert response.status == 400 and b"reasoning effort" in response.read()
@@ -353,20 +355,27 @@ def test_server_rejects_nonfinite_temperature_before_loading():
         runtime.profile("inkling", temperature=float("nan"))
 
 
-def cpu_server(monkeypatch, prompt, rings, prefill):
+def cpu_session(monkeypatch, prompt, rings, prefill, *, sampling=driver.GREEDY):
     """Two replays wrap every ring, then stop. Keep the original addresses like a graph."""
     stream = SimpleNamespace(synchronize=lambda: None)
     cuda = SimpleNamespace(
         current_stream=lambda *_: stream, stream=nullcontext, synchronize=stream.synchronize
     )
     monkeypatch.setattr(
-        driver, "torch", SimpleNamespace(cuda=cuda, empty_like=lambda t, **_: t.clone())
+        driver,
+        "torch",
+        SimpleNamespace(
+            cuda=cuda,
+            int32=torch.int32,
+            zeros=lambda n, *, device, dtype: torch.zeros(n, dtype=dtype),
+            empty_like=lambda t, **_: t.clone(),
+        ),
     )
-    session = driver.Chat.__new__(driver.Chat)
     cache = chat.InklingCache(torch.empty(0), torch.empty(0), *rings)
     backend = SimpleNamespace(capturable=True, tokens_per_step=4, decode=Mock(), kernels=Mock())
-    session.model = SimpleNamespace(
+    model = SimpleNamespace(
         backend=backend,
+        effort="high",
         cache=cache,
         tokenizer=SimpleNamespace(
             decode=lambda out, **_: "<|message_model|><|content_text|>" + "x" * len(out)
@@ -375,8 +384,8 @@ def cpu_server(monkeypatch, prompt, rings, prefill):
         stops={9},
         prefill=prefill,
     )
+    session = driver.Chat(model)
     session.cached = prompt[:6]
-    session.pos = torch.zeros(1, dtype=torch.int32)
     rows = torch.tensor([[4, 1, 2, 3, 4]] * 2)
 
     def replay():
@@ -387,14 +396,8 @@ def cpu_server(monkeypatch, prompt, rings, prefill):
         if session.pos >= len(prompt) + 15:
             rows[-1, -1] = 9
 
-    session.decoder = lambda _: (replay, torch.zeros(1, dtype=torch.long), rows)
-    server = serve.Server(session, temperature=0.0)
-    # The previous tool call re-renders as [99] instead of its six generated tokens.
-    server.echo = http.EchoedReply([99], prompt[:6])
-    server.render = lambda body, messages, *, generation_prompt: (
-        [99, *prompt[6:]] + ([] if generation_prompt else [9])
-    )
-    return server
+    session.graphs[sampling] = (replay, torch.zeros(1, dtype=torch.long), rows)
+    return session
 
 
 @pytest.mark.parametrize("disconnect", ["prefill", "decode", "done", None])
@@ -425,7 +428,12 @@ def test_server_stream_and_prompt_reuse(monkeypatch, disconnect):
     prompt = list(range(26 if disconnect == "decode" else 23))
     rings = [torch.arange(chat.CONV_RING) + i for i in range(4)]
     expected = [ring + 1 for ring in rings]
-    server = cpu_server(monkeypatch, prompt, rings, prefill)
+    server = serve.Server(cpu_session(monkeypatch, prompt, rings, prefill), driver.Sampling())
+    # The previous tool call re-renders as [99] instead of its six generated tokens.
+    server.echo = http.EchoedReply([99], prompt[:6])
+    server.render = lambda body, messages, *, generation_prompt: (
+        [99, *prompt[6:]] + ([] if generation_prompt else [9])
+    )
     post(http.make_handler(server), write)
 
     if disconnect is None:

@@ -1,0 +1,850 @@
+{
+  "versions": {
+    "torch": "2.15.0",
+    "triton": "3.9.0",
+    "nvidia-cutlass-dsl": "4.8.1",
+    "numpy": "2.5.5"
+  },
+  "gpu": "NVIDIA GB200",
+  "reserved_devices": "1",
+  "examples/bench_qwen4_sampling.py": {
+    "source": "examples/bench_qwen4_sampling.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "faecce7f83b76d92b1e03457e12486e6db4cf34bf863f2e1ed335d382a6d47d3"
+  },
+  "examples/qwen4_trajectories.json": {
+    "source": "examples/qwen4_trajectories.json",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "40fef6823e5093eb12404330e45aaaccef5d21104f35b8c1a9454c0a243b7126"
+  },
+  "examples/bench_qwen4_decode.py": {
+    "source": "examples/bench_qwen4_decode.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "c70d91dbacc5b9fbb366b1a454744d3f69723a06f687f8f98db011033e1dc826"
+  },
+  "uv.lock": {
+    "source": "uv.lock",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "b3ab9e74dbf929e1d9c435cae2d49e0304660bcee024ffaf728c75930b7de92d"
+  },
+  "src/mega_decode/megakernel/chat.py": {
+    "source": "src/mega_decode/megakernel/chat.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "d57daa1da4459e23f3c436096e5025908e7e4766e90fe20cb2813108b69f1201"
+  },
+  "src/mega_decode/megakernel/spec.py": {
+    "source": "src/mega_decode/megakernel/spec.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "6869008ce883fdb1348bc63b5e263dc87f559c4a2aa4a10366d39761cdcb0606"
+  },
+  "src/mega_decode/megakernel/sampling.py": {
+    "source": "src/mega_decode/megakernel/sampling.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "f59693a5da317d8dc403f2567faad7a9ace6f6d8ebbb9a2655dfd20fa4fa86ab"
+  },
+  "src/mega_decode/qwen4/chat.py": {
+    "source": "src/mega_decode/qwen4/chat.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "5413dd79e44ec3e81b6f190e443032148e4c20920846610549040b3f301fe962"
+  },
+  "src/mega_decode/qwen4/spec.py": {
+    "source": "src/mega_decode/qwen4/spec.py",
+    "commit": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "dirty": true,
+    "source_sha256": "02a2e3c32662bc694ae2567e9248446d75cd787b7ba8c212a7e13940b2aaaeef"
+  },
+  "arguments": {
+    "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "fixture_checkpoint_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "settings": {
+      "temperature": 1.0,
+      "top_k": 20,
+      "top_p": 0.95
+    },
+    "base_seed": 1729,
+    "rounds": 5,
+    "draws": 4096,
+    "cache_capacity": 512
+  },
+  "timing": {
+    "max_new_tokens": 64,
+    "per_case": {
+      "plain/greedy": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "7907baf18ecb1abaf12123708374d9909110b64f8066fc87d151c7cd857547b0",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "578d10dfbcee3bb73fd9d08572fa5cb1a9fae34392c424e50b397ea07914f731",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "81e5ce439d5c082fbdb2a62f575e32d0176f2c45993038585d65960812b278c7",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "8174d441d726261c4229a4201002f39beca2f7eb9d7cd8820230a5633ef51eb3",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      },
+      "plain/sampled": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "04a6b37c63dc3b572a97e74d6c11932adf678e3f1a141a163708c8bb9180b465",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "d29847bbe17628aa1aedfbeb9588966f70065ee45f94bd1052cd7e19cbcd59de",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "d90b0f1296525c2e655ad8a67c591d8677af46d514f9422473d50052cbed3cb5",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "e4773a7698a7f2dca6461d52d10518b649bf1ee9ec4835b64b497e54a5d50c27",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      },
+      "spec/greedy": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "c3bdecdabda40361c4799f26d4c5a3a85aaf5cea2764f1c444c2b7315ba31989",
+          "commits": 64,
+          "steps": 29,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "f233e5a2c6b13d76b85395ed9e79e91bbc5be202d9af9f82a282c557905fff92",
+          "commits": 64,
+          "steps": 25,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "eda40c8f7346c974487db925ad9f7db176b6eb3a53986d386b6bee49b187f4c4",
+          "commits": 64,
+          "steps": 31,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "3f2d8fcc804e11cf4a5d56f490dc0a44632fba7a31432dbd14ef4bcae61f1ee0",
+          "commits": 65,
+          "steps": 33,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      },
+      "spec/sampled": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "dfe10be268970789cc75af5076a24202c27c064b0dc737b141d5835b9b1be632",
+          "commits": 65,
+          "steps": 26,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "7da713627be2192d4f66c25b086213c3f80641949260e9afa886faa61fb99745",
+          "commits": 65,
+          "steps": 30,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "be4d024751305a68deba22a83cc04fe154d84ae9754724dbc28eab6b021dcb5c",
+          "commits": 64,
+          "steps": 29,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "c38603b8eafc89fd511bb373c4667175381e64fefa7c895ffec030e76831469d",
+          "commits": 65,
+          "steps": 32,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      }
+    },
+    "rounds": [
+      {
+        "plain/greedy": {
+          "seconds": 0.5565888470155187,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.17417518365437,
+          "accepted_drafts_per_step": 0.0
+        },
+        "spec/sampled": {
+          "seconds": 0.4571001039003022,
+          "commits": 259,
+          "steps": 117,
+          "ms_per_commit": 1.764865266024333,
+          "accepted_drafts_per_step": 1.2136752136752136
+        },
+        "spec/greedy": {
+          "seconds": 0.43214561988133937,
+          "commits": 257,
+          "steps": 118,
+          "ms_per_commit": 1.6815004664643556,
+          "accepted_drafts_per_step": 1.1779661016949152
+        },
+        "plain/sampled": {
+          "seconds": 0.5733313839882612,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.2395757187041454,
+          "accepted_drafts_per_step": 0.0
+        }
+      },
+      {
+        "spec/greedy": {
+          "seconds": 0.43211858405265957,
+          "commits": 257,
+          "steps": 118,
+          "ms_per_commit": 1.6813952686873914,
+          "accepted_drafts_per_step": 1.1779661016949152
+        },
+        "spec/sampled": {
+          "seconds": 0.4571372610516846,
+          "commits": 259,
+          "steps": 117,
+          "ms_per_commit": 1.7650087299292843,
+          "accepted_drafts_per_step": 1.2136752136752136
+        },
+        "plain/greedy": {
+          "seconds": 0.5566067949985154,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.1742452929629508,
+          "accepted_drafts_per_step": 0.0
+        },
+        "plain/sampled": {
+          "seconds": 0.5729944810154848,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.2382596914667374,
+          "accepted_drafts_per_step": 0.0
+        }
+      },
+      {
+        "spec/greedy": {
+          "seconds": 0.43140395800583065,
+          "commits": 257,
+          "steps": 118,
+          "ms_per_commit": 1.6786146225907808,
+          "accepted_drafts_per_step": 1.1779661016949152
+        },
+        "plain/sampled": {
+          "seconds": 0.5724233190412633,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.236028590004935,
+          "accepted_drafts_per_step": 0.0
+        },
+        "plain/greedy": {
+          "seconds": 0.5562471229932271,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.1728403241922933,
+          "accepted_drafts_per_step": 0.0
+        },
+        "spec/sampled": {
+          "seconds": 0.4571600480703637,
+          "commits": 259,
+          "steps": 117,
+          "ms_per_commit": 1.7650967106963849,
+          "accepted_drafts_per_step": 1.2136752136752136
+        }
+      },
+      {
+        "plain/greedy": {
+          "seconds": 0.5561164730461314,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.172329972836451,
+          "accepted_drafts_per_step": 0.0
+        },
+        "plain/sampled": {
+          "seconds": 0.5722842850955203,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.2354854886543762,
+          "accepted_drafts_per_step": 0.0
+        },
+        "spec/greedy": {
+          "seconds": 0.43086367496289313,
+          "commits": 257,
+          "steps": 118,
+          "ms_per_commit": 1.6765123539412183,
+          "accepted_drafts_per_step": 1.1779661016949152
+        },
+        "spec/sampled": {
+          "seconds": 0.45529835496563464,
+          "commits": 259,
+          "steps": 117,
+          "ms_per_commit": 1.7579087064310217,
+          "accepted_drafts_per_step": 1.2136752136752136
+        }
+      },
+      {
+        "plain/greedy": {
+          "seconds": 0.5563883199938573,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.173391874976005,
+          "accepted_drafts_per_step": 0.0
+        },
+        "spec/sampled": {
+          "seconds": 0.6325682679889724,
+          "commits": 259,
+          "steps": 117,
+          "ms_per_commit": 2.4423485250539474,
+          "accepted_drafts_per_step": 1.2136752136752136
+        },
+        "spec/greedy": {
+          "seconds": 0.43111241498263553,
+          "commits": 257,
+          "steps": 118,
+          "ms_per_commit": 1.677480213940216,
+          "accepted_drafts_per_step": 1.1779661016949152
+        },
+        "plain/sampled": {
+          "seconds": 0.5728018350782804,
+          "commits": 256,
+          "steps": 256,
+          "ms_per_commit": 2.237507168274533,
+          "accepted_drafts_per_step": 0.0
+        }
+      }
+    ],
+    "median_ms_per_commit": {
+      "plain/greedy": 2.173391874976005,
+      "spec/sampled": 1.7650087299292843,
+      "spec/greedy": 1.6786146225907808,
+      "plain/sampled": 2.237507168274533
+    }
+  },
+  "distribution": {
+    "token_pair_comparison": {
+      "pairs": [
+        [
+          1328,
+          4374
+        ],
+        [
+          2716,
+          2243
+        ],
+        [
+          2716,
+          4087
+        ],
+        [
+          3065,
+          25
+        ],
+        [
+          3065,
+          421
+        ],
+        [
+          3065,
+          1892
+        ],
+        [
+          3372,
+          11
+        ],
+        [
+          3372,
+          1892
+        ],
+        [
+          6038,
+          25
+        ],
+        [
+          6792,
+          318
+        ],
+        [
+          6792,
+          919
+        ],
+        [
+          6792,
+          1892
+        ],
+        [
+          6792,
+          3065
+        ],
+        [
+          6792,
+          7793
+        ],
+        [
+          54513,
+          25
+        ],
+        [
+          54513,
+          1892
+        ]
+      ],
+      "counts": {
+        "plain": [
+          130,
+          666,
+          352,
+          149,
+          738,
+          168,
+          86,
+          1424,
+          0,
+          37,
+          2,
+          4,
+          5,
+          4,
+          34,
+          297
+        ],
+        "spec": [
+          132,
+          825,
+          569,
+          0,
+          1077,
+          153,
+          91,
+          734,
+          60,
+          67,
+          0,
+          9,
+          12,
+          10,
+          36,
+          321
+        ]
+      },
+      "equal_distributions_p": 0.0001,
+      "empirical_total_variation": 0.208984375
+    },
+    "case": "prose/off",
+    "anchor": 279,
+    "continuation_prefix": [
+      2,
+      8169,
+      279,
+      16820,
+      61799,
+      310,
+      10079,
+      21826,
+      10838,
+      234,
+      247,
+      271,
+      20740,
+      3296,
+      0,
+      5514,
+      579
+    ],
+    "conditional_second_token": {
+      "plain": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "one_token",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              130
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "one_token",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              666,
+              352
+            ],
+            "target_probability": [
+              0.6513548646660542,
+              0.34864513533394575
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "one_token",
+            "token_ids": [
+              25,
+              421,
+              1892
+            ],
+            "counts": [
+              149,
+              738,
+              168
+            ],
+            "target_probability": [
+              0.15712928633051312,
+              0.7042046051774811,
+              0.13866610849200586
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "one_token",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              86,
+              1424
+            ],
+            "target_probability": [
+              0.06008665017400762,
+              0.9399133498259924
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "one_token",
+            "token_ids": [
+              318,
+              919,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              37,
+              2,
+              4,
+              5,
+              4
+            ],
+            "target_probability": [
+              0.6344917782010381,
+              0.04056170233363305,
+              0.06687494141326783,
+              0.2059893213115538,
+              0.052082256740507316
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "one_token",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              34,
+              297
+            ],
+            "target_probability": [
+              0.11920292202211755,
+              0.8807970779778823
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.3204
+      },
+      "spec": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "same_verify",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              132
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "same_verify",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              825,
+              569
+            ],
+            "target_probability": [
+              0.6224593312018546,
+              0.37754066879814546
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "same_verify",
+            "token_ids": [
+              421,
+              1892
+            ],
+            "counts": [
+              1077,
+              153
+            ],
+            "target_probability": [
+              0.8670357598021706,
+              0.13296424019782924
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "next_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              68,
+              560
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "same_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              23,
+              174
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              12
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "same_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              48
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "next_verify",
+            "token_ids": [
+              318,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              67,
+              9,
+              12,
+              10
+            ],
+            "target_probability": [
+              0.6628229397012525,
+              0.05440782009326586,
+              0.16758788416417852,
+              0.11518135604130325
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              36,
+              321
+            ],
+            "target_probability": [
+              0.0675466911396291,
+              0.9324533088603709
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.0079
+      }
+    },
+    "draws_per_backend": 4096,
+    "fresh_prefill_parity_draws_per_backend": 8,
+    "spec_prefill_block_vs_one_token_tv": 0.012987908941653956,
+    "plain_vs_spec_prefill_one_token_tv": 0.15649336042835524,
+    "first_step_commit_histogram": {
+      "plain": {
+        "1": 4096
+      },
+      "spec": {
+        "1": 1095,
+        "2": 1664,
+        "3": 1337
+      }
+    },
+    "token_ids": [
+      1328,
+      2716,
+      3065,
+      3372,
+      6038,
+      6792,
+      54513
+    ],
+    "target_probability": {
+      "plain": [
+        0.03407751504260254,
+        0.2518006703619433,
+        0.2518006703619433,
+        0.36636781357173526,
+        0.0,
+        0.014205621746284045,
+        0.08174770891549137
+      ],
+      "spec": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ]
+    },
+    "counts": {
+      "plain": [
+        130,
+        1018,
+        1055,
+        1510,
+        0,
+        52,
+        331
+      ],
+      "spec": [
+        132,
+        1394,
+        1230,
+        825,
+        60,
+        98,
+        357
+      ]
+    },
+    "mc_replicates": 9999,
+    "goodness_of_fit_p": {
+      "plain": 0.8294,
+      "spec": 0.0056
+    },
+    "plain_sampler_on_block_vs_spec": {
+      "counts_plain_sampler": [
+        137,
+        1403,
+        1175,
+        864,
+        80,
+        79,
+        358
+      ],
+      "plain_sampler_goodness_of_fit_p": 0.2297,
+      "equal_distributions_p": 0.3143,
+      "empirical_total_variation": 0.01806640625
+    },
+    "equal_distributions_p": 0.0001,
+    "empirical_total_variation": 0.167236328125,
+    "target_total_variation": 0.153390547621994
+  }
+}

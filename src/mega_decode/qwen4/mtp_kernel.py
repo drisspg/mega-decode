@@ -13,7 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-from mega_decode.megakernel.spec import categorical, probabilities
+from mega_decode.megakernel.sampling import Sampling, sample_logits
 from mega_decode.qwen4 import geometry, mtp
 from mega_decode.qwen4.head_kernel import Head
 from mega_decode.qwen4.indexed_half import IndexedHalf
@@ -155,7 +155,7 @@ class MTPMegakernel:
         self.inputs = MTPInputs(weights)
         config, device = decoder.config, decoder.embed.device
         self.attention = IndexedHalf(config, max_len=cache.max_len, device=device)
-        self.mlp = MlpHalf(config, device=device)
+        self.mlp = MlpHalf(config, device=device, fp8=decoder.fp8)
         self.mixer = Mixer(config, device=device)
         self.head = Head(config, device=device)
         self.kv = cache.k[0], cache.v[0], cache.index_k[0], cache.index_groups[0]
@@ -225,13 +225,13 @@ class MTPMegakernel:
 
     @torch.no_grad()
     def sample(
-        self, anchor: torch.Tensor, pos: torch.Tensor, temperature: float
+        self, anchor: torch.Tensor, pos: torch.Tensor, sampling: Sampling
     ) -> tuple[torch.Tensor, torch.Tensor]:
         rows = []
         for logits, token in self._draft_steps(anchor, pos):
-            q = probabilities(logits, temperature)
+            draw, q = sample_logits(logits, sampling)
             rows.append(q)
-            draw = categorical(q).reshape(1)
+            draw = draw.reshape(1)
             token.copy_(draw if self.token_ids is None else self.token_ids.index_select(0, draw))
         proposals = torch.stack(rows)
         if self.token_ids is not None:

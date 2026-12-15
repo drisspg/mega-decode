@@ -76,6 +76,16 @@ def check_capacity(max_len: int, index_group: int) -> None:
         raise ValueError(f"max_len must be in [1, 1048576] and a multiple of {index_group}")
 
 
+def streams_fp8(device: str | torch.device) -> bool:
+    """SM100 streams packed routed experts through TMA, including the compact MTP layer."""
+    device = torch.device(device)
+    return (
+        device.type == "cuda"
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability(device) == (10, 0)
+    )
+
+
 def runs_on(device: torch.device) -> bool:
     """Whether the decode stages run on ``device``: SM100 or GB10."""
     return (

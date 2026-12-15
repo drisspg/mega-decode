@@ -8,24 +8,35 @@ grid barrier. PLE (when present) precedes this launch and the final mixer/head f
 
 from attn_gym.warpdrive.cache import jit_cache
 
-from mega_decode.qwen4 import common, gdn_half, indexed_half, mlp_half
+from mega_decode.qwen4 import common, gdn_half, geometry, indexed_half, mlp_half
 
 
 class VisitKernel(mlp_half.MlpRows, common.HalfKernel):
-    def __init__(self, hidden: int, rank: int, eps: float, width: int, experts: int, top_k: int):
+    def __init__(
+        self,
+        hidden: int,
+        rank: int,
+        eps: float,
+        width: int,
+        experts: int,
+        top_k: int,
+        fp8: bool = False,
+    ):
         super().__init__(hidden, rank, eps)
+        self.fp8 = self.stream_fp8 = fp8
         self.init_mlp(width, experts, top_k)
 
     def get_name(self):
-        return f"qwen4_visit_{self.kind}_h{self.hidden}_r{self.rank}_i{self.width}_e{self.experts}k{self.top_k}"
+        name = f"qwen4_visit_{self.kind}_h{self.hidden}_r{self.rank}_i{self.width}_e{self.experts}k{self.top_k}"
+        return name + mlp_half.fp8_suffix(self)
 
 
 class GdnVisitKernel(gdn_half.GdnRows, VisitKernel):
     kind = "gdn"
     half_kinds = (gdn_half.GdnKernel, mlp_half.MlpKernel)
 
-    def __init__(self, hidden: int, rank: int, eps: float, width: int, experts: int, top_k: int):
-        super().__init__(hidden, rank, eps, width, experts, top_k)
+    def __init__(self, *args):
+        super().__init__(*args)
         self.init_gdn()
 
 
@@ -33,8 +44,8 @@ class IndexedVisitKernel(indexed_half.IndexedRows, VisitKernel):
     kind = "indexed"
     half_kinds = (indexed_half.IndexedKernel, mlp_half.MlpKernel)
 
-    def __init__(self, hidden: int, rank: int, eps: float, width: int, experts: int, top_k: int):
-        super().__init__(hidden, rank, eps, width, experts, top_k)
+    def __init__(self, *args):
+        super().__init__(*args)
         self.init_indexed()
 
 
@@ -46,9 +57,14 @@ def compile_visit(op: VisitKernel):
 class Visit:
     """Private launch state for one layer kind. Calls must run on one stream, with disjoint
     input and output residuals. The table (not the binary) depends on indexed cache capacity.
+    FP8 experts run on SM100 only, streamed as in ``mlp_half.MlpHalf``.
     """
 
-    def __init__(self, config, *, linear: bool, max_len: int, device="cuda", checked=False):
+    def __init__(
+        self, config, *, linear: bool, max_len: int, device="cuda", checked=False, fp8=False
+    ):
+        if fp8 and not geometry.streams_fp8(device):
+            raise ValueError("FP8 visits require SM100")
         cls = GdnVisitKernel if linear else IndexedVisitKernel
         op = cls.get_or_build(
             config.hidden_size,
@@ -57,6 +73,7 @@ class Visit:
             config.moe_intermediate_size,
             config.num_experts,
             config.experts_per_token,
+            fp8,
             checked=checked,
             alias_check="strict",
         )
@@ -83,7 +100,10 @@ class Visit:
             compile_visit,
             self.launch,
             (layer.attn_hc, layer.mlp_hc),
-            (self.attention_args(layer.mixer, *caches, pos), mlp_half.body_args(layer.moe)),
+            (
+                self.attention_args(layer.mixer, *caches, pos),
+                mlp_half.body_args(layer.moe, self.launch.op.fp8),
+            ),
             h,
             h_out,
         )

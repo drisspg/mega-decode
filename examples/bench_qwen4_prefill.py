@@ -8,6 +8,7 @@ source selected by PYTHONPATH (and python -P), alternating revisions between rou
 
 import hashlib
 import json
+import statistics
 import time
 from pathlib import Path
 from typing import Annotated
@@ -91,7 +92,7 @@ def continue_from_prefill(conversation: driver.Chat, logits: torch.Tensor, lengt
     stops = conversation.model.stops
     while len(reply) < 32 and not stops.intersection(reply):
         conversation.model.backend.reserve_steps(1)
-        conversation.steps(token, rows, 0.0)
+        conversation.steps(token, rows, driver.GREEDY)
         count, *ids = rows[0].tolist()
         if not 1 <= count <= len(ids):
             raise ValueError(f"invalid speculative commit count {count}")
@@ -111,16 +112,29 @@ def main(
         bool,
         typer.Option(help="Compare <=8K logits to eager and generate from the longest prompt."),
     ] = False,
+    samples: Annotated[int, typer.Option(min=1, help="Timed prefills per length.")] = 1,
+    prepare: Annotated[
+        bool, typer.Option(help="Warm the server before the requested sizes and compile order.")
+    ] = True,
 ):
+    if validate and not prepare:
+        raise ValueError("continuation validation requires a prepared decode graph")
     lengths = length or LENGTHS
     if len(set(lengths)) != len(lengths):
         raise ValueError("specify each prompt length only once")
     options = chat.check_options(
         str(checkpoint), chat.DEFAULT_BACKEND, CAPACITY, 0.0, False, None, None
     )
+    torch.cuda.reset_peak_memory_stats()
     model = chat.load_chat_model(checkpoint, options)
     conversation = driver.Chat(model)
-    driver.prepare(conversation, 0.0)
+    load_memory = {
+        "allocated_bytes": torch.cuda.memory_allocated(),
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+    }
+    if prepare:
+        driver.prepare(conversation, options.sampling)
     cases = prompts(model.tokenizer, corpus.read_text(encoding="utf-8-sig"), lengths)
     output = provenance(
         {"benchmark": Path(__file__), "chat": Path(chat.__file__)},
@@ -129,8 +143,11 @@ def main(
             "corpus_sha256": hashlib.sha256(corpus.read_bytes()).hexdigest(),
             "cache_capacity": CAPACITY,
             "backend": chat.DEFAULT_BACKEND,
+            "samples_per_length": samples,
+            "server_prepared": prepare,
         },
     )
+    output["load_memory"] = load_memory
     print(
         f"{chat.__file__}: loaded {checkpoint.name} on {torch.cuda.get_device_name()}", flush=True
     )
@@ -138,26 +155,43 @@ def main(
     for n, ids in cases.items():
         conversation.restart()
         print(f"Warming {n} tokens", flush=True)
-        conversation.prefill(ids)
-        torch.cuda.synchronize()
-        conversation.restart()
+        torch.cuda.reset_peak_memory_stats()
+        warm, count = conversation.prefill(ids)
+        expected = warm.cpu()
+        if count != n or not expected.isfinite().all():
+            raise ValueError(f"invalid warm prefill at {n} tokens")
+        warm_peak = torch.cuda.max_memory_allocated()
+        warm_reserved = torch.cuda.max_memory_reserved()
+        del warm
+        allocated_before = torch.cuda.memory_allocated()
+        times = []
         started_at = time.time()  # correlate with externally sampled GPU clocks/power
-        start = time.perf_counter()
-        logits, count = conversation.prefill(ids)
-        torch.cuda.synchronize()
-        seconds = time.perf_counter() - start
-        assert count == n
+        torch.cuda.reset_peak_memory_stats()
+        for _ in range(samples):
+            conversation.restart()
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            logits, count = conversation.prefill(ids)
+            torch.cuda.synchronize()
+            times.append(time.perf_counter() - start)
+            actual = logits.cpu()
+            if count != n or not torch.equal(actual.view(torch.int32), expected.view(torch.int32)):
+                raise ValueError(f"prefill did not repeat its warm FP32 logits at {n} tokens")
+        seconds = statistics.median(times)
         row = rows[n] = {
             "started_at": started_at,
             "seconds": seconds,
+            "sample_seconds": times,
             "tokens_per_s": n / seconds,
+            "allocated_before_bytes": allocated_before,
+            "warm_peak_allocated_bytes": warm_peak,
+            "warm_peak_reserved_bytes": warm_reserved,
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
             "ids_sha256": hashlib.sha256(
                 torch.tensor(ids, dtype=torch.int32).numpy().tobytes()
             ).hexdigest(),
         }
-        actual = logits.cpu()
-        if not actual.isfinite().all():
-            raise ValueError(f"nonfinite last logits at {n} tokens")
         row["last_logits_sha256"] = hashlib.sha256(actual.numpy().tobytes()).hexdigest()
         row["seed_token"] = actual.argmax().item()
         if validate and n == max(lengths):

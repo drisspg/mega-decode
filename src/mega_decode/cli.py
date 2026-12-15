@@ -1,4 +1,9 @@
-"""Generate or chat with Inkling or Qwen4, serve a streaming endpoint, or launch Pi on one GPU."""
+"""Generate or chat with Inkling or Qwen4, serve a streaming endpoint, or launch Pi on one GPU.
+
+At positive temperature, speculation uses rejection sampling against the filtered target
+distribution. Filters default to off for Inkling and to the checkpoint settings for Qwen4.
+HTTP and Pi ignore per-request sampling fields; set them here at startup.
+"""
 
 import json
 import os
@@ -14,7 +19,7 @@ from typing import Annotated
 import typer
 
 from .inkling.chat import parse_effort
-from .runtime import Backend, Model, Profile, profile
+from .runtime import Backend, Model, Precision, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
 HERE = Path(__file__).parent
@@ -43,8 +48,27 @@ def configure(
             help="Local checkpoint directory (no extra Inkling adapter by default).",
         ),
     ] = None,
+    precision: Annotated[
+        Precision | None,
+        typer.Option(
+            help="Qwen4 Hub checkpoint: fp8 (default, the official FP8 release) or bf16."
+        ),
+    ] = None,
     temperature: Annotated[
-        float | None, typer.Option(min=0, help="Sampling temperature (default 1.0; 0 for greedy).")
+        float | None,
+        typer.Option(
+            min=0, help="0: greedy. Inkling defaults to 1.0; Qwen4 samples per checkpoint."
+        ),
+    ] = None,
+    top_k: Annotated[
+        int | None,
+        typer.Option(help="Keep tokens at or above the Kth logit before top-p (0: off)."),
+    ] = None,
+    top_p: Annotated[
+        float | None,
+        typer.Option(
+            help="Keep the highest-probability tokens until their mass reaches P (1: off)."
+        ),
     ] = None,
     backend: Annotated[
         Backend | None,
@@ -91,6 +115,9 @@ def configure(
         temperature,
         backend,
         draft_vocab,
+        precision=precision,
+        top_k=top_k,
+        top_p=top_p,
         loops=loops,
         parallel_prefill=parallel_prefill,
         adapter=adapter,
@@ -152,7 +179,7 @@ def serve(
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
 ):
-    """Serve a single conversation on the loopback interface."""
+    """Serve one conversation on loopback. Requests cannot override the startup sampling options."""
     selected = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
     with endpoint(selected, port) as httpd:
         typer.echo(f"Listening on http://127.0.0.1:{port}/v1/chat/completions", err=True)
@@ -215,7 +242,7 @@ def pi(
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
 ):
-    """Start Pi here, or answer a single prompt in print mode."""
+    """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""
     if thinking is None and ctx.parent.params["model"] == "qwen4":
         thinking = True
     selected: Profile = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)

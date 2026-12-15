@@ -22,12 +22,12 @@ earlier turn differently, the caches are rebuilt from the start.
 import importlib
 import json
 import logging
-import math
 import os
 import sys
 import time
 import warnings
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -50,7 +50,7 @@ from rich.progress import (
 )
 from rich.text import Text
 
-from .spec import categorical, probabilities
+from .sampling import GREEDY, Sampling, sample_logits
 
 SYNC_EVERY = 8  # positions a replay may feed between host reads of the sampled tokens
 
@@ -94,7 +94,11 @@ class MultiTokenBackend(Protocol):
         """As ``DecodeBackend.kernels``."""
 
     def decode(
-        self, token: torch.Tensor, pos: torch.Tensor, out: torch.Tensor, temperature: float
+        self,
+        token: torch.Tensor,
+        pos: torch.Tensor,
+        out: torch.Tensor,
+        sampling: Sampling,
     ) -> None: ...
 
 
@@ -119,8 +123,8 @@ class ChatModel(Protocol):
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """Feed ``ids`` at positions ``start ..`` into the caches; the last token's logits."""
 
-    def warm_prefill(self) -> None:
-        """Warm the family's prompt kernels before any conversation state is live."""
+    def warm_prefill(self) -> torch.Tensor | None:
+        """Warm the prompt kernels, returning final logits if available to warm sampling."""
 
     def reply_decoder(self) -> Callable[[list[int], bool], str]:
         """A fresh terminal decoder. Given new IDs and a final flag, return text to append."""
@@ -135,7 +139,7 @@ class ChatOptions:
 
     backend: str
     max_len: int = 4096
-    temperature: float = 0.0  # 0: greedy
+    sampling: Sampling = GREEDY
     thinking: bool = False
     verify_tokens: int | None = None  # speculative verify block (anchor + drafts)
     draft_token_ids: tuple[int, ...] | None = None
@@ -224,41 +228,54 @@ def unsupported(reason: str) -> typer.BadParameter:
     return typer.BadParameter(f"{reason}. Supported: {SUPPORTED_MODELS}.", param_hint="--model")
 
 
-def model_config(model: str, *, revision: str | None = None) -> dict:
-    """Read only config.json, not the checkpoint weights."""
+def checkpoint_json(model: str, filename: str, *, revision: str | None) -> dict | None:
+    """Read a checkpoint JSON object; return None only for a confirmed missing file."""
     path = Path(model)
     if path.is_file():
         path = path.parent
     if path.is_dir():
-        config = path / "config.json"
+        config = path / filename
+        try:
+            config.lstat()  # A dangling snapshot symlink is unreadable, not absent.
+        except FileNotFoundError:
+            return None
     else:
         from huggingface_hub import hf_hub_download
         from huggingface_hub.errors import (
             EntryNotFoundError,
             GatedRepoError,
+            HfHubHTTPError,
             HFValidationError,
             RemoteEntryNotFoundError,
             RepositoryNotFoundError,
         )
 
         try:
-            config = Path(hf_hub_download(model, "config.json", revision=revision))
-        except (RepositoryNotFoundError, RemoteEntryNotFoundError, HFValidationError) as error:
-            if isinstance(error, GatedRepoError):  # exists: keep the Hub's access instructions
-                raise unsupported(f"could not fetch {model!r}'s config.json: {error}") from error
-            reason = (
-                f"{model!r} is neither a checkpoint directory nor a Hub repo with a config.json"
-            )
-            raise unsupported(f"{reason} ({type(error).__name__})") from error
-        except (OSError, EntryNotFoundError) as error:  # offline, network, auth
-            raise unsupported(f"could not fetch {model!r}'s config.json: {error}") from error
+            config = Path(hf_hub_download(model, filename, revision=revision))
+        except RemoteEntryNotFoundError:  # An offline cache miss does not establish absence.
+            return None
+        except (EntryNotFoundError, HfHubHTTPError, HFValidationError) as error:
+            reason = str(error)  # Keep the Hub's access or recovery instructions.
+            if isinstance(error, (RepositoryNotFoundError, HFValidationError)) and not isinstance(
+                error, GatedRepoError
+            ):
+                reason = f"neither a checkpoint directory nor a Hub repo ({type(error).__name__})"
+            raise OSError(reason) from error
+    data = json.loads(config.read_text())
+    if not isinstance(data, dict):
+        raise TypeError("expected a JSON object")
+    return data
+
+
+def model_config(model: str, *, revision: str | None = None) -> dict:
+    """Read only config.json, not the checkpoint weights."""
     try:
-        loaded = json.loads(config.read_text())
-    except (OSError, ValueError) as error:
-        raise unsupported(f"{model!r} has no readable config.json ({error})") from error
-    if not isinstance(loaded, dict):
-        raise unsupported(f"{model!r}'s config.json must be an object")
-    return loaded
+        config = checkpoint_json(model, "config.json", revision=revision)
+    except (OSError, TypeError, ValueError) as error:
+        raise unsupported(f"could not read config.json in {model!r}: {error}") from error
+    if config is None:
+        raise unsupported(f"{model!r} does not contain config.json")
+    return config
 
 
 def family_module(model: str, *, revision: str | None = None):
@@ -302,7 +319,7 @@ class Chat:
         self.messages: list[dict] = []
         self.cached: list[int] = []  # token ids whose cache entries are written
         self.pos = torch.zeros(1, device="cuda", dtype=torch.int32)
-        self.graphs: dict[float, tuple] = {}  # temperature -> (graph, token in, rows out)
+        self.graphs: dict[Sampling, tuple] = {}  # policy -> (graph, token in, rows out)
 
     @torch.no_grad()
     def prefill(self, ids: list[int]) -> tuple[torch.Tensor, int]:
@@ -316,7 +333,7 @@ class Chat:
         self.cached = list(ids)
         return logits, len(new)
 
-    def steps(self, token: torch.Tensor, out: torch.Tensor, temperature: float):
+    def steps(self, token: torch.Tensor, out: torch.Tensor, sampling: Sampling):
         """One run's decode steps: each feeds ``token`` at the next position (``self.pos`` + 1,
         on the device) and puts the next token into ``token``, recording the tokens it committed
         in its row of ``out`` (``[count, tokens ...]``; one sampled token in a one-token step,
@@ -325,26 +342,27 @@ class Chat:
         multi = isinstance(backend, MultiTokenBackend)
         for row in out:
             if multi:
-                backend.decode(token, self.pos, row, temperature)
+                backend.decode(token, self.pos, row, sampling)
                 continue
             self.pos.add_(1)
             logits = backend.step(token, self.pos)
-            token.copy_(sample(logits, temperature))
+            token.copy_(sample(logits, sampling))
             row[1].copy_(token[0])
 
     @torch.no_grad()
-    def decoder(self, temperature: float):
+    def decoder(self, sampling: Sampling):
         """``(run, token in, rows out)``: ``run()`` feeds at most SYNC_EVERY positions (and
         at most the backend's ``max_replay_steps`` steps), replaying one CUDA graph when the
         backend is capturable. Each output row is ``[count, tokens ...]``."""
-        if temperature in self.graphs:
-            return self.graphs[temperature]
+        sampling = check_sampling(sampling)
+        if sampling in self.graphs:
+            return self.graphs[sampling]
         backend = self.model.backend
         per_step = self.tokens_per_step()
         steps = min(SYNC_EVERY // per_step, getattr(backend, "max_replay_steps", SYNC_EVERY))
         token = torch.zeros(1, device="cuda", dtype=torch.long)
         out = torch.ones(steps, 1 + per_step, device="cuda", dtype=torch.long)
-        run = partial(self.steps, token, out, temperature)
+        run = partial(self.steps, token, out, sampling)
         reserve = backend.reserve_steps if isinstance(backend, EpochLimitedBackend) else None
         if backend.capturable:
             if reserve is not None:
@@ -369,8 +387,8 @@ class Chat:
                 reserve(steps)
                 launch()
 
-        self.graphs[temperature] = (run, token, out)
-        return self.graphs[temperature]
+        self.graphs[sampling] = (run, token, out)
+        return self.graphs[sampling]
 
     def tokens_per_step(self) -> int:
         """The backend's tokens per step, checked against SYNC_EVERY."""
@@ -381,14 +399,14 @@ class Chat:
         return per_step
 
     def reply(
-        self, prompt: str, max_new_tokens: int | None, temperature: float, on_token
+        self, prompt: str, max_new_tokens: int | None, sampling: Sampling, on_token
     ) -> Reply:
         """Answer ``prompt`` (``generate``). A rejected turn leaves the history unchanged."""
         model = self.model
         self.messages.append({"role": "user", "content": prompt})
         try:
             reply = self.generate(
-                model.prompt_ids(self.messages), max_new_tokens, temperature, on_token
+                model.prompt_ids(self.messages), max_new_tokens, sampling, on_token
             )
         except Exception:
             self.messages.pop()
@@ -406,7 +424,7 @@ class Chat:
         self,
         ids: list[int],
         max_new_tokens: int | None,
-        temperature: float,
+        sampling: Sampling,
         on_token: Callable[[list[int], float], bool | None],
         *,
         on_prefill: Callable[[], bool | None] | None = None,
@@ -416,15 +434,20 @@ class Chat:
         stream before decode overwrites it. Either callback may return False to end the reply.
         ``max_new_tokens``: None decodes until a stop token or full caches."""
         model = self.model
-        check_temperature(temperature)
+        sampling = check_sampling(sampling)
         room = self.room(ids)
         max_new_tokens = room if max_new_tokens is None else max_new_tokens
         if not 0 < max_new_tokens <= room:
             raise CacheFull(f"the conversation would pass max_len = {model.max_len}")
-        run, fed, rows = self.decoder(temperature)  # before prefill: warm-up writes caches
+        # A lazy capture, unlike explicit startup preparation, happens inside a seeded turn.
+        capturing = (
+            sampling.temperature > 0 and model.backend.capturable and sampling not in self.graphs
+        )
+        with _fork_rng(self.pos.device) if capturing else nullcontext():
+            run, fed, rows = self.decoder(sampling)  # before prefill: warm-up writes caches
         start = time.perf_counter()
         logits, prefilled = self.prefill(ids)
-        token = sample(logits, temperature)
+        token = sample(logits, sampling)
         stream = torch.cuda.current_stream(rows.device)
         stream.synchronize()
         prefill_s = time.perf_counter() - start
@@ -489,17 +512,37 @@ class Chat:
         self.messages, self.cached = [], []
 
 
-def check_temperature(temperature: float):
+def check_temperature(temperature: float) -> None:
     """A sampling temperature is finite; 0 (or less) decodes greedily."""
-    if not math.isfinite(temperature):
-        raise typer.BadParameter(f"--temperature must be finite, got {temperature}")
+    if (
+        not isinstance(temperature, (int, float))
+        or isinstance(temperature, bool)
+        or not -sys.float_info.max <= temperature <= sys.float_info.max
+    ):
+        raise typer.BadParameter(f"--temperature must be finite, got {temperature!r}")
 
 
-def sample(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+def check_sampling(sampling: Sampling) -> Sampling:
+    """Validate the public policy and give Dynamo native scalar constants, not NumPy tensors."""
+    temperature, top_k, top_p = sampling
+    check_temperature(temperature)
+    if type(top_k) is not int or top_k < 0:
+        raise typer.BadParameter(f"--top-k must be a nonnegative integer, got {top_k!r}")
+    if isinstance(top_p, bool) or not isinstance(top_p, (int, float)) or not 0 < top_p <= 1:
+        raise typer.BadParameter(f"--top-p must be in (0, 1], got {top_p!r}")
+    return Sampling(float(temperature), top_k, float(top_p))
+
+
+def _fork_rng(device: torch.device):
+    return torch.random.fork_rng(devices=[device] if device.type == "cuda" else [])
+
+
+def sample(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
     """The next token as a one-element device tensor: no host sync."""
-    if temperature <= 0:
+    if sampling.temperature <= 0:
         return logits.argmax().reshape(1)
-    return categorical(probabilities(logits, temperature)).reshape(1)
+    token, _ = sample_logits(logits, sampling)
+    return token.reshape(1)
 
 
 def stats_line(tokens: int, seconds: float, prompt_tokens: int, prefill_s: float) -> Text:
@@ -562,17 +605,23 @@ def compile_kernels(calls: list[tuple]):
     console.print(f"[dim]compiled {kernels} in {time.perf_counter() - start:.0f} s{where}[/]")
 
 
-def prepare(chat: Chat, temperature: float):
+def prepare(chat: Chat, sampling: Sampling):
     """Prepare the family's prompt kernels and its decode graph before accepting requests."""
+    sampling = check_sampling(sampling)
     compile_kernels(chat.model.backend.kernels())
     with console.status("warming up prefill and decode"):
         chat.cached = []  # warm-up overwrites real cache rows
-        chat.model.warm_prefill()
-        chat.decoder(temperature)
+        logits = chat.model.warm_prefill()
+        if logits is not None and sampling.temperature > 0:
+            # Warm the full-vocab seed even with a shortlist. This extra draw must not
+            # advance the RNG beyond what the original decoder warm-up already consumed.
+            with _fork_rng(logits.device):
+                sample(logits, sampling)
+        chat.decoder(sampling)
         torch.cuda.synchronize()
 
 
-def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: float):
+def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, sampling: Sampling):
     """Stream the reply as plain text (appended, so replies taller than the terminal keep
     scrolling), then its stats."""
     decode = chat.model.reply_decoder()
@@ -586,7 +635,7 @@ def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: f
             console.out(text, end="", highlight=False)
             console.file.flush()
 
-    reply = chat.reply(prompt, max_new_tokens, temperature, lambda out, elapsed: write(out))
+    reply = chat.reply(prompt, max_new_tokens, sampling, lambda out, elapsed: write(out))
     write(reply.tokens, final=True)
     console.print()
     console.print(
@@ -594,7 +643,7 @@ def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, temperature: f
     )
 
 
-def run_chat(chat: Chat, model: str, max_new_tokens: int | None, temperature: float) -> None:
+def run_chat(chat: Chat, model: str, max_new_tokens: int | None, sampling: Sampling) -> None:
     """Stream terminal turns against one resident conversation."""
     max_len = chat.model.max_len
     console.print(
@@ -608,14 +657,14 @@ def run_chat(chat: Chat, model: str, max_new_tokens: int | None, temperature: fl
         if not text.strip():
             break
         try:
-            run_turn(chat, text, max_new_tokens, temperature)
+            run_turn(chat, text, max_new_tokens, sampling)
         except CacheFull:
             console.print(
                 f"[yellow]The conversation filled max_len = {max_len}: starting over.[/]"
             )
             chat.restart()
             try:
-                run_turn(chat, text, max_new_tokens, temperature)
+                run_turn(chat, text, max_new_tokens, sampling)
             except CacheFull as error:
                 console.print(f"[red]{error}[/]")
 
@@ -631,6 +680,13 @@ def load_chat(family, model: str, options: ChatOptions, *, revision: str | None 
     with console.status(f"loading {model} for the {options.backend} backend"):
         chat_model = family.load_chat_model(checkpoint, options)
         torch.cuda.synchronize()
+    sampling = options.sampling
+    policy = (
+        f"T={sampling.temperature:g}, top-k={sampling.top_k}, top-p={sampling.top_p:g}"
+        if sampling.temperature > 0
+        else "greedy"
+    )
+    console.print(f"Sampling: {policy}")
     chat = Chat(chat_model)
-    prepare(chat, options.temperature)
+    prepare(chat, sampling)
     return chat

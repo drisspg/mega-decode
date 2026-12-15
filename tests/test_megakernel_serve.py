@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from mega_decode.megakernel.chat import Chat, Reply
+from mega_decode.megakernel.chat import Chat, Reply, Sampling
 from mega_decode.megakernel.serve import EchoedReply, make_handler
 from mega_decode.qwen4.serve import Qwen4Server
 
@@ -53,7 +53,7 @@ class FakeModel:
     def __init__(self):
         self.tokenizer = TinyTokenizer()
         self.prefills = []
-        self.temperatures = []
+        self.policies = []
 
     def prefill(self, ids, start):
         self.prefills.append((start, ids))
@@ -64,18 +64,18 @@ class ScriptedChat(Chat):
 
     def __init__(self, reply=(256, 257, 258)):
         self.model, self.cached = FakeModel(), []
-        self.reply = list(reply)
+        self.tokens = list(reply)
 
-    def generate(self, ids, cap, temperature, on_token, *, on_prefill=None):
-        self.model.temperatures.append(temperature)
+    def generate(self, ids, cap, sampling, on_token, *, on_prefill=None):
+        self.model.policies.append(sampling)
         _, prefilled = self.prefill(ids)
         if on_prefill is not None and on_prefill() is False:
             return Reply([], prefilled, 0.1, 0.0, False)
-        tokens = self.reply[:cap]
+        tokens = self.tokens[:cap]
         for i in range(1, len(tokens) + 1):
-            assert on_token(tokens[:i], 0.01 * i)
+            assert on_token(tokens[:i], 0.01 * i) is not False
         self.cached += tokens
-        return Reply(tokens, prefilled, 0.1, 0.01 * len(tokens), len(tokens) == len(self.reply))
+        return Reply(tokens, prefilled, 0.1, 0.01 * len(tokens), len(tokens) == len(self.tokens))
 
 
 @contextmanager
@@ -127,7 +127,7 @@ def test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo():
 def endpoint():
     chat = ScriptedChat(range(256, 261))
     chat.model.thinking = True
-    with listening(Qwen4Server(chat, temperature=0.7)) as port:
+    with listening(Qwen4Server(chat, sampling=Sampling(0.7, 7, 0.85))) as port:
         yield port, chat.model
 
 
@@ -161,8 +161,8 @@ def stream(port, messages, **options):
 def test_streamed_tool_call_and_next_prefill(endpoint, edited):
     port, model = endpoint
     messages = [{"role": "developer", "content": "Guide"}, {"role": "user", "content": "Where?"}]
-    chunks = stream(port, messages, temperature=0.25)  # startup temperature is authoritative
-    assert model.temperatures == [0.7]
+    chunks = stream(port, messages, temperature=0.25, top_k=1, top_p=0.1)
+    assert model.policies == [Sampling(0.7, 7, 0.85)]  # startup policy is authoritative
     deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
     assert deltas[0] == {"reasoning_content": "checking"}
     [call] = deltas[1]["tool_calls"]

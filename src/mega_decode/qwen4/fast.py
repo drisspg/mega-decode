@@ -61,9 +61,15 @@ def grouped_moe(
     # Radix-sort IDs, not wide integers: one byte covers the checkpoint's 256 experts.
     key_dtype = torch.uint8 if config.num_experts <= 256 else torch.int32
     sorted_experts, order = experts.flatten().to(key_dtype).sort()
+    eager_fp8 = w.gate_up_scale is not None and not torch.compiler.is_compiling()
     ids = None
-    if w.gate_up_scale is not None and tokens * k < config.num_experts:
-        # Short suffixes touch few experts. Avoid expanding a full layer for each one.
+    if (
+        eager_fp8
+        and tokens * k < config.num_experts
+        and x.is_cuda
+        and torch.cuda.get_device_capability(x.device) == (12, 1)
+    ):
+        # GB10 short suffixes touch few experts. The dynamic count cannot run in a CUDA graph.
         active, counts = sorted_experts.unique_consecutive(return_counts=True)
         ids = active.long()
         offsets = counts.cumsum(0, dtype=torch.int32)
@@ -75,7 +81,8 @@ def grouped_moe(
             right=True,
             out_int32=True,
         )
-    expand = expand_experts if w.gate_up_scale is not None and ids is None else ref.expert_matrix
+    # In the compiled MoE the outer graph already fuses block scaling and BF16 rounding.
+    expand = expand_experts if eager_fp8 and ids is None else ref.expert_matrix
     gate_up = expand(w.gate_up, w.gate_up_scale, ids)
     gate, up = grouped_mm(x[order // k], gate_up.transpose(1, 2), offs=offsets).chunk(2, dim=-1)
     down_proj = expand(w.down, w.down_scale, ids)

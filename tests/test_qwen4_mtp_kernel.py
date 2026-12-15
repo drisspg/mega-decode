@@ -6,7 +6,9 @@ import pytest
 import torch
 import triton
 
+from mega_decode.megakernel.sampling import Sampling
 from mega_decode.qwen4 import (
+    fp8_experts,
     head_kernel,
     indexed_half,
     mixer_kernel,
@@ -21,7 +23,7 @@ from mega_decode.qwen4.mtp_kernel import (
     draft_argmax,
 )
 
-from .qwen4_tiny import compare_logits, fp32_copy
+from .qwen4_tiny import compare_logits, fp8_layer, fp32_copy
 
 pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu", "fp32_bf16_matmul_reductions")
 
@@ -97,7 +99,16 @@ def test_draft_argmax_ties_and_partial_tiles_reuse_kernels(triton_compiles):
 
 
 @torch.no_grad()
-def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compiles):
+@pytest.mark.parametrize("compact_fp8", [False, True])
+def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compiles, compact_fp8):
+    oracle, kernels = draft, ref.REFERENCE
+    if compact_fp8:
+        if torch.cuda.get_device_capability() != (10, 0):
+            pytest.skip("only SM100 keeps the draft layer packed")
+        layer = fp8_layer(draft.decoder.layers[0])
+        draft = replace(draft, decoder=replace(draft.decoder, layers=(layer,)))
+        # Model SM100's W8A8 draft experts, including in the FP32 control.
+        oracle, kernels = draft, fp8_experts.KERNELS
     ids, features, positions = target_history(draft, 48)
     decoder = MTPMegakernel(draft, ids, 1)
     declared = set(decoder.kernels())
@@ -111,8 +122,10 @@ def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compil
     )
     hidden, token = features[now : now + 1], ids[now + 1 : now + 2]
     actual = decoder.draft_step(hidden, token, positions[now : now + 1].int())
-    low = mtp.forward_tokens(draft, hidden, token, now, oracle_cache)
-    high = mtp.forward_tokens(fp32_copy(draft), hidden.float(), token, now, high_cache)
+    low = mtp.forward_tokens(oracle, hidden, token, now, oracle_cache, kernels=kernels)
+    high = mtp.forward_tokens(
+        fp32_copy(oracle), hidden.float(), token, now, high_cache, kernels=kernels
+    )
     assert calls == declared
     for got, expected, reference in zip(actual, low, high):
         metrics = compare_logits(got.flatten(), expected.flatten(), reference.flatten())
@@ -121,28 +134,43 @@ def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compil
 
 @torch.no_grad()
 @pytest.mark.parametrize("allowed", [None, [51, 17, 43, 9, 35]])
-def test_sample_replays_conditional_full_vocab_probabilities(draft, allowed):
+@pytest.mark.parametrize(
+    "sampling", [Sampling(0.7), Sampling(0.7, top_k=2)], ids=["plain", "top-k"]
+)
+def test_sample_replays_conditional_full_vocab_probabilities(draft, allowed, sampling):
     ids, features, positions = target_history(draft, 48)
     decoder = MTPMegakernel(draft, ids, 2, draft_token_ids=allowed)
     decoder.context.commit(features[:12], positions[:12])
     anchor, pos = ids[12:13].clone(), positions[12:13].clone()
-    decoder.sample(anchor, pos, 0.7)
+    decoder.sample(anchor, pos, sampling)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        tokens, q = decoder.sample(anchor, pos, 0.7)
+        tokens, q = decoder.sample(anchor, pos, sampling)
     for start in (12, 11):
         anchor.copy_(ids[start : start + 1])
         pos.fill_(start)
-        graph.replay()
+        with torch.random.fork_rng(devices=[anchor.device]):
+            torch.cuda.manual_seed(start)
+            graph.replay()
+        rng = torch.Generator(device=anchor.device).manual_seed(start)
         hidden, token = features[start - 1 : start], anchor
         for i in range(2):
             scores, hidden = decoder.draft_step(hidden, token, (pos - 1 + i).int())
-            if allowed is not None:
-                dense = scores.new_full((draft.decoder.config.vocab_size,), -torch.inf)
-                dense[sorted(allowed)] = scores
-                scores = dense
-            torch.testing.assert_close(q[i], (scores / 0.7).softmax(0))
+            if sampling.top_k:
+                kth = scores.topk(sampling.top_k).values[-1]
+                scores = scores.masked_fill(scores < kth, -torch.inf)
+            expected = (scores / sampling.temperature).softmax(0)
             token = tokens[i : i + 1]
+            if not sampling.top_k:
+                # Preserve temperature-only draws, including the compact shortlist's RNG shape.
+                noise = torch.empty_like(scores, dtype=torch.float64).exponential_(generator=rng)
+                index = (expected / noise).argmax().item()
+                assert token.item() == (index if allowed is None else sorted(allowed)[index])
+            if allowed is not None:
+                dense = scores.new_zeros((draft.decoder.config.vocab_size,))
+                dense[sorted(allowed)] = expected
+                expected = dense
+            torch.testing.assert_close(q[i], expected)
             assert q[i, token] > 0
 
 

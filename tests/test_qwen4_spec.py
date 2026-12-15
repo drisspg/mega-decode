@@ -6,7 +6,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from mega_decode.qwen4 import ref, spec
+from mega_decode.megakernel.sampling import Sampling
+from mega_decode.qwen4 import mtp, ref, spec
 
 from .qwen4_spec_oracle import spec_max_len, speculative_generate
 
@@ -85,6 +86,35 @@ def plain_greedy(model, prompt, capacity, count):
                 model, token, len(prompt) + i, cache, observe=features.append
             )
     return tokens, torch.cat(features)
+
+
+def test_torch_mtp_conditionals_follow_the_sampled_tokens(model):
+    config = replace(CONFIG, layer_types=(ref.INDEXED,), ple_layers=())
+    h = config.hidden_size
+    weights = mtp.MTPWeights(
+        replace(model, config=config, layers=(model.layers[1],)),
+        model.final_mixer.norm[:h], model.final_mixer.norm, model.embed[:h], model.lm_head[:h],
+    )  # fmt: skip
+    tokens = torch.arange(12)
+    drafter = mtp.MTPDrafter(weights, tokens, num_drafts=3)
+    hidden = torch.randn(1, config.hc_size).bfloat16()
+    drafter.commit(hidden, torch.tensor([0]))
+    token = tokens[1:2]
+    sampling = Sampling(1.0, top_k=8)
+    torch.random.default_generator.manual_seed(17)
+    drafts, q = drafter.sample(token, torch.tensor([1]), sampling)
+    assert (drafts[:-1] != q[:-1].argmax(-1)).any()  # Exercise a non-greedy continuation.
+
+    # Teacher-force the actual draws in a fresh MTP cache; compare each filtered row.
+    cache = ref.Qwen4Cache.empty(config, len(tokens), device="cpu")
+    for i in range(drafter.num_drafts):
+        logits, hidden = mtp.forward_tokens(weights, hidden, token, i, cache)
+        scores = logits[0]
+        kth = scores.topk(sampling.top_k).values[-1]
+        expected = scores.masked_fill(scores < kth, -torch.inf).softmax(0)
+        torch.testing.assert_close(q[i], expected)
+        token = drafts[i : i + 1]
+        assert q[i, token] > 0
 
 
 @pytest.mark.parametrize("chunk", [1, None], ids=["one-token", "whole-block"])

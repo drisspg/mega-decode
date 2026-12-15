@@ -1,0 +1,217 @@
+{
+  "scope": "Offline compiler-output comparison of production Qwen4 CuTeDSL kernels and the two handwritten MTP Triton kernels, not of the new Inductor-generated sampler. No GB10 hardware execution, SASS or quality claim.",
+  "cutedsl": {
+    "arms": {
+      "sm_100a": {
+        "by_kind": {
+          "BF16": {
+            "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+            "default_width": 3,
+            "manifest_sha256": "87c44da4c7655e1466bab5b540dd4b6bdb4405703dee43ab0aab786d3239044a",
+            "max_len": 524288,
+            "modules": 21
+          },
+          "FP8": {
+            "checkpoint": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+            "default_width": 3,
+            "manifest_sha256": "54b24a8451fd1f0130ec127d7bf3b943d6a249b68dc27da7fa5a89b388f0c13f",
+            "max_len": 524288,
+            "modules": 22
+          }
+        },
+        "imports_verified": {
+          "base": 60,
+          "selected": 61
+        },
+        "manifest_sha256": "6fcfdfe4e05741778ba840976569542a779aa3bfcc2192a73b1d121e0c2a6a9c",
+        "modules": 26,
+        "nbytes": 7573903,
+        "opted_smem_bytes": 232448,
+        "sm_count": 152,
+        "suites": {
+          "BF16/T=1": {
+            "manifest_sha256": "d9c13f1064691c860e04e5338c9c837bc165386162d69a9b2f0fce3ff958ee5d",
+            "modules": 12
+          },
+          "BF16/T=2": {
+            "manifest_sha256": "ca96915aa337791afe46a89238c2b9f5ee4238e07435f1ddd16cde41720d862f",
+            "modules": 13
+          },
+          "BF16/T=3": {
+            "manifest_sha256": "49f32c5c7ae54fb80d5d289afb8904b514e3b0bd5c38787c679443be575c7f60",
+            "modules": 13
+          },
+          "BF16/T=4": {
+            "manifest_sha256": "45be3faa64ce38df795d494592f923e259386b1aa186da843b86e5c72c0d59e2",
+            "modules": 13
+          },
+          "FP8/T=1": {
+            "manifest_sha256": "230bdcc2de5668dc4669f442ffd638ad1e3115507c0b4dbc2a02f22eff26fd89",
+            "modules": 12
+          },
+          "FP8/T=2": {
+            "manifest_sha256": "6bd7b47da6cd452b396235f29595211ec008e5e6597e6074be10cc7f3a47e5bf",
+            "modules": 13
+          },
+          "FP8/T=3": {
+            "manifest_sha256": "670b38fcf46820b5373ff9174c56282a19026a6d55adec50c6073fcf991cddda",
+            "modules": 13
+          },
+          "FP8/T=4": {
+            "manifest_sha256": "b15230e6d9d78c49dc8e6af4666817d29dc5bb27d0e91db2a93806904e18bc1f",
+            "modules": 13
+          }
+        }
+      },
+      "sm_121a": {
+        "by_kind": {
+          "FP8": {
+            "checkpoint": "96ea0a8503cae69ab63ba4710bce595e50d2998e",
+            "default_width": 3,
+            "manifest_sha256": "4e03538b04830d3f2e188f203c847b85e3c234c2ad3e313873d40e67596ed9cb",
+            "max_len": 32768,
+            "modules": 22
+          }
+        },
+        "imports_verified": {
+          "base": 60,
+          "selected": 61
+        },
+        "manifest_sha256": "4e03538b04830d3f2e188f203c847b85e3c234c2ad3e313873d40e67596ed9cb",
+        "modules": 22,
+        "nbytes": 6172098,
+        "opted_smem_bytes": 101376,
+        "sm_count": 48,
+        "suites": {
+          "FP8/T=1": {
+            "manifest_sha256": "9f150e1dfa4ead851ad6483d29d8274f6bb649564d1e37a95d8c833be880d9c0",
+            "modules": 12
+          },
+          "FP8/T=2": {
+            "manifest_sha256": "7eb62e425d136d82e230c6ddcf9219c32d39a97221a8b27b006bd53b794b0ee4",
+            "modules": 13
+          },
+          "FP8/T=3": {
+            "manifest_sha256": "ac23f1c93814ac88a5320f376013432054ced7321904c496e065d36f30ea55dd",
+            "modules": 13
+          },
+          "FP8/T=4": {
+            "manifest_sha256": "b51b37a1640ac867e08765e364c2c7ab0bf9dc87ade6e910042e53ffb4e1117c",
+            "modules": 13
+          }
+        }
+      }
+    },
+    "identical_modules": 48,
+    "manifest_sha256": "a65819c7e8566cc4f993d902f878b1736f42727b8ae525cd5ac2b77fce0ec74b",
+    "snapshots": {
+      "base": {
+        "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+        "source_files": 91,
+        "src_tree": "a4be831090296a3728721c2a989fee4611f828a3"
+      },
+      "selected": {
+        "commit": "d5c0ff7b57e87da79f9e3d9b39adf863ae1e4c25",
+        "source_files": 92,
+        "src_tree": "5a4be843ed8e94fbb0ad39ffd461bcae815f0aca"
+      }
+    },
+    "triton": {
+      "_draft_argmax": {
+        "ast_sha256": "8e0d315f9d1892fa947ad782ab7b406d91eaa94299533ee1a2500f6d6f393691",
+        "text_sha256": "b749115c5ce581622693a9a114c669f6d748e2277586aaa1137d140a7a70fbe5"
+      },
+      "_norm_rows": {
+        "ast_sha256": "6dfbb929a7bab7d245807bee6c1ee45d3a6b36ae801fc1d8c77f0c48928eff85",
+        "text_sha256": "e1e4f8938c7a2d5acd8ad3d967fbb364debf0ceb8e02c62efac40a9b0d1ff763"
+      }
+    },
+    "versions": {
+      "attn-gym": "0.0.22.dev34+gf08d50c05",
+      "cuda-bindings": "13.5.1",
+      "nvidia-cutlass-dsl": "4.8.1",
+      "safetensors": "0.8.0",
+      "torch": "2.15.0",
+      "triton": "3.9.0"
+    }
+  },
+  "mtp_triton": {
+    "checkpoints": {
+      "BF16": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B",
+        "config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+        "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+      },
+      "FP8": {
+        "checkpoint": "Qwen/Qwen4-35B-A3B-FP8",
+        "config_sha256": "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f",
+        "revision": "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+      }
+    },
+    "distinct_ptx_payloads": 10,
+    "full_rows": 248320,
+    "limits": "Only two handwritten Triton kernels in qwen4/mtp_kernel.py at these dispatches. Neither tested vocabulary uses the single-tile argmax path. No GPU launches, SASS or runtime/numerical/performance/Inductor comparison.",
+    "manifest_sha256": "1029371ed6e41d621adf83afb7a46d50df6bec1772d8618f7d04e8a1c73addc3",
+    "method": [
+      "git archive <commit> src examples/draft_vocab/ids_comb-96.json, imported in separate processes at the same source/src path. Checked each imported project file and shortlist against its exact Git blob.",
+      "Greedy MTPMegakernel.propose on torch meta storage; real pinned checkpoint configs/headers and MTP weight loader. Out-of-scope GEMVs and repair are no-ops; device admission permits meta. No device data or computations are needed to bind the two Triton kernels.",
+      "Captured genuine launch arguments, including draft slices; native JIT binder and _pack_args see tiny CPU pointers with the matching dtype and byte offset modulo 16. Full signatures/constexprs/attrs/options and per-call grids/bounds in {base,selected}/index.json.",
+      "triton.compile(ASTSource(...), GPUTarget(\"cuda\", arch, 32), packed options), cold isolated caches, TRITON_ALWAYS_COMPILE=1, TRITON_DISABLE_LINE_INFO=1, no overrides, CUDA hidden and Triton active driver disabled. Checked .target, absence of .file/.loc, compared raw cache .ptx bytes without normalization.",
+      "Both checkpoints yield the same MTP argument types for these kernels. Both were cross-compiled on both architectures; BF16 sm_121a is not a claim of model fit or hardware validation."
+    ],
+    "pairs": 18,
+    "ptxas": {
+      "100": "13.4",
+      "121": "13.4"
+    },
+    "raw_ptx_sha256": {
+      "sm_100a/_draft_argmax/full-final.out16": "53606b85bb9caa4e86d60e84c5e8381efcaccf85b5d2de3d84beff2e4784c4fe",
+      "sm_100a/_draft_argmax/full-final.out8": "53606b85bb9caa4e86d60e84c5e8381efcaccf85b5d2de3d84beff2e4784c4fe",
+      "sm_100a/_draft_argmax/short-final.out16": "c741bf5dbb169c423f26481d4141ae5281c18f7325cacc4ee148a726fa0a29fa",
+      "sm_100a/_draft_argmax/short-final.out8": "c741bf5dbb169c423f26481d4141ae5281c18f7325cacc4ee148a726fa0a29fa",
+      "sm_100a/_draft_argmax/tile.out16": "5b9c4a95184b14167adaaab6d7dbb6455a9c83354fa367eba3a51739005d952f",
+      "sm_100a/_norm_rows/scale.token16": "315422c172a22e9042e5991140ee626895b0f2a411af5d0a9424fdd527dcebc0",
+      "sm_100a/_norm_rows/scale.token8": "315422c172a22e9042e5991140ee626895b0f2a411af5d0a9424fdd527dcebc0",
+      "sm_100a/_norm_rows/square.token16": "c8d88ac8328fed6c37db7b8f9d72c3ce71f7a77dbbc65c57bad0452ba4b3648d",
+      "sm_100a/_norm_rows/square.token8": "c8d88ac8328fed6c37db7b8f9d72c3ce71f7a77dbbc65c57bad0452ba4b3648d",
+      "sm_121a/_draft_argmax/full-final.out16": "26f8abbb19074eddd1b718e363fb4da1fcabc39e2475f79259e8772de1439ca3",
+      "sm_121a/_draft_argmax/full-final.out8": "26f8abbb19074eddd1b718e363fb4da1fcabc39e2475f79259e8772de1439ca3",
+      "sm_121a/_draft_argmax/short-final.out16": "8f3aa24db5a4ca7e1b15e84b55177e87458fb87bd55728571ca06420e4f1d234",
+      "sm_121a/_draft_argmax/short-final.out8": "8f3aa24db5a4ca7e1b15e84b55177e87458fb87bd55728571ca06420e4f1d234",
+      "sm_121a/_draft_argmax/tile.out16": "93e6723a62787df07b338dde5f5abb95d1aad03c8abf71f0f4534a994c2e32a4",
+      "sm_121a/_norm_rows/scale.token16": "3c37d4c6713f417431d2f38a739c01d3e2c64ddb1b971510c8e54e70d72abd8e",
+      "sm_121a/_norm_rows/scale.token8": "3c37d4c6713f417431d2f38a739c01d3e2c64ddb1b971510c8e54e70d72abd8e",
+      "sm_121a/_norm_rows/square.token16": "951c927322399d7a1fd71795d7fa475edeea2905c6f4b49dc58c8f43d8d9231e",
+      "sm_121a/_norm_rows/square.token8": "951c927322399d7a1fd71795d7fa475edeea2905c6f4b49dc58c8f43d8d9231e"
+    },
+    "result": "All compared raw PTX files are byte-identical across snapshots.",
+    "shortlist": {
+      "file": "examples/draft_vocab/ids_comb-96.json",
+      "rows": 98304,
+      "sha256": "32559aca4422518bfd00df0c96c57a0e9eef3e726554fddde9c36a20d14c551a"
+    },
+    "snapshots": {
+      "base": {
+        "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+        "imports_checked": 11,
+        "mtp_kernel_sha256": "508267e2e0ad2bdc8e301213aa10821104768e9781af656fe54003f522e0a787"
+      },
+      "selected": {
+        "commit": "d5c0ff7b57e87da79f9e3d9b39adf863ae1e4c25",
+        "imports_checked": 11,
+        "mtp_kernel_sha256": "49459904682f5db8fa2d85844e12586e6bccb6a12f02d9d3cf72d9b6d696b242"
+      }
+    },
+    "targets": [
+      "sm_100a",
+      "sm_121a"
+    ],
+    "torch": "2.15.0+cu132",
+    "triton": "3.9.0",
+    "verify_widths": [
+      2,
+      3,
+      4
+    ]
+  }
+}

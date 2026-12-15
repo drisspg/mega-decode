@@ -21,6 +21,7 @@ from .qwen4.serve import Qwen4Server
 
 Model = Literal["inkling", "qwen4"]
 Backend = Literal["megakernel", "megakernel-spec", "spark"]
+Precision = Literal["fp8", "bf16"]
 
 
 @dataclass(frozen=True)
@@ -36,13 +37,13 @@ class Profile(ABC):
     def load(self) -> driver.Chat: ...
 
     def generate(self, prompt: str, max_tokens: int) -> None:
-        driver.run_turn(self.load(), prompt, max_tokens, self.settings.temperature)
+        driver.run_turn(self.load(), prompt, max_tokens, self.settings.sampling)
 
     def chat(self, max_tokens: int | None) -> None:
-        driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.temperature)
+        driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.sampling)
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
-        return serve.make_handler(self.server(self.load(), self.settings.temperature))
+        return serve.make_handler(self.server(self.load(), self.settings.sampling))
 
 
 def prepare_runtime() -> None:
@@ -79,6 +80,9 @@ def profile(
     backend: Backend | None = None,
     draft_vocab: Path | None = None,
     *,
+    precision: Precision | None = None,
+    top_k: int | None = None,
+    top_p: float | None = None,
     max_len: int | None = None,
     verify_tokens: int | None = None,
     thinking: bool | None = None,
@@ -88,8 +92,6 @@ def profile(
     reasoning_effort: str | None = None,
     show_thinking: bool = False,
 ) -> Profile:
-    if temperature is None:
-        temperature = 1.0
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     if model == "qwen4":
@@ -102,17 +104,23 @@ def profile(
         ):
             if value is not None:
                 raise typer.BadParameter(f"{name} applies only to --model inkling")
+        if checkpoint is not None and precision is not None:
+            raise typer.BadParameter(
+                "--precision selects a Hub checkpoint; omit it with --checkpoint"
+            )
         spark = torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
         if backend is None:
             backend = qwen4_chat.DEFAULT_BACKEND
         if max_len is None:
             max_len = 32768 if spark else 524288
-        model_id = str(checkpoint or (qwen4_ref.FP8_MODEL if spark else QWEN4_MODEL))
+        model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
         settings = qwen4_chat.check_options(
             model_id,
             backend=backend,
             max_len=max_len,
             temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
             thinking=bool(thinking),
             verify_tokens=verify_tokens,
             draft_vocab=draft_vocab,
@@ -120,7 +128,11 @@ def profile(
         )
         return Qwen4(model_id, settings)
 
-    for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
+    for name, value in (
+        ("--draft-vocab", draft_vocab),
+        ("--thinking", thinking),
+        ("--precision", precision),
+    ):
         if value is not None:
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
     if backend == "spark":
@@ -154,7 +166,13 @@ def profile(
         max_len=max_len,
         adapter=adapter or None,
         reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
-        temperature=temperature,
+        sampling=driver.check_sampling(
+            driver.Sampling(
+                1.0 if temperature is None else temperature,
+                0 if top_k is None else top_k,
+                1.0 if top_p is None else top_p,
+            )
+        ),
         verify_tokens=verify_tokens,
         parallel_prefill=bool(parallel_prefill),
         loops=loops,

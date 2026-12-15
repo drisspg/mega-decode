@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from mega_decode.qwen4 import ref
+from mega_decode.qwen4 import geometry, ref
 from mega_decode.qwen4.tma_mlp import BlockMlpHalf
 
 from .test_qwen4_block_mlp import error_budget, fp32_moe, mlp_layer
@@ -61,7 +61,9 @@ def test_replay_changes_union_and_layer(tokens, checked):
 
 @torch.inference_mode()
 @pytest.mark.parametrize("tokens", [2, 3, 4])
-def test_fp8_block_replay_matches_expanded_experts(tokens):
+def test_fp8_block_replay_matches_expanded_experts(tokens, monkeypatch):
+    # SM100 has its own W8A8 coverage; exercise the direct GB10 W8A16 schedule here.
+    monkeypatch.setattr(geometry, "streams_fp8", lambda device: False)
     torch.manual_seed(17)
     c, hc, w = mlp_layer(16)
 

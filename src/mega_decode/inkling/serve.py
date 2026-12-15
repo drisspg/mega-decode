@@ -14,7 +14,7 @@ import uuid
 from mega_decode.inkling import ref
 from mega_decode.inkling.chat import PART, parse_effort
 from mega_decode.megakernel import serve
-from mega_decode.megakernel.chat import Chat
+from mega_decode.megakernel.chat import Chat, Sampling
 
 MODEL = "thinkingmachines/Inkling-2-Mini"
 # A LoRA of MODEL's attention trained with RL for pi at reasoning effort high.
@@ -90,8 +90,8 @@ class ReplyParser(serve.StreamingReply):
 
 
 class Server(serve.Server):
-    def __init__(self, chat: Chat, temperature: float):
-        super().__init__(chat, temperature)
+    def __init__(self, chat: Chat, sampling: Sampling):
+        super().__init__(chat, sampling)
         cache = chat.model.cache
         self.rings = (cache.conv_k, cache.conv_v, cache.conv_attn, cache.conv_mlp)
         self.saved = tuple(ring.new_empty(ring.shape) for ring in self.rings)

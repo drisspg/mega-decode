@@ -5,7 +5,7 @@
 Context includes the token being decoded. Each CUDA graph repeatedly rewrites only that
 position: fixed input pointers, identical prefix state and actual routing. Timings cover
 whole graph replays, without per-kernel Python dispatch, sampling, or prefill. Weights may
-stream from DRAM; no cache flush or clock lock is requested. The real checkpoint's modeled
+stream from DRAM; no cache flush or clock lock is requested. The BF16 checkpoint's modeled
 minimum traffic is 6.80/6.82 GB per token at 1K/8K respectively (about 0.85 ms at the
 GB200's nominal 8 TB/s, not a timing).
 """
@@ -28,7 +28,7 @@ from mega_decode.megakernel.bench_support import (
     replay_timed,
     settle,
 )
-from mega_decode.qwen4 import fast, geometry, prefill, ref
+from mega_decode.qwen4 import fast, fp8_experts, geometry, prefill, ref
 from mega_decode.qwen4.runner import Qwen4Megakernel
 
 
@@ -97,7 +97,8 @@ def benchmark_context(
                 modes[f"gdn-{linear}/indexed-{indexed}"] = tuple(
                     linear if kind == ref.LINEAR else indexed for kind in c.layer_types
                 )
-    labels = schedules or ["staged", "visit", "megakernel"]
+    w8a8 = weights.fp8 and geometry.streams_fp8(prompt.device)
+    labels = schedules or (["visit", "megakernel"] if w8a8 else ["staged", "visit", "megakernel"])
     if missing := set(labels) - modes.keys():
         raise ValueError(f"unknown schedules {sorted(missing)}; choose from {sorted(modes)}")
     runners = {
@@ -109,8 +110,16 @@ def benchmark_context(
         for name in labels
     }
     eager = partial(fast.decode_step, weights, token, pos, baseline)
-    expected = eager()
-    graphs = {"torch": capture(eager, 1)}
+    torch_logits = eager()
+    # The capturable torch backend uses BF16 activations. Compare W8A8 against its own
+    # mathematical oracle outside capture: active-expert selection synchronizes to the host.
+    expected = (
+        ref.forward_tokens(weights, token, pos, baseline, kernels=fp8_experts.KERNELS)
+        if w8a8
+        else torch_logits
+    )
+    torch_label = "torch_w8a16" if w8a8 else "torch"
+    graphs = {torch_label: capture(eager, 1)}
     compile_s, parity = {}, {}
     for label, runner in runners.items():
         start = time.perf_counter()
@@ -127,7 +136,7 @@ def benchmark_context(
         if not math.isfinite(max_error) or gap > max_error:
             raise RuntimeError(
                 f"context {context}: {label} prediction {prediction}, "
-                f"oracle gap {gap}, max error {max_error}, torch top two {expected.topk(2)}"
+                f"oracle gap {gap}, max error {max_error}, oracle top two {expected.topk(2)}"
             )
         parity[label] = {
             "prediction": prediction,
@@ -149,7 +158,7 @@ def benchmark_context(
             round_ms[name].append(stats.median_us / 1_000)
     launches, timelines = {}, {}
     for name, graph in graphs.items():
-        if timeline and name != "torch":
+        if timeline and name != torch_label:
             timelines[name] = graph_nodes(graph.graph)
             launches[name] = len(timelines[name])
         else:
@@ -160,7 +169,9 @@ def benchmark_context(
         "context": context,
         "capacity": capacity,
         "token": token.item(),
-        "torch_prediction": expected.argmax().item(),
+        "torch_prediction": torch_logits.argmax().item(),
+        "parity_oracle": "torch_w8a8" if w8a8 else "torch",
+        "oracle_prediction": expected.argmax().item(),
         "parity": parity,
         "compile_or_cache_load_s": compile_s,
         "launches_per_step": launches,
@@ -188,9 +199,9 @@ def main(
     schedule: Annotated[
         list[str] | None,
         typer.Option(
-            help="Repeat to compare schedules: staged, visit, megakernel (the default set; "
-            "megakernel is the runner's default, two fused halves per layer), halves (that "
-            "schedule by name), or gdn-{halves,visit}/indexed-{staged,mlp,halves,visit} for two "
+            help="Repeat to compare schedules: staged, visit, megakernel (the BF16 default set; "
+            "SM100 FP8 omits staged), halves (the default megakernel schedule "
+            "by name), or gdn-{halves,visit}/indexed-{staged,mlp,halves,visit} for two "
             "different modes."
         ),
     ] = None,

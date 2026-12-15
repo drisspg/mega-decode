@@ -1,0 +1,756 @@
+{
+  "scope": "GB200 W8A8 decode: sampled CTAs, actual SASS, activation/scale handoff and output comparisons. Stress is empirical, not a proof of global ordering. No performance timing inferred from instrumented launches.",
+  "evidence_archive": {
+    "root": "~/meta/mega-decode/agent_space/qwen4-fp8-evidence",
+    "source_summaries_sha256": {
+      "t1/final.json": "63027d2e6d238a311eeeaed4538fec51cda85803e677f4a7edfa429cb29dca1e",
+      "t3/summary.json": "f921dd6fb04ec5391559ee28ea5f5ef2d27558585e13382839a2846508f94ea1",
+      "t3/summary-compact.json": "e71c23a1783a8572cd1066af264e0747cd8b87890bf16f6319df3b202f44887c"
+    },
+    "contents": "The committed results below are self-contained; the local archive holds the original per-case summaries, validators, schedules and command scripts."
+  },
+  "single_token_and_visits": {
+    "conclusion": "GB200 CUDA-core W8A8 single-token schedule matches the independent sparse numeric policy on MLPhalf and both visits; no corruption or stable-PC hang observed. The H=I=768 unwritten activation-tail read was reproduced before fcdaeea, absent after it.",
+    "reported": {
+      "mlp": {
+        "commit": "fcdaeea9ff403582df7833dc40942d651f58482c",
+        "name": "qwen4_mlp_half_h768_r256_i768_e16k4_fp8a",
+        "cubin_sha256": "2cd87ec0c24d30d934b3f155213a997baf7eca197d8a1739e930ce519b6a7806",
+        "ptx_sha256": "13ff27a5ba3d82abf08334c710a0bf777f7697504195363df157303fd698c980",
+        "cta": 14,
+        "grid_ctas": 32,
+        "ring": 3,
+        "stages": 28,
+        "wraps": 9,
+        "packed": {
+          "gate_up": 12,
+          "down": 8
+        },
+        "packed_valid_bytes": 245760,
+        "packed_releases": {
+          "gate_up": 96,
+          "down": 64
+        },
+        "activation_payloads": [
+          {
+            "kind": "gate_up",
+            "expert": 6,
+            "slot": 0,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 6,
+            "slot": 0,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 11,
+            "slot": 1,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 12,
+            "slot": 2,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 12,
+            "slot": 2,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 13,
+            "slot": 3,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          },
+          {
+            "kind": "down",
+            "expert": 6,
+            "slot": 0,
+            "bytes": {
+              "codes": 1536,
+              "scales": 24
+            },
+            "crosswarp_pairs": {
+              "codes": 21,
+              "scales": 21
+            }
+          }
+        ],
+        "routed_ids": [
+          6,
+          11,
+          12,
+          13
+        ],
+        "wrong_BF16_running_sum_changes": 111,
+        "stable_pc": "Completed without a stable-PC deadlock report; non-sampled CTAs not independently observed",
+        "original_sparse_race_status": "unverifiable",
+        "original_sparse_race_blocker": [
+          "unverifiable: executed call at 0x82c0"
+        ],
+        "regular_input_race_status": "clean",
+        "regular_input_race_active_rules": {
+          "races": false,
+          "completion": true,
+          "counters": true,
+          "init": true
+        },
+        "regular_input_race_blockers": {
+          "races": [
+            "unbounded acquire: LDG.E.64.STRONG.GPU",
+            "unbounded acquire: LDG.E.ENL2.256.STRONG.GPU"
+          ],
+          "completion": [],
+          "counters": [],
+          "init": []
+        },
+        "regular_input_async": {
+          "modelled": 28,
+          "unmodelled": {}
+        },
+        "regular_input_mbarriers": {
+          "accounted": 6,
+          "skipped": 0,
+          "arrivals_attributed": true,
+          "early_wait_skips": 0
+        },
+        "advisories": {
+          "verdict": "clean",
+          "advisory_unwritten_load_records": 0,
+          "errors_unwritten_async_reads": 0,
+          "exit_store_warnings": 0,
+          "mbarrier_warnings": [],
+          "advisory_pcs": [],
+          "advisory_base_offsets": []
+        },
+        "role_delay_trials": 51,
+        "role_delay_failures": 0,
+        "role_delay_enabled_sites": [
+          437
+        ]
+      },
+      "gdn": {
+        "commit": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+        "name": "qwen4_visit_gdn_h1024_r256_i512_e16k4_fp8a",
+        "cubin_sha256": "02b6e59b9b17139ca6edef6d8ad4eff68b4b4d972cbc739d0b5bc467e58254fd",
+        "ptx_sha256": "535088436a52b01a42a399c280b08dd58e334a96c6d3121a02cfcd908fd35ab5",
+        "cta": 60,
+        "grid_ctas": 64,
+        "ring": 4,
+        "stages": 48,
+        "wraps": 11,
+        "packed": {
+          "gate_up": 4,
+          "down": 4
+        },
+        "packed_valid_bytes": 131072,
+        "packed_releases": {
+          "gate_up": 32,
+          "down": 32
+        },
+        "activation_payloads": [
+          {
+            "kind": "gate_up",
+            "expert": 1,
+            "slot": 0,
+            "bytes": {
+              "codes": 2048,
+              "scales": 32
+            },
+            "crosswarp_pairs": {
+              "codes": 28,
+              "scales": 28
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 8,
+            "slot": 2,
+            "bytes": {
+              "codes": 2048,
+              "scales": 32
+            },
+            "crosswarp_pairs": {
+              "codes": 28,
+              "scales": 28
+            }
+          },
+          {
+            "kind": "down",
+            "expert": 1,
+            "slot": 0,
+            "bytes": {
+              "codes": 1024,
+              "scales": 16
+            },
+            "crosswarp_pairs": {
+              "codes": 14,
+              "scales": 14
+            }
+          }
+        ],
+        "routed_ids": [
+          1,
+          2,
+          8,
+          12
+        ],
+        "wrong_BF16_running_sum_changes": 160,
+        "stable_pc": "Completed without a stable-PC deadlock report; non-sampled CTAs not independently observed",
+        "original_sparse_race_status": "unverifiable",
+        "original_sparse_race_blocker": [
+          "unverifiable: executed call at 0x15f80"
+        ],
+        "regular_input_race_status": "clean",
+        "regular_input_race_active_rules": {
+          "races": false,
+          "completion": true,
+          "counters": true,
+          "init": true
+        },
+        "regular_input_race_blockers": {
+          "races": [
+            "unbounded acquire: LDG.E.64.STRONG.GPU",
+            "unbounded acquire: LDG.E.ENL2.256.STRONG.GPU",
+            "unbounded acquire: LDG.E.128.STRONG.GPU"
+          ],
+          "completion": [],
+          "counters": [],
+          "init": []
+        },
+        "regular_input_async": {
+          "modelled": 48,
+          "unmodelled": {}
+        },
+        "regular_input_mbarriers": {
+          "accounted": 8,
+          "skipped": 0,
+          "arrivals_attributed": true,
+          "early_wait_skips": 0
+        },
+        "advisories": {
+          "verdict": "clean",
+          "advisory_unwritten_load_records": 0,
+          "errors_unwritten_async_reads": 0,
+          "exit_store_warnings": 0,
+          "mbarrier_warnings": [],
+          "advisory_pcs": [],
+          "advisory_base_offsets": []
+        },
+        "role_delay_trials": 51,
+        "role_delay_failures": 0,
+        "role_delay_enabled_sites": [
+          617
+        ]
+      },
+      "indexed": {
+        "commit": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+        "name": "qwen4_visit_indexed_h2048_r256_i512_e16k4_fp8a",
+        "cubin_sha256": "b4936d817101abd02e1a45e271bd1f5cc0f2c6e35c45afed8955ed7828037bd2",
+        "ptx_sha256": "f7df3611e8188484db14bd711b628a56672aa9dbbad1a618e929815319104518",
+        "cta": 61,
+        "grid_ctas": 64,
+        "ring": 4,
+        "stages": 84,
+        "wraps": 20,
+        "packed": {
+          "gate_up": 8,
+          "down": 4
+        },
+        "packed_valid_bytes": 196608,
+        "packed_releases": {
+          "gate_up": 64,
+          "down": 32
+        },
+        "activation_payloads": [
+          {
+            "kind": "gate_up",
+            "expert": 2,
+            "slot": 0,
+            "bytes": {
+              "codes": 4096,
+              "scales": 64
+            },
+            "crosswarp_pairs": {
+              "codes": 56,
+              "scales": 56
+            }
+          },
+          {
+            "kind": "gate_up",
+            "expert": 11,
+            "slot": 2,
+            "bytes": {
+              "codes": 4096,
+              "scales": 64
+            },
+            "crosswarp_pairs": {
+              "codes": 56,
+              "scales": 56
+            }
+          },
+          {
+            "kind": "down",
+            "expert": 10,
+            "slot": 1,
+            "bytes": {
+              "codes": 1024,
+              "scales": 16
+            },
+            "crosswarp_pairs": {
+              "codes": 14,
+              "scales": 14
+            }
+          }
+        ],
+        "routed_ids": [
+          2,
+          10,
+          11,
+          14
+        ],
+        "wrong_BF16_running_sum_changes": 318,
+        "stable_pc": "Completed without a stable-PC deadlock report; non-sampled CTAs not independently observed",
+        "original_sparse_race_status": "unverifiable",
+        "original_sparse_race_blocker": [
+          "unverifiable: executed call at 0x333b0"
+        ],
+        "regular_input_race_status": "clean",
+        "regular_input_race_active_rules": {
+          "races": false,
+          "completion": true,
+          "counters": true,
+          "init": true
+        },
+        "regular_input_race_blockers": {
+          "races": [
+            "unbounded acquire: LDG.E.64.STRONG.GPU",
+            "unbounded acquire: LDG.E.128.STRONG.GPU",
+            "unbounded acquire: LDG.E.ENL2.256.STRONG.GPU",
+            "unbounded acquire: LDG.E.STRONG.GPU"
+          ],
+          "completion": [],
+          "counters": [],
+          "init": []
+        },
+        "regular_input_async": {
+          "modelled": 84,
+          "unmodelled": {}
+        },
+        "regular_input_mbarriers": {
+          "accounted": 8,
+          "skipped": 0,
+          "arrivals_attributed": true,
+          "early_wait_skips": 0
+        },
+        "advisories": {
+          "verdict": "clean",
+          "advisory_unwritten_load_records": 0,
+          "errors_unwritten_async_reads": 0,
+          "exit_store_warnings": 0,
+          "mbarrier_warnings": [],
+          "advisory_pcs": [],
+          "advisory_base_offsets": []
+        },
+        "role_delay_trials": 51,
+        "role_delay_failures": 0,
+        "role_delay_enabled_sites": [
+          1051
+        ]
+      }
+    },
+    "delay_total": {
+      "roles": [
+        "delays-off",
+        "all active",
+        "compute warps 0..3",
+        "compute warps 4..7",
+        "load warp 8"
+      ],
+      "delays_us": [
+        1,
+        10,
+        100,
+        1000
+      ],
+      "trials_including_controls": 153,
+      "failures": 0,
+      "note": "Three signed input variants per cell, one seed, not three independent randomized trials. All enabled handoff PC checks are in the component summaries."
+    },
+    "mlp_tail_before_after": {
+      "before": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+      "after": "fcdaeea9ff403582df7833dc40942d651f58482c",
+      "before_cubin": "cf2104fd8a05af8c2730c96997723ecf4999915e092667ca459344da5212ecc2",
+      "after_cubin": "2cd87ec0c24d30d934b3f155213a997baf7eca197d8a1739e930ce519b6a7806",
+      "relative_tail_lds_warp_events_per_build": 160,
+      "out_of_live_X_row_lane_LDS_16B_before_after": [
+        2560,
+        0
+      ],
+      "checker_unwritten_generic_load_records_before_after": [
+        80,
+        0
+      ],
+      "bitwise_identical_tensors_per_case": {
+        "signed0": 9,
+        "signed1": 9,
+        "signed2": 9,
+        "regular0": 9,
+        "regular1": 9,
+        "regular2": 9
+      }
+    },
+    "components": {
+      "hybrid-final": {
+        "path": "t1/hybrid-final/summary.json",
+        "sha256": "6df601a2e535a7895ee40b2b4c458a294b0a3bb10addb923ca4a4bdd0c943f09",
+        "manifest_sha256": "479e9b4129fcc476eeb943863f0744cffd0d94b8d6ceb8efd2fa132437c6c9ec",
+        "commit_provenance": {
+          "commit": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+          "source_and_tests_py_files_checked": 159,
+          "all_match": false,
+          "mismatches": [
+            "tests/test_app.py",
+            "tests/test_qwen4_block.py"
+          ]
+        }
+      },
+      "tail-fcdaeea": {
+        "path": "t1/tail-fcdaeea/summary.json",
+        "sha256": "df9d78b2ca7d6b0ba1935926b5a6c28e0a2e5688dc033dca953dd87799dd00b3",
+        "manifest_sha256": "a6a0bffc57ebc385f4d2e208055d08192a6551e49c347c7572b40c71697105fa",
+        "commit_provenance": {
+          "commit": "fcdaeea9ff403582df7833dc40942d651f58482c",
+          "source_and_tests_py_files_checked": 159,
+          "all_match": true,
+          "mismatches": []
+        }
+      }
+    },
+    "commands": {
+      "original_visits": "gpu-run --timeout 3600 auto -- timeout -k 10s 1800s env HOLD_MLP_DELAYS=1 V=hybrid-final zsh ./batch.zsh",
+      "postfix_mlp": "gpu-run --timeout 3600 auto -- timeout -k 10s 1800s env V=tail-fcdaeea zsh ./batch.zsh",
+      "cwd": "t1 (in evidence_archive)",
+      "exact_per_case": "See components.*.path -> commands.cells in evidence_archive."
+    },
+    "prerequisites": [
+      "Per-import SHA validation under immutable src and tests; independent tracked Git source verification",
+      "Offline CUTracer coverage, trace draining/cubin pairing/symbolization, exact TMA descriptor source/row/ID/offset and per-warp/barrier phase analysis; these analyses do not add synthetic test cases."
+    ],
+    "limitations": [
+      "One selected complete CTA per direct launch, reduced resident grid, one seed and single position zero; GDN H1024/I512 and indexed H2048/I512 traced on 1ada63a, H768/I768 MLP on fcdaeea. No claim that visits were rerun on fcdaeea.",
+      "Normal signed sparse weights exercised __cuda_sm3x_div_rn_noftz_f32_slowpath, leaving CUTracer races-run with no verdict (rc 2), despite its output matching and successful trace drain. Identical binary regular nonzero inputs allow partial coverage (PTX-backed completion, counters and init); unbounded strong global acquires block full race coverage. No cross-CTA proof.",
+      "Shared values sampled from SMEM at IPOINT_AFTER, not architectural register payloads. Inputs/sources quantified with per-work-item epoch checks. No T3, native FP8 hardware, production performance, generalized global-ordering or exhaustive safety claims."
+    ],
+    "setup_failures": [
+      "Temporary helper name shadowed stdlib warnings; indexed missing captures and unlaunched delayed controls re-run after rename. An early offline wrapper was reread after a shell-script edit and had a parse error; the actual offline check/summary was rerun, component summaries exit 0. No failed behavioral trial hidden."
+    ]
+  },
+  "leased_block_verification": {
+    "runtime": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+    "kernel": "qwen4_tma_mlp_t3_h768_e32_2_s8_fp8a",
+    "hardware": "NVIDIA GB200 sm100a",
+    "tools": {
+      "torch": "2.15.0+cu132",
+      "nvidia-cutlass-dsl": "4.8.1",
+      "attn_gym": "0.0.22.dev34+gf08d50c05",
+      "cutracer": "0.5.1.dev130",
+      "cutracer_so_sha256": "61b37a6a9b3ed89015b9119c3423f49326f4e6f58f8eb476b346d42835045715"
+    },
+    "fixture": {
+      "tokens": 3,
+      "hidden": 768,
+      "expert_width": 256,
+      "experts": 32,
+      "k": 2,
+      "seed": 0,
+      "layer_seed": 19,
+      "code_pattern": "one nonzero code of value 1+(3*row+expert)%5 at column (37*row+173*expert)%K; float32 block scales rand()+0.25",
+      "residual": "three rows sampled on 1/16 grid, scaled per 128 columns by [0.25,1,2,0.5,1,2], repeat in four HC streams. Zero HC norm offset, up, inject, and shared down; routed experts live.",
+      "epochs": "leased int32 generation word incremented between A/GU-up-flipped/DOWN-flipped launches"
+    },
+    "target": {
+      "name": "qwen4_tma_mlp_t3_h768_e32_2_s8_fp8a",
+      "ring": 8,
+      "grid": 32,
+      "cta": 16,
+      "rows": [
+        [
+          1,
+          4,
+          0
+        ],
+        [
+          2,
+          12,
+          0
+        ],
+        [
+          2,
+          44,
+          0
+        ],
+        [
+          5,
+          3,
+          3
+        ],
+        [
+          6,
+          0,
+          1
+        ]
+      ],
+      "allrows": 171,
+      "ids": [
+        [
+          25,
+          29
+        ],
+        [
+          15,
+          25
+        ],
+        [
+          8,
+          25
+        ]
+      ]
+    },
+    "quant": [
+      {
+        "projection": "gate_up",
+        "publication_barrier": "0x7b70",
+        "writer_warps": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "barrier_participants": "all 8 compute warps (256, full mask)",
+        "qx_bytes": 2304,
+        "sx_bytes": 72,
+        "qx_sha256": "3763b730a5ce715fe6134cd8814e6033a8245dd1c7d21e0bb3eecc17f4b5e6d9",
+        "sx_sha256": "891b831496950617473d8a9d0ff8211d4a7f7c1a388974535d2c270438c48f23",
+        "reader_warps": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      },
+      {
+        "projection": "down",
+        "publication_barrier": "0xbeb0",
+        "writer_warps": [
+          0,
+          1,
+          2
+        ],
+        "barrier_participants": "all 8 compute warps (256, full mask)",
+        "qx_bytes": 768,
+        "sx_bytes": 24,
+        "qx_sha256": "e4315c536b95d1dcc177e4344f4779ce418fd50737f942330925cb1370a84a47",
+        "sx_sha256": "24c2e33873d758d2ae71550eec1924a84ddce9bc8e2129e6f0fc15749ef81af6",
+        "reader_warps": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    ],
+    "quant_evidence": "Exact qx and sx bytes reconstructed from executed STS source registers and effective addresses; match torch quantize_rows on independent GU and DOWN inputs. All stored logical bytes read after the 256-thread barrier, including after qx/sx SMEM reuse.",
+    "ring": {
+      "raw_records": 26807,
+      "stage_bytes": 16384,
+      "stages": 19,
+      "wraps": 2,
+      "raw_tma_boxes": 76,
+      "payload_bytes": 229376,
+      "zero_fill_bytes": 81920,
+      "packed_stages": {
+        "gate_up": 4,
+        "down": 8
+      },
+      "packed_subset_fences": {
+        "gate_up": 32,
+        "down": 64
+      },
+      "packed_subset_empty_arrives": {
+        "gate_up": 32,
+        "down": 64
+      },
+      "proof": "All 9 warps' observed phase-check address/parity sequences match the full/empty ring, 8 elected empty arrivals per slot/epoch and 1 loader expect_tx(16384). Every in-bounds packed payload byte read after its full check and before release fence. Four 4 KiB transfers per stage; OOB zero fill counts towards expect_tx."
+    },
+    "cutracer": {
+      "clean": "clean",
+      "races": 0,
+      "suppressed": 0,
+      "unreported": 0,
+      "matched_weak_ptx": true,
+      "async_modelled": 76,
+      "async_unmodelled": 0,
+      "mbarriers": 16,
+      "skipped": 0,
+      "fully_covered": false,
+      "unbounded_acquire_execution_counts": {
+        "LDG.E.ENL2.256.STRONG.GPU": 30,
+        "LDG.E.64.STRONG.GPU": 19,
+        "LDG.E.STRONG.GPU": 3
+      },
+      "padding_warning": "64 plain-LDS padding warnings (8 PCs x 8 compute warps) in unchanged T=3 HC/LOW cta_sum scratch, before W8A8 rows. Each writer stores three fp32 values (12 bytes); vectorized LDS.128 reads these plus one uninitialized padding word. Verified each active lane overwrites that fourth GPR before any input use. Not an asynchronous unwritten operand or qx/sx read."
+    },
+    "warpdrive": {
+      "TMA": "verified, 16384 B per CTA/stage",
+      "channel": "Ring(8), warp 8 load -> warps 0..7 compute, full=1 x 8, empty=8 x 8, release_fence=smem_async",
+      "named_barriers": "id3: 256 compute; id4: 288 compute+loader",
+      "liveness": "unverified (runtime branch/unknown region: compute at regmath.py:132)",
+      "intentional_K_tail_bounds_exemptions": 20,
+      "checks_log_sha256": "1ae4cf1da21fd946e7d1f898b0b38f591126e7625b802dc4a78938a8810d7960"
+    },
+    "codegen": {
+      "kernel_checksum": "fbf21a3d57384cc5",
+      "cubin_sha256": "1a1597b8031c5ed6ea65f7e51a1a97dbc757563323157fbe5851969baceeea52",
+      "ptx_sha256": "1aa0072fc5e7130bf676ccea3326daf7a6367d8b46e2a6c42e39981f2d7cb105",
+      "raw_trace_sha256": "5122ea17c5bfa4f33438e21dba4391d5bffda80083c5dad9118f6bd014a552c9",
+      "ptx": "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32",
+      "static_warp_mma_sites": 48,
+      "native_static_sass": {
+        "HMMA.16816.F32.BF16": 88,
+        "F2FP.F16.E4M3.UNPACK_B": 576,
+        "HMMA.16816.F32": 96
+      },
+      "executed_on_packed_paths": {
+        "gate_up": {
+          "F2FP.F16.E4M3.UNPACK_B": 1152,
+          "HMMA.16816.F32": 192
+        },
+        "down": {
+          "F2FP.F16.E4M3.UNPACK_B": 1536,
+          "HMMA.16816.F32": 256
+        }
+      },
+      "interpretation": "E4M3 operands in PTX; SASS unpacks E4M3 to FP16 then does FP16-input HMMA.16816.F32, not a native E4M3 HMMA opcode."
+    },
+    "stable_pc": {
+      "rc": 0,
+      "checksummed_kernel": "fbf21a3d57384cc5",
+      "cta": 16,
+      "completed": true,
+      "records": 24048,
+      "kernel_s": 40,
+      "no_data_s": 0,
+      "process_s": 120
+    },
+    "delays": {
+      "delay_us": [
+        1,
+        10,
+        100,
+        1000
+      ],
+      "roles": [
+        "all random",
+        "compute0 fixed 0xf",
+        "compute1 fixed 0xf0",
+        "loader fixed 0x100"
+      ],
+      "patterns": "BAR.SYNC,SYNCS,FENCE.VIEW.ASYNC.S,UTMALDG",
+      "failures_per_cell": "0/3 exact launches; 0/48 perturbed, 0/3 delays-off control",
+      "enabled_sites": "578/578 in all perturbation cells, 0/578 control; all 86 executed handoff PCs present, effective injection limited by warp mask",
+      "same_kernel_checksum_every_cell": true
+    },
+    "numerics": {
+      "direct": "finite, sparse packed E4M3 positive checkpoints and non-uniform FP32 expert scales; seeded per-128-block non-uniform BF16 activations. Base, flipped GU-up, flipped DOWN. Selected routed activations and DOWN, ids, mixed, route weights and residual match independent fp8_experts (not W8A16); bytes replayed against an uninstrumented golden.",
+      "cache_positions": {
+        "T2": [
+          31,
+          32
+        ],
+        "T3": [
+          31,
+          32,
+          33
+        ]
+      },
+      "cache_grid": 152,
+      "cache": "One production BlockTarget GDN layer with nonzero normal conv and normal state. Check exact W8A8 GU activations, DOWN, sorted IDs and HC injection on actual mixed inputs. Updated cache and attention output pass per-row 2x-eager max/RMS budget against promoted reference. Flipping predecessor state changes 6100/9112 residual elements (T2/T3), restoring it reproduces all logits/hidden/token/conv/state bits."
+    },
+    "commands": {
+      "first_executed": "gpu-run --timeout 3600 auto -- timeout -k 12s 1800s zsh ./bundle.zsh",
+      "resume": "gpu-run --no-wait auto -- timeout -k 12s 1800s zsh ./resume.zsh",
+      "direct": "$P check.py {2,3} record; $T races-run --trace-ctas 16:1 -k $K --max-launches-per-kernel 1 --timeout 65 -o t3/rr -- $P check.py 3 single (FIXTURE_ADDRS=1)",
+      "stable_pc": "$T trace -a deadlock_detection -k $K --trace-format zstd --trace-ctas 16:1 --kernel-timeout-s 40 --no-data-timeout-s 0 -o t3/dl -- $P check.py 3 single",
+      "delay": "$T trace -a random_delay -k $K --no-data-timeout-s 0 --delay-mode {random,fixed} --delay-ns {1000,10000,100000,1000000} --delay-enable-prob {0,1} --delay-patterns BAR.SYNC,SYNCS,FENCE.VIEW.ASYNC.S,UTMALDG [--delay-warp-mask $MASK] --delay-dump-path $CELL.json -o $CELL -- $P -P check.py 3 multi",
+      "cache": "timeout -k 6s 60s $P -P cache.py 3,2"
+    },
+    "caveat": "One cooperative CTA sampled, reduced grid to give that CTA live GU and DOWN plus two ring wraps. CUDA graph and all-CTA cross-global-memory ordering are not proven. No T1 or GB10 conclusion.",
+    "harness_sha256": {
+      "check.py": "2a544dcb0f6555993b6c77975348f1d4fae9fab6e1b766d9a147368c8364023b",
+      "cache.py": "dbeaf27886ab6580d7f74ee5ee6238494ea45bd05595bc130e439c61baf147a3",
+      "evidence.py": "880d44e3e7dae5091b2fa5b8910f279e0cbd9bfede4a98fb972140e181a3fa0e",
+      "inspect_padding_loads.py": "87d3a205cf3edf0ca27d0a1599e66bd8ba707e9c4c9d03178610954ad55979fb",
+      "batch.zsh": "6b9db020c5142effbb73758bae9425c601cb891d926dfcdf7d437b323a2b3767",
+      "resume.zsh": "b44e73ca422fcd2520955c261217f8dc5d9ea2a8ddea19b65daa77e3e7225458",
+      "source.sha256": "ab8169a450ad9f36a39b99d4634b071322115412c047240ea90d444627f865da"
+    },
+    "setup_incidents": "45/90/900 s direct GPU queue attempts returned 75 without running CUDA. One 10-us all-roles process and one cache attempt exited 1 at import (temporary utility shadowed stdlib warnings); renamed before rerunning. No target launch occurred in those processes. A queued GPU0 duplicate (143) was cancelled after the resume bundle acquired GPU1."
+  }
+}

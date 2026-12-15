@@ -65,7 +65,7 @@ from mega_decode.inkling.ref import (
     rms_norm,
     stop_tokens,
 )
-from mega_decode.megakernel.spec import categorical, probabilities
+from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
 
 
 @dataclass(frozen=True)
@@ -519,15 +519,16 @@ class DSparkDrafter:
 
     def markov_drafts(self, hidden: torch.Tensor, anchor: int | torch.Tensor) -> torch.Tensor:
         """Greedy drafts from the first masks' bf16 (masks, hidden) states."""
-        return markov_proposal(self.weights, self.f_rnn, hidden, anchor, 0.0)[0]
+        return markov_proposal(self.weights, self.f_rnn, hidden, anchor)[0]
 
     def sample(
-        self, anchor: torch.Tensor, pos: torch.Tensor, temperature: float
+        self,
+        anchor: torch.Tensor,
+        pos: torch.Tensor,
+        sampling: Sampling,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden = self.block_states(anchor, pos)[1 : 1 + self.num_drafts]
-        drafts, probabilities = markov_proposal(
-            self.weights, self.f_rnn, hidden, anchor, temperature
-        )
+        drafts, probabilities = markov_proposal(self.weights, self.f_rnn, hidden, anchor, sampling)
         return drafts, torch.stack(probabilities)
 
     def propose(self, anchor: int | torch.Tensor, pos: int | torch.Tensor) -> torch.Tensor:
@@ -544,7 +545,7 @@ def markov_proposal(
     f_rnn: torch.Tensor,
     hidden: torch.Tensor,
     anchor: int | torch.Tensor,
-    temperature: float,
+    sampling: Sampling = GREEDY,
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """Run the recurrent head over the mask states, feeding each draw to the next row.
     Only sampling needs the conditional distributions for verification. Rounding follows
@@ -570,9 +571,8 @@ def markov_proposal(
         logits = (base[i].float() + bias.float()).to(torch.bfloat16).float()
         logits = torch.tanh(logits / c.logit_softcap) * c.logit_softcap  # add_softcap
         logits = logits.to(torch.bfloat16).nan_to_num(nan=-float("inf"))
-        if temperature > 0:
-            q = probabilities(logits.float(), temperature)
-            prev = categorical(q)
+        if sampling.temperature > 0:
+            prev, q = sample_logits(logits.float(), sampling)
             conditionals.append(q)
         else:
             prev = logits.argmax()

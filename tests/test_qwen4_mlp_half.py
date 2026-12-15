@@ -16,7 +16,7 @@ from mega_decode.megakernel.constants import COMPUTE_WARPS
 from mega_decode.megakernel.launch import deal, table_of
 from mega_decode.megakernel.regmath import group_sum
 from mega_decode.megakernel.tagged import nanosleep
-from mega_decode.qwen4 import common, ref
+from mega_decode.qwen4 import common, geometry, ref
 from mega_decode.qwen4.mixer_kernel import Mixer
 from mega_decode.qwen4.mlp_half import MlpHalf, compile_mlp_half
 from mega_decode.qwen4.moe_kernel import Moe
@@ -95,7 +95,9 @@ def test_mlp_half_matches_stages_on_changing_routes(requires_sm100, experts, che
             stage(hc, weights, h, out)
 
 
-def test_fp8_mlp_half_matches_expanded_weights_on_replay(requires_qwen4_gpu):
+def test_fp8_mlp_half_matches_expanded_weights_on_replay(requires_qwen4_gpu, monkeypatch):
+    # SM100 has its own W8A8 coverage; exercise the direct GB10 W8A16 schedule here.
+    monkeypatch.setattr(geometry, "streams_fp8", lambda device: False)
     c = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=())
     layer = ref.random_weights(c, seed=2).layers[0]
     gen = torch.Generator(device="cuda").manual_seed(17)

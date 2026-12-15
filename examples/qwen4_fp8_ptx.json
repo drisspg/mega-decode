@@ -1,0 +1,1989 @@
+{
+  "schema_version": 1,
+  "kind": "Qwen4 shipping SM100 W8A8 decode host-wrapper codegen matrix (24); rejected warp-MMA candidate supplement (4), not shipping; static only",
+  "arms": {
+    "rows": "Shipping 1ada63a / hybrid-final. SM100 routed W8A8 T1 and visits use CUDA-core code FMAs; T3 uses E4M3-operand PTX warp MMA.",
+    "candidate_supplement": "Rejected, nonshipping hybrid-warp-mma. Only four affected SM100 kernels compiled. Selection decision supplied by the release owner; not inferred from these compile-only checks."
+  },
+  "summary": {
+    "fresh_front_modules": 24,
+    "fresh_candidate_modules": 4,
+    "front_by_target": {
+      "sm_100a": 14,
+      "sm_121a": 10
+    },
+    "original_inherited_raw_ptx_byte_equal": 20,
+    "original_direct_W8A16_replaced_by_streamed_W8A8": 2,
+    "new_FP8_visits": 2,
+    "previous_90f63a8_raw_ptx_byte_equal": 20,
+    "candidate_raw_ptx_different": [
+      "sm_100a/stream-mlp",
+      "sm_100a/stream-t3",
+      "sm_100a/stream-visit-gdn",
+      "sm_100a/stream-visit-indexed"
+    ],
+    "candidate_raw_cubin_different": [
+      "sm_100a/stream-mlp",
+      "sm_100a/stream-visit-gdn",
+      "sm_100a/stream-visit-indexed"
+    ],
+    "T3_factoring": {
+      "raw_ptx_equal": false,
+      "raw_cubin_equal": true,
+      "disassembly_text_equal": true,
+      "stage_count_delta": 0
+    },
+    "lint_front": {
+      "modules": 24,
+      "cutracer_exit_0": 24,
+      "cutracer_findings_by_severity_rule": {},
+      "warpdrive_tcgen05_findings": 0,
+      "warpdrive_bulk_findings": 0
+    },
+    "lint_candidate": {
+      "modules": 4,
+      "cutracer_exit_0": 4,
+      "cutracer_findings_by_severity_rule": {},
+      "warpdrive_tcgen05_findings": 0,
+      "warpdrive_bulk_findings": 0
+    }
+  },
+  "source": {
+    "front": {
+      "commit": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+      "src_git_tree": "1ed31e3ea733e839bddc4dcec369f446b2c9cdf0",
+      "src_file_count": 94
+    },
+    "candidate": {
+      "commit": null,
+      "src_git_tree": "08197c817298cb52763ce77df0ff07957a3a9e38",
+      "changed_vs_front": {
+        "src/mega_decode/qwen4/block_fp8.py": {
+          "front": {
+            "mode": "100644",
+            "git_blob": "63e8351d4bc783f1de939c6eba7dce6d03c99917",
+            "sha256": "65994e54808d1af5bcf35c8869446c88cdb611ece7e01b08758670c00280adfb"
+          },
+          "candidate": {
+            "mode": "100644",
+            "git_blob": "b690f361878b6776e44d3d09fd30eef9d39686f2",
+            "sha256": "8258528a7e951a2ba85972b43594420247fb95dd39bc52f87406ccb7911b3ee2"
+          }
+        },
+        "src/mega_decode/qwen4/mlp_half.py": {
+          "front": {
+            "mode": "100644",
+            "git_blob": "926e20d1988185c2367796d18b32da4f64af7f1a",
+            "sha256": "5c385393e648a2d4871a890b81c8f51db3ce763318f60725c9756cbfa93fdd12"
+          },
+          "candidate": {
+            "mode": "100644",
+            "git_blob": "7b3d55637d35d89954de595ab6d6ce16cc4e4870",
+            "sha256": "9055c4dfd77059c0da728d03a26b8bbb8ea23883040a3d29a8e44a74828fd635"
+          }
+        }
+      }
+    },
+    "upstream": {
+      "compiled_commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "src_git_tree": "a4be831090296a3728721c2a989fee4611f828a3",
+      "also_applies_to": "5ede2d7772f64df09734176a40ab6d4d8819ffeb",
+      "also_applies_to_src_git_tree": "2853f9b0c006392585f4d32635a1d533afc44ba8",
+      "comparison": "Saved raw output compiled at 396f4dd, not a fresh or independent 5ede2d7 compilation. All Python source blobs in the statically discovered compile import closure are identical from 396f4dd to 5ede2d7 except ref.py; only two checkpoint reader/packer functions change there (neither is called). Dependency lock and pyproject.toml unchanged.",
+      "compile_import_closure": [
+        "src/mega_decode/__init__.py",
+        "src/mega_decode/megakernel/__init__.py",
+        "src/mega_decode/megakernel/constants.py",
+        "src/mega_decode/megakernel/formats.py",
+        "src/mega_decode/megakernel/gemv.py",
+        "src/mega_decode/megakernel/launch.py",
+        "src/mega_decode/megakernel/multi_gemv.py",
+        "src/mega_decode/megakernel/quant_gemv.py",
+        "src/mega_decode/megakernel/regmath.py",
+        "src/mega_decode/megakernel/ring.py",
+        "src/mega_decode/megakernel/table.py",
+        "src/mega_decode/megakernel/tagged.py",
+        "src/mega_decode/qwen4/__init__.py",
+        "src/mega_decode/qwen4/common.py",
+        "src/mega_decode/qwen4/gdn_half.py",
+        "src/mega_decode/qwen4/gdn_kernel.py",
+        "src/mega_decode/qwen4/gdn_state_kernel.py",
+        "src/mega_decode/qwen4/geometry.py",
+        "src/mega_decode/qwen4/hc.py",
+        "src/mega_decode/qwen4/head_kernel.py",
+        "src/mega_decode/qwen4/indexed_attn_kernel.py",
+        "src/mega_decode/qwen4/indexed_half.py",
+        "src/mega_decode/qwen4/indexer_kernel.py",
+        "src/mega_decode/qwen4/mlp_half.py",
+        "src/mega_decode/qwen4/moe_kernel.py",
+        "src/mega_decode/qwen4/ple_kernel.py",
+        "src/mega_decode/qwen4/ref.py",
+        "src/mega_decode/qwen4/select_kernel.py",
+        "src/mega_decode/qwen4/tma_block_common.py",
+        "src/mega_decode/qwen4/tma_gdn.py",
+        "src/mega_decode/qwen4/tma_indexed.py",
+        "src/mega_decode/qwen4/tma_mlp.py",
+        "src/mega_decode/qwen4/visit_kernel.py"
+      ],
+      "changed_source_in_closure": [
+        "src/mega_decode/qwen4/ref.py"
+      ],
+      "changed_top_level_symbols_in_ref_py": [
+        "_load_text_state",
+        "_pack_fp8_experts"
+      ]
+    }
+  },
+  "original_reference": {
+    "pinned_matrix": "702be6a771b2b11476f260654b30ebe8db0cf9d9:examples/qwen4_fp8_ptx.json",
+    "pinned_matrix_sha256": "7ee63dd6fd6148976ae883943b04a29d588d930f0a4e098fa2996d4440b52771",
+    "raw_artifacts": "/tmp/q4ptx.validate.tdd8t7fr/results/base",
+    "note": "Column baseline_sha256 is the original 396f4dd direct W8A16 or BF16 PTX, not the later streamed W8A16 output. The earlier compiler harness used metadata tensors for the original; it has no device-conditional streaming selector. Exact bytes and stage geometry are checked here."
+  },
+  "previous_w8a16_reference": {
+    "commit": "90f63a8776b7078fad2b59971d0aec9a91425d5f",
+    "src_git_tree": "6a0997cbea5906c253fb099c8bb8a0d733151268",
+    "report_sha256": "cee072b8592e7d3c7050cf345d13679f63edcc10ed60aad84e52cd5a4a066a8e",
+    "report_path": "/tmp/q4ptx.90f63a8.N8EgWAZh/qwen4_fp8_ptx_90f63a8.json",
+    "note": "Additional context: previous streamed W8A16 (not the new W8A8 build, and not the original upstream direct W8A16 comparison)."
+  },
+  "shape": {
+    "hidden": 2048,
+    "hc_lowrank": 256,
+    "intermediate": 512,
+    "num_experts": 256,
+    "top_k": 8,
+    "T3_verify_tokens": 3,
+    "T3_leased": true,
+    "config_revision": {
+      "bf16": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+      "fp8": "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+    },
+    "config_json_sha256": {
+      "bf16": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+      "fp8": "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
+    }
+  },
+  "targets": {
+    "sm_100a": {
+      "host": "physical NVIDIA GB200",
+      "opt_in_smem_bytes": 232448,
+      "sms": 152,
+      "max_len": 524288
+    },
+    "sm_121a": {
+      "host": "cross-compile GB10 assumption on the GB200; no GB10 launch",
+      "opt_in_smem_bytes": 101376,
+      "sms": 48,
+      "max_len": 32768
+    }
+  },
+  "toolchain": {
+    "torch": "2.15.0+cu132",
+    "cutlass_dsl": "4.8.1",
+    "attn_gym": "0.0.22.dev34+gf08d50c05",
+    "warpdrive_commit": "f08d50c05b97aec0e47678ba146f576cbe7d06a4",
+    "cutracer": [
+      "cutracer, version 0.5.1.dev130"
+    ],
+    "nvdisasm": [
+      "nvdisasm: NVIDIA (R) CUDA disassembler",
+      "Copyright (c) 2005-2026 NVIDIA Corporation",
+      "Built on Tue_Jun_09_02:44:47_PM_PDT_2026",
+      "Cuda compilation tools, release 13.3, V13.3.73",
+      "Build cuda_13.3.r13.3/compiler.38244171_0"
+    ],
+    "cuobjdump": [
+      "cuobjdump: NVIDIA (R) fat binary listing tool",
+      "Copyright (c) 2005-2026 NVIDIA Corporation",
+      "Built on Tue_Jun_09_02:45:27_PM_PDT_2026",
+      "Cuda compilation tools, release 13.3, V13.3.73",
+      "Build cuda_13.3.r13.3/compiler.38244171_0"
+    ]
+  },
+  "method": {
+    "build": "Each production host wrapper receives torch.device(\"cuda\") and builds its real op; save/patch only device properties, allocation/transfers to meta and WorkStream launch workspace. Actual capability predicate, stage fit, fake ABI, compile_fn.__wrapped__(op, *args), TVM FFI and capture_ptx are unchanged. PLE tests the gather only. Bytes include the trailing NUL; no normalization. All 28 outputs freshly compiled, no checkpoint loaded, no generated kernel launched.",
+    "cubins": "For the eight affected frontend/candidate outputs export the exact compiled module as TVM-FFI host.o; extract ELF symbol kernels_binary (by section index, offset and size) as kernels.fatbin, then cuobjdump --extract-elf all kernels.fatbin. Assert exactly one CUDA ELF; nvdisasm -c embedded.cubin and cuobjdump --dump-resource-usage embedded.cubin. Not a reassembly of PTX with system ptxas. Counts are static sites over the whole binary including common/non-routed code, not executed sites or HW counters.",
+    "lint": "attn_gym.warpdrive.ptx_check.check_tcgen05_sync(ptx) (default teardown_barrier=None) and check_bulk_copies(ptx); CUTracer lint --min-severity gap --fail-on error --json FILE. Record exit statuses and all findings including candidate/gap, not exit status alone.",
+    "commands": {
+      "cwd": "/tmp/q4ptx.final-w8a8.vwlr2K5I",
+      "source": "python3 source.py",
+      "build": "gpu-run --timeout 3600 auto -- timeout --signal=TERM --kill-after=5s 700s zsh -c 'd=$1; for side in hybrid-final hybrid-warp-mma; do zsh $d/batch.zsh $side; r=$?; print $r >$d/$side.build.rc; (( !r )) || exit $r; done' _ $PWD",
+      "per_key": "See matrix.zsh for fully specified environment and 60 s per-process timeout; keys enumerated in batch.zsh. Project .venv/bin/python build.py SIDE KEY.",
+      "lint": "env PYTHONDONTWRITEBYTECODE=1 /home/drisspg/meta/mega-decode-fp8-rebase/.venv/bin/python $PWD/lint.py $side $PWD/results/$side/*/*/*.ptx",
+      "disassembly": "python3 native.py $side",
+      "verify": "python3 verify.py"
+    },
+    "harness_sha256": {
+      "build.py": "508f5003ba1a7eb3983e8f6351ff25512bf4843a1232dde8bc34b8810e1a224b",
+      "matrix.zsh": "8b0459247689c554c62f584c5faba096ff89bac9fc962a7ad113481dfd9004a2",
+      "batch.zsh": "0f88114608898bdd427e22302ed0a7c4c3fbe004f5bb661f16e5cab09638cbc0",
+      "lint.py": "051d64ecd90c6e0f3c777bd0faf97371f410953a98c9fbd976137cb851dd017c",
+      "native.py": "cd6eef558ac179b560ad3f1bef2f8048442c54f4dde2f2d55d87f61ccc7227f2",
+      "source.py": "9536c4528009a0b50d42bae97cd8bc38a3ae7892780198749fa8120576026ddc",
+      "verify.py": "b3a367e17bbb220e1649a1350a91a5bec736e617582a8d70ad274463926001b5"
+    }
+  },
+  "interpretation": {
+    "front_T1_and_T1_visits": "Routed W8A8 is a storage/quantization contract, not a native FP8 Tensor Core claim. Activation and weight E4M3 *unscaled* code values widen exactly to BF16. Dot uses CUDA-core BF16 operands and FP32 accumulation; scales multiply partial sums, not each weight rounded to scaled BF16.",
+    "front_T3_and_warp_MMA_candidate": "Routed PTX uses warp mma.sync with E4M3 operands and FP32 accumulators; on this SM100 build, SASS includes E4M3-to-FP16 unpack and FP16 HMMA. Other BF16 arithmetic and BF16 HMMA can coexist elsewhere in the same fused module. No native FP8 HMMA/tcgen05 throughput claim."
+  },
+  "limits": [
+    "Compiler and static protocol checks only; no dynamic synchronization, execution, accuracy or timing claims.",
+    "No native GB10 execution; modeled shared memory, SM count and cache geometry.",
+    "24 selected production decode/verify keys, not every model kernel, every sequence length, debug variant or prefill implementation. No standalone FP8 visit exists upstream or on GB10.",
+    "Candidate compiled only for the four affected SM100 keys; do not infer raw equality for any other candidate key not compiled."
+  ],
+  "rows": [
+    {
+      "id": "sm_100a/bf16-gdn",
+      "compile_fn": "mega_decode.qwen4.gdn_half.compile_gdn_half",
+      "op": "GdnKernel",
+      "kernel_name": "warpdrive_qwen4_gdn_half_h2048_s8",
+      "ring_stages": 8,
+      "compile_args_after_op": [],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "440841953d6a3f133b69b24325fd23845cd40ccbb6fdceb59a19f6be83dcc5cf",
+      "ptx_bytes": 260024,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-gdn/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-gdn",
+        "relation": "inherited",
+        "ring_stages": 8,
+        "ptx_sha256": "440841953d6a3f133b69b24325fd23845cd40ccbb6fdceb59a19f6be83dcc5cf",
+        "ptx_bytes": 260024,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "440841953d6a3f133b69b24325fd23845cd40ccbb6fdceb59a19f6be83dcc5cf",
+        "ptx_bytes": 260024,
+        "ring_stages": 8,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-indexed",
+      "compile_fn": "mega_decode.qwen4.indexed_half.compile_indexed_half",
+      "op": "IndexedKernel",
+      "kernel_name": "warpdrive_qwen4_indexed_half_h2048_r256_s10",
+      "ring_stages": 10,
+      "compile_args_after_op": [],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "dc58ea5d7dec8ee98cc07e78f4496937e017d254c1ef0858f1b18f2b3a0eb862",
+      "ptx_bytes": 437491,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-indexed/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-indexed",
+        "relation": "inherited",
+        "ring_stages": 10,
+        "ptx_sha256": "dc58ea5d7dec8ee98cc07e78f4496937e017d254c1ef0858f1b18f2b3a0eb862",
+        "ptx_bytes": 437491,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "dc58ea5d7dec8ee98cc07e78f4496937e017d254c1ef0858f1b18f2b3a0eb862",
+        "ptx_bytes": 437491,
+        "ring_stages": 10,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-mlp",
+      "compile_fn": "mega_decode.qwen4.mlp_half.compile_mlp_half",
+      "op": "MlpKernel",
+      "kernel_name": "qwen4_mlp_half_h2048_r256_i512_e256k8",
+      "ring_stages": 8,
+      "compile_args_after_op": [],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "e5c0ee99d3735162c0f4825bf19b50fcace0e2adc308a1246634471036e14d2d",
+      "ptx_bytes": 331693,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-mlp/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-mlp",
+        "relation": "inherited",
+        "ring_stages": 8,
+        "ptx_sha256": "e5c0ee99d3735162c0f4825bf19b50fcace0e2adc308a1246634471036e14d2d",
+        "ptx_bytes": 331693,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "e5c0ee99d3735162c0f4825bf19b50fcace0e2adc308a1246634471036e14d2d",
+        "ptx_bytes": 331693,
+        "ring_stages": 8,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-ple",
+      "compile_fn": "mega_decode.qwen4.ple_kernel.compile_gather",
+      "op": "NgramGather",
+      "kernel_name": "qwen4_ngram_gather",
+      "ring_stages": null,
+      "compile_args_after_op": [],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "b7c8bb9b471f8fea4b24840918da2847b82f2db62ddcb2e355ede4775f62f8ad",
+      "ptx_bytes": 6550,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-ple/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-ple",
+        "relation": "inherited",
+        "ring_stages": null,
+        "ptx_sha256": "b7c8bb9b471f8fea4b24840918da2847b82f2db62ddcb2e355ede4775f62f8ad",
+        "ptx_bytes": 6550,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "b7c8bb9b471f8fea4b24840918da2847b82f2db62ddcb2e355ede4775f62f8ad",
+        "ptx_bytes": 6550,
+        "ring_stages": null,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-t3",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaMlpKernel",
+      "kernel_name": "qwen4_tma_mlp_t3_h2048_e256_8_s8",
+      "ring_stages": 8,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "ba21ec42f9961a6fd10aabb023c161ec354787362f116c897f241f05e3ea3391",
+      "ptx_bytes": 441580,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-t3/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-t3",
+        "relation": "inherited",
+        "ring_stages": 8,
+        "ptx_sha256": "ba21ec42f9961a6fd10aabb023c161ec354787362f116c897f241f05e3ea3391",
+        "ptx_bytes": 441580,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "ba21ec42f9961a6fd10aabb023c161ec354787362f116c897f241f05e3ea3391",
+        "ptx_bytes": 441580,
+        "ring_stages": 8,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-t3-gdn",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaGdnKernel",
+      "kernel_name": "qwen4_tma_gdn_t3_h2048_r256_s8",
+      "ring_stages": 8,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "15afc6517dad25637982ca5fd4db3dee4700bd3b99dd038730fd20c33725e6da",
+      "ptx_bytes": 339544,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-t3-gdn/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-t3-gdn",
+        "relation": "inherited",
+        "ring_stages": 8,
+        "ptx_sha256": "15afc6517dad25637982ca5fd4db3dee4700bd3b99dd038730fd20c33725e6da",
+        "ptx_bytes": 339544,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "15afc6517dad25637982ca5fd4db3dee4700bd3b99dd038730fd20c33725e6da",
+        "ptx_bytes": 339544,
+        "ring_stages": 8,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-t3-indexed",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaIndexedKernel",
+      "kernel_name": "qwen4_tma_indexed_t3_h2048_r256_s8",
+      "ring_stages": 8,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "d048c4aaecaa4ceb9e5c3609a110254fc1eb29f4cb1e9e7939548cbf1c5a34e2",
+      "ptx_bytes": 522888,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-t3-indexed/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-t3-indexed",
+        "relation": "inherited",
+        "ring_stages": 8,
+        "ptx_sha256": "d048c4aaecaa4ceb9e5c3609a110254fc1eb29f4cb1e9e7939548cbf1c5a34e2",
+        "ptx_bytes": 522888,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "d048c4aaecaa4ceb9e5c3609a110254fc1eb29f4cb1e9e7939548cbf1c5a34e2",
+        "ptx_bytes": 522888,
+        "ring_stages": 8,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-visit-gdn",
+      "compile_fn": "mega_decode.qwen4.visit_kernel.compile_visit",
+      "op": "GdnVisitKernel",
+      "kernel_name": "qwen4_visit_gdn_h2048_r256_i512_e256k8",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "19d9c42b6bf43b1622650447d1b39def681610402257a0657bc5dd6ada52c3a9",
+      "ptx_bytes": 595378,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-visit-gdn/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-visit-gdn",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "19d9c42b6bf43b1622650447d1b39def681610402257a0657bc5dd6ada52c3a9",
+        "ptx_bytes": 595378,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "19d9c42b6bf43b1622650447d1b39def681610402257a0657bc5dd6ada52c3a9",
+        "ptx_bytes": 595378,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/bf16-visit-indexed",
+      "compile_fn": "mega_decode.qwen4.visit_kernel.compile_visit",
+      "op": "IndexedVisitKernel",
+      "kernel_name": "qwen4_visit_indexed_h2048_r256_i512_e256k8",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "027641d4a877df4055f449323a596b32bb61bf63fcbd39b295ed2cb7aecf5a69",
+      "ptx_bytes": 787868,
+      "ptx_path": "results/hybrid-final/sm_100a/bf16-visit-indexed/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/bf16-visit-indexed",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "027641d4a877df4055f449323a596b32bb61bf63fcbd39b295ed2cb7aecf5a69",
+        "ptx_bytes": 787868,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "027641d4a877df4055f449323a596b32bb61bf63fcbd39b295ed2cb7aecf5a69",
+        "ptx_bytes": 787868,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_100a/stream-mlp",
+      "compile_fn": "mega_decode.qwen4.mlp_half.compile_mlp_half",
+      "op": "MlpKernel",
+      "kernel_name": "qwen4_mlp_half_h2048_r256_i512_e256k8_fp8a",
+      "ring_stages": 8,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "982413f16c41e767d7fe83fef7bf84c06742e35ae78a72f458e8cd26153bd1c8",
+      "ptx_bytes": 428094,
+      "ptx_path": "results/hybrid-final/sm_100a/stream-mlp/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/w8-mlp",
+        "relation": "direct W8A16 replaced by streamed W8A8",
+        "ring_stages": 8,
+        "ptx_sha256": "9dbcf725c065aaf39374672c4da8699b9afc13abfc23a0fde1b9148720a5a102",
+        "ptx_bytes": 480473,
+        "raw_ptx_equal": false,
+        "ptx_byte_delta": -52379
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "1c72abb0a5a47917cbdfbebb892f898aab4a69fdfcbdbfd1b93fad86263c96f8",
+        "ptx_bytes": 490655,
+        "ring_stages": 8,
+        "raw_ptx_equal": false
+      },
+      "native": {
+        "key": "stream-mlp",
+        "ptx": {
+          "sha256": "982413f16c41e767d7fe83fef7bf84c06742e35ae78a72f458e8cd26153bd1c8",
+          "bytes": 428094
+        },
+        "cubin": {
+          "sha256": "a18af8bb33d422f4eef4e23437440f79a2615896f11e61a3a46f9313be92ee28",
+          "bytes": 211928
+        },
+        "fatbin": {
+          "sha256": "2d4a4e3b1824fc55b488f211d19199677c1c5fedf5f87ba3d637108380feb926",
+          "bytes": 212072
+        },
+        "host_object": {
+          "sha256": "ba01a43e0febb9f4cb7cfc1662d57053d561d82ac855262f7306432de36871c0",
+          "bytes": 279584
+        },
+        "sass": {
+          "sha256": "f98c6e75aa0afb2e52b70ae9f312a9974cd73e385e1186904908c43b449ad8d7",
+          "bytes": 705832
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_mlp_half_h2048_r256_i512_e256k8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4mlp_halfMlpKernel_object_at__cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCop_0:\n  REG:72 STACK:24 SHARED:1024 LOCAL:0 CONSTANT[0]:2068 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 9888,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 0,
+          "widen_codes_to_bf16_ptx": 264,
+          "bf16_operands_fp32_accumulate_fma_ptx": 640,
+          "e4m3_to_fp16_unpack_sass": 0,
+          "fp16_hmma_fp32_accumulate_sass": 0,
+          "bf16_hmma_fp32_accumulate_sass": 0,
+          "bf16_operand_fhfma_sass": 640,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 99,
+            "sass": "/*0530*/                   FHFMA.BF16 R3, R4, R4, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 3972,
+            "sass": "/*f1c0*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R19, R19, R26, RZ ;"
+          },
+          "F2FP.BF16.E4M3.UNPACK_B": {
+            "line": 3974,
+            "sass": "/*f1e0*/                   F2FP.BF16.E4M3.UNPACK_B R24, R19, 4.5736980577097704378e-41.H0 ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.E4M3.UNPACK_B": 264,
+          "F2FP.BF16.F32.PACK_AB": 30,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 8,
+          "FHFMA.BF16": 640
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 69,
+          "cvt.rn.bf16.f32": 8,
+          "cvt.rn.bf16x2.e4m3x2": 264,
+          "cvt.rn.bf16x2.f32": 25,
+          "cvt.rn.satfinite.e4m3x2.f32": 8,
+          "fma.rn.f32.bf16": 640
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      }
+    },
+    {
+      "id": "sm_100a/stream-t3",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaMlpKernel",
+      "kernel_name": "qwen4_tma_mlp_t3_h2048_e256_8_s8_fp8a",
+      "ring_stages": 8,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "0e1101c2a650ebd6609ef26eb7d1753d2047a47e393fa3b4a405320bd29d705a",
+      "ptx_bytes": 473696,
+      "ptx_path": "results/hybrid-final/sm_100a/stream-t3/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/w8-t3",
+        "relation": "direct W8A16 replaced by streamed W8A8",
+        "ring_stages": 8,
+        "ptx_sha256": "1d02669d482503c1d104f22cea4e4854d6b45bd5692d1ba1b8de0dfee8d7ce7f",
+        "ptx_bytes": 617221,
+        "raw_ptx_equal": false,
+        "ptx_byte_delta": -143525
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "0faf333848e8eae4d69c14ff6aff7c050fd1e4bcdc25f24d22a08eb05f171252",
+        "ptx_bytes": 659654,
+        "ring_stages": 8,
+        "raw_ptx_equal": false
+      },
+      "native": {
+        "key": "stream-t3",
+        "ptx": {
+          "sha256": "0e1101c2a650ebd6609ef26eb7d1753d2047a47e393fa3b4a405320bd29d705a",
+          "bytes": 473696
+        },
+        "cubin": {
+          "sha256": "765eeab1e5e097c4bbe24469cf6276879a39a8e825ee89bf546ea6790f2ef5e8",
+          "bytes": 296280
+        },
+        "fatbin": {
+          "sha256": "44f55f32927055cf3aaa49414cb0a20415d1ed8818a038c7eb14f34b9bb4e461",
+          "bytes": 296424
+        },
+        "host_object": {
+          "sha256": "169b10958dd85f504e0fcb6b7a3c4f5808f5c0058c56a5ad462c9d2c98e2e20e",
+          "bytes": 392320
+        },
+        "sass": {
+          "sha256": "90a336cf2281bb727453c9570b6aebdae8852013d590691bbbdafcf070e8e6bf",
+          "bytes": 884758
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_tma_mlp_t3_h2048_e256_8_s8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4tma_mlpTmaMlpKernel_object_at__Copy_Atom_ThrID_10_TV_Layout_Src_1204801_TV_Layout_Dst_1204801_Value_type_bf16_Copy_Atom_ThrID_10_TV_Layout_Src_120480_0:\n  REG:96 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[2]:12 CONSTANT[0]:2140 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 13056,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 64,
+          "widen_codes_to_bf16_ptx": 16,
+          "bf16_operands_fp32_accumulate_fma_ptx": 184,
+          "e4m3_to_fp16_unpack_sass": 768,
+          "fp16_hmma_fp32_accumulate_sass": 128,
+          "bf16_hmma_fp32_accumulate_sass": 200,
+          "bf16_operand_fhfma_sass": 184,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 229,
+            "sass": "/*0d00*/                   FHFMA.BF16 R15, R33, R33, RZ ;"
+          },
+          "HMMA.16816.F32.BF16": {
+            "line": 525,
+            "sass": "/*1f70*/                   HMMA.16816.F32.BF16 R32, R32, R20, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 3495,
+            "sass": "/*d3b0*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R12, R12, R29, RZ ;"
+          },
+          "F2FP.F16.E4M3.UNPACK_B": {
+            "line": 4041,
+            "sass": "/*f2f0*/                   F2FP.F16.E4M3.UNPACK_B R16, R12 ;"
+          },
+          "HMMA.16816.F32": {
+            "line": 4050,
+            "sass": "/*f380*/                   HMMA.16816.F32 R56, R56, R16, RZ ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.F32.PACK_AB": 138,
+          "F2FP.F16.E4M3.UNPACK_B": 768,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 16,
+          "FHFMA.BF16": 184,
+          "HMMA.16816.F32": 128,
+          "HMMA.16816.F32.BF16": 200
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 205,
+          "cvt.rn.bf16.f32": 146,
+          "cvt.rn.bf16x2.e4m3x2": 16,
+          "cvt.rn.bf16x2.f32": 4,
+          "cvt.rn.satfinite.e4m3x2.f32": 16,
+          "fma.rn.f32.bf16": 184,
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32": 200,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 64
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      }
+    },
+    {
+      "id": "sm_100a/stream-visit-gdn",
+      "compile_fn": "mega_decode.qwen4.visit_kernel.compile_visit",
+      "op": "GdnVisitKernel",
+      "kernel_name": "qwen4_visit_gdn_h2048_r256_i512_e256k8_fp8a",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "d304f156d97c11b027b3a7c44f496f70975db9e518f02577331260f9ff89ee0b",
+      "ptx_bytes": 694583,
+      "ptx_path": "results/hybrid-final/sm_100a/stream-visit-gdn/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": null,
+        "relation": "new FP8 visit: no upstream FP8 key, not compared to unrelated BF16 visit"
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "8fb26c0279098ef60739ae8b5fa6d0a199ac7f6f9b58e6220461016b60633a28",
+        "ptx_bytes": 760598,
+        "ring_stages": 4,
+        "raw_ptx_equal": false
+      },
+      "native": {
+        "key": "stream-visit-gdn",
+        "ptx": {
+          "sha256": "d304f156d97c11b027b3a7c44f496f70975db9e518f02577331260f9ff89ee0b",
+          "bytes": 694583
+        },
+        "cubin": {
+          "sha256": "833df31d453550e89f57f69f7380c986a865a468735513d48861ebb6ff75521a",
+          "bytes": 353896
+        },
+        "fatbin": {
+          "sha256": "91c1ec316f4f8cdfb15f06f822c27de4679fa28b5691cc3fa436ce9eb128292c",
+          "bytes": 354040
+        },
+        "host_object": {
+          "sha256": "e1bf92694af5838a4a1348bb94e473f56f62d377c5a8a532d36e48d1024b8777",
+          "bytes": 466960
+        },
+        "sass": {
+          "sha256": "42082b88f44305eae47e1ad5d61b74977de15ee1b88e592b8fe292d7fbc5509e",
+          "bytes": 1185764
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_visit_gdn_h2048_r256_i512_e256k8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4visit_kernelGdnVisitKernel_object_at__cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscu_0:\n  REG:158 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[2]:28 CONSTANT[0]:3076 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 16584,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 0,
+          "widen_codes_to_bf16_ptx": 264,
+          "bf16_operands_fp32_accumulate_fma_ptx": 708,
+          "e4m3_to_fp16_unpack_sass": 0,
+          "fp16_hmma_fp32_accumulate_sass": 0,
+          "bf16_hmma_fp32_accumulate_sass": 0,
+          "bf16_operand_fhfma_sass": 708,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 129,
+            "sass": "/*06f0*/                   FHFMA.BF16 R43, R6, R6, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 8568,
+            "sass": "/*20aa0*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R16, R17, R16, RZ ;"
+          },
+          "F2FP.BF16.E4M3.UNPACK_B": {
+            "line": 8570,
+            "sass": "/*20ac0*/                   F2FP.BF16.E4M3.UNPACK_B R16, R16, 4.5736980577097704378e-41.H0 ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.E4M3.UNPACK_B": 264,
+          "F2FP.BF16.F32.PACK_AB": 65,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 8,
+          "FHFMA.BF16": 708
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 162,
+          "cvt.rn.bf16.f32": 58,
+          "cvt.rn.bf16x2.e4m3x2": 264,
+          "cvt.rn.bf16x2.f32": 55,
+          "cvt.rn.satfinite.e4m3x2.f32": 8,
+          "fma.rn.f32.bf16": 708
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      }
+    },
+    {
+      "id": "sm_100a/stream-visit-indexed",
+      "compile_fn": "mega_decode.qwen4.visit_kernel.compile_visit",
+      "op": "IndexedVisitKernel",
+      "kernel_name": "qwen4_visit_indexed_h2048_r256_i512_e256k8_fp8a",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "9b8f8fe0a11ab1318e6ae59a62da9139eea9e102530e3adb6a08b2d70a20478d",
+      "ptx_bytes": 891825,
+      "ptx_path": "results/hybrid-final/sm_100a/stream-visit-indexed/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": null,
+        "relation": "new FP8 visit: no upstream FP8 key, not compared to unrelated BF16 visit"
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "b192b43db0501dec58683ab209a64a64b6eb7d446ebde53f67b55fbdf7f3eec8",
+        "ptx_bytes": 947510,
+        "ring_stages": 4,
+        "raw_ptx_equal": false
+      },
+      "native": {
+        "key": "stream-visit-indexed",
+        "ptx": {
+          "sha256": "9b8f8fe0a11ab1318e6ae59a62da9139eea9e102530e3adb6a08b2d70a20478d",
+          "bytes": 891825
+        },
+        "cubin": {
+          "sha256": "3b9af729f440dd83d768e9e17453054768cdb8f50ff086cc7e6f3a493b4ece22",
+          "bytes": 444328
+        },
+        "fatbin": {
+          "sha256": "33325227c401bcdacd61a8ae72d998e14c64d05d0ec09814b03d0dc94c7cc787",
+          "bytes": 444472
+        },
+        "host_object": {
+          "sha256": "de74bb0f8e25cd981859ccb85eae62339a64d195628640439e909416a6c79b95",
+          "bytes": 595304
+        },
+        "sass": {
+          "sha256": "8f6e7230e9585a5045e265831807a93b06fb79f38488217bdce112919ae9230e",
+          "bytes": 1481740
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_visit_indexed_h2048_r256_i512_e256k8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4visit_kernelIndexedVisitKernel_object_at__cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutla_0:\n  REG:168 STACK:32 SHARED:1024 LOCAL:0 CONSTANT[2]:68 CONSTANT[0]:3292 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 20968,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 0,
+          "widen_codes_to_bf16_ptx": 264,
+          "bf16_operands_fp32_accumulate_fma_ptx": 740,
+          "e4m3_to_fp16_unpack_sass": 0,
+          "fp16_hmma_fp32_accumulate_sass": 0,
+          "bf16_hmma_fp32_accumulate_sass": 16,
+          "bf16_operand_fhfma_sass": 740,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 135,
+            "sass": "/*0750*/                   FHFMA.BF16 R38, R7, R7, RZ ;"
+          },
+          "HMMA.16816.F32.BF16": {
+            "line": 4431,
+            "sass": "/*10cd0*/                   HMMA.16816.F32.BF16 R36, R36, R32, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 13148,
+            "sass": "/*31e50*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R12, R11, R12, RZ ;"
+          },
+          "F2FP.BF16.E4M3.UNPACK_B": {
+            "line": 13150,
+            "sass": "/*31e70*/                   F2FP.BF16.E4M3.UNPACK_B R12, R12, 4.5736980577097704378e-41.H0 ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.E4M3.UNPACK_B": 264,
+          "F2FP.BF16.F32.PACK_AB": 80,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 8,
+          "FHFMA.BF16": 740,
+          "HMMA.16816.F32.BF16": 16
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 198,
+          "cvt.rn.bf16.f32": 84,
+          "cvt.rn.bf16x2.e4m3x2": 264,
+          "cvt.rn.bf16x2.f32": 45,
+          "cvt.rn.satfinite.e4m3x2.f32": 8,
+          "fma.rn.f32.bf16": 740,
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32": 16
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      }
+    },
+    {
+      "id": "sm_100a/w8-ple",
+      "compile_fn": "mega_decode.qwen4.ple_kernel.compile_gather",
+      "op": "NgramGather",
+      "kernel_name": "qwen4_ngram_gather",
+      "ring_stages": null,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "00020389565bb52cf6ce7c283da5ec34cdedb6de5d23f9fed2c676cadd5836ab",
+      "ptx_bytes": 8101,
+      "ptx_path": "results/hybrid-final/sm_100a/w8-ple/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_100a/w8-ple",
+        "relation": "inherited",
+        "ring_stages": null,
+        "ptx_sha256": "00020389565bb52cf6ce7c283da5ec34cdedb6de5d23f9fed2c676cadd5836ab",
+        "ptx_bytes": 8101,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "00020389565bb52cf6ce7c283da5ec34cdedb6de5d23f9fed2c676cadd5836ab",
+        "ptx_bytes": 8101,
+        "ring_stages": null,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-gdn",
+      "compile_fn": "mega_decode.qwen4.gdn_half.compile_gdn_half",
+      "op": "GdnKernel",
+      "kernel_name": "warpdrive_qwen4_gdn_half_h2048_s4",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "f74c8e60d97d47a1b3d5139da9a5daea7c22a0820fb568e1e0e94039bcb5673a",
+      "ptx_bytes": 259892,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-gdn/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-gdn",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "f74c8e60d97d47a1b3d5139da9a5daea7c22a0820fb568e1e0e94039bcb5673a",
+        "ptx_bytes": 259892,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "f74c8e60d97d47a1b3d5139da9a5daea7c22a0820fb568e1e0e94039bcb5673a",
+        "ptx_bytes": 259892,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-indexed",
+      "compile_fn": "mega_decode.qwen4.indexed_half.compile_indexed_half",
+      "op": "IndexedKernel",
+      "kernel_name": "warpdrive_qwen4_indexed_half_h2048_r256_s3",
+      "ring_stages": 3,
+      "compile_args_after_op": [],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "a8c12e61fda280a3678fbacaec90a8a5eac8fe818e8d864a2a27e8eebacdc3f6",
+      "ptx_bytes": 436587,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-indexed/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-indexed",
+        "relation": "inherited",
+        "ring_stages": 3,
+        "ptx_sha256": "a8c12e61fda280a3678fbacaec90a8a5eac8fe818e8d864a2a27e8eebacdc3f6",
+        "ptx_bytes": 436587,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "a8c12e61fda280a3678fbacaec90a8a5eac8fe818e8d864a2a27e8eebacdc3f6",
+        "ptx_bytes": 436587,
+        "ring_stages": 3,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-mlp",
+      "compile_fn": "mega_decode.qwen4.mlp_half.compile_mlp_half",
+      "op": "MlpKernel",
+      "kernel_name": "qwen4_mlp_half_h2048_r256_i512_e256k8",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "9b3e684097f736b6d536fc607206bbad538ae7184abc512072a5058bdf107419",
+      "ptx_bytes": 331551,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-mlp/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-mlp",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "9b3e684097f736b6d536fc607206bbad538ae7184abc512072a5058bdf107419",
+        "ptx_bytes": 331551,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "9b3e684097f736b6d536fc607206bbad538ae7184abc512072a5058bdf107419",
+        "ptx_bytes": 331551,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-ple",
+      "compile_fn": "mega_decode.qwen4.ple_kernel.compile_gather",
+      "op": "NgramGather",
+      "kernel_name": "qwen4_ngram_gather",
+      "ring_stages": null,
+      "compile_args_after_op": [],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "b827a5d95291e8395ff7cc169a75155b619fe79ca6615104653fc847d0cc4b52",
+      "ptx_bytes": 6550,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-ple/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-ple",
+        "relation": "inherited",
+        "ring_stages": null,
+        "ptx_sha256": "b827a5d95291e8395ff7cc169a75155b619fe79ca6615104653fc847d0cc4b52",
+        "ptx_bytes": 6550,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "b827a5d95291e8395ff7cc169a75155b619fe79ca6615104653fc847d0cc4b52",
+        "ptx_bytes": 6550,
+        "ring_stages": null,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-t3",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaMlpKernel",
+      "kernel_name": "qwen4_tma_mlp_t3_h2048_e256_8_s4",
+      "ring_stages": 4,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": false,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "e6978fd2e1368378ed9fde20fe79d64e14abc2df6e4e0e03b05d9e9b4b104b8c",
+      "ptx_bytes": 441328,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-t3/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-t3",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "e6978fd2e1368378ed9fde20fe79d64e14abc2df6e4e0e03b05d9e9b4b104b8c",
+        "ptx_bytes": 441328,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "e6978fd2e1368378ed9fde20fe79d64e14abc2df6e4e0e03b05d9e9b4b104b8c",
+        "ptx_bytes": 441328,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-t3-gdn",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaGdnKernel",
+      "kernel_name": "qwen4_tma_gdn_t3_h2048_r256_s3",
+      "ring_stages": 3,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "d8b2fa1882c22faa6378daa440309d7a3da5c21aa5b390b9c4c3f4da6822a7c4",
+      "ptx_bytes": 339318,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-t3-gdn/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-t3-gdn",
+        "relation": "inherited",
+        "ring_stages": 3,
+        "ptx_sha256": "d8b2fa1882c22faa6378daa440309d7a3da5c21aa5b390b9c4c3f4da6822a7c4",
+        "ptx_bytes": 339318,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "d8b2fa1882c22faa6378daa440309d7a3da5c21aa5b390b9c4c3f4da6822a7c4",
+        "ptx_bytes": 339318,
+        "ring_stages": 3,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/bf16-t3-indexed",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaIndexedKernel",
+      "kernel_name": "qwen4_tma_indexed_t3_h2048_r256_s3",
+      "ring_stages": 3,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": null,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "c05ffc0d3bd0b2e8732cbae10cea743645a9a11aac33e83712a60274a9314836",
+      "ptx_bytes": 522161,
+      "ptx_path": "results/hybrid-final/sm_121a/bf16-t3-indexed/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/bf16-t3-indexed",
+        "relation": "inherited",
+        "ring_stages": 3,
+        "ptx_sha256": "c05ffc0d3bd0b2e8732cbae10cea743645a9a11aac33e83712a60274a9314836",
+        "ptx_bytes": 522161,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "c05ffc0d3bd0b2e8732cbae10cea743645a9a11aac33e83712a60274a9314836",
+        "ptx_bytes": 522161,
+        "ring_stages": 3,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/w8-mlp",
+      "compile_fn": "mega_decode.qwen4.mlp_half.compile_mlp_half",
+      "op": "MlpKernel",
+      "kernel_name": "qwen4_mlp_half_h2048_r256_i512_e256k8_fp8",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "abe082c99157a65526ad9d79d4f180748e2fa38f131ac7127e93a041650d70f7",
+      "ptx_bytes": 480315,
+      "ptx_path": "results/hybrid-final/sm_121a/w8-mlp/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/w8-mlp",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "abe082c99157a65526ad9d79d4f180748e2fa38f131ac7127e93a041650d70f7",
+        "ptx_bytes": 480315,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "abe082c99157a65526ad9d79d4f180748e2fa38f131ac7127e93a041650d70f7",
+        "ptx_bytes": 480315,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/w8-ple",
+      "compile_fn": "mega_decode.qwen4.ple_kernel.compile_gather",
+      "op": "NgramGather",
+      "kernel_name": "qwen4_ngram_gather",
+      "ring_stages": null,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [],
+      "ptx_sha256": "3b17428c7a9f15d5f783e2dd8bf53b8266af5bb24df40b9252ef374fd0d723b2",
+      "ptx_bytes": 8101,
+      "ptx_path": "results/hybrid-final/sm_121a/w8-ple/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/w8-ple",
+        "relation": "inherited",
+        "ring_stages": null,
+        "ptx_sha256": "3b17428c7a9f15d5f783e2dd8bf53b8266af5bb24df40b9252ef374fd0d723b2",
+        "ptx_bytes": 8101,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "3b17428c7a9f15d5f783e2dd8bf53b8266af5bb24df40b9252ef374fd0d723b2",
+        "ptx_bytes": 8101,
+        "ring_stages": null,
+        "raw_ptx_equal": true
+      }
+    },
+    {
+      "id": "sm_121a/w8-t3",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaMlpKernel",
+      "kernel_name": "qwen4_tma_mlp_t3_h2048_e256_8_s4_fp8",
+      "ring_stages": 4,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": true,
+      "stream_fp8": false,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "746a211efa89e0a58881c1c7d8cf154d7cf6583fc83e46329afab33b5450a026",
+      "ptx_bytes": 616836,
+      "ptx_path": "results/hybrid-final/sm_121a/w8-t3/0.sm_121a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "original": {
+        "id": "sm_121a/w8-t3",
+        "relation": "inherited",
+        "ring_stages": 4,
+        "ptx_sha256": "746a211efa89e0a58881c1c7d8cf154d7cf6583fc83e46329afab33b5450a026",
+        "ptx_bytes": 616836,
+        "raw_ptx_equal": true,
+        "ptx_byte_delta": 0
+      },
+      "previous_w8a16_frontend": {
+        "ptx_sha256": "746a211efa89e0a58881c1c7d8cf154d7cf6583fc83e46329afab33b5450a026",
+        "ptx_bytes": 616836,
+        "ring_stages": 4,
+        "raw_ptx_equal": true
+      }
+    }
+  ],
+  "candidate_supplement": [
+    {
+      "id": "sm_100a/stream-mlp",
+      "compile_fn": "mega_decode.qwen4.mlp_half.compile_mlp_half",
+      "op": "MlpKernel",
+      "kernel_name": "qwen4_mlp_half_h2048_r256_i512_e256k8_fp8a",
+      "ring_stages": 8,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "bc9d3d1511ee03b43501ae265c1c596f4dc0d889c3d1acf23d977d9000984278",
+      "ptx_bytes": 358067,
+      "ptx_path": "results/hybrid-warp-mma/sm_100a/stream-mlp/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "native": {
+        "key": "stream-mlp",
+        "ptx": {
+          "sha256": "bc9d3d1511ee03b43501ae265c1c596f4dc0d889c3d1acf23d977d9000984278",
+          "bytes": 358067
+        },
+        "cubin": {
+          "sha256": "01a105f9d20fe125641c26f6ec63c55bc07f46734b042f023e61c3e08074cc88",
+          "bytes": 204208
+        },
+        "fatbin": {
+          "sha256": "4675c5b8725e32392dd3630e34fb32aa859c8560fc8d65600c4f87824f7342d3",
+          "bytes": 204352
+        },
+        "host_object": {
+          "sha256": "f7d77638719b743027e8f70afeb18172c5da512b460853a49dc2c84dd2cb5bea",
+          "bytes": 271856
+        },
+        "sass": {
+          "sha256": "d488887c952f69866578aa62680c1bb21855ceb70b398fbd69677e4697300018",
+          "bytes": 671124
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_mlp_half_h2048_r256_i512_e256k8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4mlp_halfMlpKernel_object_at__cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCop_0:\n  REG:94 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[0]:2068 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 9464,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 32,
+          "widen_codes_to_bf16_ptx": 8,
+          "bf16_operands_fp32_accumulate_fma_ptx": 128,
+          "e4m3_to_fp16_unpack_sass": 384,
+          "fp16_hmma_fp32_accumulate_sass": 64,
+          "bf16_hmma_fp32_accumulate_sass": 0,
+          "bf16_operand_fhfma_sass": 128,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 98,
+            "sass": "/*0520*/                   FHFMA.BF16 R2, R6, R6, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 3919,
+            "sass": "/*ee70*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R14, R19, R32, RZ ;"
+          },
+          "F2FP.F16.E4M3.UNPACK_B": {
+            "line": 4104,
+            "sass": "/*f8f0*/                   F2FP.F16.E4M3.UNPACK_B R14, R32 ;"
+          },
+          "HMMA.16816.F32": {
+            "line": 4113,
+            "sass": "/*f980*/                   HMMA.16816.F32 R28, R28, R14, RZ ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.F32.PACK_AB": 30,
+          "F2FP.F16.E4M3.UNPACK_B": 384,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 8,
+          "FHFMA.BF16": 128,
+          "HMMA.16816.F32": 64
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 69,
+          "cvt.rn.bf16.f32": 8,
+          "cvt.rn.bf16x2.e4m3x2": 8,
+          "cvt.rn.bf16x2.f32": 25,
+          "cvt.rn.satfinite.e4m3x2.f32": 8,
+          "fma.rn.f32.bf16": 128,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 32
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      },
+      "vs_front": {
+        "raw_ptx_equal": false,
+        "raw_cubin_equal": false,
+        "disassembly_text_equal": false,
+        "ptx_bytes_delta": -70027,
+        "cubin_bytes_delta": -7720,
+        "stage_count_delta": 0,
+        "sass_opcode_deltas": {
+          "F2FP.BF16.E4M3.UNPACK_B": -264,
+          "F2FP.F16.E4M3.UNPACK_B": 384,
+          "FHFMA.BF16": -512,
+          "HMMA.16816.F32": 64
+        },
+        "ptx_opcode_deltas": {
+          "cvt.rn.bf16x2.e4m3x2": -256,
+          "fma.rn.f32.bf16": -512,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 32
+        }
+      }
+    },
+    {
+      "id": "sm_100a/stream-t3",
+      "compile_fn": "mega_decode.qwen4.tma_block_common.compile_tma_block",
+      "op": "TmaMlpKernel",
+      "kernel_name": "qwen4_tma_mlp_t3_h2048_e256_8_s8_fp8a",
+      "ring_stages": 8,
+      "compile_args_after_op": [
+        true
+      ],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "cf9225c6f321e8e5cac1685750c58574523d9751cb466a909aafed97fdfd9a6f",
+      "ptx_bytes": 473696,
+      "ptx_path": "results/hybrid-warp-mma/sm_100a/stream-t3/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "native": {
+        "key": "stream-t3",
+        "ptx": {
+          "sha256": "cf9225c6f321e8e5cac1685750c58574523d9751cb466a909aafed97fdfd9a6f",
+          "bytes": 473696
+        },
+        "cubin": {
+          "sha256": "765eeab1e5e097c4bbe24469cf6276879a39a8e825ee89bf546ea6790f2ef5e8",
+          "bytes": 296280
+        },
+        "fatbin": {
+          "sha256": "44f55f32927055cf3aaa49414cb0a20415d1ed8818a038c7eb14f34b9bb4e461",
+          "bytes": 296424
+        },
+        "host_object": {
+          "sha256": "169b10958dd85f504e0fcb6b7a3c4f5808f5c0058c56a5ad462c9d2c98e2e20e",
+          "bytes": 392320
+        },
+        "sass": {
+          "sha256": "90a336cf2281bb727453c9570b6aebdae8852013d590691bbbdafcf070e8e6bf",
+          "bytes": 884758
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_tma_mlp_t3_h2048_e256_8_s8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4tma_mlpTmaMlpKernel_object_at__Copy_Atom_ThrID_10_TV_Layout_Src_1204801_TV_Layout_Dst_1204801_Value_type_bf16_Copy_Atom_ThrID_10_TV_Layout_Src_120480_0:\n  REG:96 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[2]:12 CONSTANT[0]:2140 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 13056,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 64,
+          "widen_codes_to_bf16_ptx": 16,
+          "bf16_operands_fp32_accumulate_fma_ptx": 184,
+          "e4m3_to_fp16_unpack_sass": 768,
+          "fp16_hmma_fp32_accumulate_sass": 128,
+          "bf16_hmma_fp32_accumulate_sass": 200,
+          "bf16_operand_fhfma_sass": 184,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 229,
+            "sass": "/*0d00*/                   FHFMA.BF16 R15, R33, R33, RZ ;"
+          },
+          "HMMA.16816.F32.BF16": {
+            "line": 525,
+            "sass": "/*1f70*/                   HMMA.16816.F32.BF16 R32, R32, R20, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 3495,
+            "sass": "/*d3b0*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R12, R12, R29, RZ ;"
+          },
+          "F2FP.F16.E4M3.UNPACK_B": {
+            "line": 4041,
+            "sass": "/*f2f0*/                   F2FP.F16.E4M3.UNPACK_B R16, R12 ;"
+          },
+          "HMMA.16816.F32": {
+            "line": 4050,
+            "sass": "/*f380*/                   HMMA.16816.F32 R56, R56, R16, RZ ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.F32.PACK_AB": 138,
+          "F2FP.F16.E4M3.UNPACK_B": 768,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 16,
+          "FHFMA.BF16": 184,
+          "HMMA.16816.F32": 128,
+          "HMMA.16816.F32.BF16": 200
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 205,
+          "cvt.rn.bf16.f32": 146,
+          "cvt.rn.bf16x2.e4m3x2": 16,
+          "cvt.rn.bf16x2.f32": 4,
+          "cvt.rn.satfinite.e4m3x2.f32": 16,
+          "fma.rn.f32.bf16": 184,
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32": 200,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 64
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      },
+      "vs_front": {
+        "raw_ptx_equal": false,
+        "raw_cubin_equal": true,
+        "disassembly_text_equal": true,
+        "ptx_bytes_delta": 0,
+        "cubin_bytes_delta": 0,
+        "stage_count_delta": 0,
+        "sass_opcode_deltas": {},
+        "ptx_opcode_deltas": {}
+      }
+    },
+    {
+      "id": "sm_100a/stream-visit-gdn",
+      "compile_fn": "mega_decode.qwen4.visit_kernel.compile_visit",
+      "op": "GdnVisitKernel",
+      "kernel_name": "qwen4_visit_gdn_h2048_r256_i512_e256k8_fp8a",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "715b3ac605be0076bb8964505baa5d240e0d022a188f3736d27101291cebfd00",
+      "ptx_bytes": 623308,
+      "ptx_path": "results/hybrid-warp-mma/sm_100a/stream-visit-gdn/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "native": {
+        "key": "stream-visit-gdn",
+        "ptx": {
+          "sha256": "715b3ac605be0076bb8964505baa5d240e0d022a188f3736d27101291cebfd00",
+          "bytes": 623308
+        },
+        "cubin": {
+          "sha256": "27bc434ccd019eb83900d379a8421d63c9e61d1bbd14e7db0c0055eec44c170a",
+          "bytes": 347992
+        },
+        "fatbin": {
+          "sha256": "d2d162326042eaced1df636f8923352ac8a2bc7b852a183432be030a26568b87",
+          "bytes": 348136
+        },
+        "host_object": {
+          "sha256": "e522d5cf9996198796f4648a730914bf26dc57d58e76d60f63d013bb8e829700",
+          "bytes": 461056
+        },
+        "sass": {
+          "sha256": "f429e864538f2a6bfdd24a0fd5271d40e4d5795d91341f771b97324600a6575b",
+          "bytes": 1150224
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_visit_gdn_h2048_r256_i512_e256k8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4visit_kernelGdnVisitKernel_object_at__cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscu_0:\n  REG:158 STACK:0 SHARED:1024 LOCAL:0 CONSTANT[2]:28 CONSTANT[0]:3076 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 16200,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 32,
+          "widen_codes_to_bf16_ptx": 8,
+          "bf16_operands_fp32_accumulate_fma_ptx": 196,
+          "e4m3_to_fp16_unpack_sass": 384,
+          "fp16_hmma_fp32_accumulate_sass": 64,
+          "bf16_hmma_fp32_accumulate_sass": 0,
+          "bf16_operand_fhfma_sass": 196,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 129,
+            "sass": "/*06f0*/                   FHFMA.BF16 R43, R6, R6, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 8557,
+            "sass": "/*209f0*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R16, R17, R16, RZ ;"
+          },
+          "F2FP.F16.E4M3.UNPACK_B": {
+            "line": 8762,
+            "sass": "/*215b0*/                   F2FP.F16.E4M3.UNPACK_B R24, R40 ;"
+          },
+          "HMMA.16816.F32": {
+            "line": 8771,
+            "sass": "/*21640*/                   HMMA.16816.F32 R16, R16, R24, RZ ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.F32.PACK_AB": 65,
+          "F2FP.F16.E4M3.UNPACK_B": 384,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 8,
+          "FHFMA.BF16": 196,
+          "HMMA.16816.F32": 64
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 162,
+          "cvt.rn.bf16.f32": 58,
+          "cvt.rn.bf16x2.e4m3x2": 8,
+          "cvt.rn.bf16x2.f32": 55,
+          "cvt.rn.satfinite.e4m3x2.f32": 8,
+          "fma.rn.f32.bf16": 196,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 32
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      },
+      "vs_front": {
+        "raw_ptx_equal": false,
+        "raw_cubin_equal": false,
+        "disassembly_text_equal": false,
+        "ptx_bytes_delta": -71275,
+        "cubin_bytes_delta": -5904,
+        "stage_count_delta": 0,
+        "sass_opcode_deltas": {
+          "F2FP.BF16.E4M3.UNPACK_B": -264,
+          "F2FP.F16.E4M3.UNPACK_B": 384,
+          "FHFMA.BF16": -512,
+          "HMMA.16816.F32": 64
+        },
+        "ptx_opcode_deltas": {
+          "cvt.rn.bf16x2.e4m3x2": -256,
+          "fma.rn.f32.bf16": -512,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 32
+        }
+      }
+    },
+    {
+      "id": "sm_100a/stream-visit-indexed",
+      "compile_fn": "mega_decode.qwen4.visit_kernel.compile_visit",
+      "op": "IndexedVisitKernel",
+      "kernel_name": "qwen4_visit_indexed_h2048_r256_i512_e256k8_fp8a",
+      "ring_stages": 4,
+      "compile_args_after_op": [],
+      "fp8_weights": true,
+      "stream_fp8": true,
+      "queried_cuda_capability_on": [
+        "cuda"
+      ],
+      "ptx_sha256": "7c42f30e3d8f09175f717cb3165ebfb7fd13d41cc27145447f121ceb6e962138",
+      "ptx_bytes": 822859,
+      "ptx_path": "results/hybrid-warp-mma/sm_100a/stream-visit-indexed/0.sm_100a.ptx",
+      "lint": {
+        "cutracer_rc": 0,
+        "cutracer_findings_by_severity_rule": {},
+        "warpdrive_tcgen05_findings": [],
+        "warpdrive_bulk_findings": []
+      },
+      "native": {
+        "key": "stream-visit-indexed",
+        "ptx": {
+          "sha256": "7c42f30e3d8f09175f717cb3165ebfb7fd13d41cc27145447f121ceb6e962138",
+          "bytes": 822859
+        },
+        "cubin": {
+          "sha256": "d80f81f687e674a58241be7735275b1abe3d9fe2db9bf9d06b32cf0bb5a41937",
+          "bytes": 439448
+        },
+        "fatbin": {
+          "sha256": "5fe03a095ba0b1a3cc57a6b3fc2f57d65b87c2ffce4a5d7e45158a19ce81ef49",
+          "bytes": 439592
+        },
+        "host_object": {
+          "sha256": "94a275b609e19eb869183130cd60a2a3ff5f4d55cbd0bc8a9320dfa802fd0292",
+          "bytes": 590424
+        },
+        "sass": {
+          "sha256": "6ce64c74872b45a3116f51c5023a836e99b7c2b09a420993077407a91685b749",
+          "bytes": 1451690
+        },
+        "resource_usage": "Resource usage:\n Common:\n  GLOBAL:0\n Function qwen4_visit_indexed_h2048_r256_i512_e256k8_fp8a_kernel_cutlass_kernel_mega_decodeqwen4visit_kernelIndexedVisitKernel_object_at__cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutlasscuteatomCopyAtom_object_at_cutla_0:\n  REG:168 STACK:32 SHARED:1024 LOCAL:0 CONSTANT[2]:68 CONSTANT[0]:3292 TEXTURE:0 SURFACE:0 SAMPLER:0",
+        "sass_instruction_sites": 20688,
+        "lowering_sites": {
+          "quantize_fp32_to_e4m3_ptx": true,
+          "e4m3_operand_warp_mma_ptx": 32,
+          "widen_codes_to_bf16_ptx": 8,
+          "bf16_operands_fp32_accumulate_fma_ptx": 228,
+          "e4m3_to_fp16_unpack_sass": 384,
+          "fp16_hmma_fp32_accumulate_sass": 64,
+          "bf16_hmma_fp32_accumulate_sass": 16,
+          "bf16_operand_fhfma_sass": 228,
+          "has_tcgen05_mma_ptx": false
+        },
+        "representative_static_sites": {
+          "FHFMA.BF16": {
+            "line": 135,
+            "sass": "/*0750*/                   FHFMA.BF16 R38, R7, R7, RZ ;"
+          },
+          "HMMA.16816.F32.BF16": {
+            "line": 4430,
+            "sass": "/*10cc0*/                   HMMA.16816.F32.BF16 R16, R48, R32, RZ ;"
+          },
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": {
+            "line": 13173,
+            "sass": "/*31fe0*/                   F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C R16, R17, R16, RZ ;"
+          },
+          "F2FP.F16.E4M3.UNPACK_B": {
+            "line": 13388,
+            "sass": "/*32c40*/                   F2FP.F16.E4M3.UNPACK_B R24, R40 ;"
+          },
+          "HMMA.16816.F32": {
+            "line": 13400,
+            "sass": "/*32d00*/                   HMMA.16816.F32 R48, R48, R24, RZ ;"
+          }
+        },
+        "sass_selected": {
+          "F2FP.BF16.F32.PACK_AB": 80,
+          "F2FP.F16.E4M3.UNPACK_B": 384,
+          "F2FP.SATFINITE.E4M3.F32.PACK_AB_MERGE_C": 8,
+          "FHFMA.BF16": 228,
+          "HMMA.16816.F32": 64,
+          "HMMA.16816.F32.BF16": 16
+        },
+        "ptx_selected": {
+          "cvt.f32.bf16": 198,
+          "cvt.rn.bf16.f32": 84,
+          "cvt.rn.bf16x2.e4m3x2": 8,
+          "cvt.rn.bf16x2.f32": 45,
+          "cvt.rn.satfinite.e4m3x2.f32": 8,
+          "fma.rn.f32.bf16": 228,
+          "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32": 16,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 32
+        },
+        "elf_list": "ELF file    1: kernels.sm_100a.cubin"
+      },
+      "vs_front": {
+        "raw_ptx_equal": false,
+        "raw_cubin_equal": false,
+        "disassembly_text_equal": false,
+        "ptx_bytes_delta": -68966,
+        "cubin_bytes_delta": -4880,
+        "stage_count_delta": 0,
+        "sass_opcode_deltas": {
+          "F2FP.BF16.E4M3.UNPACK_B": -264,
+          "F2FP.F16.E4M3.UNPACK_B": 384,
+          "FHFMA.BF16": -512,
+          "HMMA.16816.F32": 64
+        },
+        "ptx_opcode_deltas": {
+          "cvt.rn.bf16x2.e4m3x2": -256,
+          "fma.rn.f32.bf16": -512,
+          "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32": 32
+        }
+      }
+    }
+  ],
+  "post_review": {
+    "source": "156d94eb474dd290b7602ce8c33e97dd5501d89e",
+    "compared_to": "1ada63abce1870a66b3b60439f5e764391cf7fe9",
+    "method": "Fresh compile of every shipping key with the same CUDA host wrappers and meta storage. Non-checkpoint K-tail is the only device math edit; this matrix is checkpoint H2048/I512. Compare complete raw bytes, including .entry metadata and generated instructions.",
+    "rows": [
+      {
+        "target": "sm_100a",
+        "key": "stream-mlp",
+        "ptx_sha256": "982413f16c41e767d7fe83fef7bf84c06742e35ae78a72f458e8cd26153bd1c8",
+        "raw_ptx_equals_1ada63a": true,
+        "cubin_sha256": "a18af8bb33d422f4eef4e23437440f79a2615896f11e61a3a46f9313be92ee28",
+        "raw_cubin_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "stream-t3",
+        "ptx_sha256": "0e1101c2a650ebd6609ef26eb7d1753d2047a47e393fa3b4a405320bd29d705a",
+        "raw_ptx_equals_1ada63a": true,
+        "cubin_sha256": "765eeab1e5e097c4bbe24469cf6276879a39a8e825ee89bf546ea6790f2ef5e8",
+        "raw_cubin_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "stream-visit-gdn",
+        "ptx_sha256": "d304f156d97c11b027b3a7c44f496f70975db9e518f02577331260f9ff89ee0b",
+        "raw_ptx_equals_1ada63a": true,
+        "cubin_sha256": "833df31d453550e89f57f69f7380c986a865a468735513d48861ebb6ff75521a",
+        "raw_cubin_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "stream-visit-indexed",
+        "ptx_sha256": "9b8f8fe0a11ab1318e6ae59a62da9139eea9e102530e3adb6a08b2d70a20478d",
+        "raw_ptx_equals_1ada63a": true,
+        "cubin_sha256": "3b9af729f440dd83d768e9e17453054768cdb8f50ff086cc7e6f3a493b4ece22",
+        "raw_cubin_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-mlp",
+        "ptx_sha256": "e5c0ee99d3735162c0f4825bf19b50fcace0e2adc308a1246634471036e14d2d",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-t3",
+        "ptx_sha256": "ba21ec42f9961a6fd10aabb023c161ec354787362f116c897f241f05e3ea3391",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-ple",
+        "ptx_sha256": "b7c8bb9b471f8fea4b24840918da2847b82f2db62ddcb2e355ede4775f62f8ad",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-gdn",
+        "ptx_sha256": "440841953d6a3f133b69b24325fd23845cd40ccbb6fdceb59a19f6be83dcc5cf",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-indexed",
+        "ptx_sha256": "dc58ea5d7dec8ee98cc07e78f4496937e017d254c1ef0858f1b18f2b3a0eb862",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-t3-gdn",
+        "ptx_sha256": "15afc6517dad25637982ca5fd4db3dee4700bd3b99dd038730fd20c33725e6da",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-t3-indexed",
+        "ptx_sha256": "d048c4aaecaa4ceb9e5c3609a110254fc1eb29f4cb1e9e7939548cbf1c5a34e2",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-mlp",
+        "ptx_sha256": "9b3e684097f736b6d536fc607206bbad538ae7184abc512072a5058bdf107419",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-t3",
+        "ptx_sha256": "e6978fd2e1368378ed9fde20fe79d64e14abc2df6e4e0e03b05d9e9b4b104b8c",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-ple",
+        "ptx_sha256": "b827a5d95291e8395ff7cc169a75155b619fe79ca6615104653fc847d0cc4b52",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-gdn",
+        "ptx_sha256": "f74c8e60d97d47a1b3d5139da9a5daea7c22a0820fb568e1e0e94039bcb5673a",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-indexed",
+        "ptx_sha256": "a8c12e61fda280a3678fbacaec90a8a5eac8fe818e8d864a2a27e8eebacdc3f6",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-t3-gdn",
+        "ptx_sha256": "d8b2fa1882c22faa6378daa440309d7a3da5c21aa5b390b9c4c3f4da6822a7c4",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "bf16-t3-indexed",
+        "ptx_sha256": "c05ffc0d3bd0b2e8732cbae10cea743645a9a11aac33e83712a60274a9314836",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-visit-gdn",
+        "ptx_sha256": "19d9c42b6bf43b1622650447d1b39def681610402257a0657bc5dd6ada52c3a9",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "bf16-visit-indexed",
+        "ptx_sha256": "027641d4a877df4055f449323a596b32bb61bf63fcbd39b295ed2cb7aecf5a69",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "w8-mlp",
+        "ptx_sha256": "abe082c99157a65526ad9d79d4f180748e2fa38f131ac7127e93a041650d70f7",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "w8-t3",
+        "ptx_sha256": "746a211efa89e0a58881c1c7d8cf154d7cf6583fc83e46329afab33b5450a026",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_100a",
+        "key": "w8-ple",
+        "ptx_sha256": "00020389565bb52cf6ce7c283da5ec34cdedb6de5d23f9fed2c676cadd5836ab",
+        "raw_ptx_equals_1ada63a": true
+      },
+      {
+        "target": "sm_121a",
+        "key": "w8-ple",
+        "ptx_sha256": "3b17428c7a9f15d5f783e2dd8bf53b8266af5bb24df40b9252ef374fd0d723b2",
+        "raw_ptx_equals_1ada63a": true
+      }
+    ]
+  }
+}

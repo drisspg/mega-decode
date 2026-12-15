@@ -22,6 +22,7 @@ from mega_decode.inkling.ref import InklingCache
 from mega_decode.inkling.spec import (
     TorchTargetBlock,
 )
+from mega_decode.megakernel.sampling import GREEDY, Sampling
 from mega_decode.megakernel.spec import SpecStep
 
 # The tiny drafter and the tiny target of the oracle's HF parity tests (only tests that take
@@ -40,8 +41,17 @@ pytestmark = [
 
 
 @torch.no_grad()
-def device_decode(weights, prompt, drafter, max_len: int, tokens: int, max_new: int, graph):
-    """Speculative greedy decode with ``SpecStep`` (``spec.TorchTargetBlock`` of ``tokens``) after
+def device_decode(
+    weights,
+    prompt,
+    drafter,
+    max_len: int,
+    tokens: int,
+    max_new: int,
+    graph,
+    sampling: Sampling = GREEDY,
+):
+    """Speculative decode with ``SpecStep`` (``spec.TorchTargetBlock`` of ``tokens``) after
     the oracle's prefill of ``prompt``, one step per run, eager or replayed from a CUDA graph,
     until ``max_new`` tokens are out: the tokens, each step's accepted drafts and the cache."""
     cache = InklingCache.empty(weights.config, max_len)
@@ -58,7 +68,10 @@ def device_decode(weights, prompt, drafter, max_len: int, tokens: int, max_new: 
         for tensor, value in zip(live, saved):
             tensor.copy_(value)
 
-    run = step_runner(step, token, pos, row, graph, reset)
+    def decode(token, pos, out):
+        step(token, pos, out, sampling)
+
+    run = step_runner(decode, token, pos, row, graph, reset)
     out, accepted = [token.item()], []
     while len(out) < max_new:  # a step starts only while fewer than max_new tokens are out
         run()
@@ -96,5 +109,12 @@ def test_spec_step_decodes_the_host_loop(tiny_target, tiny_drafter_dir):  # noqa
     graph = device_decode(weights, prompt, drafter(), max_len, tokens, max_new, graph=True)
     assert eager[:2] == (expected.tokens, expected.accepted)
     assert graph[:2] == eager[:2]
+    # A one-token nucleus picks the first maximum even if the top-k threshold tied.
+    # Both target and torch drafter are then deterministic, including acceptance counts.
+    sampling = Sampling(0.7, 1, 1e-9)
+    sampled = device_decode(
+        weights, prompt, drafter(), max_len, tokens, max_new, graph=True, sampling=sampling
+    )
+    assert sampled[:2] == eager[:2]
     for name, tensor in vars(eager[2]).items():
         assert torch.equal(getattr(graph[2], name), tensor), name
