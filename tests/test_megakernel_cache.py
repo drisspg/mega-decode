@@ -39,11 +39,12 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
         with unrelated.open("a") as source:
             source.write("\n# Unrelated presentation change.\n")
     assert namespaces() == before
-    # Only Inkling's native prefetch compiler consumes these object-format rules.
+    # Inkling and Glimmer both patch instruction prefetch tables in native objects.
     with (package / "megakernel/_prefetch_cubin.py").open("a") as patcher:
         patcher.write("\n# New revision of the native export format.\n")
     qwen, inkling, glimmer, projection = namespaces()
-    assert qwen == before[0] and inkling != before[1] and [glimmer, projection] == before[2:]
+    assert qwen == before[0] and inkling != before[1]
+    assert glimmer != before[2] and projection == before[3]
     # visit_kernel -> qwen4.common -> megakernel.gemv
     with (package / "megakernel/gemv.py").open("a") as helper:
         helper.write("\n# New revision of the transitive device code.\n")
@@ -57,8 +58,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     after_attention = namespaces()
     assert after_attention[:2] == before_attention[:2]
     assert after_attention[2] != before_attention[2]
-    # The B200 kernels are imported locally by the dispatchers. Draft and
-    # context share the same projection device helpers.
+    # The B200 draft and context share projection device helpers.
     with (package / "glimmer/target_sm100.py").open("a") as target:
         target.write("\n# New revision of the tensor-core target.\n")
     after_target = namespaces()

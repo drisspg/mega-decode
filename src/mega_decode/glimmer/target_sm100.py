@@ -5,6 +5,7 @@ activations only after the grid has published them. Warp 10 multiplies in
 ascending K order, accumulating BF16 products in FP32 tensor memory. The first
 four compute warps read those tiles; all eight run the non-matrix phases.
 While warp 0 hands results to warp 9, warps 1..7 can prefetch the next weights.
+Warp 11 on selected CTAs warms the instruction stream at entry.
 """
 
 from dataclasses import dataclass
@@ -42,6 +43,7 @@ from mega_decode.glimmer.layer_sync import (
     writer_groups,
 )
 from mega_decode.glimmer.packing import packed_shape
+from mega_decode.megakernel.code_prefetch import prefetch_code
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST, HEAD_DIM
 from mega_decode.megakernel.regmath import swiglu
 
@@ -52,9 +54,14 @@ WIDTHS = (H, H, Q, KV, KV, Q, Q, I)
 # Projections follow layer.Layers: Q, K, V, attention gate, O, gate, up, down.
 # Gate and up share the same B fragment and take turns in the weight ring.
 PROJECTIONS = (0, 1, 2, 3, 4, 5, 7)
-CTAS = 136  # One 64-row Q/K/V/gate tile per CTA.
+QKVG_CTAS = (Q + KV) * 2 // M  # One 64-row Q/K/V/gate tile per CTA.
+FULL_CTAS = 148
 # One work item per owner. Three gate/up pairs share each activation tile.
 MLP_CTAS = H // M
+# O and Down use 0..103. Move the last 44 gate/up triplets onto 104..147
+# so those CTAs can stage gate/up early and 60..103 can stage Down early.
+SHIFT = FULL_CTAS - MLP_CTAS
+SHARED_CTAS = MLP_CTAS - SHIFT
 OWNERS = tuple(min(rows, H) // M for rows, _ in SHAPES)
 ACC_NAMES = ("gate0", "up0", "gate1", "up1", "gate2", "up2")
 
@@ -70,14 +77,15 @@ GATE_GROUP = KV_GROUP + 1
 # arrive once per edge, but only consumers wait, and only for the producers.
 INPUT, ATTENTION, OUTPUT, FFN_INPUT, ACTIVATION, DOWN = range(6)
 HANDOFFS = (
-    (T, CTAS),  # input norm -> Q/K/V/gate
+    (T, QKVG_CTAS),  # input norm -> Q/K/V/gate
     (64, MLP_CTAS),  # 16 tokens x 4 attention tasks -> O
     (MLP_CTAS, T),  # O -> residual
     (T, MLP_CTAS),  # pre-FFN norm -> gate/up
     (MLP_CTAS, MLP_CTAS),  # SwiGLU -> down
     (MLP_CTAS, T),  # down -> residual
 )
-assert CTAS % COHORT_SIZE == 0
+assert QKVG_CTAS % COHORT_SIZE == MLP_CTAS % COHORT_SIZE == 0
+assert FULL_CTAS % COHORT_SIZE == COHORT_SIZE // 2
 assert all(count % 2 == 0 for count in OWNERS)  # Multicast pairs need two active CTAs.
 assert len(HANDOFFS) <= KV_READY < PROJECTED < COUNTER_STRIDE
 
@@ -115,14 +123,16 @@ class Params:
 class TargetKernel(WarpSpecialized):
     h, m, nq, nkv = H, I, 32, 2
     draft, split_kv = False, True
-    fixed_tokens, ctas = T, CTAS
+    fixed_tokens = T
     lookahead = 4
     scratch_align = 16
     shapes = tuple(packed_shape(*shape) for shape in SHAPES)
     widths = WIDTHS
-    state_words = CTAS // COHORT_SIZE * COUNTER_STRIDE
+    state_words = writer_groups(FULL_CTAS) * COUNTER_STRIDE
 
-    def __init__(self, eps: float, post_eps: float, scale: float):
+    def __init__(self, eps: float, post_eps: float, scale: float, ctas: int = FULL_CTAS):
+        assert ctas in (FULL_CTAS, QKVG_CTAS)
+        self.ctas = ctas
         # Every projection has an even number of owners, so CTA pairs always
         # consume identical activations, in the same order. Each issues half.
         self.cluster = Cluster(2, 1)
@@ -141,16 +151,32 @@ class TargetKernel(WarpSpecialized):
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
         self.ready = NamedBarrier(threads=64)  # compute warp 0 and the activation loader
 
+    def compact(self):
+        return TargetKernel.get_or_build(
+            self.eps, self.post_eps, self.scale, QKVG_CTAS, alias_check="strict"
+        )
+
     def get_name(self) -> str:
-        return f"glimmer_layer_target_tc64_packed_pair_k{K}_w{self.w.n}_b{self.b.n}"
+        return f"glimmer_layer_target_tc64_packed_pair_{self.ctas}_k{K}_w{self.w.n}_b{self.b.n}"
 
     @cute.jit
     def first_tile(self, i: cutlass.Constexpr):
         tile = cute.arch.block_idx()[0]
         if cutlass.const_expr(i < 4):
             offset = sum(rows for rows, _ in SHAPES[i:4]) // M
-            tile = (tile + offset) % CTAS
+            tile = cutlass.select_(tile < QKVG_CTAS, (tile + offset) % QKVG_CTAS, QKVG_CTAS)
+        if cutlass.const_expr(i == 5 and self.ctas == FULL_CTAS):
+            tile = cutlass.select_(
+                tile < SHARED_CTAS, tile, cutlass.select_(tile >= MLP_CTAS, tile - SHIFT, MLP_CTAS)
+            )
         return tile
+
+    @role(warps=11, raw=True)
+    @cute.jit
+    def warm(self, *, me: Local):
+        if cutlass.const_expr(not self.checked):
+            rank = cute.arch.grid_dim()[0] - 1 - cute.arch.block_idx()[0]
+            prefetch_code(rank, warps=1, stride=8, replicas=2, first_warp=False)
 
     @role(warps=8)
     @cute.jit
@@ -248,7 +274,7 @@ class TargetKernel(WarpSpecialized):
     @cute.jit
     def prefetch_next(self, p: Params, warp, tile):
         # Use 68 CTAs that just finished Down, excluding the 16 residual
-        # owners. The 32 CTAs without Down would issue these hints during
+        # owners. CTAs without Down would issue these hints during
         # attention, long before the next layer can use them.
         if (p.has_next != 0) & (tile >= 0) & (tile < (Q + KV) // M):
             # Two passes by warps 1..7, spread across the 52 K tiles.
@@ -277,9 +303,20 @@ class TargetKernel(WarpSpecialized):
         self.sync.sync()
         if me.tid < 32:
             ptr = p.state.iterator + stage
-            goal = arrive_group(ptr, me.tid)
-            if (t < readers) & (me.tid < writer_groups(writers)):
-                wait_for_group(ptr + me.tid * COUNTER_STRIDE, goal)
+            goal = arrive_group(ptr, me.tid, self.ctas)
+            if cutlass.const_expr(stage == FFN_INPUT):
+                t = self.first_tile(5)
+            group = me.tid
+            groups = writer_groups(writers)
+            if cutlass.const_expr(stage == ACTIVATION and self.ctas == FULL_CTAS):
+                # Gate/up writes from groups 0..7 and 13..18. Group 7 includes
+                # four non-writers, which still arrive on every edge.
+                leading = writer_groups(SHARED_CTAS)
+                skip = writer_groups(MLP_CTAS) - leading
+                group = cutlass.select_(me.tid < leading, me.tid, me.tid + skip)
+                groups = writer_groups(FULL_CTAS) - skip
+            if (t < readers) & (me.tid < groups):
+                wait_for_group(ptr + group * COUNTER_STRIDE, goal)
             cute.arch.sync_warp()
             if cutlass.const_expr(publish):
                 # Only warp 9 reads these activations. The other compute warps
@@ -294,7 +331,8 @@ class TargetKernel(WarpSpecialized):
                 self.prefetch_gate_up(p, warp, t, 1, 34, 0)
             if cutlass.const_expr(stage == FFN_INPUT):
                 self.prefetch_gate_up(p, warp, t - T, 3, 2, 4)
-            if cutlass.const_expr(stage == ACTIVATION):  # noqa: SIM102 (static phase)
+            if cutlass.const_expr(stage == ACTIVATION):
+                t = self.first_tile(5)
                 if t < MLP_CTAS:
                     for j in cutlass.range(warp, 18, COMPUTE_WARPS - 1, unroll=1):
                         # Stagger 18 reads over the 144 tiles beyond the ring.
@@ -352,7 +390,7 @@ class TargetKernel(WarpSpecialized):
         self.sync.sync()
         goal = Uint32(0)
         if me.tid < 32:
-            goal = arrive_group(projected, me.tid)
+            goal = arrive_group(projected, me.tid, self.ctas)
             if cta < 64:
                 if me.tid < 2:
                     wait_for_group(projected + (first + me.tid) * COUNTER_STRIDE, goal)
@@ -670,7 +708,7 @@ class TargetKernel(WarpSpecialized):
             tap,
             has_next,
         ).launch(
-            **self.launch_config(grid=(CTAS, 1, 1)),
+            **self.launch_config(grid=(self.ctas, 1, 1)),
             cooperative=True,
             stream=stream,
         )

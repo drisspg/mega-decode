@@ -41,13 +41,18 @@ COUNTER_STRIDE = 32
 
 
 @cute.jit
-def arrive_group(counters, tid):
+def arrive_group(counters, tid, ctas: cutlass.Constexpr = 0):
     """One lane publishes this CTA's writes, returning the next whole-group count."""
     prior = Int32(0)
     if tid == 0:
         group = cute.arch.block_idx()[0] // COHORT_SIZE
+        increment = Int32(1)
+        if cutlass.const_expr(ctas % COHORT_SIZE):
+            # A half-full final cohort must reach the same boundary as the rest.
+            assert ctas % COHORT_SIZE == COHORT_SIZE // 2
+            increment = cutlass.select_(group == ctas // COHORT_SIZE, Int32(2), Int32(1))
         prior = cute.arch.atomic_add(
-            counters + group * COUNTER_STRIDE, Int32(1), sem="release", scope="gpu"
+            counters + group * COUNTER_STRIDE, increment, sem="release", scope="gpu"
         )
     prior = cute.arch.shuffle_sync(prior, offset=0)
     return (Uint32(prior) & Uint32(2**32 - COHORT_SIZE)) + Uint32(COHORT_SIZE)
