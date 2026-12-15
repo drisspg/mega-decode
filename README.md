@@ -336,8 +336,10 @@ timeout -k 5s 20m uv run --locked --with perfetto python -m examples.inspect_gli
 
 Open **`glimmer-traces/packed/waits.html`** locally. Drag across time to zoom,
 use W/S to zoom and A/D to pan, or double-click to reset. Click a CTA (thread
-block) to expand its tiles, prefetches and waits. Add another CTA to compare
-side by side. Try CTAs 71, 72 and 104 in both `row/` and `packed/`.
+block) to see the other warps. Tiles and waits take the color of the phase
+they belong to, even when a loader is working ahead of compute. Gray means
+there is no matching phase. Add another CTA to compare on the same time axis.
+Try CTAs 71, 72 and 104 in both `row/` and `packed/`.
 
 - **`roles.html`** shows the lighter capture without channel wait markers.
   Both timelines show measured warp 1 phases by default. Warpdrive's optional

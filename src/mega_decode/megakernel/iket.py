@@ -10,7 +10,7 @@ from attn_gym.warpdrive import WarpSpecialized, plan_from_warpdrive
 from attn_gym.warpdrive.profiler import parse_iket
 from attn_gym.warpdrive.profiler.perfetto import TraceBuilder
 from attn_gym.warpdrive.profiler.pipeline import join
-from attn_gym.warpdrive.profiler.ranges import Range
+from attn_gym.warpdrive.profiler.ranges import Range, contained_ranges
 from attn_gym.warpdrive.schedule_html import Item, Track, schedule_html
 
 
@@ -85,7 +85,53 @@ def add_phase_tracks(
             trace.counter(track, timestamp, count)
 
 
-def timeline_html(title: str, phases: list[Range], detail: list[Range]) -> str:
+def detail_tracks(
+    phases: list[Range], row: list[int], detail: list[Range], origin: int, shared_tile: str | None
+) -> list[Track]:
+    """Link one CTA's warp-local ranges to the corresponding overview items.
+
+    For roles walking the same tiles in order, a producer can be several phases
+    ahead of compute. Match tile ordinals, never wall time across warps.
+    """
+    by_warp = defaultdict(list)
+    for r in sorted(detail, key=lambda r: (r.warp, r.start_ns, r.end_ns)):
+        by_warp[r.warp].append(r)
+    reference = phases[0].warp
+    names = [r.name for r in phases]
+    tiles = [r for r in by_warp.get(reference, ()) if r.name == shared_tile]
+    tile_slots = [slot for slot, _ in contained_ranges(phases, tiles)]
+    if len(tile_slots) != len(tiles):
+        raise ValueError("Expected every shared tile inside a reference phase")
+
+    tracks = []
+    for warp, ranges in by_warp.items():
+        local = phases if warp == reference else [r for r in ranges if r.name in names]
+        if local:
+            if [r.name for r in local] != names:
+                raise ValueError(f"Incomplete phase sequence on warp {warp}")
+            owners = {r: row[slot] for slot, r in contained_ranges(local, ranges)}
+            # A zero-duration phase can share its start with the following phase.
+            owners.update(zip(local, row, strict=True))
+        else:
+            tiles = [r for r in ranges if r.name == shared_tile]
+            if tiles and len(tiles) != len(tile_slots):
+                raise ValueError(f"Mismatched shared tile count on warp {warp}")
+            owners = {r: row[tile_slots[j]] for j, r in contained_ranges(tiles, ranges)}
+        lanes = defaultdict(list)
+        for r in ranges:
+            lane = "phases" if r.name in names else r.name
+            lanes[lane].append(
+                (r.name, (r.start_ns - origin) / 1000, (r.end_ns - origin) / 1000, owners.get(r))
+            )
+        # Keep the phase and tile above their children even when timestamps tie.
+        for name in sorted(lanes, key=lambda n: (n != "phases", n != shared_tile)):
+            tracks.append(Track(f"w{warp} {name}", lanes[name]))
+    return tracks
+
+
+def timeline_html(
+    title: str, phases: list[Range], detail: list[Range], *, shared_tile: str | None = None
+) -> str:
     """Compare a measured phase sequence with a typical CTA from the same launch.
 
     Warpdrive's timeline takes one host estimate per slot. Median boundaries
@@ -110,23 +156,26 @@ def timeline_html(title: str, phases: list[Range], detail: list[Range]) -> str:
             items.append(Item(name, kind=name, start=start, end=end))
             measured[i] = (cta, (r.start_ns - origin) / 1000, (r.end_ns - origin) / 1000)
 
-    lanes = defaultdict(lambda: defaultdict(list))
+    details = defaultdict(list)
     for r in detail:
-        lane = f"w{r.warp} {r.name}"
-        lanes[r.cta[0]][lane].append(
-            (r.name, (r.start_ns - origin) / 1000, (r.end_ns - origin) / 1000, None)
-        )
+        details[r.cta[0]].append(r)
     page = schedule_html(
         title,
         "Measured IKET · Predicted = median CTA in this capture · click a CTA, drag to zoom",
         items,
         rows,
         measured=measured,
-        tracks={cta: [Track(k, v) for k, v in tracks.items()] for cta, tracks in lanes.items()},
+        tracks={
+            c: detail_tracks(by_cta[c], rows[c], ranges, origin, shared_tile)
+            for c, ranges in details.items()
+        },
         notes=[
             "Each item is a phase marker, even on a CTA that skips the work. Gaps need not be idle.",
+            "Inner colors follow the owning phase, not the phase directly above. Unmatched ranges are gray.",
         ],
     )
+    # Keep a hairline between dense lanes where Warpdrive drops the full pixel gap.
+    page = page.replace("v.lh - (v.lh > 4)", "v.lh - (v.lh > 4 ? 1 : 0.25)")
     # The pinned viewer hardcodes a scheduler-specific explanation even when
     # the caller supplies the reference. Keep the tooltips consistent too.
     default = (

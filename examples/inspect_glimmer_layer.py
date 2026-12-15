@@ -70,14 +70,12 @@ def check_channels(ranges: list[Range], variant: str) -> None:
 
 
 def show_detail(item: Range, min_wait_ns: int) -> bool:
-    # grid.sync already appears as a top-level phase, not a second wait track.
+    # The overview already shows warp 1's phases. Keep the other compute lanes.
+    if item.name in PHASES or item.name in ("handoff", "grid.sync"):
+        return item.warp != 1
     if item.name == "tile" or item.name.startswith("prefetch."):
         return True
-    return (
-        item.name != "grid.sync"
-        and is_wait_operation(item.name)
-        and item.duration_ns >= min_wait_ns
-    )
+    return is_wait_operation(item.name) and item.duration_ns >= min_wait_ns
 
 
 def capture_layer(root: Path) -> None:
@@ -158,8 +156,10 @@ def main(
                 check_channels(ranges, variant)
                 print("Marked waits, one warp per role (not additive):")
                 print(role_summary(representatives))
-            detail = [r for r in representatives if show_detail(r, min_wait_ns)]
-            page = timeline_html(f"Glimmer · {variant} · {mode} · W1 phases", phases, detail)
+            detail = [r for r in ranges if show_detail(r, min_wait_ns)]
+            page = timeline_html(
+                f"Glimmer · {variant} · {mode} · W1 phases", phases, detail, shared_tile="tile"
+            )
             (folder / f"{mode}.html").write_text(page)
             selected = [r for r in ranges if r.cta[0] in ctas]
             write_trace(

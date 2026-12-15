@@ -69,6 +69,34 @@ def test_timeline_keeps_measured_slices_separate_from_slot_medians():
         timeline_html("example", [phases[0], wait], [])
 
 
+def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
+    cta = (0, 0, 0)
+    phases = [Range("attention", 0, 50, cta, 1), Range("output", 50, 100, cta, 1)]
+    detail = [
+        Range("tile", 60, 90, cta, 1),
+        Range("tile", 10, 40, cta, 8),
+        Range("w.acquire", 12, 24, cta, 8),
+        Range("b.tail", 45, 55, cta, 8),
+        Range("attention", 5, 45, cta, 2),
+        Range("output", 45, 98, cta, 2),
+        Range("sync.sync", 47, 49, cta, 2),
+        Range("attention", 50, 50, cta, 3),
+        Range("output", 50, 95, cta, 3),
+    ]
+    html = timeline_html("example", phases, detail, shared_tile="tile")
+    data = json.loads(html.split('id="data">', 1)[1].split("</script>", 1)[0])
+    lanes = dict(data["tracks"]["0"])
+    assert lanes["w2 phases"] == [["attention", 0.005, 0.045, 0], ["output", 0.045, 0.098, 1]]
+    for name in ("w1 tile", "w8 tile", "w8 w.acquire", "w2 sync.sync"):
+        assert lanes[name][0][-1] == 1
+    assert lanes["w8 b.tail"][0][-1] == -1
+    assert lanes["w3 phases"][0] == ["attention", 0.05, 0.05, 0]
+    with pytest.raises(ValueError, match="tile"):
+        timeline_html(
+            "example", phases, detail + [Range("tile", 60, 90, cta, 8)], shared_tile="tile"
+        )
+
+
 def test_perfetto_counts_compute_and_connects_waits_after_excluding_warp_zero(tmp_path):
     proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
     from examples.trace_glimmer_layer import make_op
