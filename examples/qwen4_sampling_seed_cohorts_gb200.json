@@ -1,0 +1,1089 @@
+{
+  "provenance": {
+    "versions": {
+      "torch": "2.15.0",
+      "triton": "3.9.0",
+      "nvidia-cutlass-dsl": "4.8.1",
+      "numpy": "2.5.5",
+      "torch_cuda": "13.2",
+      "python": "3.12.13"
+    },
+    "gpu": "NVIDIA GB200",
+    "reserved_devices": "0",
+    "examples/check_qwen4_sampling.py": {
+      "source": "examples/check_qwen4_sampling.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "52098216984a188007fd84b0b73939e7194a2c1756e840301fbea42ef3e4eeeb"
+    },
+    "examples/bench_qwen4_sampling.py": {
+      "source": "examples/bench_qwen4_sampling.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "146464d1c5f51983339228fc144055f3d6f43331007dbb3446d385044be288d4"
+    },
+    "examples/qwen4_trajectories.json": {
+      "source": "examples/qwen4_trajectories.json",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "40fef6823e5093eb12404330e45aaaccef5d21104f35b8c1a9454c0a243b7126"
+    },
+    "examples/bench_qwen4_decode.py": {
+      "source": "examples/bench_qwen4_decode.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "4c4419ffb3292c86523ecc37eb17d7f8881ae36a76d7f310e8e71ed920d70869"
+    },
+    "uv.lock": {
+      "source": "uv.lock",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "b3ab9e74dbf929e1d9c435cae2d49e0304660bcee024ffaf728c75930b7de92d"
+    },
+    "src/mega_decode/megakernel/chat.py": {
+      "source": "src/mega_decode/megakernel/chat.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "46e794401f9b24730a4d52834edeed493ed483147ce5555d9ba93486cfe5c7bb"
+    },
+    "src/mega_decode/megakernel/spec.py": {
+      "source": "src/mega_decode/megakernel/spec.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "a22208fe87b78e73541702889d545a1bb1e49abe0eecffb52e01a47482ae595a"
+    },
+    "src/mega_decode/megakernel/sampling.py": {
+      "source": "src/mega_decode/megakernel/sampling.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "0c024a488da4593d4d5541de3a4530338eea1a66d4a25e1cab0ce39e886242cf"
+    },
+    "src/mega_decode/qwen4/chat.py": {
+      "source": "src/mega_decode/qwen4/chat.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "035f13d206e6c4777944ea9a5b7d1c815ce93b9d9b481f6ed2c2f9c8898dc0b3"
+    },
+    "src/mega_decode/qwen4/spec.py": {
+      "source": "src/mega_decode/qwen4/spec.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "02da4d4cd53df1f63b8037332b50541ff254f54b2a77dd66dfa7ab302f191514"
+    },
+    "src/mega_decode/qwen4/mtp.py": {
+      "source": "src/mega_decode/qwen4/mtp.py",
+      "commit": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+      "dirty": true,
+      "source_sha256": "351fb5d0ecbe945ee9203e5fa49b7d2791ce61d3d462dca128577bcc47963acc"
+    },
+    "arguments": {
+      "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+      "fixture_checkpoint_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+      "settings": {
+        "temperature": 1.0,
+        "top_k": 20,
+        "top_p": 0.95
+      },
+      "cache_capacity": 512,
+      "check": "seeds",
+      "draws": 4096,
+      "case": "prose/off",
+      "prefix_tokens": 58,
+      "anchor": 279
+    },
+    "reserved_gpu_uuid": "GPU-a8c7d79e-7e45-2c4c-0ddb-efebb20754a9",
+    "checkpoint_generation_config_sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "src_python_tree_sha256": "2265a8b216d31632df5e2d990492ee8fae1c5ebba8dea59ec225eb302ad18dbb",
+    "validated_frozen_source": {
+      "exact_runtime_revision": "6adad9e85fb6cae8c8cd1481f8013cacdcf95b41",
+      "scope": "All 92 src files (full inventory and exact bytes), uv.lock, fixture and decode benchmark. The listed SHA-256 values identify the sampling benchmark and any checker. Per-file commit/dirty fields describe the enclosing checkout at run time, not the frozen snapshot."
+    }
+  },
+  "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "design": {
+    "cohort_size": 4096,
+    "consecutive_seed_blocks": [
+      [
+        5925,
+        10020
+      ],
+      [
+        10021,
+        14116
+      ],
+      [
+        14117,
+        18212
+      ]
+    ],
+    "random_63": "NumPy PCG64(20261215), integers [0,2**63)",
+    "confirmation_subset": "first 4096 of 16384 PCG64(20261214) paired seeds [2**48,2**62), spec column 0",
+    "multiplicity": "10 unadjusted omnibus GOF p-values and 10 descriptive contrasts (2 of each per cohort). The original was selected after inspecting its cells and contexts. The confirmation subset is not independent of the 16384-seed confirmation. Only adjacent cohorts with either p < 0.01 receive one exploratory lag-1 permutation test of first ID 3065; no further draws.",
+    "mc_replicates": 9999
+  },
+  "cohorts": {
+    "original": {
+      "seeds_sha256_le_uint64": "72f207ca6925f2ffcb0a71d42dc43b52bd0bd2051d91a2dd407c24d2e177bdea",
+      "first_and_last_seed": [
+        5925,
+        10020
+      ],
+      "token_ids": [
+        1328,
+        2716,
+        3065,
+        3372,
+        6038,
+        6792,
+        54513
+      ],
+      "first_counts": [
+        132,
+        1394,
+        1230,
+        825,
+        60,
+        98,
+        357
+      ],
+      "first_target_probability": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ],
+      "first_gof_p": 0.0056,
+      "conditional_second": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "same_verify",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              132
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "same_verify",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              825,
+              569
+            ],
+            "target_probability": [
+              0.6224593312018546,
+              0.37754066879814546
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "same_verify",
+            "token_ids": [
+              421,
+              1892
+            ],
+            "counts": [
+              1077,
+              153
+            ],
+            "target_probability": [
+              0.8670357598021706,
+              0.13296424019782924
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "next_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              68,
+              560
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "same_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              23,
+              174
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              12
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "same_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              48
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "next_verify",
+            "token_ids": [
+              318,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              67,
+              9,
+              12,
+              10
+            ],
+            "target_probability": [
+              0.6628229397012525,
+              0.05440782009326586,
+              0.16758788416417852,
+              0.11518135604130325
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              36,
+              321
+            ],
+            "target_probability": [
+              0.0675466911396291,
+              0.9324533088603709
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.0079
+      },
+      "token_3065": {
+        "observed": 1230,
+        "expected": 1126.5846795860537,
+        "frequency_minus_target": 0.02524788096043612,
+        "standardized_residual": 3.618657359431637
+      },
+      "after_2716_log_ratio_2243_over_4087": {
+        "observed": 0.3715029522083501,
+        "target": 0.5
+      }
+    },
+    "adjacent_1": {
+      "seeds_sha256_le_uint64": "0a128476410f01c1b6c7740c9c68086486cef08e4d0688d14a44abb67bc31952",
+      "first_and_last_seed": [
+        10021,
+        14116
+      ],
+      "token_ids": [
+        1328,
+        2716,
+        3065,
+        3372,
+        6038,
+        6792,
+        54513
+      ],
+      "first_counts": [
+        148,
+        1379,
+        1151,
+        878,
+        70,
+        82,
+        388
+      ],
+      "first_target_probability": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ],
+      "first_gof_p": 0.3168,
+      "conditional_second": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "same_verify",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              148
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "same_verify",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              876,
+              503
+            ],
+            "target_probability": [
+              0.6224593312018546,
+              0.37754066879814546
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "same_verify",
+            "token_ids": [
+              421,
+              1892
+            ],
+            "counts": [
+              996,
+              155
+            ],
+            "target_probability": [
+              0.8670357598021706,
+              0.13296424019782924
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "next_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              80,
+              576
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "same_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              18,
+              204
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              12
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "same_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              58
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "next_verify",
+            "token_ids": [
+              318,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              57,
+              0,
+              17,
+              8
+            ],
+            "target_probability": [
+              0.6628229397012525,
+              0.05440782009326586,
+              0.16758788416417852,
+              0.11518135604130325
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              32,
+              356
+            ],
+            "target_probability": [
+              0.0675466911396291,
+              0.9324533088603709
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.0843
+      },
+      "token_3065": {
+        "observed": 1151,
+        "expected": 1126.5846795860537,
+        "frequency_minus_target": 0.00596077158543612,
+        "standardized_residual": 0.8543287256197842
+      },
+      "after_2716_log_ratio_2243_over_4087": {
+        "observed": 0.5547759208366523,
+        "target": 0.5
+      }
+    },
+    "adjacent_2": {
+      "seeds_sha256_le_uint64": "45eaa414f79133dd902b85ba35958fa75c7913705202e8df63ba96026a9aeb6c",
+      "first_and_last_seed": [
+        14117,
+        18212
+      ],
+      "token_ids": [
+        1328,
+        2716,
+        3065,
+        3372,
+        6038,
+        6792,
+        54513
+      ],
+      "first_counts": [
+        133,
+        1446,
+        1136,
+        888,
+        77,
+        79,
+        337
+      ],
+      "first_target_probability": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ],
+      "first_gof_p": 0.4955,
+      "conditional_second": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "same_verify",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              133
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "same_verify",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              891,
+              555
+            ],
+            "target_probability": [
+              0.6224593312018546,
+              0.37754066879814546
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "same_verify",
+            "token_ids": [
+              421,
+              1892
+            ],
+            "counts": [
+              960,
+              176
+            ],
+            "target_probability": [
+              0.8670357598021706,
+              0.13296424019782924
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "next_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              89,
+              583
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "same_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              35,
+              181
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              14
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "same_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              63
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "next_verify",
+            "token_ids": [
+              318,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              58,
+              5,
+              9,
+              7
+            ],
+            "target_probability": [
+              0.6628229397012525,
+              0.05440782009326586,
+              0.16758788416417852,
+              0.11518135604130325
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              20,
+              317
+            ],
+            "target_probability": [
+              0.0675466911396291,
+              0.9324533088603709
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.3002
+      },
+      "token_3065": {
+        "observed": 1136,
+        "expected": 1126.5846795860537,
+        "frequency_minus_target": 0.00229866221043612,
+        "standardized_residual": 0.32945620021247035
+      },
+      "after_2716_log_ratio_2243_over_4087": {
+        "observed": 0.47337631372437483,
+        "target": 0.5
+      }
+    },
+    "random_63": {
+      "seeds_sha256_le_uint64": "9aea934eb7130931f88eda1cb686e14c4ca8ab9550708af2ea7adafc1505414e",
+      "first_and_last_seed": [
+        3156811599800851825,
+        6493195211680090260
+      ],
+      "token_ids": [
+        1328,
+        2716,
+        3065,
+        3372,
+        6038,
+        6792,
+        54513
+      ],
+      "first_counts": [
+        139,
+        1449,
+        1111,
+        874,
+        73,
+        76,
+        374
+      ],
+      "first_target_probability": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ],
+      "first_gof_p": 0.881,
+      "conditional_second": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "same_verify",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              139
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "same_verify",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              901,
+              548
+            ],
+            "target_probability": [
+              0.6224593312018546,
+              0.37754066879814546
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "same_verify",
+            "token_ids": [
+              421,
+              1892
+            ],
+            "counts": [
+              982,
+              129
+            ],
+            "target_probability": [
+              0.8670357598021706,
+              0.13296424019782924
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "next_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              100,
+              557
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "same_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              30,
+              187
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              6
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "same_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              67
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "next_verify",
+            "token_ids": [
+              318,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              48,
+              5,
+              17,
+              6
+            ],
+            "target_probability": [
+              0.6628229397012525,
+              0.05440782009326586,
+              0.16758788416417852,
+              0.11518135604130325
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              20,
+              354
+            ],
+            "target_probability": [
+              0.0675466911396291,
+              0.9324533088603709
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.3664
+      },
+      "token_3065": {
+        "observed": 1111,
+        "expected": 1126.5846795860537,
+        "frequency_minus_target": -0.00380485341456388,
+        "standardized_residual": -0.5453313421330528
+      },
+      "after_2716_log_ratio_2243_over_4087": {
+        "observed": 0.4972299706603224,
+        "target": 0.5
+      }
+    },
+    "confirmation_subset": {
+      "seeds_sha256_le_uint64": "338b64c76128ffae15123690cb476fe1ca7cb0a8c561733d9e70485e89bac4e7",
+      "first_and_last_seed": [
+        2698213620461200692,
+        478391537095828451
+      ],
+      "token_ids": [
+        1328,
+        2716,
+        3065,
+        3372,
+        6038,
+        6792,
+        54513
+      ],
+      "first_counts": [
+        133,
+        1420,
+        1186,
+        858,
+        63,
+        80,
+        356
+      ],
+      "first_target_probability": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ],
+      "first_gof_p": 0.6284,
+      "conditional_second": {
+        "contexts": [
+          {
+            "first_id": 1328,
+            "second_forward": "same_verify",
+            "token_ids": [
+              4374
+            ],
+            "counts": [
+              133
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 2716,
+            "second_forward": "same_verify",
+            "token_ids": [
+              2243,
+              4087
+            ],
+            "counts": [
+              909,
+              511
+            ],
+            "target_probability": [
+              0.6224593312018546,
+              0.37754066879814546
+            ]
+          },
+          {
+            "first_id": 3065,
+            "second_forward": "same_verify",
+            "token_ids": [
+              421,
+              1892
+            ],
+            "counts": [
+              1024,
+              162
+            ],
+            "target_probability": [
+              0.8670357598021706,
+              0.13296424019782924
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "next_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              82,
+              572
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 3372,
+            "second_forward": "same_verify",
+            "token_ids": [
+              11,
+              1892
+            ],
+            "counts": [
+              25,
+              179
+            ],
+            "target_probability": [
+              0.13296424019782924,
+              0.8670357598021706
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              9
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6038,
+            "second_forward": "same_verify",
+            "token_ids": [
+              25
+            ],
+            "counts": [
+              54
+            ],
+            "target_probability": [
+              1.0
+            ]
+          },
+          {
+            "first_id": 6792,
+            "second_forward": "next_verify",
+            "token_ids": [
+              318,
+              1892,
+              3065,
+              7793
+            ],
+            "counts": [
+              54,
+              5,
+              15,
+              6
+            ],
+            "target_probability": [
+              0.6628229397012525,
+              0.05440782009326586,
+              0.16758788416417852,
+              0.11518135604130325
+            ]
+          },
+          {
+            "first_id": 54513,
+            "second_forward": "next_verify",
+            "token_ids": [
+              25,
+              1892
+            ],
+            "counts": [
+              23,
+              333
+            ],
+            "target_probability": [
+              0.0675466911396291,
+              0.9324533088603709
+            ]
+          }
+        ],
+        "goodness_of_fit_p": 0.8577
+      },
+      "token_3065": {
+        "observed": 1186,
+        "expected": 1126.5846795860537,
+        "frequency_minus_target": 0.01450569346043612,
+        "standardized_residual": 2.0790312849035164
+      },
+      "after_2716_log_ratio_2243_over_4087": {
+        "observed": 0.5759755039737744,
+        "target": 0.5
+      }
+    }
+  },
+  "reported_comparisons": {
+    "this_round_omnibus": 10,
+    "this_round_descriptive_contrasts": 10,
+    "this_round_triggered_exploratory_lag_tests": 0,
+    "historical_4096_omnibus": 8,
+    "historical_16384_omnibus": 5,
+    "dependence": "The 10 include 2 exact repeats of the historically selected original GOF tests. The 4096 confirmation-subset seeds are among the later 16384; their tests are not independent. The historical 4096 run reported 6 matched-target checks and 2 native-target negative controls. Informal post-hoc inspection of token cells/contexts is not quantifiable as a fixed number of independent comparisons; no family-wise significance or causal inference is claimed."
+  }
+}

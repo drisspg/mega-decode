@@ -1,0 +1,343 @@
+{
+  "provenance": {
+    "versions": {
+      "torch": "2.15.0",
+      "triton": "3.9.0",
+      "nvidia-cutlass-dsl": "4.8.1",
+      "numpy": "2.5.5",
+      "torch_cuda": "13.2",
+      "python": "3.12.13"
+    },
+    "gpu": "NVIDIA GB200",
+    "reserved_devices": "0",
+    "examples/check_qwen4_sampling.py": {
+      "source": "examples/check_qwen4_sampling.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "52098216984a188007fd84b0b73939e7194a2c1756e840301fbea42ef3e4eeeb"
+    },
+    "examples/bench_qwen4_sampling.py": {
+      "source": "examples/bench_qwen4_sampling.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "146464d1c5f51983339228fc144055f3d6f43331007dbb3446d385044be288d4"
+    },
+    "examples/qwen4_trajectories.json": {
+      "source": "examples/qwen4_trajectories.json",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "40fef6823e5093eb12404330e45aaaccef5d21104f35b8c1a9454c0a243b7126"
+    },
+    "examples/bench_qwen4_decode.py": {
+      "source": "examples/bench_qwen4_decode.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "4c4419ffb3292c86523ecc37eb17d7f8881ae36a76d7f310e8e71ed920d70869"
+    },
+    "uv.lock": {
+      "source": "uv.lock",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "b3ab9e74dbf929e1d9c435cae2d49e0304660bcee024ffaf728c75930b7de92d"
+    },
+    "src/mega_decode/megakernel/chat.py": {
+      "source": "src/mega_decode/megakernel/chat.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "46e794401f9b24730a4d52834edeed493ed483147ce5555d9ba93486cfe5c7bb"
+    },
+    "src/mega_decode/megakernel/spec.py": {
+      "source": "src/mega_decode/megakernel/spec.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "a22208fe87b78e73541702889d545a1bb1e49abe0eecffb52e01a47482ae595a"
+    },
+    "src/mega_decode/megakernel/sampling.py": {
+      "source": "src/mega_decode/megakernel/sampling.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "0c024a488da4593d4d5541de3a4530338eea1a66d4a25e1cab0ce39e886242cf"
+    },
+    "src/mega_decode/qwen4/chat.py": {
+      "source": "src/mega_decode/qwen4/chat.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "035f13d206e6c4777944ea9a5b7d1c815ce93b9d9b481f6ed2c2f9c8898dc0b3"
+    },
+    "src/mega_decode/qwen4/spec.py": {
+      "source": "src/mega_decode/qwen4/spec.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "02da4d4cd53df1f63b8037332b50541ff254f54b2a77dd66dfa7ab302f191514"
+    },
+    "src/mega_decode/qwen4/mtp.py": {
+      "source": "src/mega_decode/qwen4/mtp.py",
+      "commit": "2477218e18f7dc3ab926ad36665402858e6664ba",
+      "dirty": true,
+      "source_sha256": "351fb5d0ecbe945ee9203e5fa49b7d2791ce61d3d462dca128577bcc47963acc"
+    },
+    "arguments": {
+      "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+      "fixture_checkpoint_revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+      "settings": {
+        "temperature": 1.0,
+        "top_k": 20,
+        "top_p": 0.95
+      },
+      "cache_capacity": 512,
+      "check": "confirm",
+      "draws": 16384,
+      "case": "prose/off",
+      "prefix_tokens": 58,
+      "anchor": 279
+    },
+    "reserved_gpu_uuid": "GPU-a8c7d79e-7e45-2c4c-0ddb-efebb20754a9",
+    "checkpoint_generation_config_sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+    "src_python_tree_sha256": "2265a8b216d31632df5e2d990492ee8fae1c5ebba8dea59ec225eb302ad18dbb",
+    "validated_frozen_source": {
+      "exact_runtime_revision": "6adad9e85fb6cae8c8cd1481f8013cacdcf95b41",
+      "scope": "All 92 src files (full inventory and exact bytes), uv.lock, fixture and decode benchmark. The listed SHA-256 values identify the sampling benchmark and any checker. Per-file commit/dirty fields describe the enclosing checkout at run time, not the frozen snapshot."
+    }
+  },
+  "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "spec_seed_range": "NumPy PCG64 integers [2**48,2**62), spec column 0 / control column 1",
+  "seed": 20261214,
+  "draws_per_backend": 16384,
+  "widths": {
+    "3": 5551,
+    "2": 6391,
+    "1": 4442
+  },
+  "token_ids": [
+    1328,
+    2716,
+    3065,
+    3372,
+    6038,
+    6792,
+    54513
+  ],
+  "spec_counts": [
+    527,
+    5820,
+    4532,
+    3513,
+    235,
+    309,
+    1448
+  ],
+  "plain_control_counts": [
+    576,
+    5862,
+    4383,
+    3547,
+    259,
+    343,
+    1414
+  ],
+  "p": [
+    0.032849451241888095,
+    0.35316488345691116,
+    0.2750450877895639,
+    0.21420532975045564,
+    0.015516982042564725,
+    0.01992419933294037,
+    0.08929406638567582
+  ],
+  "q": [
+    0.07573622345224414,
+    0.3846203325888648,
+    0.43583192731333636,
+    0.052052701930612386,
+    0.013160983823484997,
+    0.0,
+    0.0
+  ],
+  "accepted_first": [
+    527,
+    5820,
+    4532,
+    856,
+    207,
+    0,
+    0
+  ],
+  "rejected_first": [
+    0,
+    0,
+    0,
+    2657,
+    28,
+    309,
+    1448
+  ],
+  "first_spec_gof_p": 0.7938,
+  "first_control_gof_p": 0.1282,
+  "accepted_rejected_joint_gof_p": 0.7683,
+  "direct_equal": {
+    "equal_distributions_p": 0.2208,
+    "empirical_total_variation": 0.01116943359375
+  },
+  "conditional_second": {
+    "contexts": [
+      {
+        "first_id": 1328,
+        "second_forward": "same_verify",
+        "token_ids": [
+          4374
+        ],
+        "counts": [
+          527
+        ],
+        "target_probability": [
+          1.0
+        ]
+      },
+      {
+        "first_id": 2716,
+        "second_forward": "same_verify",
+        "token_ids": [
+          2243,
+          4087
+        ],
+        "counts": [
+          3666,
+          2154
+        ],
+        "target_probability": [
+          0.6224593312018546,
+          0.37754066879814546
+        ]
+      },
+      {
+        "first_id": 3065,
+        "second_forward": "same_verify",
+        "token_ids": [
+          421,
+          1892
+        ],
+        "counts": [
+          3943,
+          589
+        ],
+        "target_probability": [
+          0.8670357598021706,
+          0.13296424019782924
+        ]
+      },
+      {
+        "first_id": 3372,
+        "second_forward": "next_verify",
+        "token_ids": [
+          11,
+          1892
+        ],
+        "counts": [
+          347,
+          2310
+        ],
+        "target_probability": [
+          0.13296424019782924,
+          0.8670357598021706
+        ]
+      },
+      {
+        "first_id": 3372,
+        "second_forward": "same_verify",
+        "token_ids": [
+          11,
+          1892
+        ],
+        "counts": [
+          112,
+          744
+        ],
+        "target_probability": [
+          0.13296424019782924,
+          0.8670357598021706
+        ]
+      },
+      {
+        "first_id": 6038,
+        "second_forward": "next_verify",
+        "token_ids": [
+          25
+        ],
+        "counts": [
+          28
+        ],
+        "target_probability": [
+          1.0
+        ]
+      },
+      {
+        "first_id": 6038,
+        "second_forward": "same_verify",
+        "token_ids": [
+          25
+        ],
+        "counts": [
+          207
+        ],
+        "target_probability": [
+          1.0
+        ]
+      },
+      {
+        "first_id": 6792,
+        "second_forward": "next_verify",
+        "token_ids": [
+          318,
+          1892,
+          3065,
+          7793
+        ],
+        "counts": [
+          199,
+          20,
+          54,
+          36
+        ],
+        "target_probability": [
+          0.6628229397012525,
+          0.05440782009326586,
+          0.16758788416417852,
+          0.11518135604130325
+        ]
+      },
+      {
+        "first_id": 54513,
+        "second_forward": "next_verify",
+        "token_ids": [
+          25,
+          1892
+        ],
+        "counts": [
+          84,
+          1364
+        ],
+        "target_probability": [
+          0.0675466911396291,
+          0.9324533088603709
+        ]
+      }
+    ],
+    "goodness_of_fit_p": 0.7728
+  },
+  "prespecified_token_3065": {
+    "observed": 4532,
+    "expected": 4506.338718344215,
+    "frequency_minus_target": 0.0015662403354361198,
+    "standardized_residual": 0.4489633902620151
+  },
+  "historical_confirmation": {
+    "published_result_revision": "48fc77c75fb0bab71b4447830062ac2df945e12c",
+    "published_json_sha256": "d3f27b890263046ce6d9ec406d8bfdc4cdf4be19acf8fcf1f65bd2d43ca24e55",
+    "exact_archived_runtime_revision": "1f5fb45843162f51ce0f03320973438e803b3838",
+    "archived_driver_sha256": "4d9cb5ea46047088b437466f84a8009be79a7bd8269cdd521b2ef68285fe0b0e",
+    "original_gpu": "NVIDIA GB200",
+    "original_reserved_gpu_uuid": "GPU-66db3ba4-6a42-8484-7ac0-29cf38f1a1fe",
+    "original_driver_version": "580.126.20",
+    "original_versions_note": "The original confirmation log identified the GPU, driver and runtime source, but did not print package versions. The unmodified retained driver was rerun on GB200 GPU 0 with the historical runtime and the versions in provenance; its entire output JSON was byte-identical to the published JSON. The portable checker on the validated frozen source reproduced every statistical field."
+  }
+}
