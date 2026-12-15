@@ -341,13 +341,22 @@ class InklingCache:
 
 # Checkpoint loading -------------------------------------------------------------------------
 
+MODEL = "thinkingmachines/Inkling-2-Mini"
+# A LoRA of MODEL's attention trained with RL for pi at reasoning effort high.
+PI_ADAPTER = "harness-hub/Inkling-2-Mini-pi-adapted"
+# The Hub revisions our evidence used; another repo downloads its default branch.
+REVISIONS = {
+    MODEL: "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    PI_ADAPTER: "4e7750385d9ca0354f6dcdfb0cd58e1ffb30e68c",
+}
+
 
 def checkpoint_dir(
     path_or_repo: str | Path, tqdm_class: type | None = None, drafter: bool = False
 ) -> Path:
-    """The local directory of a checkpoint: a Hub repo (downloaded if needed), a checkpoint
-    directory, or a file inside one (used as they are). A download skips the DSpark drafter
-    (``mtp.safetensors``) unless ``drafter``."""
+    """The local directory of a checkpoint: a Hub repo at its pinned revision (downloaded if
+    needed), a checkpoint directory, or a file inside one (used as they are). A download skips
+    the DSpark drafter (``mtp.safetensors``) unless ``drafter``."""
     checkpoint = Path(path_or_repo)
     if checkpoint.is_file():
         return checkpoint.parent
@@ -358,6 +367,7 @@ def checkpoint_dir(
     return Path(
         snapshot_download(
             str(path_or_repo),
+            revision=REVISIONS.get(str(path_or_repo)),
             allow_patterns=["*.json", "model*.safetensors", "*.jinja", "tiktoken/*"]
             + (["mtp.safetensors"] if drafter else []),
             tqdm_class=tqdm_class,
@@ -436,7 +446,7 @@ def deinterleave_gate_up(w13: torch.Tensor) -> torch.Tensor:
 
 
 def load_inkling_weights(
-    path_or_repo: str | Path = "thinkingmachines/Inkling-2-Mini",
+    path_or_repo: str | Path = MODEL,
     device="cuda",
     experts=None,
     activation_quant: bool | None = None,

@@ -65,10 +65,12 @@ any remaining separate operations and distinguish unfinished paths from the ones
   default and boundary verify widths. Positive-temperature rejection sampling also needs the
   conditional distribution used to draw each proposal; otherwise reject positive temperatures.
 - The public `mega-decode` CLI selects a `Profile` in [`runtime.py`](../../../src/mega_decode/runtime.py),
-  not in the shared chat's `FAMILIES` registry. Wire the public model choice, validated options,
-  checkpoint revision and family chat/server there. `FAMILIES` is only for model-type dispatch in
-  the developer chat CLI. Add a provider to `src/mega_decode/models.json` if exposing Pi. Test
-  `generate`, the loopback server (including disconnect and resumed turns) and Pi's no-tools path.
+  not in the shared chat's `FAMILIES` registry. Wire the public model choice, validated options
+  and family chat/server there. Pin each Hub repo the family downloads in its `ref.REVISIONS`,
+  which its `ref.checkpoint_dir` reads, as Inkling does, so the developer loaders get the pin
+  too. `FAMILIES` is only for model-type dispatch in the developer chat CLI. Add a provider to
+  `src/mega_decode/models.json` if exposing Pi. Test `generate`, the loopback server (including
+  disconnect and resumed turns) and Pi's no-tools path.
 
 ## Validation and shared changes
 

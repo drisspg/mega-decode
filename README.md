@@ -131,7 +131,7 @@ model ID above. Sampling is fixed at startup: the server ignores `temperature`,
 ## Inkling 2 Mini
 
 By default, [Inkling](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
-loads the [Pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted)
+loads the [Pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted/tree/4e7750385d9ca0354f6dcdfb0cd58e1ffb30e68c)
 even outside Pi. Pass `--adapter ''` for the base model or `--adapter DIR_OR_HUB_REPO`
 to merge a different attention LoRA.
 

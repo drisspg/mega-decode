@@ -13,6 +13,7 @@ import typer
 from .glimmer import chat as glimmer_chat
 from .glimmer import serve as glimmer_serve
 from .inkling import chat as inkling_chat
+from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
@@ -196,7 +197,7 @@ def profile(
     elif parallel_prefill is not None:
         raise typer.BadParameter("selecting a prefill mode requires --backend megakernel-spec")
     if adapter is None and checkpoint is None:
-        adapter = inkling_serve.PI_ADAPTER
+        adapter = inkling_ref.PI_ADAPTER
     if max_len is None:
         max_len = 131072 if checkpoint is None else 40960
     settings = driver.ChatOptions(
@@ -217,4 +218,4 @@ def profile(
         and torch.cuda.get_device_capability() == (12, 1)
     ):
         raise typer.BadParameter("--verify-tokens 8 exceeds DGX Spark shared memory; use 2 or 4")
-    return Inkling(str(checkpoint or inkling_serve.MODEL), settings)
+    return Inkling(str(checkpoint or inkling_ref.MODEL), settings)

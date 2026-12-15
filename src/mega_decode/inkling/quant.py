@@ -204,7 +204,7 @@ def random_checkpoint_experts(
 
 
 def load_quantized_inkling_weights(
-    path_or_repo: str | Path = "thinkingmachines/Inkling-2-Mini",
+    path_or_repo: str | Path = ref.MODEL,
     device="cuda",
     activation_quant: bool | None = None,
 ) -> ref.InklingWeights:

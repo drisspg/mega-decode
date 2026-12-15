@@ -148,7 +148,7 @@ def main(
     block_tokens: Annotated[
         int, typer.Option(help="also time decode_block steps of this many tokens (0: none)")
     ] = 8,
-    checkpoint: str = "thinkingmachines/Inkling-2-Mini",
+    checkpoint: str = ref.MODEL,
     json_out: Annotated[Path | None, typer.Option(help="write results, provenance")] = None,
 ):
     # Checked before the weights load: the capacity, the block size and the positions written.

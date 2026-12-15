@@ -18,7 +18,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import TokenizersBackend
 
 from mega_decode import runtime
-from mega_decode.inkling import chat, serve
+from mega_decode.inkling import chat, ref, serve
 from mega_decode.inkling.chat import (
     SPEC_TOKENS,
     assistant_message,
@@ -36,14 +36,17 @@ from mega_decode.megakernel.chat import ChatOptions
 from .test_megakernel_chat import epoch_buffers
 from .test_megakernel_serve import ScriptedChat, listening, post, request, stream
 
-MODEL = "thinkingmachines/Inkling-2-Mini"
+MODEL, ADAPTER = ref.MODEL, ref.PI_ADAPTER
+FIXTURE = Path(__file__).parents[1] / "examples" / "inkling_decode_gb200.json"
 
 
 @pytest.fixture(scope="module")
 def tokenizer():
     transformers = pytest.importorskip("transformers")
     try:
-        return transformers.AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
+        return transformers.AutoTokenizer.from_pretrained(
+            MODEL, revision=ref.REVISIONS[MODEL], local_files_only=True
+        )
     except OSError:
         pytest.skip(f"{MODEL} tokenizer is not in the local Hugging Face cache")
 
@@ -273,23 +276,43 @@ def test_megakernel_backends_take_kv_block_capacities():
 
 @pytest.mark.parametrize(("backend", "drafter"), [("megakernel", False), ("spec-torch", True)])
 def test_checkpoint_download_takes_the_backends_files(monkeypatch, tmp_path, backend, drafter):
-    """A Hub download fetches the drafter with the target, in one snapshot, only for a
-    speculative backend; a local directory is used as it is, without the Hub."""
+    """A Hub download fetches the drafter with the target, in one snapshot at the revision of
+    the GB200 fixtures, only for a speculative backend; a local directory is used as it is,
+    without the Hub."""
     hub = pytest.importorskip("huggingface_hub")
     calls = []
 
-    def snapshot_download(repo, allow_patterns, tqdm_class=None):
-        calls.append((repo, allow_patterns))
+    def snapshot_download(repo, revision, allow_patterns, tqdm_class=None):
+        calls.append((repo, revision, allow_patterns))
         return str(tmp_path)
 
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     options = ChatOptions(backend)
     assert checkpoint_dir(MODEL, options=options) == tmp_path
-    [(repo, patterns)] = calls
-    assert repo == MODEL and "model*.safetensors" in patterns
+    [(repo, revision, patterns)] = calls
+    assert repo == MODEL and revision == json.loads(FIXTURE.read_text())["checkpoint_revision"]
+    assert "model*.safetensors" in patterns
     assert ("mtp.safetensors" in patterns) == drafter
     assert checkpoint_dir(tmp_path, options=options) == tmp_path
     assert len(calls) == 1
+
+
+def test_unpinned_repos_download_their_default_branch(monkeypatch):
+    """Only our checkpoint and adapter have pins: a user's own repos download their default
+    branch, since our revisions do not exist there."""
+    hub = pytest.importorskip("huggingface_hub")
+    requested = []
+
+    def snapshot_download(repo, revision=None, allow_patterns=None, tqdm_class=None):
+        requested.append((repo, revision))
+        raise OSError("offline")
+
+    monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
+    with pytest.raises(OSError, match="offline"):
+        checkpoint_dir("org/inkling-finetune", options=ChatOptions("megakernel"))
+    with pytest.raises(OSError, match="offline"):
+        chat.merge_lora(None, "org/inkling-lora")
+    assert requested == [("org/inkling-finetune", None), ("org/inkling-lora", None)]
 
 
 @pytest.mark.parametrize("size", [0, 1024], ids=["cached", "downloading"])
@@ -301,8 +324,9 @@ def test_adapter_download_progress(monkeypatch, capsys, size):
     monkeypatch.setattr("huggingface_hub.utils.are_progress_bars_disabled", lambda: False)
     monkeypatch.setattr(driver, "console", Console(force_terminal=True, width=120))
 
-    def snapshot_download(repo, allow_patterns, tqdm_class=tqdm):
-        assert repo == serve.PI_ADAPTER and allow_patterns == ["adapter_*"]
+    def snapshot_download(repo, revision, allow_patterns, tqdm_class=tqdm):
+        assert repo == ADAPTER and allow_patterns == ["adapter_*"]
+        assert revision == ref.REVISIONS[ADAPTER]
         with (
             tqdm_class(desc="Downloading bytes", unit="B", total=0),
             tqdm_class(desc="Reconstructing", unit="B", total=0) as disk,
@@ -314,11 +338,11 @@ def test_adapter_download_progress(monkeypatch, capsys, size):
 
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     with pytest.raises(OSError, match="snapshot unavailable"):
-        chat.merge_lora(None, serve.PI_ADAPTER)
+        chat.merge_lora(None, ADAPTER)
     out, err = capsys.readouterr()
     assert not err
     if size:
-        assert "downloading" in out and serve.PI_ADAPTER in out
+        assert "downloading" in out and ADAPTER in out
     else:
         assert not out
 

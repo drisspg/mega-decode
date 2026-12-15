@@ -9,6 +9,7 @@ import pytest
 
 from mega_decode.glimmer import chat as glimmer_chat
 from mega_decode.glimmer.serve import MODEL as GLIMMER_MODEL
+from mega_decode.inkling import ref as inkling_ref
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import MODEL as QWEN4_MODEL
 
@@ -67,9 +68,23 @@ def pins() -> dict[str, str]:
         GYM: attention_gym.rpartition("@")[2],
         QWEN4_MODEL: qwen4_ref.CHECKPOINT_REVISION,
         qwen4_ref.FP8_MODEL: qwen4_ref.FP8_REVISION,
+        **inkling_ref.REVISIONS,
         GLIMMER_MODEL: glimmer_chat.REVISION,
         glimmer_chat.ASSISTANT: glimmer_chat.ASSISTANT_REVISION,
     }
+
+
+def test_every_pin_names_a_commit():
+    """A branch such as ``main`` moves; a pinned revision does not."""
+    assert not {repo: rev for repo, rev in pins().items() if not re.fullmatch("[0-9a-f]{40}", rev)}
+
+
+def test_the_readme_links_the_pi_adapter_inkling_serves():
+    """Each of the README's Pi adapter links names the snapshot Inkling downloads."""
+    adapter = inkling_ref.PI_ADAPTER
+    urls = re.findall(r"\[Pi adapter\]\(([^)\s]+)\)", (ROOT / "README.md").read_text())
+    assert urls
+    assert set(urls) == {f"https://huggingface.co/{adapter}/tree/{inkling_ref.REVISIONS[adapter]}"}
 
 
 def stale_links(text: str) -> list[tuple[str, str]]:

@@ -39,6 +39,13 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_inkling_chat.py::test_checkpoint_download_takes_the_backends_files",
         "tests/test_inkling_chat.py::test_backends_load_the_experts_they_decode",
     ),
+    "inkling checkpoint and adapter revision pins": (
+        "tests/test_inkling_chat.py::test_checkpoint_download_takes_the_backends_files",
+        "tests/test_inkling_chat.py::test_adapter_download_progress",
+        "tests/test_inkling_chat.py::test_unpinned_repos_download_their_default_branch",
+        "tests/test_docs.py::test_every_pin_names_a_commit",
+        "tests/test_docs.py::test_the_readme_links_the_pi_adapter_inkling_serves",
+    ),
     "inkling --show-thinking": (
         "tests/test_app.py::test_inkling_launch_overrides_reach_resident_chat",
         "tests/test_inkling_chat.py::test_terminal_stream_preserves_unmarked_text_and_private_history",

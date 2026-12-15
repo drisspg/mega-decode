@@ -408,7 +408,14 @@ def adapter_dir(adapter: str, tqdm_class: type | None = None) -> Path:
         return path
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(adapter, allow_patterns=["adapter_*"], tqdm_class=tqdm_class))
+    return Path(
+        snapshot_download(
+            adapter,
+            revision=ref.REVISIONS.get(adapter),
+            allow_patterns=["adapter_*"],
+            tqdm_class=tqdm_class,
+        )
+    )
 
 
 @torch.no_grad()

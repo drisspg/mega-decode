@@ -12,7 +12,7 @@ from transformers import AutoTokenizer
 from typer.testing import CliRunner
 
 from mega_decode import cli
-from mega_decode.inkling import chat, serve
+from mega_decode.inkling import chat, ref
 from mega_decode.megakernel import chat as driver
 from mega_decode.qwen4 import block, mtp, mtp_kernel
 from mega_decode.qwen4 import chat as qwen4_chat
@@ -133,7 +133,7 @@ def test_default_profile():
     settings = profile("inkling").settings
     chat.check_options(settings)
     assert settings.sampling == driver.Sampling(1.0)
-    assert settings.adapter == serve.PI_ADAPTER
+    assert settings.adapter == ref.PI_ADAPTER
     assert settings.parallel_prefill and settings.verify_tokens == 4
     assert settings.max_len == 131072 and settings.reasoning_effort == "high"
 
@@ -358,7 +358,7 @@ def test_qwen4_precision_reaches_every_command(launch, command):
 @pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"], ["pi"]])
 def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch, command):
     family, checkpoint, options = launch(["--temperature", "0.7", *command])
-    assert family is chat and checkpoint == serve.MODEL
+    assert family is chat and checkpoint == ref.MODEL
     assert options.sampling == driver.Sampling(0.7)
     assert options.parallel_prefill and options.verify_tokens == 4
 

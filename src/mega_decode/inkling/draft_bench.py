@@ -34,7 +34,7 @@ from mega_decode.inkling.dspark import (
     load_dspark_weights,
     random_weights,
 )
-from mega_decode.inkling.ref import checkpoint_dir
+from mega_decode.inkling.ref import MODEL, checkpoint_dir
 from mega_decode.megakernel.bench_support import (
     benchmark_cuda_graph_stats,
     capture,
@@ -99,7 +99,7 @@ def main(
     reps: int = 10,
     rounds: int = 5,
     random: Annotated[bool, typer.Option(help="random weights instead of the checkpoint")] = False,
-    checkpoint: str = "thinkingmachines/Inkling-2-Mini",
+    checkpoint: str = MODEL,
     json_out: Path | None = None,
 ):
     # The drafters bound commit; the committed rows must also be in the history.

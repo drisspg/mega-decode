@@ -54,6 +54,7 @@ import torch
 import torch.nn.functional as F
 
 from mega_decode.inkling.ref import (
+    MODEL,
     InklingCache,
     InklingWeights,
     Kernels,
@@ -280,7 +281,7 @@ def random_weights(
 
 def load_dspark_weights(
     target: InklingWeights,
-    path_or_repo: str | Path = "thinkingmachines/Inkling-2-Mini",
+    path_or_repo: str | Path = MODEL,
     device="cuda",
 ) -> DSparkWeights:
     """The drafter of a checkpoint (``mtp.safetensors``, shape from ``config.json``) over the
@@ -749,7 +750,7 @@ def main(
     max_new: int = 256,
     efforts: str = "low,high",
     json_out: Path | None = None,
-    checkpoint: str = "thinkingmachines/Inkling-2-Mini",
+    checkpoint: str = MODEL,
 ):
     """Speculative greedy decode of ``PROMPTS`` (the chat template at each reasoning effort)
     over the oracle with the shipped drafter; prints acceptance and the routed-expert union of

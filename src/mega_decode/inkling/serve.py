@@ -16,10 +16,6 @@ from mega_decode.inkling.chat import PART, parse_effort
 from mega_decode.megakernel import serve
 from mega_decode.megakernel.chat import Chat, Sampling
 
-MODEL = "thinkingmachines/Inkling-2-Mini"
-# A LoRA of MODEL's attention trained with RL for pi at reasoning effort high.
-PI_ADAPTER = "harness-hub/Inkling-2-Mini-pi-adapted"
-
 # The opening of a tool call body in the chat template's form.
 CALL_PREFIX = re.compile(r'\{"name":\s*"([^"]*)",\s*"args":\s*')
 
