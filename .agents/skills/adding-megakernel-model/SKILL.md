@@ -13,6 +13,18 @@ Attention Gym examples or kernels from a sibling model. [Inkling](../../../src/m
 is the example for quantized experts and a DSpark drafter; [Qwen4](../../../src/mega_decode/qwen4)
 is the example for a hybrid Gated DeltaNet / indexed-attention model with MTP.
 
+## Agree on the execution boundary
+
+Before splitting work, identify what runs together in a persistent launch for decode,
+verification and drafting. Carry the agreed boundaries into delegated tasks. If “megakernel”
+could mean materially different schedules and the request and repo don't settle it, ask
+before choosing. Ask before relaxing an agreed boundary, too.
+
+The oracle and a capturable baseline are useful milestones. A CUDA graph can replay thousands
+of separate kernels, so neither graph capture nor matching logits establishes fusion. Before
+calling a path complete, check a warmed production trace against the intended launches. Report
+any remaining separate operations and distinguish unfinished paths from the ones verified.
+
 ## Establish one-token decode
 
 1. **Geometry and oracle.** Check the actual checkpoint's head dimensions, projection tile sizes,
