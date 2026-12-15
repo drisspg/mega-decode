@@ -26,6 +26,13 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
     )
     model = chat.load_chat_model(checkpoint, options)
     target = model.backend.decode.target if spec else model.backend
+    sm100 = torch.cuda.get_device_capability() == (10, 0)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    assert target.layers.op.split_kv == sm100
+    assert target.layers.ctas == (136 if sm100 and sms == 148 else sms)
+    if spec:
+        assert not model.drafter.layers.op.split_kv
+        assert model.drafter.layers.ctas == sms
     hf = (
         MuseGlimmerForConditionalGeneration.from_pretrained(
             checkpoint, dtype=torch.bfloat16, attn_implementation="eager"

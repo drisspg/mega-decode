@@ -6,21 +6,25 @@ import cutlass
 import pytest
 import torch
 import torch.nn.functional as F
-from attn_gym.warpdrive import Local, WarpSpecialized, role
+from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer_attention, ref
-from mega_decode.megakernel.constants import COMPUTE_WARPS
+from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
 from mega_decode.megakernel.launch import device_gpu_arch
 
 
 class Probe(WarpSpecialized):
     """Test only: stream ordering takes the place of the parent layer's grid barrier."""
 
-    def __init__(self, nq: int, nkv: int, draft: bool):
+    def __init__(self, nq: int, nkv: int, draft: bool, split: bool):
+        self.split = split
+        self.smem_plan = SmemPlan()
+        self.smem_plan.buffer("DB", Float32, align=16)
+        self.sync = NamedBarrier(threads=COMPUTE_THREADS)
         self.nq, self.nkv, self.draft = nq, nkv, draft
 
     def get_name(self) -> str:
@@ -45,11 +49,13 @@ class Probe(WarpSpecialized):
             layer_attention.attend(
                 me, q, keys, values, pos, gate, out, self.nq, self.nkv,
                 q.shape[0], p.window, self.draft,
+                self.buffer("DB") if cutlass.const_expr(self.split) else None,
+                self.sync.sync if cutlass.const_expr(self.split) else None,
             )  # fmt: skip
 
     @cute.kernel
     def kernel(self, args, rope, window, prepare: cutlass.Constexpr):
-        self.begin_roles()
+        self.begin_roles(layouts={"DB": cute.make_layout(layer_attention.SPLIT_FLOATS)})
         self.run_roles(SimpleNamespace(args=args, rope=rope, window=window, prepare=prepare))
 
     @cute.jit
@@ -115,12 +121,21 @@ def oracle(args, start: int, rope: bool, window: int, draft: bool):
 
 @pytest.mark.usefixtures("requires_cuda", "fp32_bf16_matmul_reductions")
 @pytest.mark.parametrize(
-    "nq,nkv,draft", [(32, 2, False), (20, 2, False), (32, 8, True), (4, 2, True)]
+    "nq,nkv,draft,split",
+    [
+        (32, 2, False, False),
+        (20, 2, False, False),
+        (32, 8, True, False),
+        (4, 2, True, False),
+        (32, 2, False, True),
+        (20, 2, False, True),
+        (24, 12, False, True),  # 192 tasks at width 16: four merges per CTA.
+    ],
 )
-def test_attention_replay(nq, nkv, draft):
+def test_attention_replay(nq, nkv, draft, split):
     if torch.cuda.get_device_capability() not in ((10, 0), (12, 1)):
         pytest.skip("Glimmer requires SM100 or SM121")
-    op = Probe.get_or_build(nq, nkv, draft)
+    op = Probe.get_or_build(nq, nkv, draft, split)
     arch = device_gpu_arch("cuda")
     gen = torch.Generator(device="cuda").manual_seed(607)
     freq = ref.inverse_frequency(MuseGlimmerTextConfig(), "cuda")
@@ -133,6 +148,7 @@ def test_attention_replay(nq, nkv, draft):
         (3, 65, 1, True),
         (9, 97, 19, False),  # A sliding window spanning a full tile and a partial tile.
         (16, 97, 13, True),
+        (16, 2051, 2048, True),  # 64 tasks: some CTAs reuse the same split buffer.
     ]:
         q, k, v = rand(tokens, nq * 128), rand(tokens, nkv * 128), rand(tokens, nkv * 128)
         keys, values = rand(capacity, nkv * 128), rand(capacity, nkv * 128)

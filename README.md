@@ -215,7 +215,21 @@ sampling against the target distribution. As with Inkling, filters default to of
 **Layer tuning.** For greedy 16-token verification at a fixed 2,048-token prefix,
 balancing the Q/K/V and gate tiles across CTAs, increasing the TMA ring from two
 to six stages and unrolling the K loop four ways reduced a full step on one B200
-from 27.44 to 21.41 ms. Spark keeps two stages and no K unroll: in isolation,
+from 27.44 to 21.41 ms.
+
+On SM100 the target splits each KV scan across eight compute warps and merges
+their softmax results in shared memory, without another launch. On a 148-SM B200,
+136 CTAs each process two Q/K/V or gate tiles. Together these changes reduced
+the same 2,048-token benchmark from 21.39 to 14.96 ms in a separate run, and a
+16,384-token prefix from 34.12 to 16.69 ms. Splitting changes the reduction order,
+so logits need not match bit for bit. The assistant retains the warp-local scan.
+
+To compare against `f4121a3`, repeat the rendered “Write a prime sieve in Python.”
+prompt to the requested length and prefill once. Replay a greedy verification graph
+that restores the same anchor and position before each step. Alternate the two
+builds over six rounds and take the median of the four-replay medians.
+
+Spark keeps warp-local attention, two stages and no K unroll: in isolation,
 its down projection streamed 234 GB/s of BF16 weights at two stages versus
 228 GB/s at five. These are effective weight rates, not DRAM counter readings.
 

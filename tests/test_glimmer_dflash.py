@@ -5,6 +5,7 @@ import copy
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from transformers import GenerationConfig, MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
 from transformers.cache_utils import DFlashCache
 from transformers.generation.candidate_generator import DFlashTokenCandidateGenerator
@@ -35,7 +36,10 @@ def models(tmp_path, tiny_model):  # noqa: F811
     return tiny_model, model
 
 
+# Pin both sides of this bitwise CPU comparison: HF and the chunked reference
+# can otherwise select different SDPA kernels for the same visible keys on x86.
 @pytest.mark.parametrize("tokens", [2, 7, 16])
+@sdpa_kernel(SDPBackend.MATH)
 @torch.no_grad()
 def test_chunked_prefill_and_proposals_match_hf_generator(tmp_path, models, tokens):
     target, assistant = models

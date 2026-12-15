@@ -82,6 +82,7 @@ class LayerKernel(WarpSpecialized):
         scale: float,
         stages: int,
         k_unroll: int,
+        split_kv: bool,
     ):
         self.h, self.m, self.nq, self.nkv = h, m, nq, nkv
         self.groups, self.draft = groups, draft
@@ -98,6 +99,8 @@ class LayerKernel(WarpSpecialized):
         # distance from that matrix's first tile to the end of the sequence.
         self.offsets = tuple(sum(self.outputs[i:]) // ROWS for i in range(len(self.shapes)))
         self.k_unroll = k_unroll
+        self.split_kv = split_kv
+        self.db_floats = layer_attention.SPLIT_FLOATS if split_kv else DBUF_FLOATS
         self.widths = (h, h, *self.outputs, q, m)
         self.smem_plan = SmemPlan()
         weights = self.smem_plan.buffer("WS", BFloat16, align=1024)
@@ -213,6 +216,8 @@ class LayerKernel(WarpSpecialized):
             tokens,
             p.window,
             self.draft,
+            db if cutlass.const_expr(self.split_kv) else None,
+            self.sync.sync if cutlass.const_expr(self.split_kv) else None,
         )
         grid_sync(p.state, self.sync, tid)
         w = self.project(w, me, attn, proj)
@@ -256,7 +261,9 @@ class LayerKernel(WarpSpecialized):
         taps,
         tap,
     ):
-        self.begin_roles(layouts={"WS": box_layout(self.w.n), "DB": cute.make_layout(DBUF_FLOATS)})
+        self.begin_roles(
+            layouts={"WS": box_layout(self.w.n), "DB": cute.make_layout(self.db_floats)}
+        )
         parts = [
             tma_partition(atom, self.buffer("WS"), src, (ROWS, BOX))
             for atom, src in zip(atoms, sources)
@@ -382,6 +389,10 @@ class Layers:
         device = cache.k.device
         self.gpu_arch = device_gpu_arch(device)
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
+        split_kv = self.gpu_arch == "sm_100a" and not draft
+        # The 30B target has 272 Q/K/V/gate tiles: two per CTA at 136.
+        if split_kv and self.ctas == 148 and (nq, nkv) == (32, 2):
+            self.ctas = 136
         if self.ctas < tokens:
             raise ValueError("Glimmer requires at least one resident CTA per token")
         # T16 tuning: deeper TMA ring on SM100; keep GB10 shallow (README, Muse Glimmer).
@@ -398,6 +409,7 @@ class Layers:
             1.0 if draft else config.qk_scale_factor,
             stages,
             k_unroll,
+            split_kv,
             alias_check="strict",
         )
         self.state = torch.zeros(1, device=device, dtype=torch.int32)
