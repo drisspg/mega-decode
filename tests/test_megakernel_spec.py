@@ -72,28 +72,16 @@ class ScriptedDrafter:
         self.last.copy_(features.index_select(0, last.reshape(1))[0, 0, 0])
 
 
-class HostDevice(TorchFunctionMode):
-    """Run code that places its tensors on device='cuda' with real, CPU-backed tensors.
-
-    A bf16 ``addmm`` or ``bmm`` with an fp32 ``out_dtype`` (CUDA only) runs on fp32 copies of
-    its operands: bf16 is exact in fp32 and the product accumulates in fp32 either way. Pinned host
-    buffers (CUDA only) are pageable. Any other CUDA-only operator still fails on the CPU."""
+class HostOps(TorchFunctionMode):
+    """Run CUDA-only operators' host stand-ins: a bf16 ``addmm`` or ``bmm`` with an fp32
+    ``out_dtype`` runs on fp32 copies of its operands (bf16 is exact in fp32 and the product
+    accumulates in fp32 either way), and pinned host buffers are pageable. It places nothing:
+    the code under test puts its tensors with its operands."""
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
-        if str(kwargs.get("device")).startswith("cuda"):
-            kwargs = {**kwargs, "device": "cpu"}
         if kwargs.get("pin_memory"):
             kwargs = {**kwargs, "pin_memory": False}
-        if func is torch.Tensor.cuda:
-            return args[0]
-        if (
-            func is torch.Tensor.to
-            and len(args) > 1
-            and isinstance(args[1], torch.device)
-            and args[1].type == "cuda"
-        ):
-            args = (args[0], torch.device("cpu"), *args[2:])
         if func in (torch.addmm, torch.bmm) and "out_dtype" in kwargs:
             dtype = kwargs.pop("out_dtype")
             args = tuple(arg.to(dtype) for arg in args)
@@ -276,8 +264,7 @@ def test_chat_samples_replies_from_the_policys_distribution(monkeypatch, drafts)
             pass
 
     if drafts:
-        with HostDevice():
-            step = SpecStep(Target(), Drafter())
+        step = SpecStep(Target(), Drafter())
         backend = SimpleNamespace(
             capturable=False, tokens_per_step=Target.tokens, decode=step, kernels=list
         )
@@ -286,7 +273,7 @@ def test_chat_samples_replies_from_the_policys_distribution(monkeypatch, drafts)
     n = 4096
     chat = host_chat(monkeypatch, backend, logits, max_len=2 * n)
     policy = Sampling(2.0, 3, 0.8)
-    with HostDevice(), torch.random.fork_rng(devices=[]):
+    with HostOps(), torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(23)
         tokens = chat.reply("Hi", n, policy, lambda *_: None).tokens
     frequencies = torch.tensor(tokens).bincount(minlength=logits.numel()) / n
@@ -303,7 +290,7 @@ def test_a_policy_differing_in_one_option_gets_its_own_decoder(monkeypatch):
     chat = host_chat(monkeypatch, backend, logits, max_len=256)
 
     def drawn(policy: Sampling) -> set[int]:
-        with HostDevice():
+        with HostOps():
             return set(chat.generate([1], 64, policy, lambda *_: None).tokens)
 
     with torch.random.fork_rng(devices=[]):
@@ -320,9 +307,9 @@ def test_prepare_builds_the_policys_decoder_without_advancing_the_seed(monkeypat
     backend = SimpleNamespace(capturable=False, step=lambda token, pos: logits, kernels=list)
     chat = host_chat(monkeypatch, backend, logits, max_len=256)
     chat.model.warm_prefill = lambda: logits
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     policy = Sampling(0.7, 3, 0.9)
-    with HostDevice(), torch.random.fork_rng(devices=[]):
+    with HostOps(), torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(5)
         expected = torch.rand(4)
         torch.random.default_generator.manual_seed(5)
@@ -336,7 +323,7 @@ def test_a_reply_is_capped_by_the_request_or_by_the_room_left(monkeypatch):
     backend = SimpleNamespace(capturable=False, step=lambda token, pos: logits, kernels=list)
     chat = host_chat(monkeypatch, backend, logits, max_len=256)
     room = chat.room([1])
-    with HostDevice():
+    with HostOps():
         assert len(chat.reply("Hi", 5, GREEDY, lambda *_: None).tokens) == 5
         assert len(chat.generate([1], None, GREEDY, lambda *_: None).tokens) == room
         for cap in (0, room + 1):
@@ -357,11 +344,10 @@ def test_sampling_needs_a_drafter_that_samples():
         def __call__(self, tokens, pos):
             return torch.zeros(self.tokens, 4), torch.zeros(self.tokens)
 
-    with HostDevice():
-        step = SpecStep(Target(), Drafter())
-        token, pos, out = torch.zeros(1, dtype=torch.long), torch.zeros(1), torch.zeros(3)
-        with pytest.raises(ValueError, match="greedily only"):
-            step(token, pos, out, Sampling(1.0))
+    step = SpecStep(Target(), Drafter())
+    token, pos, out = torch.zeros(1, dtype=torch.long), torch.zeros(1), torch.zeros(3)
+    with pytest.raises(ValueError, match="greedily only"):
+        step(token, pos, out, Sampling(1.0))
 
 
 @needs_cuda

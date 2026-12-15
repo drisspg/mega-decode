@@ -34,21 +34,22 @@ from mega_decode.inkling.dspark import (
     load_dspark_weights,
     random_weights,
 )
-from mega_decode.inkling.ref import MODEL, checkpoint_dir
+from mega_decode.inkling.ref import MODEL, checkpoint_dir, safetensors_device
 from mega_decode.megakernel.bench_support import (
     benchmark_cuda_graph_stats,
     capture,
     provenance,
     time_graphs,
 )
+from mega_decode.megakernel.device import current_device
 
 VOCAB, PADDED_VOCAB = 200058, 200064  # Inkling 2 Mini's LM head and embedding rows
 
 
-def shared_target_tensors(path: Path):
+def shared_target_tensors(path: Path, device: torch.device):
     """The target's embedding, embedding norm and (unpadded) LM head, which the drafter
-    shares, read from the checkpoint directory ``path`` without loading the rest of the
-    target."""
+    shares, read onto ``device`` from the checkpoint directory ``path`` without loading the rest
+    of the target."""
     from safetensors import safe_open
 
     vocab = json.loads((path / "config.json").read_text())["text_config"]["unpadded_vocab_size"]
@@ -59,7 +60,7 @@ def shared_target_tensors(path: Path):
     }
     found = {}
     for shard in sorted(path.glob("model*.safetensors")):
-        with safe_open(str(shard), "pt", device="cuda") as handle:
+        with safe_open(str(shard), "pt", device=safetensors_device(device)) as handle:
             keys = set(handle.keys())
             for field, name in names.items():
                 if f"model.llm.{name}" in keys:
@@ -82,12 +83,13 @@ def step_bytes(weights: DSparkWeights, drafts: int) -> int:
     return matrices + head + fold
 
 
-def gemv_bandwidth(reps: int = 20) -> float:
-    """Bytes per second of a cuBLAS bf16 GEMV over a 1 GiB matrix (a graph of ``reps``)."""
-    matrix = torch.randn(2**17, 4096, device="cuda").bfloat16()
-    vector = torch.randn(4096, 1, device="cuda").bfloat16()
-    graph = capture(lambda: matrix @ vector, reps).graph
-    seconds = benchmark_cuda_graph_stats(graph, num_iters=10).median_us * 1e-6 / reps
+def gemv_bandwidth(device: torch.device, reps: int = 20) -> float:
+    """Bytes per second of a cuBLAS bf16 GEMV over a 1 GiB matrix on ``device`` (a graph of
+    ``reps``)."""
+    matrix = torch.randn(2**17, 4096, device=device).bfloat16()
+    vector = torch.randn(4096, 1, device=matrix.device).bfloat16()
+    captured = capture(lambda: matrix @ vector, reps, device=matrix.device)
+    seconds = benchmark_cuda_graph_stats(captured, num_iters=10).median_us * 1e-6 / reps
     return matrix.numel() * 2 / seconds
 
 
@@ -111,27 +113,28 @@ def main(
         path = checkpoint_dir(checkpoint, drafter=True)  # target shards and drafter, one snapshot
         config = DSparkConfig.from_checkpoint(path)
     config.checked_drafts(drafts)  # before the weights load
+    device = current_device()
     if random:
-        weights = random_weights(config, VOCAB, PADDED_VOCAB)
+        weights = random_weights(config, VOCAB, PADDED_VOCAB, device=device)
     else:
-        weights = load_dspark_weights(shared_target_tensors(path), path)
+        weights = load_dspark_weights(shared_target_tensors(path, device), path)
     max_len = context + 64
     taps = len(config.target_visits)
-    generator = torch.Generator(device="cuda").manual_seed(0)
-    history = torch.randn(context, taps, config.hidden_size, device="cuda", generator=generator)
+    generator = torch.Generator(device=device).manual_seed(0)
+    history = torch.randn(context, taps, config.hidden_size, device=device, generator=generator)
     history = history.bfloat16()
     anchor = 1234
 
     kernels = DSparkMegakernel(weights, max_len, num_drafts=drafts)
     kernels.commit_rows(history, 0)
     rows = history[-commit:].contiguous()
-    positions = torch.arange(context - commit, context, device="cuda")
-    pos = torch.tensor([context], device="cuda")
-    anchor_t = torch.tensor([anchor], device="cuda")
+    positions = torch.arange(context - commit, context, device=device)
+    pos = torch.tensor([context], device=device)
+    anchor_t = torch.tensor([anchor], device=device)
 
     # Static: device positions, capturable.
     reference = DSparkDrafter(weights, max_len, num_drafts=drafts, static=True)
-    reference.commit(history, torch.arange(context, device="cuda"))
+    reference.commit(history, torch.arange(context, device=device))
     hidden = reference.block_states(anchor_t, pos)[1 : 1 + drafts]
 
     steps = {
@@ -147,9 +150,9 @@ def main(
             reference.propose(anchor_t, pos),
         ),
     }
-    graphs = {name: capture(fn, reps) for name, fn in steps.items()}
+    graphs = {name: capture(fn, reps, device=device) for name, fn in steps.items()}
     times = {name: median_high(us) for name, us in time_graphs(graphs, rounds, iters=20).items()}
-    bandwidth = gemv_bandwidth()
+    bandwidth = gemv_bandwidth(device)
     floor_us = step_bytes(weights, drafts) / bandwidth * 1e6
     for name, us in times.items():
         print(f"{name:24s} {us:8.1f} us")
@@ -163,7 +166,9 @@ def main(
         sources = {"draft": Path(__file__).with_name("draft.py")}
         record = {"times_us": times, "floor_us": floor_us, "bandwidth": bandwidth}
         record["provenance"] = provenance(
-            sources, {"context": context, "commit": commit, "drafts": drafts, "random": random}
+            sources,
+            {"context": context, "commit": commit, "drafts": drafts, "random": random},
+            device=device,
         )
         json_out.write_text(json.dumps(record, indent=1))
 

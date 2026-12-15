@@ -729,7 +729,6 @@ class InklingVisitMegakernel:
         self,
         config: InklingConfig,
         layers: tuple[LayerWeights, ...],
-        device="cuda",
         trace: str | None = None,
         trace_events: int | None = None,
         tokens: int = 1,
@@ -738,6 +737,7 @@ class InklingVisitMegakernel:
         checked: bool = False,
         tcgen05: bool | None = None,
     ):
+        device = layers[0].wq.device  # the runner's buffers sit beside its weights
         self.config, self.tokens = config, tokens
         self.args = args or {id(w): VisitLayer.of(config, w) for w in layers}
         self.layers = layers  # keeps the ids of ``args`` valid
@@ -918,7 +918,7 @@ class InklingVisitMegakernel:
         .table``)."""
         launch = self.launch_of(w, layer, messages)
         placeholder = launch.trace_buffer
-        with torch.cuda.device(launch.device):  # the session allocates on the current device
+        with torch.cuda.device(placeholder.device):  # the session allocates on the current one
             # The session reads range names from the compile.
             compile_visit_kernel(launch.op, self.gpu_arch)
             with trace_session(launch.op, launch.max_ctas) as session:
@@ -987,7 +987,8 @@ class InklingMsgMegakernel:
     """Launch state of the message kernel over ``gates``' core layers: each call fills
     ``gates.messages`` and ``gates.mhalf`` for the next pass (of ``gates.tokens`` tokens)."""
 
-    def __init__(self, config: InklingConfig, gates: MessageGates, device="cuda"):
+    def __init__(self, config: InklingConfig, gates: MessageGates):
+        device = gates.queries.device
         op = InklingMsgKernel.get_or_build(
             hidden=config.hidden_size,
             rms_eps=config.rms_eps,
@@ -1025,8 +1026,8 @@ class InklingHeadMegakernel:
     """Launch state of the head kernel (final block residual, norm, LM head, softcap) for
     ``weights``, over ``tokens`` tokens."""
 
-    def __init__(self, weights: InklingWeights, device="cuda", tokens: int = 1):
-        config = weights.config
+    def __init__(self, weights: InklingWeights, *, tokens: int = 1):
+        config, device = weights.config, weights.lm_head.device
         self.tokens = tokens
         op = InklingHeadKernel.get_or_build(
             hidden=config.hidden_size,
@@ -1141,7 +1142,6 @@ class InklingDecoder:
     def __init__(
         self,
         weights: InklingWeights,
-        device="cuda",
         block_tokens: int | None = None,
         *,
         tcgen05: bool | None = None,
@@ -1160,7 +1160,7 @@ class InklingDecoder:
         hidden = config.hidden_size
 
         def zeros(*shape) -> torch.Tensor:
-            return torch.zeros(shape, device=device, dtype=torch.bfloat16)
+            return torch.zeros(shape, device=weights.embed.device, dtype=torch.bfloat16)
 
         def runners(
             tokens: int,
@@ -1173,13 +1173,12 @@ class InklingDecoder:
                 InklingVisitMegakernel(
                     config,
                     weights.layers,
-                    device=device,
                     tokens=tokens,
                     args=args,
                     tcgen05=use_tc,
                 ),
-                InklingMsgMegakernel(config, gates, device) if tokens == 1 else None,
-                InklingHeadMegakernel(weights, device=device, tokens=tokens),
+                InklingMsgMegakernel(config, gates) if tokens == 1 else None,
+                InklingHeadMegakernel(weights, tokens=tokens),
                 gates,
                 zeros(config.num_visits + 1, tokens, hidden),
             )

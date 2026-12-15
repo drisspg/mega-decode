@@ -47,7 +47,7 @@ def device_decode(
     """Speculative decode with ``SpecStep`` (``spec.TorchTargetBlock`` of ``tokens``) after
     the oracle's prefill of ``prompt``, one step per run, eager or replayed from a CUDA graph,
     until ``max_new`` tokens are out: the tokens, each step's accepted drafts and the cache."""
-    cache = InklingCache.empty(weights.config, max_len)
+    cache = InklingCache.empty(weights.config, max_len, device="cuda")
     logits, features = target_forward(weights, prompt, 0, cache, TINY_VISITS, False)
     drafter.commit(features, torch.arange(prompt.numel(), device="cuda"))
     step = SpecStep(TorchTargetBlock(weights, cache, tokens, TINY_VISITS), drafter)

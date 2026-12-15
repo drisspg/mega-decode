@@ -13,37 +13,46 @@ from typing import NamedTuple
 
 import torch
 
+from .device import capture_graph, indexed
+
 ROUND_SETTLE_SECONDS = 1.0
 
 
-def settle(graphs: Iterable[torch.cuda.CUDAGraph], seconds: float) -> None:
+def settle(graphs: Iterable["Captured"], seconds: float) -> None:
     """Replay the graphs in turn for ``seconds`` so DVFS settles before the first timed round."""
     graphs = list(graphs)
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        for graph in graphs:
-            graph.replay()
-        torch.cuda.synchronize()
+        for captured in graphs:
+            captured.graph.replay()
+        for device in {captured.device for captured in graphs}:
+            torch.cuda.synchronize(device)
 
 
 def replay_timed(
-    graph: torch.cuda.CUDAGraph, reps: int, warmup: int
+    captured: "Captured", reps: int, warmup: int
 ) -> tuple[list[float], dict[str, list[float]]]:
     """Return whole-replay CUDA-event times and per-kernel CUPTI times, in microseconds.
 
     Run ``warmup`` untimed replays, then ``reps`` measured replays. Kernel samples are
     grouped by name.
     """
+    graph, device = captured.graph, captured.device
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(reps)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(reps)]
     for _ in range(warmup):
         graph.replay()
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+    stream = torch.cuda.current_stream(device)
+    # The profiler synchronizes the current device on exit.
+    with (
+        torch.cuda.device(device),
+        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof,
+    ):
         for s, e in zip(starts, ends):
-            s.record()
+            s.record(stream)
             graph.replay()
-            e.record()
-        torch.cuda.synchronize()
+            e.record(stream)
+        torch.cuda.synchronize(device)
     kernels = {}
     for ev in prof.events():
         if ev.device_type == torch.autograd.DeviceType.CUDA and ev.device_time > 0:
@@ -79,13 +88,14 @@ def source_metadata(source: Path) -> dict:
     }
 
 
-def provenance(sources: dict[str, Path], arguments: dict) -> dict:
-    """Record package versions, GPU reservation, source metadata and benchmark arguments."""
+def provenance(sources: dict[str, Path], arguments: dict, *, device: torch.device) -> dict:
+    """Record package versions, the GPU on ``device`` and the reservation, source metadata and
+    benchmark arguments."""
     return {
         "versions": {
             p: importlib.metadata.version(p) for p in ("torch", "triton", "nvidia-cutlass-dsl")
         },
-        "gpu": torch.cuda.get_device_name(),
+        "gpu": torch.cuda.get_device_name(device),
         "reserved_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         **{name: source_metadata(path) for name, path in sources.items()},
         "arguments": arguments,
@@ -143,10 +153,7 @@ class CudaBenchmarkStats:
 
 
 def benchmark_cuda_graph_stats(
-    graph: torch.cuda.CUDAGraph,
-    *,
-    num_iters: int = 100,
-    warmup_iters: int = 20,
+    captured: "Captured", *, num_iters: int = 100, warmup_iters: int = 20
 ) -> CudaBenchmarkStats:
     """Time an already-captured CUDA graph without capturing or invoking its Python body.
 
@@ -155,12 +162,13 @@ def benchmark_cuda_graph_stats(
     Fixed buffers give a reused-buffer workload. CUDA-event intervals include GPU work
     and can include host submission gaps; they are not kernel-only times.
 
-    The caller owns the graph and buffers, selects its CUDA device, and orders input
-    updates before replay on the current stream. Warmup and timing both execute captured
-    mutations. The helper synchronizes the current device after warmup and each timed replay.
+    The caller owns the graph and buffers and orders input updates before replay on the
+    graph's device's current stream. Warmup and timing both execute captured mutations. The
+    helper synchronizes that device after warmup and each timed replay.
 
     Args:
-        graph: An already-captured graph, ready to replay on the current device.
+        captured: An already-captured graph, ready to replay on its device, whose current
+            stream the events time.
         num_iters: Number of measured replays; must be positive.
         warmup_iters: Number of untimed replays; may be zero.
     """
@@ -169,18 +177,20 @@ def benchmark_cuda_graph_stats(
     if warmup_iters < 0:
         raise ValueError("warmup_iters must be non-negative")
 
+    graph, device = captured.graph, captured.device
     for _ in range(warmup_iters):
         graph.replay()
-    torch.cuda.synchronize()
+    torch.cuda.synchronize(device)
 
+    stream = torch.cuda.current_stream(device)
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
     samples_us = []
     for _ in range(num_iters):
-        start.record()
+        start.record(stream)
         graph.replay()
-        end.record()
-        torch.cuda.synchronize()
+        end.record(stream)
+        torch.cuda.synchronize(device)
         samples_us.append(start.elapsed_time(end) * 1e3)
     return CudaBenchmarkStats.from_samples(samples_us)
 
@@ -193,29 +203,33 @@ class Captured(NamedTuple):
     reps: int
     fn: Callable[[], object]
     output: object  # Last call's capture-time return value (e.g. the output tensor).
+    device: torch.device
 
 
-def capture(fn: Callable[[], object], reps: int, warmup: int = 3) -> Captured:
-    """A graph of ``reps`` back-to-back calls of ``fn``, after ``warmup`` eager calls on the
-    capture stream (compiles and allocator pools)."""
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+def capture(
+    fn: Callable[[], object], reps: int, *, device: torch.device, warmup: int = 3
+) -> Captured:
+    """A graph on ``device`` of ``reps`` back-to-back calls of ``fn``, after ``warmup`` eager
+    calls on the capture stream (compiles and allocator pools)."""
+
+    def warm_up():
         for _ in range(warmup):
             fn()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            for _ in range(reps - 1):
-                fn()
-            output = fn() if reps > 0 else None
-    torch.cuda.current_stream().wait_stream(stream)
-    torch.cuda.synchronize()
-    return Captured(graph, reps, fn, output)
+
+    def calls():
+        for _ in range(reps - 1):
+            fn()
+        return fn() if reps > 0 else None
+
+    device = indexed(device)  # timing it later must not resolve it to another GPU
+    graph, output = capture_graph(device, warm_up, calls)
+    torch.cuda.synchronize(device)
+    return Captured(graph, reps, fn, output, device)
 
 
 def graph_rounds(graphs: dict[str, Captured], rounds: int) -> Iterator[tuple[int, str, Captured]]:
     """Settle the GPU, then rotate which graph goes first in each round."""
-    settle((c.graph for c in graphs.values()), ROUND_SETTLE_SECONDS)
+    settle(graphs.values(), ROUND_SETTLE_SECONDS)
     names = list(graphs)
     for r in range(rounds):
         start = r % len(names)
@@ -227,6 +241,6 @@ def time_graphs(graphs: dict[str, Captured], rounds: int, iters: int) -> dict[st
     """Each graph's median in each interleaved round, in microseconds per call."""
     medians = {name: [] for name in graphs}
     for _, name, captured in graph_rounds(graphs, rounds):
-        stats = benchmark_cuda_graph_stats(captured.graph, num_iters=iters, warmup_iters=5)
+        stats = benchmark_cuda_graph_stats(captured, num_iters=iters, warmup_iters=5)
         medians[name].append(stats.median_us / captured.reps)
     return medians

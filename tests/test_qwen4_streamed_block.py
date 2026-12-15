@@ -33,7 +33,7 @@ def test_fp8_expert_graph(tokens, hidden, width, checked):
         layer_types=(ref.LINEAR,),
         ple_layers=(),
     )
-    layer = ref.random_weights(c, seed=19).layers[0]
+    layer = ref.random_weights(c, seed=19, device="cuda").layers[0]
     hc, w = layer.mlp_hc, layer.moe
     gu, sg = sparse_fp8_projection(w.gate_up)
     down, sd = sparse_fp8_projection(w.down)
@@ -48,7 +48,7 @@ def test_fp8_expert_graph(tokens, hidden, width, checked):
     row[:, :128] = 0  # zero activation scale, not just zero individual codes
     h = row.repeat(1, c.hc_count)
     out = torch.empty_like(h)
-    stage = BlockMlpHalf(c, tokens, checked=checked, fp8=True)
+    stage = BlockMlpHalf(c, tokens, checked=checked, fp8=True, device="cuda")
     assert stage.op.get_name().endswith("_fp8a")
     # Inspect the final per-CTA instruction streams, not just the op's pre-deal row list.
     # Routed DOWN overwrites the mixed-input codes used by routed GU.
@@ -77,7 +77,7 @@ def test_fp8_expert_graph(tokens, hidden, width, checked):
 @torch.inference_mode()
 def test_dense_fp8_block_matches_oracle():
     c = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=(), num_experts=256)
-    layer = ref.random_weights(c, seed=19).layers[0]
+    layer = ref.random_weights(c, seed=19, device="cuda").layers[0]
     hc = layer.mlp_hc
     gen = torch.Generator(device="cuda").manual_seed(3)
 
@@ -95,7 +95,7 @@ def test_dense_fp8_block_matches_oracle():
     # Keep a clear top-k margin for each token, including experts in the last router tile.
     ids = (11 * torch.arange(3 * c.experts_per_token, device=h.device)).view(3, -1)
     w.router[ids] += x[:, None]
-    stage = BlockMlpHalf(c, 3, fp8=True)
+    stage = BlockMlpHalf(c, 3, fp8=True, device="cuda")
     out = torch.empty_like(h)
     stage(hc, w, h, out)
     assert torch.equal(stage.expert_ids, ids)

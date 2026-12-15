@@ -21,7 +21,7 @@ def layer(requires_sm100):
     config = replace(
         ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), num_experts=8
     )
-    return config, ref.random_weights(config, seed=45).layers[0]
+    return config, ref.random_weights(config, seed=45, device="cuda").layers[0]
 
 
 def as_float(weights):
@@ -48,7 +48,7 @@ def test_dense_block_is_causal_and_matches_t_token_oracle(layer, tokens, checked
     h = hc.norm.new_empty((tokens, c.hc_size))
     pos = torch.zeros(1, dtype=torch.int32, device=h.device)
     capacity = 16
-    half = BlockIndexedHalf(c, tokens, max_len=capacity, checked=checked)
+    half = BlockIndexedHalf(c, tokens, max_len=capacity, checked=checked, device="cuda")
     caches = [
         h.new_empty(shape)
         for shape in (
@@ -101,7 +101,7 @@ def test_sparse_selection_and_pv_never_load_rejected_or_future_values(layer, tok
     capacity = (end + 7) // 4 * 4
     pos = torch.tensor([start], dtype=torch.int32, device="cuda")
     h = hc.norm.new_empty((tokens, c.hc_size)).normal_()
-    half = BlockIndexedHalf(c, tokens, max_len=capacity, checked=tokens == 2)
+    half = BlockIndexedHalf(c, tokens, max_len=capacity, checked=tokens == 2, device="cuda")
     # Historical groups tie at zero. Unlike PyTorch's unspecified topk tie order the kernel
     # orders ties by ascending physical group ID. A newly completed group can outscore them.
     k, v = (h.new_empty((2, capacity, 256)).normal_() for _ in range(2))

@@ -15,7 +15,7 @@ from .qwen4_tiny import compare_logits
 
 @pytest.fixture(scope="module")
 def weights(requires_sm100):
-    return ref.random_weights(ref.KERNEL_TEST_CONFIG, seed=11)
+    return ref.random_weights(ref.KERNEL_TEST_CONFIG, seed=11, device="cuda")
 
 
 def budget(actual, eager, high):
@@ -32,7 +32,7 @@ def test_mixer_stages_against_oracle(weights, checked):
     h = (streams * streams.new_tensor([0.01, 0.2, 2.0, 10.0])[:, None]).bfloat16().flatten()
     out = torch.randn(c.hidden_size, generator=generator, device="cuda").bfloat16()
     mixed, inject, restored = torch.empty_like(out), h.new_empty(c.hc_count), torch.empty_like(h)
-    mixer = Mixer(c, checked=checked)
+    mixer = Mixer(c, checked=checked, device="cuda")
     for hc in (weights.layers[0].attn_hc, weights.final_mixer):
         scale = inject if hc.inject is not None else None
         mixer.pre(hc, h, mixed, scale)
@@ -66,7 +66,7 @@ def test_mixer_stages_against_oracle(weights, checked):
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])
 def test_embed_reuses_compile_across_tokens_and_capacities(weights, checked):
     c = weights.config
-    stage = Embed(c, checked=checked)
+    stage = Embed(c, checked=checked, device="cuda")
     h = weights.embed.new_empty(c.hc_size)
     token = torch.tensor([c.vocab_size - 1], device="cuda")
     pos = torch.tensor([0], device="cuda", dtype=torch.int32)
@@ -88,7 +88,7 @@ def test_embed_reuses_compile_across_tokens_and_capacities(weights, checked):
 
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])
 def test_head_single_ragged_and_full_row_grids(weights, checked):
-    head = Head(weights.config, checked=checked)
+    head = Head(weights.config, checked=checked, device="cuda")
     x = weights.embed[17]
     for rows in (32, 16, 35, weights.config.vocab_size):
         matrix = weights.lm_head[:rows]
@@ -105,7 +105,7 @@ def test_head_single_ragged_and_full_row_grids(weights, checked):
 
 def test_checkpoint_vocab_first_and_final_tiles(requires_sm100):
     c = ref.Qwen4Config()
-    head = Head(c)
+    head = Head(c, device="cuda")
     # Only the endpoint tiles need random numbers. Every intermediate row is a known zero.
     weight = torch.zeros(c.vocab_size, c.hidden_size, device="cuda", dtype=torch.bfloat16)
     generator = torch.Generator(device="cuda").manual_seed(42)
@@ -121,7 +121,7 @@ def test_checkpoint_vocab_first_and_final_tiles(requires_sm100):
 
 def test_model_geometry_rejects_unsafe_cache_or_layout(weights):
     c = weights.config
-    cache = ref.Qwen4Cache.empty(c, 4)
+    cache = ref.Qwen4Cache.empty(c, 4, device="cuda")
     geometry.check_model(weights, cache)
     for bad, field in (
         (replace(cache, state=cache.state.bfloat16()), "cache.state"),

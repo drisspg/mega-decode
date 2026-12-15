@@ -18,7 +18,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import TokenizersBackend
 
 from mega_decode import runtime
-from mega_decode.inkling import chat, ref, serve
+from mega_decode.inkling import chat, draft_bench, ref, serve
 from mega_decode.inkling.chat import (
     SPEC_TOKENS,
     assistant_message,
@@ -66,10 +66,12 @@ def resident_model(monkeypatch, tmp_path, options, tokenizer=None, layers=()):
         layers: tuple
 
     weights = Weights(chat.ref.InklingConfig(), torch.empty(0), tuple(layers))
-    monkeypatch.setattr(chat, "load_inkling_weights", lambda _: weights)
+    monkeypatch.setattr(chat, "load_inkling_weights", lambda _, *, device: weights)
     allocate = chat.InklingCache.empty
-    monkeypatch.setattr(chat.InklingCache, "empty", lambda c, n: allocate(c, n, device="meta"))
-    return chat.InklingChatModel(tmp_path, options)
+    monkeypatch.setattr(
+        chat.InklingCache, "empty", lambda c, n, *, device: allocate(c, n, device="meta")
+    )
+    return chat.InklingChatModel(tmp_path, options, device=weights.embed.device)
 
 
 def test_reply_parts_stream():
@@ -315,6 +317,39 @@ def test_unpinned_repos_download_their_default_branch(monkeypatch):
     assert requested == [("org/inkling-finetune", None), ("org/inkling-lora", None)]
 
 
+@pytest.mark.parametrize(
+    "load",
+    [
+        lambda path, device: ref.load_inkling_weights(path, device=device),
+        draft_bench.shared_target_tensors,  # the drafter benchmark's share of the target
+    ],
+    ids=["target", "shared"],
+)
+def test_weights_load_only_onto_an_indexed_gpu(monkeypatch, tmp_path, load):
+    """The loaders open the GPU they are given and refuse an index-less one, which safetensors
+    would read as GPU 0 whatever the current device."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    safetensors = pytest.importorskip("safetensors")
+    (tmp_path / "config.json").write_text('{"text_config": {"unpadded_vocab_size": 1}}')
+    (tmp_path / "model.safetensors").touch()
+    monkeypatch.setattr(ref.InklingConfig, "from_hf", lambda *args, **kwargs: None)
+    opened = []
+
+    def safe_open(path, framework, device):
+        opened.append(device)
+        raise OSError("opened")
+
+    monkeypatch.setattr(safetensors, "safe_open", safe_open)
+    for device in ("cuda:2", torch.device("cuda", 1)):
+        with pytest.raises(OSError, match="opened"):
+            load(tmp_path, device)
+    assert opened == ["cuda:2", "cuda:1"]
+    for device in ("cuda", torch.device("cuda")):
+        with pytest.raises(ValueError, match="indexed CUDA device"):
+            load(tmp_path, device)
+    assert len(opened) == 2
+
+
 @pytest.mark.parametrize("size", [0, 1024], ids=["cached", "downloading"])
 def test_adapter_download_progress(monkeypatch, capsys, size):
     from rich.console import Console
@@ -376,7 +411,7 @@ def test_backends_load_the_experts_they_decode(monkeypatch, tmp_path, backend, s
         pass
 
     def loader(quantized):
-        def load(checkpoint):
+        def load(checkpoint, *, device):
             raise Loaded(quantized)
 
         return load
@@ -386,7 +421,7 @@ def test_backends_load_the_experts_they_decode(monkeypatch, tmp_path, backend, s
     monkeypatch.setattr(chat.quant, "load_quantized_inkling_weights", loader(True))
     monkeypatch.setattr(chat, "load_inkling_weights", loader(False))
     with pytest.raises(Loaded) as loaded:
-        chat.InklingChatModel(tmp_path, ChatOptions(backend))
+        chat.InklingChatModel(tmp_path, ChatOptions(backend), device=torch.device("meta"))
     assert loaded.value.args == (stored,)
 
 
@@ -559,7 +594,9 @@ def cpu_session(monkeypatch, prompt, rings, prefill, *, sampling=driver.GREEDY):
     """Two replays wrap every ring, then stop. Keep the original addresses like a graph."""
     stream = SimpleNamespace(synchronize=lambda: None)
     cuda = SimpleNamespace(
-        current_stream=lambda *_: stream, stream=nullcontext, synchronize=stream.synchronize
+        current_stream=lambda device=None: stream,
+        stream=nullcontext,
+        synchronize=lambda device=None: None,
     )
     monkeypatch.setattr(
         driver,
@@ -575,6 +612,7 @@ def cpu_session(monkeypatch, prompt, rings, prefill, *, sampling=driver.GREEDY):
     backend = SimpleNamespace(capturable=True, tokens_per_step=4, decode=Mock(), kernels=Mock())
     model = SimpleNamespace(
         backend=backend,
+        device=torch.device("cpu"),
         effort="high",
         cache=cache,
         tokenizer=SimpleNamespace(

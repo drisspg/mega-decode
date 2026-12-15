@@ -450,13 +450,14 @@ def merge_lora(weights, adapter: str | Path):
 
 
 class InklingChatModel:
-    def __init__(self, checkpoint: Path, options: ChatOptions):
+    def __init__(self, checkpoint: Path, options: ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint)
         backend = BACKENDS[options.backend]
         load = quant.load_quantized_inkling_weights if backend.quantized else load_inkling_weights
-        self.weights = load(checkpoint)
+        self.weights = load(checkpoint, device=device)
+        self.device = self.weights.embed.device
         if options.adapter is not None:
             merge_lora(self.weights, options.adapter)
         if options.loops is not None:
@@ -470,7 +471,7 @@ class InklingChatModel:
         if SYNC_EVERY + self.weights.config.conv_kernel - 1 > CONV_RING:
             raise ValueError(f"CONV_RING {CONV_RING} is too short for SYNC_EVERY {SYNC_EVERY}")
         self.max_len = options.max_len
-        self.cache = InklingCache.empty(self.weights.config, options.max_len)
+        self.cache = InklingCache.empty(self.weights.config, options.max_len, device=self.device)
         self.backend = backend.from_options(self.weights, self.cache, checkpoint, options)
         self.label = f"the {options.backend} backend"
         self.effort = reasoning_effort(options)
@@ -591,5 +592,7 @@ def parse_effort(effort: str | float) -> str | float:
     raise ValueError(f"reasoning effort must be one of {EFFORTS} or 0-0.99")
 
 
-def load_chat_model(checkpoint: Path, options: ChatOptions) -> InklingChatModel:
-    return InklingChatModel(checkpoint, options)
+def load_chat_model(
+    checkpoint: Path, options: ChatOptions, *, device: torch.device
+) -> InklingChatModel:
+    return InklingChatModel(checkpoint, options, device=device)

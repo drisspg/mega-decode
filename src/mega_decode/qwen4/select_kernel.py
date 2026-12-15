@@ -14,12 +14,13 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 
 from mega_decode.megakernel.regmath import as_bits
 from mega_decode.qwen4 import geometry
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 GROUP = 4
 TILE = 1024
@@ -259,7 +260,7 @@ class SelectGroups(WarpSpecialized):
 def compile_select(op: SelectGroups):
     make = make_fake_compact_tensor
     budget = cute.sym_int()
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         make(Float32, (cute.sym_int(),), assumed_align=4),
         make(Int32, (1,), assumed_align=4),
@@ -277,7 +278,7 @@ class GroupSelector:
     merge workspace; use distinct instances for concurrent decoders on different streams.
     """
 
-    def __init__(self, budget: int, *, max_len: int, device, checked: bool = False):
+    def __init__(self, budget: int, *, max_len: int, device: torch.device, checked: bool = False):
         if type(budget) is not int or not 1 <= budget <= THREADS:
             raise ValueError(f"group budget must be an integer in [1, {THREADS}]")
         geometry.check_capacity(max_len, GROUP)

@@ -17,6 +17,7 @@ Every polled payload carries its epoch.
 """
 
 import cutlass
+import torch
 from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, cute
 
@@ -441,7 +442,7 @@ class MlpHalf:
     contiguous bf16 stream vectors of ``hc_size``; weights are in checkpoint layout.
     """
 
-    def __init__(self, config, *, device="cuda", checked=False, fp8=False):
+    def __init__(self, config, *, device: torch.device, checked=False, fp8=False):
         if config.hc_count != 4 or not config.norm_topk_prob:
             raise ValueError("MLP half requires four streams and renormalized routing")
         if config.moe_intermediate_size != config.shared_intermediate_size:

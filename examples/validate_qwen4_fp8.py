@@ -23,6 +23,7 @@ import typer
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import fp8_experts, prefill, ref
 
 app = typer.Typer()
@@ -60,16 +61,19 @@ def load_hf_expert_kernel() -> None:
     )
 
 
-def load_hf_fp8(checkpoint: Path) -> torch.nn.Module:
-    """Load HF's native FP8 model, rejecting missing weights and silent dequantization."""
+def load_hf_fp8(checkpoint: Path, device: torch.device) -> torch.nn.Module:
+    """Load HF's native FP8 model onto ``device``, rejecting missing weights and silent
+    dequantization."""
     from transformers import Qwen4MoeForConditionalGeneration
     from transformers.integrations.finegrained_fp8 import FP8Embedding, FP8Experts
 
-    load_hf_expert_kernel()
-    model, info = Qwen4MoeForConditionalGeneration.from_pretrained(
-        checkpoint, device_map="cuda", dtype=torch.bfloat16, attn_implementation="eager",
-        experts_implementation="grouped_mm", output_loading_info=True,
-    )  # fmt: skip
+    # Transformers checks the FP8 kernels against the current GPU's capability.
+    with torch.cuda.device(device):
+        load_hf_expert_kernel()
+        model, info = Qwen4MoeForConditionalGeneration.from_pretrained(
+            checkpoint, device_map=device, dtype=torch.bfloat16, attn_implementation="eager",
+            experts_implementation="grouped_mm", output_loading_info=True,
+        )  # fmt: skip
     for key in ("missing_keys", "mismatched_keys", "error_msgs"):
         if info.get(key):
             raise ValueError(f"HF did not load the complete model: {key}={info[key]}")
@@ -95,10 +99,10 @@ def load_hf_fp8(checkpoint: Path) -> torch.nn.Module:
 @app.command()
 @torch.no_grad()
 def hf(checkpoint: Path, output: Path, trajectories: Path = TRAJECTORIES):
-    model = load_hf_fp8(checkpoint)
+    model = load_hf_fp8(checkpoint, current_device())
     logits = {}
     for name, ids in prompts(trajectories).items():
-        x = torch.tensor([ids], device="cuda")
+        x = torch.tensor([ids], device=model.device)
         y = model(x, use_cache=True).logits[0].cpu().contiguous()
         if not y.isfinite().all():
             raise ValueError(f"HF produced nonfinite logits for {name}")
@@ -147,14 +151,14 @@ def compare(
             raise ValueError("HF logits and trajectory case names must match")
         expected = {name: scores.get_tensor(name) for name in cases}
     kernels = native_expert_kernels() if native_experts else None
-    weights = ref.load_qwen4_weights(checkpoint)
+    weights = ref.load_qwen4_weights(checkpoint, device=current_device())
     if not weights.fp8:
         raise ValueError("expected an FP8 checkpoint")
     for name, ids in cases.items():
         group = weights.config.index_group
         capacity = (len(ids) + group - 1) // group * group
         tokens = torch.tensor(ids, device=weights.embed.device)
-        empty_cache = partial(ref.Qwen4Cache.empty, weights.config, capacity, tokens.device)
+        empty_cache = partial(ref.Qwen4Cache.empty, weights.config, capacity, device=tokens.device)
         eager = ref.forward_tokens(
             weights, tokens, 0, empty_cache(), all_logits=True,
             kernels=fp8_experts.KERNELS,

@@ -17,6 +17,7 @@ from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
+from .megakernel.device import current_device, device_capability
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
@@ -33,11 +34,16 @@ class Profile(ABC):
 
     checkpoint: str
     settings: driver.ChatOptions
+    device: torch.device  # the GPU the settings were chosen for, which loading uses
     provider: ClassVar[Model]
     server: ClassVar[type[serve.Server]]
 
+    def load(self) -> driver.Chat:
+        driver.quiet_libraries()
+        return self.load_chat()
+
     @abstractmethod
-    def load(self) -> driver.Chat: ...
+    def load_chat(self) -> driver.Chat: ...
 
     def generate(self, prompt: str, max_tokens: int) -> None:
         driver.run_turn(self.load(), prompt, max_tokens, self.settings.sampling)
@@ -49,41 +55,38 @@ class Profile(ABC):
         return serve.make_handler(self.server(self.load(), self.settings.sampling))
 
 
-def prepare_runtime() -> None:
-    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1):
-        os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
-    driver.quiet_libraries()
-
-
 class Inkling(Profile):
     provider = "inkling"
     server = inkling_serve.Server
 
-    def load(self) -> driver.Chat:
+    def load_chat(self) -> driver.Chat:
         if not torch.cuda.is_available():
             raise typer.BadParameter("Inkling requires a CUDA GPU")
-        prepare_runtime()
-        return driver.load_chat(inkling_chat, self.checkpoint, self.settings)
+        return driver.load_chat(inkling_chat, self.checkpoint, self.settings, device=self.device)
 
 
 class Qwen4(Profile):
     provider = "qwen4"
     server = Qwen4Server
 
-    def load(self) -> driver.Chat:
-        prepare_runtime()
+    def load_chat(self) -> driver.Chat:
         revision = qwen4_ref.checkpoint_revision(self.checkpoint)
-        return driver.load_chat(qwen4_chat, self.checkpoint, self.settings, revision=revision)
+        return driver.load_chat(
+            qwen4_chat, self.checkpoint, self.settings, device=self.device, revision=revision
+        )
 
 
 class Glimmer(Profile):
     provider = "glimmer"
     server = glimmer_serve.GlimmerServer
 
-    def load(self) -> driver.Chat:
-        prepare_runtime()
+    def load_chat(self) -> driver.Chat:
         return driver.load_chat(
-            glimmer_chat, self.checkpoint, self.settings, revision=glimmer_chat.REVISION
+            glimmer_chat,
+            self.checkpoint,
+            self.settings,
+            device=self.device,
+            revision=glimmer_chat.REVISION,
         )
 
 
@@ -108,6 +111,10 @@ def profile(
 ) -> Profile:
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
+    device = current_device()
+    capability = device_capability(device)
+    if capability == (12, 1):  # before Qwen4 checks the compile target this default names
+        os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
     if model != "inkling":
         for name, value in (
             ("--loops", loops),
@@ -126,7 +133,7 @@ def profile(
             raise typer.BadParameter(
                 "--precision selects a Hub checkpoint; omit it with --checkpoint"
             )
-        spark = torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
+        spark = capability == (12, 1)
         if backend is None:
             backend = qwen4_chat.DEFAULT_BACKEND
         if max_len is None:
@@ -143,8 +150,9 @@ def profile(
             verify_tokens=verify_tokens,
             draft_vocab=draft_vocab,
             revision=qwen4_ref.checkpoint_revision(model_id),
+            device=device,
         )
-        return Qwen4(model_id, settings)
+        return Qwen4(model_id, settings, device)
 
     for name, value in (
         ("--draft-vocab", draft_vocab),
@@ -173,8 +181,8 @@ def profile(
             verify_tokens=verify_tokens,
             reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
         )
-        glimmer_chat.check_options(settings)
-        return Glimmer(str(checkpoint or glimmer_serve.MODEL), settings)
+        glimmer_chat.check_options(settings, device=device)
+        return Glimmer(str(checkpoint or glimmer_serve.MODEL), settings, device)
 
     available = "megakernel-spec"
     if checkpoint is not None:
@@ -212,10 +220,6 @@ def profile(
         show_thinking=show_thinking,
     )
     inkling_chat.check_options(settings)
-    if (
-        settings.verify_tokens == 8
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability() == (12, 1)
-    ):
+    if settings.verify_tokens == 8 and capability == (12, 1):
         raise typer.BadParameter("--verify-tokens 8 exceeds DGX Spark shared memory; use 2 or 4")
-    return Inkling(str(checkpoint or inkling_ref.MODEL), settings)
+    return Inkling(str(checkpoint or inkling_ref.MODEL), settings, device)

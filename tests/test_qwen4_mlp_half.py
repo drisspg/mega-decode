@@ -27,8 +27,12 @@ def test_mlp_half_matches_stages_on_changing_routes(requires_sm100, experts, che
     c = ref.KERNEL_TEST_CONFIG
     if experts != c.num_experts:
         c = replace(c, num_experts=experts, layer_types=(ref.LINEAR,), ple_layers=())
-    layer = ref.random_weights(c, seed=2).layers[0]
-    stage, mixer, moe = MlpHalf(c, checked=checked), Mixer(c), Moe(c)
+    layer = ref.random_weights(c, seed=2, device="cuda").layers[0]
+    stage, mixer, moe = (
+        MlpHalf(c, checked=checked, device="cuda"),
+        Mixer(c, device="cuda"),
+        Moe(c, device="cuda"),
+    )
     generator = torch.Generator(device="cuda").manual_seed(17)
     h = torch.randn(c.hc_size, generator=generator, device="cuda").bfloat16()
     # Independent normalizations matter to a mixer of streams with very different norms.
@@ -99,7 +103,7 @@ def test_fp8_mlp_half_matches_expanded_weights_on_replay(requires_qwen4_gpu, mon
     # SM100 has its own W8A8 coverage; exercise the direct GB10 W8A16 schedule here.
     monkeypatch.setattr(geometry, "streams_fp8", lambda device: False)
     c = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=())
-    layer = ref.random_weights(c, seed=2).layers[0]
+    layer = ref.random_weights(c, seed=2, device="cuda").layers[0]
     gen = torch.Generator(device="cuda").manual_seed(17)
 
     def quantize(w):
@@ -114,7 +118,7 @@ def test_fp8_mlp_half_matches_expanded_weights_on_replay(requires_qwen4_gpu, mon
     expanded = replace(
         layer.moe, gate_up=ref.expert_matrix(gate, gs), down=ref.expert_matrix(down, ds)
     )
-    stage, oracle = MlpHalf(c, fp8=True), MlpHalf(c)
+    stage, oracle = MlpHalf(c, fp8=True, device="cuda"), MlpHalf(c, device="cuda")
     h = torch.randn(c.hc_size, device="cuda", generator=gen).bfloat16()
     out, expected = torch.empty_like(h), torch.empty_like(h)
     stage(layer.mlp_hc, weights, h, out)
@@ -159,14 +163,14 @@ def test_mlp_half_routes_on_small_grids(requires_sm100):
 
 def run_small_grids():
     c = replace(ref.KERNEL_TEST_CONFIG, num_experts=256, layer_types=(ref.LINEAR,), ple_layers=())
-    layer = ref.random_weights(c, seed=2).layers[0]
-    stage = MlpHalf(c)
+    layer = ref.random_weights(c, seed=2, device="cuda").layers[0]
+    stage = MlpHalf(c, device="cuda")
     launch = stage.launch
     rows = common.half_rows(launch.op, launch.op.body_rows())
     h = layer.mlp_hc.norm.new_empty(c.hc_size).normal_(generator=torch.Generator(device="cuda"))
     out, expected = torch.empty_like(h), torch.empty_like(h)
     scales = h.new_empty(c.hc_count)
-    Mixer(c).pre(layer.mlp_hc, h, h.new_empty(c.hidden_size), scales)
+    Mixer(c, device="cuda").pre(layer.mlp_hc, h, h.new_empty(c.hidden_size), scales)
     stage(layer.mlp_hc, layer.moe, h, expected)
     torch.cuda.synchronize()
     # 64 router tiles: even the largest of these grids deals >1 tile to their first CTA.

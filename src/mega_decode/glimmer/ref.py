@@ -132,8 +132,8 @@ def _transfer(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 def load_weights(
     checkpoint: Path,
-    device: str | torch.device = "cuda",
     *,
+    device: str | torch.device,
     pack_if: Callable[[MuseGlimmerTextConfig], bool] | None = None,
 ) -> Weights:
     """Load one copy of each text weight, shared by decode and F.linear prefill.
@@ -183,7 +183,8 @@ class Cache:
         cls,
         config: MuseGlimmerTextConfig | MuseGlimmerAssistantConfig,
         max_len: int,
-        device: str | torch.device = "cuda",
+        *,
+        device: str | torch.device,
     ) -> "Cache":
         shape = (config.num_hidden_layers, max_len, config.num_key_value_heads, config.head_dim)
         k = torch.empty(shape, device=device, dtype=torch.bfloat16)

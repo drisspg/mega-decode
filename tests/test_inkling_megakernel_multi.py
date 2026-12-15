@@ -82,7 +82,11 @@ def test_block_visit_random_weights(request, native, tokens, layer, blocks, posi
         w, activation_format(layer), 10, unsigned_nvfp4=native
     )
     runner = InklingVisitMegakernel(
-        CONFIG, (quantized,), tokens=tokens, checked=checked, tcgen05=None if native else False
+        CONFIG,
+        (quantized,),
+        tokens=tokens,
+        checked=checked,
+        tcgen05=None if native else False,
     )
     engine = InklingMultiTcVisitKernel if native else InklingMultiQuantVisitKernel
     assert isinstance(runner.launch_of(quantized, layer, messages=False).op, engine)

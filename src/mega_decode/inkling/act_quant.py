@@ -165,17 +165,22 @@ def nvfp4_quantize(x: torch.Tensor) -> NVFP4Activation:
     rows, columns = x.shape
     amax = nan_max(x.abs(), -1)
     amax = torch.where(amax.isnan(), 0.0, amax)  # nvfp4.py:228: a zero-initialized max
-    # torch.div: ``float / tensor`` would multiply by the reciprocal, not divide.
-    encoder = torch.fmin(torch.div(NVFP4_GLOBAL, amax), torch.tensor(FP32_MAX))
+    # torch.div: ``float / tensor`` would multiply by the reciprocal, not divide. The bounds
+    # here and below are 0-dim CPU tensors, scalars beside operands on any device.
+    encoder = torch.fmin(torch.div(NVFP4_GLOBAL, amax), torch.tensor(FP32_MAX, device="cpu"))
     decoder = 1.0 / encoder
     outer = amax * (1.0 / NVFP4_GLOBAL)
     blocks = x.view(rows, columns // 16, 16)
     block_max = nan_max(blocks.abs(), -1)
     candidates = []
     for factor in (1.0 / 6.0, 0.25):  # nvfp4.py:98-103
-        scale = torch.fmin(block_max * (encoder * factor)[:, None], torch.tensor(E4M3_MAX))
+        scale = torch.fmin(
+            block_max * (encoder * factor)[:, None], torch.tensor(E4M3_MAX, device="cpu")
+        )
         scale = scale.to(torch.float8_e4m3fn).float()
-        inverse = torch.fmin(1.0 / (scale * decoder[:, None]), torch.tensor(FP32_MAX))
+        inverse = torch.fmin(
+            1.0 / (scale * decoder[:, None]), torch.tensor(FP32_MAX, device="cpu")
+        )
         codes, rounded = round_e2m1(blocks * inverse[..., None])
         reconstructed = (rounded * scale[..., None]) * outer[:, None, None]
         error = pairwise_sum16((reconstructed - blocks).abs())
@@ -214,14 +219,16 @@ def mxfp8_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     inverse = torch.where(exponent == 0, 2.0**127, inverse)
     values = groups * inverse[..., None]
     # mxfp8.py:24-26: a NaN-dropping maximum, then a NaN-propagating minimum.
-    values = torch.fmax(values, torch.tensor(-E4M3_MAX)).clamp(max=E4M3_MAX)
+    values = torch.fmax(values, torch.tensor(-E4M3_MAX, device="cpu")).clamp(max=E4M3_MAX)
     return values.view(rows, columns).to(torch.float8_e4m3fn), exponent.to(torch.uint8)
 
 
 def ue8m0_scale(exponent: torch.Tensor) -> torch.Tensor:
     """fp32 ``2^(e - 127)`` of ue8m0 bytes ``exponent``, from its bits (``e`` 0: the subnormal
     ``2^-127``; 255: infinity), exact on every device (``torch.exp2`` need not be)."""
-    return torch.fmax((exponent.int() << 23).view(torch.float32), torch.tensor(2.0**-127))
+    return torch.fmax(
+        (exponent.int() << 23).view(torch.float32), torch.tensor(2.0**-127, device="cpu")
+    )
 
 
 def mxfp8_block_values(values: torch.Tensor, exponents: torch.Tensor) -> torch.Tensor:

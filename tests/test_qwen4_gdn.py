@@ -17,7 +17,7 @@ CONFIG = ref.KERNEL_TEST_CONFIG
 
 @pytest.fixture
 def weights():
-    return ref.random_weights(CONFIG, seed=37).layers[0].mixer
+    return ref.random_weights(CONFIG, seed=37, device="cuda").layers[0].mixer
 
 
 def check_projection(actual, x, weight):

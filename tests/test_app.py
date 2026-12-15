@@ -1,12 +1,15 @@
 import json
 import os
 import socket
+import subprocess
+import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import typer
 from huggingface_hub.errors import RemoteEntryNotFoundError
 from transformers import AutoTokenizer
 from typer.testing import CliRunner
@@ -14,7 +17,7 @@ from typer.testing import CliRunner
 from mega_decode import cli
 from mega_decode.inkling import chat, ref
 from mega_decode.megakernel import chat as driver
-from mega_decode.qwen4 import block, mtp, mtp_kernel
+from mega_decode.qwen4 import block, geometry, head_kernel, mixer_kernel, mtp, mtp_kernel, prefill
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import EFFORTS
@@ -43,16 +46,260 @@ def pinned_generation_config(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def sm100_host(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+def sm100_host(fake_gpu):
+    fake_gpu((10, 0))
 
 
-def test_qwen4_spark_profile(monkeypatch, tmp_path):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 1))
-    monkeypatch.setenv("CUTE_DSL_ARCH", "unset")  # records the original for undo
-    monkeypatch.delenv("CUTE_DSL_ARCH")
+def test_qwen4_without_a_gpu_reports_it_before_loading(monkeypatch):
+    """Without a GPU, the current device is index-less, so the device checks name the missing
+    GPU instead of failing on CUDA initialization."""
+
+    def no_gpu():
+        raise RuntimeError("No CUDA GPUs are available")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_device", no_gpu)
+    with pytest.raises(typer.BadParameter, match="no CUDA GPU"):
+        profile("qwen4", temperature=0.0)
+    with pytest.raises(typer.BadParameter, match="Glimmer requires SM100 or SM121"):
+        profile("glimmer")
+
+
+@pytest.fixture
+def no_hub(monkeypatch):
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
+    )
+
+
+@pytest.mark.usefixtures("no_hub")
+@pytest.mark.parametrize(
+    "backend, current, other, named",
+    [
+        ("megakernel", 1, (12, 1), "sm_100a and sm_121a"),
+        ("spark", 0, (12, 1), "sm_100a and sm_121a"),
+        ("reference", 0, (12, 1), "sm_100a and sm_121a"),
+        ("torch", 1, (12, 1), "sm_100a and sm_121a"),
+        ("megakernel", 1, (8, 0), "sm_100a and sm_80"),  # no arch-specific variant before SM90
+    ],
+)
+def test_qwen4_refuses_gpus_of_two_architectures(
+    monkeypatch, gpus, backend, current, other, named
+):
+    """Qwen4's kernels and its prefill compile for one architecture, whichever
+    GPU runs them: every backend refuses a mix before any download."""
+    gpus({0: other, 1: (10, 0)}, current)
+    with pytest.raises(typer.BadParameter, match=f"visible GPUs are {named};"):
+        profile("qwen4", backend=backend, temperature=0.0)
+
+
+def compile_embed() -> None:
+    """Build Embed on GPU 1 and compile its kernel cold."""
+    stage = mixer_kernel.Embed(qwen4_ref.KERNEL_TEST_CONFIG, device=torch.device("cuda", 1))
+    ((compile_fn, op),) = stage.kernels()
+    compile_fn.__wrapped__(op)
+
+
+BOUNDARIES = {
+    "decoder": lambda: geometry.check_device(torch.device("cuda", 1)),
+    "embed": compile_embed,  # a stage
+    "gemv": lambda: head_kernel.compile_rows.__wrapped__(
+        head_kernel.RowKernel.get_or_build(256, 1, False, checked=False, alias_check="strict")
+    ),  # a kernel
+    "prefill": lambda: prefill.prefill_prompt(None, None, [1], 0),  # Attention Gym's kernels
+}
+
+
+@pytest.mark.parametrize("boundary", BOUNDARIES.values(), ids=BOUNDARIES.keys())
+@pytest.mark.usefixtures("cuda_on_cpu")
+def test_qwen4_compiles_refuse_gpus_of_two_architectures_without_a_profile(gpus, boundary):
+    """Benchmarks, examples and tests build decoders, stages and prefill directly."""
+    gpus({0: (12, 1), 1: (10, 0)})
+    with pytest.raises(ValueError, match="visible GPUs are sm_100a and sm_121a;"):
+        boundary()
+
+
+@pytest.mark.parametrize("boundary", BOUNDARIES.values(), ids=BOUNDARIES.keys())
+@pytest.mark.usefixtures("cuda_on_cpu")
+def test_qwen4_compiles_refuse_a_stale_target_without_a_profile(monkeypatch, gpus, boundary):
+    """CuTeDSL, imported for SM100, would compile a stage built on GPU 1 for it."""
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    gpus({0: (12, 1), 1: (12, 1)})
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", "sm_100a")
+    with pytest.raises(ValueError, match="CuTeDSL compiles for sm_100a, but the visible GPUs"):
+        boundary()
+
+
+@pytest.mark.usefixtures("no_hub")
+@pytest.mark.parametrize(
+    "gpu, cute_dsl, cute_dsl_arch, warpdrive, named",
+    [
+        # CuTeDSL reads CUTE_DSL_ARCH once, as it is imported; a later one changes nothing.
+        ((10, 0), "sm_121a", "sm_100a", None, "CuTeDSL compiles for sm_121a"),
+        # Warpdrive reads it once, when first asked for its target.
+        ((10, 0), None, "sm_121a", None, "Warpdrive compiles for sm_121a"),
+        # Warpdrive keeps the target it first detected, here before the GPUs changed.
+        ((12, 1), None, None, (10, 0), "Warpdrive compiles for sm_100a"),
+    ],
+    ids=["cute-dsl", "cute-dsl-arch", "warpdrive"],
+)
+def test_qwen4_refuses_a_compile_target_other_than_its_gpus(
+    monkeypatch, gpus, gpu, cute_dsl, cute_dsl_arch, warpdrive, named
+):
+    from attn_gym.warpdrive.cache import target
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    gpus({0: gpu, 1: gpu}, current=1)
+    if cute_dsl is not None:
+        monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", cute_dsl)
+    if cute_dsl_arch is not None:
+        monkeypatch.setenv("CUTE_DSL_ARCH", cute_dsl_arch)
+    if warpdrive is not None:
+        monkeypatch.setattr(target, "_target", target.CompileTarget("cuda", capability=warpdrive))
+    with pytest.raises(typer.BadParameter, match=f"{named}, but the visible GPUs are"):
+        profile("qwen4", temperature=0.0)
+
+
+# A process that imports CuTeDSL under CUTE_DSL_ARCH=argv[1], or without it if empty, then sets
+# CUTE_DSL_ARCH=argv[2] unless empty, sees the GPUs of capabilities argv[3] with argv[4] current,
+# profiles Qwen4 and compiles one of its kernels cold, unchecked: it prints the profile's
+# refusal, empty if admitted, and the compiled PTX's target.
+COLD_COMPILE = """
+import json, os, re, sys, tempfile
+from types import SimpleNamespace
+
+import torch
+import typer
+from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
+from cutlass.base_dsl import env_manager
+
+from mega_decode.qwen4 import compile_check
+from mega_decode.qwen4.head_kernel import RowKernel, compile_rows
+from mega_decode.runtime import profile
+
+later, capabilities, current = sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4])
+if later:
+    os.environ["CUTE_DSL_ARCH"] = later
+torch.cuda.is_available = lambda: True
+torch.cuda.device_count = lambda: len(capabilities)
+torch.cuda.current_device = lambda: current
+
+
+def capability(device=None):
+    if device is None:
+        return tuple(capabilities[current])
+    return tuple(capabilities[device if isinstance(device, int) else torch.device(device).index])
+
+
+torch.cuda.get_device_capability = capability
+torch.cuda.get_device_properties = lambda device=None: SimpleNamespace(
+    major=capability(device)[0], minor=capability(device)[1], name="GPU", multi_processor_count=1
+)
+env_manager.get_compute_capability_major_minor = lambda device_id=0: tuple(capabilities[device_id])
+try:
+    profile("qwen4", temperature=0.0)
+    refusal = ""
+except typer.BadParameter as error:
+    refusal = str(error)
+compile_check.check_compile_target = lambda: None  # the compile refuses as the profile does
+op = RowKernel.get_or_build(256, 1, False, checked=False, alias_check="strict")
+with tempfile.TemporaryDirectory() as tmp, capture_ptx(tmp) as out:
+    compile_rows.__wrapped__(op)
+    (ptx,) = out.glob("*.ptx")
+    print(json.dumps([refusal, re.search(r"^\\.target\\s+(\\S+)", read_ptx(ptx), re.M)[1]]))
+"""
+
+
+@pytest.mark.parametrize(
+    "imported, later, capabilities, current",
+    [
+        ("sm_121a", "sm_100a", [(10, 0), (10, 0)], 1),
+        ("", "", [(10, 0), (10, 0)], 1),
+        ("", "", [(12, 1)], 0),
+    ],
+    ids=["imported-for-another", "sm100", "gb10"],
+)
+def test_qwen4_admits_only_gpus_its_cold_compiles_target(imported, later, capabilities, current):
+    """A kernel compiled in the process, as the first of a profile is when no compiler process
+    is warm, targets what CuTeDSL read on import: Qwen4 runs only on GPUs of that architecture
+    and refuses others by the target its kernels would get."""
+    env = {
+        **os.environ,
+        "CUDA_VISIBLE_DEVICES": "",
+        "HF_HUB_OFFLINE": "1",
+        "CUTE_DSL_ARCH": imported,
+    }
+    if not imported:
+        del env["CUTE_DSL_ARCH"]
+    run = subprocess.run(
+        [
+            sys.executable, "-c", COLD_COMPILE, imported, later, json.dumps(capabilities),
+            str(current),
+        ],
+        env=env, capture_output=True, text=True, check=False, timeout=300,
+    )  # fmt: skip
+    assert run.returncode == 0, run.stderr
+    refusal, compiled = json.loads(run.stdout.splitlines()[-1])
+    arch = "sm_{}{}a".format(*capabilities[current])
+    assert (refusal, compiled) in {
+        ("", arch),
+        (f"CuTeDSL compiles for {compiled}, but the visible GPUs are {arch}", compiled),
+    }
+    assert bool(refusal) == (compiled != arch)
+
+
+class ColdKernel:
+    """A disk-cached Warpdrive compile function with no call on disk yet."""
+
+    def __init__(self):
+        self.__qualname__ = "COLD_KERNEL"
+
+    def precompile(self):
+        pass
+
+    def disk_cache_enabled(self):
+        return True
+
+    def is_cached(self, *_):
+        return False
+
+
+COLD_KERNEL = ColdKernel()
+
+
+def test_qwen4_kernels_compile_for_the_architecture_of_its_gpus(monkeypatch, gpus):
+    """Warpdrive's compiler processes compile for its process target, detected from the GPU
+    first current: with one architecture visible, that is the profile's."""
+    from attn_gym.warpdrive.cache import compile as warpdrive_compile
+
+    gpus({0: (12, 1), 1: (12, 1)}, current=1)
+    selected = profile("qwen4", temperature=0.0)
+    requests = []
+
+    def run_driver(command, timeout, poll):
+        requests.append(json.loads(Path(command[2]).read_text()))
+        return 0, "", ""
+
+    monkeypatch.setattr(warpdrive_compile, "_run_driver", run_driver)
+    driver.compile_kernels([(COLD_KERNEL, 1), (COLD_KERNEL, 2)])
+    assert selected.device == torch.device("cuda", 1)
+    assert [request["gpu_arch"] for request in requests] == ["sm_121a"]
+
+
+@pytest.mark.parametrize("model", ["inkling", "qwen4", "glimmer"])
+def test_profile_loads_on_the_gpu_it_chose_its_settings_for(monkeypatch, gpus, model):
+    """A later change of the current GPU does not move the load away from the GPU the profile
+    validated."""
+    gpus({0: (10, 0), 1: (10, 0), 2: (10, 0)}, current=1)
+    selected = profile(model, temperature=0.0)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setattr(driver, "load_chat", lambda *_, device, **__: device)
+    assert selected.load() == torch.device("cuda", 1)
+
+
+def test_qwen4_spark_profile(fake_gpu, monkeypatch, tmp_path):
+    fake_gpu((12, 1))
     monkeypatch.setattr(
         driver, "model_config", lambda *a, **kw: pytest.fail("unexpected Hub lookup")
     )
@@ -67,7 +314,7 @@ def test_qwen4_spark_profile(monkeypatch, tmp_path):
     provider = config["providers"]["qwen4"]
     assert provider["models"][0]["contextWindow"] == selected.settings.max_len == 32768
 
-    def load(family, checkpoint, settings, *, revision):
+    def load(family, checkpoint, settings, *, device, revision):
         assert checkpoint == selected.checkpoint
         assert revision == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
         assert os.environ["CUTE_DSL_ARCH"] == "sm_121a"
@@ -77,9 +324,10 @@ def test_qwen4_spark_profile(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("capability", [(10, 0), (12, 1)], ids=["gb200", "gb10"])
-def test_qwen4_profile_is_greedy_for_missing_policy_or_explicit_zero(monkeypatch, capability):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: capability)
+def test_qwen4_profile_is_greedy_for_missing_policy_or_explicit_zero(
+    fake_gpu, monkeypatch, capability
+):
+    fake_gpu(capability)
 
     def missing(repo, filename, *, revision):
         assert filename == "generation_config.json"
@@ -508,8 +756,8 @@ def test_invalid_launch_settings_do_not_load(monkeypatch, sm100_host, args, erro
     assert result.exit_code == 2 and error in result.output, (result.output, result.exception)
 
 
-def test_spark_rejects_oversize_verify_block(monkeypatch, sm100_host):
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (12, 1))
+def test_spark_rejects_oversize_verify_block(monkeypatch, fake_gpu):
+    fake_gpu((12, 1))
     monkeypatch.setattr(
         cli, "pi_command", lambda: pytest.fail("looked for Pi before checking width")
     )
@@ -633,7 +881,7 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
         on_token([1], 0.1)
         return driver.Reply([1], 5, 0.1, 0.1, False)
 
-    def load(family, checkpoint, settings, *, revision):
+    def load(family, checkpoint, settings, *, device, revision):
         assert family is qwen4_chat
         assert checkpoint == (str(tmp_path) if backend else "Qwen/Qwen4-35B-A3B-FP8")
         assert settings.backend == (backend or "megakernel-spec")
@@ -656,7 +904,6 @@ def test_qwen4_draft_vocab_reaches_the_mtp_drafter(tmp_path, monkeypatch, sm100_
     (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 10}))
     vocab = tmp_path / "ids.json"
     vocab.write_text("[1, 9, 4]")
-    empty = qwen4_ref.Qwen4Cache.empty
     weights = SimpleNamespace(config=qwen4_ref.Qwen4Config(), embed=torch.zeros(1))
 
     class ReachedDrafter(Exception):
@@ -667,8 +914,7 @@ def test_qwen4_draft_vocab_reaches_the_mtp_drafter(tmp_path, monkeypatch, sm100_
 
     monkeypatch.setattr(driver, "download", lambda *_: tmp_path)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: None)
-    monkeypatch.setattr(qwen4_ref, "load_qwen4_weights", lambda *_: weights)
-    monkeypatch.setattr(qwen4_ref.Qwen4Cache, "empty", lambda *a: empty(*a, device="cpu"))
+    monkeypatch.setattr(qwen4_ref, "load_qwen4_weights", lambda *_, device: weights)
     monkeypatch.setattr(mtp, "load_mtp_weights", lambda *_: None)
     monkeypatch.setattr(block, "BlockTarget", lambda *_: None)
     monkeypatch.setattr(mtp_kernel, "MTPMegakernel", drafter)
@@ -695,10 +941,10 @@ def test_public_commands_use_and_display_loaded_sampling(
     )
     prepared = []
     monkeypatch.setattr(driver, "download", lambda *_: tmp_path)
-    monkeypatch.setattr(qwen4_chat, "load_chat_model", lambda *_: model)
+    monkeypatch.setattr(qwen4_chat, "load_chat_model", lambda *_, device: model)
     monkeypatch.setattr(driver, "Chat", lambda _: session)
     monkeypatch.setattr(driver, "prepare", lambda _, sampling: prepared.append(sampling))
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
 
     # Keep profile/loading and HTTP routing real, with scripted GPU output and no socket
     # or Pi process. Request sampling fields deliberately disagree.
@@ -766,9 +1012,8 @@ def test_public_commands_use_and_display_loaded_sampling(
         (["--model", "qwen4", "--precision", "fp8", "--checkpoint"], "--precision"),
     ],
 )
-def test_cli_rejects_before_downloading_weights(tmp_path, monkeypatch, args, message):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (12, 0))
+def test_cli_rejects_before_downloading_weights(fake_gpu, tmp_path, monkeypatch, args, message):
+    fake_gpu((12, 0))
     monkeypatch.setattr(driver, "download", lambda *_: pytest.fail("unexpected download"))
     if "--draft-vocab" in args:
         vocab = tmp_path / "ids.json"

@@ -10,6 +10,7 @@ Unlike a resident split cohort, no job waits for a job later in the work table.
 from dataclasses import dataclass
 
 import cutlass
+import torch
 from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
@@ -277,7 +278,9 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
 
 
 class BlockIndexedHalf:
-    def __init__(self, config, tokens, *, max_len, device="cuda", checked=False, leased=False):
+    def __init__(
+        self, config, tokens, *, max_len, device: torch.device, checked=False, leased=False
+    ):
         geometry.check_config(config)
         geometry.check_capacity(max_len, GROUP)
         fixed = 8 * ix.SELECT_WORDS + bc.input_bytes(tokens, config.hidden_size, HEADS * DIM)

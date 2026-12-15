@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from torch._higher_order_ops.flex_gemm import flex_gemm
 
-from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, ref
+from mega_decode.qwen4 import compile_check, fast, prefill_attention, prefill_gdn, ref
 
 # Bound the routed activations (eight rows per token) independently of the KV capacity.
 CHUNK = 16384
@@ -81,6 +81,7 @@ def prefill_prompt(
     stores only its tip GDN state: decode can discard a replay and resume at that tip, not
     rewind to arbitrary rows inside a prefilled chunk. MTP, when present, sees every row.
     """
+    compile_check.check_compile_target()  # before Attention Gym compiles its prefill kernels
     end = start + len(ids)
     if not 0 <= start < end <= cache.max_len:
         raise ValueError(

@@ -37,8 +37,10 @@ def table_of(lists: list[list[list[int]]], words: int) -> torch.Tensor:
 
 
 def index_rows(rows: list[list[int]], first: int = 0) -> torch.Tensor:
-    """``rows`` as an int32 table, each ending in its index ``first + i`` (the trace's row ID)."""
-    return torch.tensor([row + [first + i] for i, row in enumerate(rows)], dtype=torch.int32)
+    """``rows`` as an int32 CPU table, each ending in its index ``first + i`` (the trace's row
+    ID)."""
+    rows = [row + [first + i] for i, row in enumerate(rows)]
+    return torch.tensor(rows, dtype=torch.int32, device="cpu")
 
 
 def tagged_values(words: torch.Tensor) -> torch.Tensor:
@@ -74,7 +76,6 @@ class Launch:
         epoch_per_cta: bool = False,
     ):
         device = torch.device(device)
-        self.device = device
         self.workspace, self.max_ctas = op.work.launch_args(device)
         self.table = build(op, self.max_ctas).to(device)
         if trace is not None:
@@ -133,6 +134,7 @@ class LaunchEpochs:
             for buf in self.buffers:
                 buf.zero_()
             if self.generations is not None:
-                torch.arange(self.generations.numel(), out=self.generations)
+                generations = self.generations  # in place: graphs captured its address
+                torch.arange(generations.numel(), out=generations, device=generations.device)
             self.remaining = self.capacity
         self.remaining -= steps

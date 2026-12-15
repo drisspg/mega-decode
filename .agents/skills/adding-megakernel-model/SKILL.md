@@ -55,7 +55,9 @@ any remaining separate operations and distinguish unfinished paths from the ones
 ## Integrate the family
 
 - Implement the `ChatModel` and `DecodeBackend` protocols in
-  [`megakernel/chat.py`](../../../src/mega_decode/megakernel/chat.py). `kernels()` lists the
+  [`megakernel/chat.py`](../../../src/mega_decode/megakernel/chat.py). The chat model takes a
+  required keyword `device` from `load_chat` and reports it as `ChatModel.device`; everything
+  else allocates on it or on a tensor's device (`tests/test_cuda_device.py`). `kernels()` lists the
   actual `jit_cache` calls the backend precompiles; check the list with the `record_compiles`
   fixture. Test prompt suffix reuse and a changed prefix against a fresh chat.
 - For a drafter, implement `DraftModel` and `TargetBlock` from `megakernel/spec.py` and expose

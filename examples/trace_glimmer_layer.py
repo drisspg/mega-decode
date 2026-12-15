@@ -23,6 +23,7 @@ from mega_decode.megakernel.bench_support import (
     provenance,
 )
 from mega_decode.megakernel.constants import MMA_N
+from mega_decode.megakernel.device import current_device
 
 CTAS = {"row": target.QKVG_CTAS, "packed": target.FULL_CTAS}
 POS = 63
@@ -65,10 +66,10 @@ def make_op(variant: str, mode: str) -> layer.LayerKernel | target.TargetKernel:
 
 
 def rand(*shape: int) -> torch.Tensor:
-    return torch.empty(shape, dtype=torch.bfloat16).uniform_(-0.02, 0.02)
+    return torch.empty(shape, dtype=torch.bfloat16, device="cpu").uniform_(-0.02, 0.02)
 
 
-def run_layer(variant: str, mode: str, folder: Path) -> Captured | None:
+def run_layer(variant: str, mode: str, folder: Path, device: torch.device) -> Captured | None:
     cfg = config()
     torch.manual_seed(718)
 
@@ -76,20 +77,20 @@ def run_layer(variant: str, mode: str, folder: Path) -> Captured | None:
     # transposes enter the capture.
     def projection(shape: tuple[int, int]) -> torch.Tensor:
         w = rand(*shape)
-        return (packing.pack_projection(w) if variant == "packed" else w).cuda()
+        return (packing.pack_projection(w) if variant == "packed" else w).to(device)
 
     weights = ref.Layer(
-        *(rand(target.H).cuda() for _ in range(4)),
+        *(rand(target.H).to(device) for _ in range(4)),
         **{
             name: projection(shape) for name, shape in zip(PROJECTIONS, target.SHAPES, strict=True)
         },
     )
-    cache = ref.Cache.empty(cfg, 32768)
+    cache = ref.Cache.empty(cfg, 32768, device=device)
     for kv in (cache.k, cache.v):
         kv[0, :POS].copy_(rand(POS, cfg.num_key_value_heads, cfg.head_dim))
-    x = rand(target.T, target.H).cuda()
+    x = rand(target.T, target.H).to(device)
     initial = x.clone()
-    pos = torch.tensor([POS], device="cuda")
+    pos = torch.tensor([POS], device=device)
     stack = layer.Layers(cfg, [weights], cache, target.T)
     if stack.op is not make_op(variant, "bench") or stack.ctas != CTAS[variant]:
         raise RuntimeError(f"Unexpected {variant} layer dispatch")
@@ -134,7 +135,7 @@ def run_layer(variant: str, mode: str, folder: Path) -> Captured | None:
 
         # The direct launch warmed this kernel. Do not overwrite the poison
         # before checking the first replay. Captured keeps the inputs alive.
-        captured = capture(step, reps=1, warmup=0)
+        captured = capture(step, reps=1, device=device, warmup=0)
         captured.graph.replay()
     else:
         expected = torch.load(gold, weights_only=True)
@@ -160,24 +161,30 @@ def main(
     mode: Annotated[Literal["bench", "roles", "waits"], typer.Option()],
     variant: Annotated[Literal["row", "packed"] | None, typer.Option()] = None,
 ) -> None:
-    if not layer.b200_block(config(), target.T, "cuda"):
-        raise RuntimeError("This example requires a 148-SM B200")
-    torch.cuda.set_stream(torch.cuda.Stream())
-    if mode != "bench":
-        if variant is None:
-            raise typer.BadParameter("Select --variant for a marked launch")
-        run_layer(variant, mode, output_dir / variant)
-        return
-    if variant is not None:
+    if mode != "bench" and variant is None:
+        raise typer.BadParameter("Select --variant for a marked launch")
+    if mode == "bench" and variant is not None:
         raise typer.BadParameter("Bench always runs both variants")
+    device = current_device()
+    if not layer.b200_block(config(), target.T, device):
+        raise RuntimeError("This example requires a 148-SM B200")
+    with torch.cuda.stream(torch.cuda.Stream(device)):
+        if mode == "bench":
+            bench(output_dir, device)
+        else:
+            run_layer(variant, mode, output_dir / variant, device)
+
+
+def bench(output_dir: Path, device: torch.device) -> None:
+    """Time both variants' graphs in alternating rounds and record their provenance."""
     graphs = {}
     for name in CTAS:
-        graph = run_layer(name, mode, output_dir / name)
+        graph = run_layer(name, "bench", output_dir / name, device)
         assert graph is not None
         graphs[name] = graph
     rounds = {name: [] for name in graphs}
     for _, name, captured in graph_rounds(graphs, rounds=6):
-        stats = benchmark_cuda_graph_stats(captured.graph, num_iters=41, warmup_iters=5)
+        stats = benchmark_cuda_graph_stats(captured, num_iters=41, warmup_iters=5)
         rounds[name].append(stats.samples_us)
     for name, samples in rounds.items():
         (output_dir / name / "timings.json").write_text(json.dumps(samples))
@@ -185,6 +192,7 @@ def main(
     metadata = provenance(
         {"probe": Path(__file__), "row": Path(layer.__file__), "packed": Path(target.__file__)},
         {"position": POS, "tokens": target.T, "order": "alternating row/packed"},
+        device=device,
     )
     (output_dir / "provenance.json").write_text(json.dumps(metadata, indent=2))
 

@@ -22,25 +22,31 @@ import torch
 import typer
 
 from mega_decode.megakernel.bench_support import (
+    Captured,
     benchmark_cuda_graph_stats,
     capture,
     provenance,
     replay_timed,
     settle,
 )
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import fast, fp8_experts, geometry, prefill, ref
 from mega_decode.qwen4.runner import Qwen4Megakernel
 
 
-def graph_nodes(graph: torch.cuda.CUDAGraph) -> list[dict]:
+def graph_nodes(captured: Captured) -> list[dict]:
     """One replay's ordered CUPTI nodes, in microseconds relative to its first CUDA node.
 
     Keep signed gaps: overlapping kernels can start before the preceding kernel finishes.
     This trace is collected *after* the uninstrumented benchmark.
     """
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-        graph.replay()
-        torch.cuda.synchronize()
+    # The profiler synchronizes the current device on exit.
+    with (
+        torch.cuda.device(captured.device),
+        torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof,
+    ):
+        captured.graph.replay()
+        torch.cuda.synchronize(captured.device)
     nodes = sorted(
         (e.time_range.start, e.time_range.end, e.name)
         for e in prof.events()
@@ -119,7 +125,7 @@ def benchmark_context(
         else torch_logits
     )
     torch_label = "torch_w8a16" if w8a8 else "torch"
-    graphs = {torch_label: capture(eager, 1)}
+    graphs = {torch_label: capture(eager, 1, device=token.device)}
     compile_s, parity = {}, {}
     for label, runner in runners.items():
         start = time.perf_counter()
@@ -144,25 +150,25 @@ def benchmark_context(
             "max_logit_error": max_error,
             "rms_logit_error": diff.square().mean().sqrt().item(),
         }
-        graphs[label] = capture(step, 1)
+        graphs[label] = capture(step, 1, device=token.device)
         runner.logits.fill_(float("nan"))
         graphs[label].graph.replay()
         torch.testing.assert_close(runner.logits, actual, rtol=0, atol=0)
-    settle((g.graph for g in graphs.values()), 1.0)
+    settle(graphs.values(), 1.0)
     round_ms = {name: [] for name in graphs}
     names = list(graphs)
     for r in range(rounds):
         start = r % len(names)
         for name in names[start:] + names[:start]:
-            stats = benchmark_cuda_graph_stats(graphs[name].graph, num_iters=iters, warmup_iters=5)
+            stats = benchmark_cuda_graph_stats(graphs[name], num_iters=iters, warmup_iters=5)
             round_ms[name].append(stats.median_us / 1_000)
     launches, timelines = {}, {}
     for name, graph in graphs.items():
         if timeline and name != torch_label:
-            timelines[name] = graph_nodes(graph.graph)
+            timelines[name] = graph_nodes(graph)
             launches[name] = len(timelines[name])
         else:
-            _, events = replay_timed(graph.graph, reps=1, warmup=0)
+            _, events = replay_timed(graph, reps=1, warmup=0)
             launches[name] = sum(len(samples) for samples in events.values())
     return {
         **({"node_timelines": timelines} if timeline else {}),
@@ -217,7 +223,7 @@ def main(
         cache_capacity(max(contexts), ref.Qwen4Config.index_group, capacity)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
-    weights = ref.load_qwen4_weights(checkpoint)
+    weights = ref.load_qwen4_weights(checkpoint, device=current_device())
     device = weights.embed.device
     rng = torch.Generator(device=device).manual_seed(0)
     prompt = torch.randint(
@@ -235,6 +241,7 @@ def main(
             "iters": iters,
             "seed": 0,
         },
+        device=device,
     )
     output["results"] = []
     for length in contexts:

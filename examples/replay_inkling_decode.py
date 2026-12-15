@@ -12,6 +12,7 @@ from mega_decode.inkling import chat, quant, ref
 from mega_decode.inkling.megakernel import InklingDecoder
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import capture
+from mega_decode.megakernel.device import current_device
 
 FIXTURE = Path(__file__).with_name("inkling_decode_gb200.json")
 CACHE_FIELDS = ("k", "v", "conv_k", "conv_v", "conv_attn", "conv_mlp")
@@ -24,17 +25,17 @@ def digest(tensor: torch.Tensor) -> str:
 def check_forward(decoder: InklingDecoder, cache: ref.InklingCache, expected: dict) -> None:
     """Restore the same prefix and replay A, B, A without resetting launch epochs."""
     pos = expected["position"]
-    ids = torch.tensor(expected["ids"], device="cuda")
+    ids = torch.tensor(expected["ids"], device=cache.k.device)
     width = ids.numel()
     block = width > 1
     call = decoder.decode_block if block else decoder
     states = (decoder.block_runners if block else decoder.token_runners).states
-    position = torch.tensor([pos], dtype=torch.int32, device="cuda")
+    position = torch.tensor([pos], dtype=torch.int32, device=ids.device)
     driver.compile_kernels(decoder.kernels(block=block))
     saved = {name: getattr(cache, name).clone() for name in CACHE_FIELDS}
     if {name: digest(t) for name, t in saved.items()} != expected["prefill"]:
         raise ValueError(f"Prefill cache mismatch at position {pos}, width {width}")
-    graph = capture(lambda: call(ids, position, cache), reps=1)
+    graph = capture(lambda: call(ids, position, cache), reps=1, device=ids.device)
     for index in (0, 1, 0):
         for name, value in saved.items():
             getattr(cache, name).copy_(value)
@@ -53,12 +54,12 @@ def check_forward(decoder: InklingDecoder, cache: ref.InklingCache, expected: di
         getattr(cache, name).copy_(value)
 
 
-def check_forwards(checkpoint: Path, fixture: dict) -> None:
-    weights = quant.load_quantized_inkling_weights(checkpoint)
+def check_forwards(checkpoint: Path, fixture: dict, device: torch.device) -> None:
+    weights = quant.load_quantized_inkling_weights(checkpoint, device=device)
     cases = fixture["forwards"]
     for width in (1, 4, 8):
-        cache = ref.InklingCache.empty(weights.config, 2048)
-        prompt = torch.tensor(fixture["oracle_prompt_ids"], device="cuda")
+        cache = ref.InklingCache.empty(weights.config, 2048, device=device)
+        prompt = torch.tensor(fixture["oracle_prompt_ids"], device=device)
         anchor = quant.forward_tokens(weights, prompt, 0, cache).argmax().item()
         case = cases[f"bench_t{width}"]
         if anchor != case["ids"][0]:
@@ -66,7 +67,7 @@ def check_forwards(checkpoint: Path, fixture: dict) -> None:
         decoder = InklingDecoder(weights, block_tokens=width if width > 1 else None)
         check_forward(decoder, cache, case)
         if width > 1:
-            cache = ref.InklingCache.empty(weights.config, 2048)
+            cache = ref.InklingCache.empty(weights.config, 2048, device=device)
             backend = chat.MegakernelSpec(weights, cache, checkpoint, width)
             driver.compile_kernels(backend.kernels())
             ids = fixture["verify_prompt_ids"]
@@ -79,11 +80,11 @@ def check_forwards(checkpoint: Path, fixture: dict) -> None:
         print(f"Matched T{width} forward hashes", flush=True)
 
 
-def check_replies(checkpoint: Path, cases: list[dict], width: int) -> None:
+def check_replies(checkpoint: Path, cases: list[dict], width: int, device: torch.device) -> None:
     options = driver.ChatOptions(
         backend="megakernel-spec", max_len=32768, verify_tokens=width, reasoning_effort="low"
     )
-    session = driver.load_chat(chat, str(checkpoint), options)
+    session = driver.load_chat(chat, str(checkpoint), options, device=device)
     session.model.stops.clear()  # The fixture ignores EOS for fixed 256-token replies.
     replay, token, rows = session.decoder(options.sampling)
     counts: list[torch.Tensor] = []
@@ -111,13 +112,14 @@ def check_replies(checkpoint: Path, cases: list[dict], width: int) -> None:
 @torch.inference_mode()
 def main(checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)]):
     """Check the pinned Inkling-2-Mini checkpoint on one GB200 (no adapter)."""
-    gpu = torch.cuda.get_device_properties(0)
+    device = current_device()
+    gpu = torch.cuda.get_device_properties(device)
     if "GB200" not in gpu.name or gpu.multi_processor_count != 152:
         raise ValueError(f"The fixtures were recorded on a 152-SM GB200, not {gpu.name}")
     fixture = json.loads(FIXTURE.read_text())
-    check_forwards(checkpoint, fixture)
+    check_forwards(checkpoint, fixture, device)
     for width in (4, 8):
-        check_replies(checkpoint, fixture["trajectories"], width)
+        check_replies(checkpoint, fixture["trajectories"], width, device)
 
 
 if __name__ == "__main__":

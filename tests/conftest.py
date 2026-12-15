@@ -2,22 +2,27 @@
 
 import gc
 import os
+import re
 import sys
 import tempfile
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
+from torch.utils._pytree import tree_map
 
 import examples
 import mega_decode
 from tools.verify.features import FEATURES, listed, names
 
 from .skips import B200_ONLY, EXPECTED_SKIPS, GB10_ONLY, NEEDS_CUDA, TWO_GPUS
+
+CUDA_NAME = re.compile(r"cuda(:\d+)?")
 
 # Tests must exercise this checkout. Python imports the first regular package it finds on the
 # path, ahead of any namespace package: another checkout's, from PYTHONPATH or an editable
@@ -140,6 +145,129 @@ def pytest_unconfigure(config: pytest.Config) -> None:
         os.environ.pop("GPU_RUN_CALLS", None)
     else:
         os.environ["GPU_RUN_CALLS"] = enclosing
+
+
+@pytest.fixture
+def gpus(monkeypatch):
+    """``gpus(capabilities, current)`` reports GPUs of the given compute capabilities by
+    ordinal, ``current`` selected, without CUDA, in a process started without CUTE_DSL_ARCH:
+    CuTeDSL's target and Warpdrive's process target are detected from them, and forgotten
+    afterwards, as is a CUTE_DSL_ARCH the test sets."""
+    from attn_gym.warpdrive.cache import target
+    from cutlass.base_dsl import env_manager
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    def install(capabilities: dict[int, tuple[int, int]], current: int = 0) -> None:
+        def capability(device=None):
+            if device is None:
+                return capabilities[current]
+            return capabilities[device if isinstance(device, int) else torch.device(device).index]
+
+        def properties(device):
+            major, minor = capability(device)
+            return SimpleNamespace(major=major, minor=minor, name="GPU", multi_processor_count=1)
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "device_count", lambda: len(capabilities))
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", capability)
+        monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+        monkeypatch.setattr(target, "_target", None)
+        target._query_compile_target.cache_clear()
+        monkeypatch.setenv("CUTE_DSL_ARCH", "")  # records the caller's for undo
+        monkeypatch.delenv("CUTE_DSL_ARCH")
+        monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", None)
+        monkeypatch.setattr(
+            env_manager,
+            "get_compute_capability_major_minor",
+            lambda device_id=0: capabilities[device_id],
+        )
+
+    yield install
+    target._query_compile_target.cache_clear()
+
+
+class CudaOnCpu(TorchFunctionMode):
+    """Back each CUDA device a torch function is given, anywhere in its arguments, with CPU
+    storage, so code that places tensors on a GPU runs without one. Records each device
+    requested as given (an index-less "cuda" stays index-less) and the storages of the tensors
+    made for one (``made_for_a_gpu`` tells them); pinning is a no-op, and ``Tensor.cuda``
+    requests the device it names."""
+
+    def __init__(self):
+        super().__init__()
+        self.requested: list[torch.device] = []
+        self.made: set[int] = set()
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.device:  # naming a device requests none
+            return func(*args, **kwargs)
+        if func is torch.Tensor.pin_memory:
+            return args[0]
+        if func is torch.Tensor.cuda:
+            device = args[1] if len(args) > 1 else kwargs.get("device")
+            ordinal = isinstance(device, int)
+            self.requested.append(
+                torch.device("cuda", device) if ordinal else torch.device(device or "cuda")
+            )
+            return args[0]
+        requested = []
+
+        def cpu(value):
+            if (isinstance(value, torch.device) and value.type == "cuda") or (
+                isinstance(value, str) and CUDA_NAME.fullmatch(value)
+            ):
+                requested.append(torch.device(value) if isinstance(value, str) else value)
+                return torch.device("cpu")
+            return value
+
+        args, kwargs = tree_map(cpu, (args, kwargs))
+        if kwargs.get("pin_memory"):
+            kwargs = {**kwargs, "pin_memory": False}
+        result = func(*args, **kwargs)
+        self.requested += requested
+        if requested and isinstance(result, torch.Tensor):
+            self.made.add(result.untyped_storage().data_ptr())
+        return result
+
+    def made_for_a_gpu(self, tensor: torch.Tensor) -> bool:
+        """Whether ``tensor`` or the tensor it views was made for a CUDA device."""
+        return tensor.untyped_storage().data_ptr() in self.made
+
+
+class CurrentGpu(TorchFunctionMode):
+    """Resolve each index-less CUDA device argument to GPU ``ordinal``."""
+
+    def __init__(self, ordinal: int):
+        super().__init__()
+        self.device = torch.device("cuda", ordinal)
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is torch.device:  # naming a device resolves none
+            return func(*args, **(kwargs or {}))
+
+        def resolve(value):
+            if isinstance(value, (str, torch.device)) and str(value) == "cuda":
+                return self.device
+            return value
+
+        args, kwargs = tree_map(resolve, (args, kwargs or {}))
+        return func(*args, **kwargs)
+
+
+@pytest.fixture
+def cuda_on_cpu() -> Iterator[CudaOnCpu]:
+    """A ``CudaOnCpu`` mode for the test, which also holds its record."""
+    with CudaOnCpu() as mode:
+        yield mode
+
+
+@pytest.fixture
+def fake_gpu(gpus):
+    """``fake_gpu(capability)`` reports one current GPU of that compute capability, without
+    CUDA."""
+    return lambda capability: gpus({0: capability})
 
 
 # Check GPUs at setup, not collection: the HTTP, CLI and CPU oracles don't need one.

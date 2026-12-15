@@ -88,12 +88,13 @@ class MTPInputs:
         grid = ((h + hc) // block,)
         args = (hidden.contiguous(), token, w.decoder.embed, self.scale, self.means)
         cfg = (w.decoder.embed.shape[0], h, hc, c.rms_eps, block)
-        _norm_rows[grid](*args, self.squares, *cfg, True, enable_fp_fusion=False)
-        # Keep the two fp32 mean reduction trees of mtp.fuse_inputs. Combining them with
-        # an ordinary fused RMSNorm can change the rounded bf16 projection inputs.
-        torch.mean(self.squares[:hc], dim=0, keepdim=True, out=self.means[:1])
-        torch.mean(self.squares[hc:], dim=0, keepdim=True, out=self.means[1:])
-        _norm_rows[grid](*args, self.normed, *cfg, False, enable_fp_fusion=False)
+        with torch.cuda.device(hidden.device):
+            _norm_rows[grid](*args, self.squares, *cfg, True, enable_fp_fusion=False)
+            # Keep the two fp32 mean reduction trees of mtp.fuse_inputs. Combining them with
+            # an ordinary fused RMSNorm can change the rounded bf16 projection inputs.
+            torch.mean(self.squares[:hc], dim=0, keepdim=True, out=self.means[:1])
+            torch.mean(self.squares[hc:], dim=0, keepdim=True, out=self.means[1:])
+            _norm_rows[grid](*args, self.normed, *cfg, False, enable_fp_fusion=False)
         torch.mm(self.normed[:hc].view(-1, h), w.fc_hidden.T, out=self.streams)
         torch.mm(self.normed[hc:].view(1, h), w.fc_embedding.T, out=self.embedding)
         return self.streams.add_(self.embedding).view(1, hc)
@@ -126,13 +127,14 @@ def draft_argmax(
     """Choose one row per tile, then its original token ID. No global counter or clearing."""
     n = logits.numel()
     tiles = winners.numel()
-    if tiles == 1:
-        _draft_argmax[(1,)](logits, None, ids, out, n, ARGMAX_TILE)
-    else:
-        _draft_argmax[(tiles,)](logits, None, None, winners, n, ARGMAX_TILE)
-        _draft_argmax[(1,)](
-            logits, winners, ids, out, tiles, max(256, triton.next_power_of_2(tiles))
-        )
+    with torch.cuda.device(logits.device):
+        if tiles == 1:
+            _draft_argmax[(1,)](logits, None, ids, out, n, ARGMAX_TILE)
+        else:
+            _draft_argmax[(tiles,)](logits, None, None, winners, n, ARGMAX_TILE)
+            _draft_argmax[(1,)](
+                logits, winners, ids, out, tiles, max(256, triton.next_power_of_2(tiles))
+            )
 
 
 class MTPMegakernel:

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, cute
 
@@ -23,6 +23,7 @@ from mega_decode.megakernel.regmath import (
     fp32_reciprocal,
     red_layout,
 )
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS
 from mega_decode.qwen4.head_kernel import RowGemv
 
@@ -97,7 +98,7 @@ class NgramGather(WarpSpecialized):
 @jit_cache
 def compile_gather(op: NgramGather):
     fake = make_fake_compact_tensor
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         fake(
             Float8E4M3FN if op.fp8 else BFloat16,
@@ -215,7 +216,7 @@ def compile_residual(op: PleResidual):
     def bf16(*shape):
         return make_fake_compact_tensor(BFloat16, shape, assumed_align=2)
 
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         bf16(hc),
         bf16(HIDDEN),
@@ -238,7 +239,7 @@ class Ple:
     ``(CONV_RING, hc_size)`` and no other reader or writer uses this stage's scratch in flight.
     """
 
-    def __init__(self, config, *, device="cuda", checked: bool = False, fp8: bool = False):
+    def __init__(self, config, *, device: torch.device, checked: bool = False, fp8: bool = False):
         if (config.ngram_size, config.heads_per_ngram, config.ple_embed_dim) != (
             3,
             HEADS_PER_NGRAM,

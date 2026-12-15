@@ -39,7 +39,7 @@ def models(tiny_path):
 def declared(models, tiny_path, tmp_path_factory):
     """The tiny model with quantized experts and their declared numerics (bf16 block values)."""
     path = quantized_tiny_checkpoint(tiny_path, tmp_path_factory.mktemp("q") / "tiny", 6)
-    return load_inkling_weights(path)
+    return load_inkling_weights(path, device=models[1].embed.device)
 
 
 def prompt(weights):
@@ -53,7 +53,7 @@ def test_prefill_and_decode_match_hf_bitwise(models):
     floor and a wrap of the convolution rings: every logit equals HF's (eager attention)."""
     hf, weights = models
     tokens = prompt(weights)
-    cache = InklingCache.empty(weights.config, max_len=64)
+    cache = InklingCache.empty(weights.config, max_len=64, device="cuda")
     output = hf(tokens[None], use_cache=True)
     logits = forward_tokens(weights, tokens, 0, cache, all_logits=True)
     torch.testing.assert_close(logits, output.logits[0], atol=0, rtol=0)
@@ -72,8 +72,8 @@ def test_fast_decode_step_tracks_oracle_and_captures(declared):
     weights = declared
     assert all(w.declared_experts for w in weights.layers)
     tokens = prompt(weights)
-    oracle = InklingCache.empty(weights.config, max_len=64)
-    fast = InklingCache.empty(weights.config, max_len=64)
+    oracle = InklingCache.empty(weights.config, max_len=64, device="cuda")
+    fast = InklingCache.empty(weights.config, max_len=64, device="cuda")
     forward_tokens(weights, tokens, 0, oracle)
     forward_tokens(weights, tokens, 0, fast)
     token, pos = tokens[-1:].clone(), torch.zeros(1, device="cuda", dtype=torch.int32)

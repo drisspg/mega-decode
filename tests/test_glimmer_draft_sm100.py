@@ -57,7 +57,7 @@ def test_draft_replay_after_rejection():
 
     model.norm = torch.nn.Identity()
     precise = copy.deepcopy(model).double()
-    cache = ref.Cache.empty(config, window + 17 + tokens)
+    cache = ref.Cache.empty(config, window + 17 + tokens, device="cuda")
     stack = layer.Layers(config, model.layers, cache, tokens)
     assert isinstance(stack.op, DraftKernel) and stack.ctas == 144
     # Saving the residual as a tap requires the generic kernel on the same weights.

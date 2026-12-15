@@ -179,7 +179,9 @@ class MTPDrafter:
         self.weights, self.target_tokens = weights, target_tokens
         self.num_drafts, self.kernels = num_drafts, kernels
         config = weights.decoder.config
-        self.cache = ref.Qwen4Cache.empty(config, target_tokens.numel(), target_tokens.device)
+        self.cache = ref.Qwen4Cache.empty(
+            config, target_tokens.numel(), device=target_tokens.device
+        )
         self.features = weights.decoder.embed.new_zeros((ref.CONV_RING, config.hc_size))
 
     def prefill_commit(self, features: torch.Tensor, positions: torch.Tensor) -> None:

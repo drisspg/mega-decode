@@ -46,6 +46,17 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_docs.py::test_every_pin_names_a_commit",
         "tests/test_docs.py::test_the_readme_links_the_pi_adapter_inkling_serves",
     ),
+    "qwen4 refuses mixed GPU architectures or another CUTE_DSL_ARCH": (
+        "tests/test_app.py::test_qwen4_refuses_gpus_of_two_architectures",
+        "tests/test_app.py::test_qwen4_compiles_refuse_gpus_of_two_architectures_without_a_profile",
+        "tests/test_app.py::test_qwen4_refuses_a_compile_target_other_than_its_gpus",
+        "tests/test_app.py::test_qwen4_admits_only_gpus_its_cold_compiles_target",
+    ),
+    "serve on the GPU current at launch": (
+        "tests/test_app.py::test_profile_loads_on_the_gpu_it_chose_its_settings_for",
+        "tests/test_megakernel_chat.py::test_decode_graph_follows_the_resident_position",
+        "tests/test_device_placement.py::test_loading_a_chat_builds_its_model_on_the_gpu_it_is_given",
+    ),
     "inkling --show-thinking": (
         "tests/test_app.py::test_inkling_launch_overrides_reach_resident_chat",
         "tests/test_inkling_chat.py::test_terminal_stream_preserves_unmarked_text_and_private_history",

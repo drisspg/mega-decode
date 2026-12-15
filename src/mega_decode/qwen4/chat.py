@@ -34,8 +34,9 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
+from mega_decode.megakernel.device import capture_graph, current_device, device_capability
 from mega_decode.megakernel.spec import SpecStep
-from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
+from mega_decode.qwen4 import compile_check, fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
 
@@ -178,15 +179,9 @@ class StepPrefill(Reference):
             if self.prompt_graph is None:
                 # Also safe on an unprepared, live prefix: warm-up rewrites this first block
                 # at its real position, without touching the preceding recurrence/feature.
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    self._prompt_step()
-                torch.cuda.current_stream().wait_stream(stream)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    logits = self._prompt_step()
-                self.prompt_graph = (graph, logits)
+                self.prompt_graph = capture_graph(
+                    blocks.device, self._prompt_step, self._prompt_step
+                )
             graph, logits = self.prompt_graph
             graph.replay()
         return logits[width - padding - 1].clone()  # independent of the next replay
@@ -349,8 +344,10 @@ def check_options(
     top_k: int | None = None,
     top_p: float | None = None,
     revision: str | None = None,
+    device: torch.device,
 ) -> ChatOptions:
-    """Validate the CLI inputs before downloading or loading the checkpoint weights."""
+    """Validate the CLI inputs for ``device`` before downloading or loading the checkpoint
+    weights."""
 
     def with_overrides(defaults: driver.Sampling) -> driver.Sampling:
         return driver.check_sampling(
@@ -361,6 +358,10 @@ def check_options(
             )
         )
 
+    try:
+        compile_check.check_compile_target()
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
     if revision is None:
         revision = ref.checkpoint_revision(model)
     driver.check_room(max_len)
@@ -376,7 +377,7 @@ def check_options(
         try:
             SPEC_BACKENDS[backend].verify_tokens(verify_tokens)
             if backend == "spec-torch":
-                check_grouped_mm(torch.device("cuda"))
+                check_grouped_mm(device)
         except ValueError as error:
             raise typer.BadParameter(str(error)) from error
     elif verify_tokens is not None:
@@ -385,14 +386,12 @@ def check_options(
     if backend in {"megakernel", "megakernel-spec", "visit", "staged"}:
         try:
             geometry.check_capacity(max_len, group)
-            geometry.check_device(torch.device("cuda"))
-            if backend in {"visit", "staged"} and torch.cuda.get_device_capability() != (10, 0):
+            geometry.check_device(device)
+            if backend in {"visit", "staged"} and device_capability(device) != (10, 0):
                 raise ValueError(f"{backend} requires SM100")
         except ValueError as error:
             raise typer.BadParameter(str(error)) from error
-    elif backend == "spark" and not (
-        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
-    ):
+    elif backend == "spark" and device_capability(device) != (12, 1):
         raise typer.BadParameter("the spark backend requires a GB10 GPU (SM121)")
     elif max_len % group:
         raise typer.BadParameter(f"--max-len must be a multiple of {group}")
@@ -411,7 +410,7 @@ def assistant_message(text: str, thinking: bool) -> dict[str, str]:
 
 
 class Qwen4ChatModel:
-    def __init__(self, checkpoint: Path, options: ChatOptions):
+    def __init__(self, checkpoint: Path, options: ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(ref.tokenizer_dir(checkpoint))
@@ -422,13 +421,13 @@ class Qwen4ChatModel:
             "visit",
         } and ref.is_fp8_checkpoint(json.loads((checkpoint / "config.json").read_text())):
             raise ValueError("Qwen4 FP8 requires a fused megakernel, SM100 visit or GB10 spark")
-        weights = ref.load_qwen4_weights(checkpoint)
-        config = weights.config
+        weights = ref.load_qwen4_weights(checkpoint, device=device)
+        self.device, config = weights.embed.device, weights.config
         # After discarding a chat replay, prefill at L needs the conv inputs back to L - lookback
         # and the GDN recurrent state at L - 1, untouched by the SYNC_EVERY discarded positions.
         spec.check_rewind(config, SYNC_EVERY)
         self.max_len, self.thinking = options.max_len, options.thinking
-        cache = ref.Qwen4Cache.empty(config, self.max_len)
+        cache = ref.Qwen4Cache.empty(config, self.max_len, device=self.device)
         if options.backend in SPEC_BACKENDS:
             draft_options = (
                 {"draft_token_ids": options.draft_token_ids}
@@ -507,8 +506,10 @@ class Qwen4ChatModel:
         )
 
 
-def load_chat_model(checkpoint: Path, options: ChatOptions) -> Qwen4ChatModel:
-    return Qwen4ChatModel(checkpoint, options)
+def load_chat_model(
+    checkpoint: Path, options: ChatOptions, *, device: torch.device
+) -> Qwen4ChatModel:
+    return Qwen4ChatModel(checkpoint, options, device=device)
 
 
 app = typer.Typer(add_completion=False, help="Qwen4 developer CLI; all decode backends.")
@@ -540,6 +541,7 @@ def main(
     driver.quiet_libraries()
     if revision is None:
         revision = ref.checkpoint_revision(model)
+    device = current_device()
     options = check_options(
         model,
         backend,
@@ -551,9 +553,10 @@ def main(
         top_k=top_k,
         top_p=top_p,
         revision=revision,
+        device=device,
     )
     family = driver.family_module(model, revision=revision)
-    chat = driver.load_chat(family, model, options, revision=revision)
+    chat = driver.load_chat(family, model, options, device=device, revision=revision)
     if prompt is not None:
         driver.run_turn(chat, prompt, max_new_tokens, options.sampling)
         return

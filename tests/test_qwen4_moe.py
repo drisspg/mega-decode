@@ -49,8 +49,8 @@ def test_moe_matches_eager_on_selected_experts(requires_sm100, experts, checked)
     config = ref.KERNEL_TEST_CONFIG
     if experts != config.num_experts:
         config = replace(config, layer_types=(ref.LINEAR,), num_experts=experts, ple_layers=())
-    w = ref.random_weights(config, seed=0).layers[0].moe
-    stage = Moe(config, checked=checked)
+    w = ref.random_weights(config, seed=0, device="cuda").layers[0].moe
+    stage = Moe(config, checked=checked, device="cuda")
     generator = torch.Generator(device="cuda").manual_seed(1)
     x = torch.randn(config.hidden_size, device="cuda", generator=generator).bfloat16()
     out = torch.empty_like(x)
@@ -93,7 +93,7 @@ def test_one_tile_checked_experts_reuse_compile_across_bank_sizes(requires_sm100
         shared_intermediate_size=256,
         num_experts=256,
     )
-    full = ref.random_weights(config).layers[0].moe
+    full = ref.random_weights(config, device="cuda").layers[0].moe
     full.router.zero_()
     full.router[:, 0] = torch.arange(256, device="cuda") / 32
     x = torch.ones(config.hidden_size, device="cuda", dtype=torch.bfloat16)
@@ -101,7 +101,7 @@ def test_one_tile_checked_experts_reuse_compile_across_bank_sizes(requires_sm100
     for n in (16, 256):
         config = replace(config, num_experts=n)
         w = replace(full, router=full.router[:n], gate_up=full.gate_up[:n], down=full.down[:n])
-        stage = Moe(config, checked=True)
+        stage = Moe(config, checked=True, device="cuda")
         before = compile_experts.cache_info()
         stage(w, x, out)
         assert stage.ids.tolist() == list(range(n - config.experts_per_token, n))
@@ -115,9 +115,9 @@ def test_moe_rounds_adds_in_expert_id_order(requires_sm100):
     """Expert 0's 1024 absorbs experts 1 and 2's +2; expert 3 cancels it. An FP32 sum
     or summing in probability order (0, 3, ...) leaves +4 instead of zero."""
     config = ref.KERNEL_TEST_CONFIG
-    stage = Moe(config)
+    stage = Moe(config, device="cuda")
     h, i, k = config.hidden_size, config.moe_intermediate_size, config.experts_per_token
-    w = ref.random_weights(config).layers[0].moe
+    w = ref.random_weights(config, device="cuda").layers[0].moe
     w.router.zero_()
     w.router[:, 0] = -1
     w.router[:k, 0] = w.router.new_tensor([7, 1, 2, 6, 5, 4, 3, 0]) / 4096

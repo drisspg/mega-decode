@@ -44,6 +44,7 @@ from mega_decode.inkling.multi_tc_kernel import (
 )
 from mega_decode.megakernel.bench_support import capture, provenance, time_graphs
 from mega_decode.megakernel.constants import BLOCK
+from mega_decode.megakernel.device import current_device
 
 
 def snapshot(value):
@@ -161,16 +162,17 @@ def main(
             f"need 0 < context and context + max(block_tokens, 1) <= max_len, got {context}, "
             f"{block_tokens} and {max_len}"
         )
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_allocated()
-    weights = quant.load_quantized_inkling_weights(checkpoint)
-    memory = {"quantized": torch.cuda.memory_allocated() - before}
+    device = current_device()
+    torch.cuda.synchronize(device)
+    before = torch.cuda.memory_allocated(device)
+    weights = quant.load_quantized_inkling_weights(checkpoint, device=device)
+    memory = {"quantized": torch.cuda.memory_allocated(device) - before}
     config = weights.config
-    cache = ref.InklingCache.empty(config, max_len)
-    gen = torch.Generator(device="cuda").manual_seed(0)
-    prompt = torch.randint(1000, 100000, (context,), device="cuda", generator=gen)
+    cache = ref.InklingCache.empty(config, max_len, device=device)
+    gen = torch.Generator(device=device).manual_seed(0)
+    prompt = torch.randint(1000, 100000, (context,), device=device, generator=gen)
     token = quant.forward_tokens(weights, prompt, 0, cache).argmax().reshape(1)
-    pos = torch.tensor([context], device="cuda", dtype=torch.int32)
+    pos = torch.tensor([context], device=device, dtype=torch.int32)
     block = None
     if block_tokens:
         # The block: the megakernel's greedy continuation (a fully accepted verify block),
@@ -185,11 +187,13 @@ def main(
         del scratch, greedy  # untimed: their memory goes to the bf16 model
     models = {"quantized": weights}
     if bf16:
-        allocated = torch.cuda.memory_allocated()
+        allocated = torch.cuda.memory_allocated(device)
         models["bf16"] = dense = quant.dequantized_weights(weights)
         # The bf16 model shares every tensor but the experts with the quantized one.
         stored = sum(e.nbytes for w in weights.layers for e in (w.w13, w.w2))
-        memory["bf16"] = memory["quantized"] - stored + torch.cuda.memory_allocated() - allocated
+        memory["bf16"] = (
+            memory["quantized"] - stored + torch.cuda.memory_allocated(device) - allocated
+        )
 
     kinds = {}
     graphs = {}
@@ -199,24 +203,24 @@ def main(
         kinds[name] = launch_kinds(decoder)
         calls = record_calls(decoder, token, pos, cache)
         for kind, (runner, call, _) in kinds[name].items():
-            graphs[f"{name}: {kind}"] = capture(calls[runner][call], reps)
+            graphs[f"{name}: {kind}"] = capture(calls[runner][call], reps, device=device)
         graphs[f"decode step: megakernel, {name}"] = capture(
-            partial(decoder, token, pos, cache), 1
+            partial(decoder, token, pos, cache), 1, device=device
         )
         if block_tokens:
             calls = record_calls(decoder, block, pos, cache, block=True)
             for kind, (runner, call, _) in kinds[name].items():
                 if runner != "msg":  # block visits fold the standalone message launches
                     graphs[f"{name}, T={block_tokens}: {kind}"] = capture(
-                        calls[runner][call], reps
+                        calls[runner][call], reps, device=device
                     )
             graphs[f"block step: megakernel, {name}"] = capture(
-                partial(decoder.decode_block, block, pos, cache), 1
+                partial(decoder.decode_block, block, pos, cache), 1, device=device
             )
             unions[name] = union_sizes(decoder, block, pos, cache)
     if bf16:
         graphs["decode step: torch, bf16"] = capture(
-            partial(decode_step, dense, token, pos, cache), 1
+            partial(decode_step, dense, token, pos, cache), 1, device=device
         )
     results = {name: median_high(us) for name, us in time_graphs(graphs, rounds, iters).items()}
     for name in models:
@@ -263,7 +267,7 @@ def main(
                     "results_us": results,
                     "weight_bytes": memory,
                     "union_sizes": unions,
-                    **provenance(sources, arguments),
+                    **provenance(sources, arguments, device=device),
                 },
                 indent=2,
             )

@@ -24,7 +24,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, cute
 
@@ -43,6 +43,7 @@ from mega_decode.megakernel.ring import (
     tma_partition,
     weight_stages,
 )
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 
 def input_row(x: cute.Tensor) -> cute.Tensor:
@@ -125,7 +126,7 @@ class RowKernel(WarpSpecialized):
 def compile_rows(op: RowKernel):
     rows = cute.sym_int()
     dtype = Float32 if op.fp32_output else BFloat16
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (rows, op.cols)),
         make_fake_compact_tensor(BFloat16, (op.cols,)),
@@ -133,7 +134,7 @@ def compile_rows(op: RowKernel):
     )
 
 
-def row_stages(cols: int, device) -> int:
+def row_stages(cols: int, device: torch.device) -> int:
     fit = ring_stages(0, None, smem_bytes=device_smem_bytes(device), min_stages=1)
     return min(fit, cols // TILE_K)
 
@@ -141,7 +142,9 @@ def row_stages(cols: int, device) -> int:
 class RowGemv:
     """Project a compact aligned BF16 vector onto weight rows. Output must be disjoint."""
 
-    def __init__(self, cols: int, *, device="cuda", fp32_output: bool = False, checked=False):
+    def __init__(
+        self, cols: int, *, device: torch.device, fp32_output: bool = False, checked=False
+    ):
         self.op = RowKernel.get_or_build(
             cols, row_stages(cols, device), fp32_output, checked=checked, alias_check="strict"
         )
@@ -156,5 +159,5 @@ class RowGemv:
 class Head(RowGemv):
     """``F.linear(mixed, lm_head).float()``; the final mixer already produced the head input."""
 
-    def __init__(self, config, *, device="cuda", checked=False):
+    def __init__(self, config, *, device: torch.device, checked=False):
         super().__init__(config.hidden_size, device=device, fp32_output=True, checked=checked)

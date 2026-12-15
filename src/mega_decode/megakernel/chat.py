@@ -50,6 +50,7 @@ from rich.progress import (
 )
 from rich.text import Text
 
+from .device import capture_graph
 from .sampling import GREEDY, Sampling, sample_logits
 
 SYNC_EVERY = 8  # Target readback interval; a wider verify block runs once per replay.
@@ -114,6 +115,7 @@ class ChatModel(Protocol):
 
     backend: DecodeBackend | MultiTokenBackend
     label: str  # the backend as shown to the user
+    device: torch.device  # where the weights and caches live
     max_len: int  # cache capacity in tokens
     stops: set[int]  # token ids that end a reply (not fed)
 
@@ -318,7 +320,7 @@ class Chat:
         self.model = model
         self.messages: list[dict] = []
         self.cached: list[int] = []  # token ids whose cache entries are written
-        self.pos = torch.zeros(1, device="cuda", dtype=torch.int32)
+        self.pos = torch.zeros(1, device=model.device, dtype=torch.int32)
         self.graphs: dict[Sampling, tuple] = {}  # policy -> (graph, token in, rows out)
 
     @torch.no_grad()
@@ -362,8 +364,8 @@ class Chat:
         steps = min(
             max(1, SYNC_EVERY // per_step), getattr(backend, "max_replay_steps", SYNC_EVERY)
         )
-        token = torch.zeros(1, device="cuda", dtype=torch.long)
-        out = torch.ones(steps, 1 + per_step, device="cuda", dtype=torch.long)
+        token = torch.zeros(1, device=self.pos.device, dtype=torch.long)
+        out = torch.ones(steps, 1 + per_step, device=self.pos.device, dtype=torch.long)
         run = partial(self.steps, token, out, sampling)
         reserve = backend.reserve_steps if isinstance(backend, EpochLimitedBackend) else None
         if backend.capturable:
@@ -371,15 +373,12 @@ class Chat:
                 reserve(2 * steps)  # warm-up and capture, before switching streams
             # Warm-up writes real cache rows. Rebuild the next prefix from position 0.
             self.cached = []
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):  # warm up outside the capture
+
+            def warm_up():
                 self.pos.fill_(0)
                 run()
-            torch.cuda.current_stream().wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                run()
+
+            graph, _ = capture_graph(self.pos.device, warm_up, run)
             run = graph.replay
         if reserve is not None:
             launch = run
@@ -617,7 +616,7 @@ def prepare(chat: Chat, sampling: Sampling):
             with _fork_rng(logits.device):
                 sample(logits, sampling)
         chat.decoder(sampling)
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(chat.pos.device)
 
 
 def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, sampling: Sampling):
@@ -668,17 +667,19 @@ def run_chat(chat: Chat, model: str, max_new_tokens: int | None, sampling: Sampl
                 console.print(f"[red]{error}[/]")
 
 
-def load_chat(family, model: str, options: ChatOptions, *, revision: str | None = None) -> Chat:
-    """The chat on ``family``'s model ``model`` (a Hub repo or checkpoint directory), its
-    kernels compiled and its decode step captured (``prepare``)."""
+def load_chat(
+    family, model: str, options: ChatOptions, *, device: torch.device, revision: str | None = None
+) -> Chat:
+    """The chat on ``family``'s model ``model`` (a Hub repo or checkpoint directory) on
+    ``device``, its kernels compiled and its decode step captured (``prepare``)."""
     # Before the spinner (it garbles bars); the backend chooses the checkpoint files.
     resolve = partial(family.checkpoint_dir, options=options)
     if revision is not None:
         resolve = partial(resolve, revision=revision)
     checkpoint = download(model, resolve)
     with console.status(f"loading {model} for the {options.backend} backend"):
-        chat_model = family.load_chat_model(checkpoint, options)
-        torch.cuda.synchronize()
+        chat_model = family.load_chat_model(checkpoint, options, device=device)
+        torch.cuda.synchronize(chat_model.device)
     sampling = options.sampling
     policy = (
         f"T={sampling.temperature:g}, top-k={sampling.top_k}, top-p={sampling.top_p:g}"

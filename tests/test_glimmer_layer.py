@@ -67,7 +67,7 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
         verify_tokens=width if spec else None,
         reasoning_effort="high",
     )
-    model = chat.load_chat_model(checkpoint, options)
+    model = chat.load_chat_model(checkpoint, options, device=torch.device("cuda"))
     target = model.backend.decode.target if spec else model.backend
     sm100 = torch.cuda.get_device_capability() == (10, 0)
     sms = torch.cuda.get_device_properties(0).multi_processor_count
@@ -147,7 +147,7 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
 def test_fused_draft_replays_with_rejection_and_window_rewind(checkpoint):  # noqa: F811
     width = 16
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=width)
-    model = chat.load_chat_model(checkpoint, options)
+    model = chat.load_chat_model(checkpoint, options, device=torch.device("cuda"))
     draft = model.drafter
     oracle = ReferenceDFlash(checkpoint / "assistant", model.weights, 128, width)
     pos = torch.zeros(1, device="cuda", dtype=torch.long)

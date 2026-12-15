@@ -20,7 +20,7 @@ pytestmark = pytest.mark.usefixtures(
 def test_replay_changes_union_and_layer(tokens, checked):
     torch.manual_seed(0)
     c, hc, w = mlp_layer(16)
-    other = ref.random_weights(c, seed=21).layers[0]
+    other = ref.random_weights(c, seed=21, device="cuda").layers[0]
     layers = [(hc, w), (other.mlp_hc, other.moe)]
     buf = [
         (
@@ -33,7 +33,7 @@ def test_replay_changes_union_and_layer(tokens, checked):
         torch.empty((tokens, c.experts_per_token), device="cuda", dtype=torch.int32)
         for _ in layers
     ]
-    stage = BlockMlpHalf(c, tokens, checked=checked)
+    stage = BlockMlpHalf(c, tokens, checked=checked, device="cuda")
     ((fn, op),) = stage.kernels()
     fn(op)
     assert op.checks().channels["w"].tma == "verified"
@@ -77,7 +77,10 @@ def test_fp8_block_replay_matches_expanded_experts(tokens, monkeypatch):
     down, ds = quantize(w.down)
     packed = replace(w, gate_up=gu, down=down, gate_up_scale=gs, down_scale=ds)
     expanded = replace(w, gate_up=ref.expert_matrix(gu, gs), down=ref.expert_matrix(down, ds))
-    stage, oracle = BlockMlpHalf(c, tokens, fp8=True), BlockMlpHalf(c, tokens)
+    stage, oracle = (
+        BlockMlpHalf(c, tokens, fp8=True, device="cuda"),
+        BlockMlpHalf(c, tokens, device="cuda"),
+    )
     h = torch.randn(tokens, c.hc_size, device="cuda").bfloat16()
     out, expected = torch.empty_like(h), torch.empty_like(h)
     stage(hc, packed, h, out)

@@ -51,7 +51,7 @@ def test_repair_graphed_rows_against_fp32_and_eager(draft, tokens):
     high.cache = fp32_copy(high.cache)
     features, positions = hidden[:tokens].clone(), rows[:tokens].clone()
     repair = MTPRepair(actual)
-    graph = capture(lambda: repair(features, positions), reps=1)
+    graph = capture(lambda: repair(features, positions), reps=1, device=positions.device)
     # Capture-time writes must not survive resetting the state before replay.
     actual.features.zero_()
     for name in ("k", "v", "index_k", "index_groups"):
@@ -143,8 +143,8 @@ def test_proposals_after_partial_accept_and_resumed_prefix(draft):
         hidden[start : start + tokens].clone(),
     )
     pos, anchor = rows[start : start + 1].clone(), ids[start : start + 1].clone()
-    commit = capture(lambda: repair(features, positions), reps=1)
-    propose = capture(lambda: decoder.propose(anchor, pos), reps=1)
+    commit = capture(lambda: repair(features, positions), reps=1, device=positions.device)
+    propose = capture(lambda: decoder.propose(anchor, pos), reps=1, device=positions.device)
     # Script zero, partial and full acceptance, then resume a rewritten earlier prompt.
     for first, accepted in ((start, 0), (start + 1, 1), (start + 3, 2), (start - 3, 1)):
         block = slice(first, first + tokens)

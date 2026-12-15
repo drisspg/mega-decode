@@ -74,7 +74,8 @@ def tiny_models(path: Path):
     hf = model_class.from_pretrained(
         path, dtype=torch.bfloat16, attn_implementation="eager", experts_implementation="eager"
     )
-    return hf.cuda().eval(), load_inkling_weights(path)
+    hf = hf.cuda().eval()
+    return hf, load_inkling_weights(path, device=hf.device)
 
 
 HIDDEN, PADDED_VOCAB, VOCAB = 256, 512, 500  # the tiny target's

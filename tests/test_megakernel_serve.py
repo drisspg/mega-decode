@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from mega_decode.megakernel.chat import Chat, Reply, Sampling
 from mega_decode.megakernel.serve import EchoedReply, make_handler, template_messages
@@ -52,6 +53,7 @@ class TinyTokenizer:
 
 class FakeModel:
     backend = None  # ScriptedChat supplies the reply without a GPU backend.
+    device = torch.device("cpu")
     max_len, thinking, stops = 1024, False, {ord("!")}
 
     def __init__(self):

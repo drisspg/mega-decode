@@ -83,7 +83,7 @@ def test_matches_oracle_given_its_selection(config, max_len, chunks, monkeypatch
     """Caches equal the oracle's and outputs match it within bf16 error when it attends to
     the same tokens. HF breaks equal-score ties arbitrarily (test_selection_is_ranked_and_causal
     checks the selection itself), so the oracle replays the selection."""
-    w, cache = attention_weights(config, 7), Qwen4Cache.empty(config, max_len)
+    w, cache = attention_weights(config, 7), Qwen4Cache.empty(config, max_len, device="cuda")
     selections = {}  # chunk end -> scored rows' groups
     select = prefill.select_groups
 
@@ -102,11 +102,11 @@ def test_matches_oracle_given_its_selection(config, max_len, chunks, monkeypatch
         return selection_mask(config, groups, start, end)
 
     monkeypatch.setattr(ref, "indexer", replayed)
-    oracle_cache = Qwen4Cache.empty(config, max_len)
+    oracle_cache = Qwen4Cache.empty(config, max_len, device="cuda")
     low = run_chunks(ref.indexed_attention, config, w, oracle_cache, chunks, seed=3)
     for name in ("k", "v", "index_k", "index_groups"):
         torch.testing.assert_close(getattr(cache, name), getattr(oracle_cache, name))
-    high_cache, high_w = fp32_copy(Qwen4Cache.empty(config, max_len)), fp32_copy(w)
+    high_cache, high_w = fp32_copy(Qwen4Cache.empty(config, max_len, device="cuda")), fp32_copy(w)
     high = run_chunks(
         ref.indexed_attention, config, high_w, high_cache, chunks, seed=3, dtype=torch.float32
     )
@@ -136,7 +136,7 @@ def test_selection_is_ranked_causal_and_repeatable(config, prefix, count, slab_r
             prefill, "SCORE_SLAB_BYTES", slab_rows * 4 * config.index_heads * groups
         )
     w = attention_weights(config, 11)
-    cache = Qwen4Cache.empty(config, 8192 if config is REAL else 64)
+    cache = Qwen4Cache.empty(config, 8192 if config is REAL else 64, device="cuda")
     run_chunks(prefill.indexed_attention, config, w, cache, [prefix], seed=12)
     generator = torch.Generator("cuda").manual_seed(13)
     x = torch.randn(count, config.hidden_size, device="cuda", generator=generator).bfloat16()
@@ -175,7 +175,7 @@ def test_ignores_unwritten_cache_rows_and_repeats_bitwise():
     w = attention_weights(config, 5)
     outs = []
     for poison in (False, True, True):
-        cache = Qwen4Cache.empty(config, max_len)
+        cache = Qwen4Cache.empty(config, max_len, device="cuda")
         if poison:
             for tensor in (cache.k, cache.v, cache.index_k, cache.index_groups):
                 tensor.fill_(float("nan"))
@@ -192,7 +192,7 @@ def test_new_lengths_reuse_compiled_kernels(triton_compiles):
 
     def prompts(*schedules):
         for chunks in schedules:
-            cache = Qwen4Cache.empty(TINY, 256)
+            cache = Qwen4Cache.empty(TINY, 256, device="cuda")
             run_chunks(prefill.indexed_attention, TINY, w, cache, chunks, seed=2)
         return torch._dynamo.utils.counters["stats"]["unique_graphs"], sum(
             triton_compiles.values()

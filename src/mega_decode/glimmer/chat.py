@@ -7,6 +7,7 @@ import torch
 import typer
 
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.device import device_capability
 from mega_decode.megakernel.spec import SpecStep
 
 from . import serve
@@ -19,7 +20,7 @@ BLOCK = 16
 CHUNK = 2048
 
 
-def check_options(options: driver.ChatOptions) -> None:
+def check_options(options: driver.ChatOptions, *, device: torch.device) -> None:
     driver.check_room(options.max_len)
     if options.max_len > MAX_LEN:
         raise typer.BadParameter(f"Glimmer supports --max-len up to {MAX_LEN}")
@@ -35,10 +36,7 @@ def check_options(options: driver.ChatOptions) -> None:
         raise typer.BadParameter("Glimmer requires megakernel or megakernel-spec")
     elif options.verify_tokens is not None:
         raise typer.BadParameter("--verify-tokens requires megakernel-spec")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in {
-        (10, 0),
-        (12, 1),
-    }:
+    if device_capability(device) not in {(10, 0), (12, 1)}:
         raise typer.BadParameter("Glimmer requires SM100 or SM121 (DGX Spark)")
 
 
@@ -72,7 +70,7 @@ class Speculative:
 
 
 class GlimmerChatModel:
-    def __init__(self, checkpoint: Path, options: driver.ChatOptions):
+    def __init__(self, checkpoint: Path, options: driver.ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
 
         from . import ref
@@ -86,9 +84,11 @@ class GlimmerChatModel:
         self.label = f"the {options.backend} backend"
         self.weights = ref.load_weights(
             checkpoint,
-            pack_if=partial(b200_block, tokens=options.verify_tokens or 1, device="cuda"),
+            device=device,
+            pack_if=partial(b200_block, tokens=options.verify_tokens or 1, device=device),
         )
-        self.cache = ref.Cache.empty(self.weights.config, self.max_len, self.weights.embed.device)
+        self.device = self.weights.embed.device
+        self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device)
         self.drafter = None
         if options.backend == "megakernel-spec":
             from .dflash import DFlash
@@ -144,5 +144,7 @@ class GlimmerChatModel:
         return decode
 
 
-def load_chat_model(checkpoint: Path, options: driver.ChatOptions) -> GlimmerChatModel:
-    return GlimmerChatModel(checkpoint, options)
+def load_chat_model(
+    checkpoint: Path, options: driver.ChatOptions, *, device: torch.device
+) -> GlimmerChatModel:
+    return GlimmerChatModel(checkpoint, options, device=device)

@@ -106,7 +106,7 @@ def test_block_attention_span(tiny_draft, local, key, visible, device_pos):
     config = tiny_draft.config
     layer = 0 if local else 1
     assert (layer in config.local_layers) == local
-    cache = DSparkCache.empty(config, max_len=32)
+    cache = DSparkCache.empty(config, max_len=32, device="cuda")
     generator = torch.Generator().manual_seed(3)
     cache.k.copy_(torch.randn(cache.k.shape, generator=generator))
     cache.v.copy_(torch.randn(cache.v.shape, generator=generator))
@@ -138,7 +138,7 @@ class ScriptedDrafter:
 
     def __init__(self, weights, prompt: torch.Tensor, max_len: int, accept: list[int]):
         self.weights, self.accept = weights, iter(accept)
-        self.cache = InklingCache.empty(weights.config, max_len)
+        self.cache = InklingCache.empty(weights.config, max_len, device="cuda")
         forward_tokens(weights, prompt, 0, self.cache)
         self.expected, self.committed = [], []
 
@@ -168,7 +168,7 @@ class ScriptedDrafter:
 def assert_near_greedy(weights, prompt: torch.Tensor, tokens: list[int], tol: float):
     """Each of ``tokens`` is within ``tol`` of the top logit of the oracle's one-token decode of
     the tokens before it."""
-    cache = InklingCache.empty(weights.config, prompt.numel() + len(tokens))
+    cache = InklingCache.empty(weights.config, prompt.numel() + len(tokens), device="cuda")
     logits = forward_tokens(weights, prompt, 0, cache)
     for i, token in enumerate(tokens):
         gap = (logits.max() - logits[token]).item()

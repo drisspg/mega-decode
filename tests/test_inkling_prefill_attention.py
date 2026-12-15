@@ -37,7 +37,7 @@ def test_prefill_matches_sdpa_with_sink(full):
     config = ref.InklingConfig(
         num_q_heads=6, num_kv_heads=2, rel_extent=47, sliding_window=31, num_layers=2, num_passes=1
     )
-    cache = ref.InklingCache.empty(config, max_len=211)
+    cache = ref.InklingCache.empty(config, max_len=211, device="cuda")
     gen = torch.Generator(device=cache.k.device).manual_seed(0)
     cache.k.normal_(generator=gen)
     cache.v.normal_(generator=gen)

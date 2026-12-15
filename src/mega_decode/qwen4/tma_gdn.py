@@ -12,6 +12,7 @@ TMA reads only immutable weights.
 """
 
 import cutlass
+import torch
 from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
@@ -309,7 +310,7 @@ class TmaGdnKernel(bc.TmaBlockKernel):
 class BlockGdnHalf:
     """One stream's TMA GDN block half. Keeps every intermediate conv and recurrent row."""
 
-    def __init__(self, config, tokens: int, *, device="cuda", checked=False, leased=False):
+    def __init__(self, config, tokens: int, *, device: torch.device, checked=False, leased=False):
         if (
             config.linear_k_heads,
             config.linear_v_heads,

@@ -43,6 +43,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from mega_decode.megakernel.device import indexed
+
 CONV_RING = 32  # convolution inputs kept per layer, by position
 STATE_RING = 16  # recurrent states kept per linear-attention layer, by position
 LINEAR, INDEXED = "linear_attention", "indexed_attention"
@@ -373,7 +375,9 @@ KERNEL_TEST_CONFIG = Qwen4Config(
 )
 
 
-def random_weights(config: Qwen4Config, seed: int = 0, device="cuda") -> Qwen4Weights:
+def random_weights(
+    config: Qwen4Config, seed: int = 0, *, device: torch.device | str
+) -> Qwen4Weights:
     """bf16 weights of ``config``'s shapes: N(0, 1/fan_in) projections, norm weights near 0
     (Qwen4's norms scale by ``1 + weight``), decays and gates in HF's ranges, and an n-gram table
     of ``11 + head`` rows per head."""
@@ -540,8 +544,8 @@ def checkpoint_keys(source) -> list[str]:
 
 def load_qwen4_weights(
     path_or_repo: str | Path,
-    device: str | torch.device = "cuda",
     *,
+    device: str | torch.device,
     revision: str | None = None,
 ) -> Qwen4Weights:
     """Load a Qwen4 safetensors checkpoint's text decoder (sharded, in the released naming:
@@ -769,7 +773,9 @@ class Qwen4Cache:
     tokens: torch.Tensor  # (max_len,) int64
 
     @classmethod
-    def empty(cls, config: Qwen4Config, max_len: int, device="cuda") -> "Qwen4Cache":
+    def empty(
+        cls, config: Qwen4Config, max_len: int, *, device: torch.device | str
+    ) -> "Qwen4Cache":
         if max_len % config.index_group:
             raise ValueError(f"max_len {max_len} is not a multiple of {config.index_group}")
         attn, linear = len(config.attention_layers), len(config.linear_layers)
@@ -821,8 +827,10 @@ def gated_rms_norm(x: torch.Tensor, gate: torch.Tensor, weight: torch.Tensor, ep
 @functools.cache
 def inverse_frequencies(theta: float, dim: int, device: torch.device) -> torch.Tensor:
     """RoPE inverse frequencies computed on the CPU, as HF does, then kept on ``device``: a
-    capturable step must not copy them from the host."""
-    return (1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))).to(device)
+    capturable step must not copy them from the host. The cache keys the device as given, so
+    an index-less CUDA device, which would resolve to whichever GPU is current, is refused."""
+    exponents = torch.arange(0, dim, 2, dtype=torch.float, device="cpu") / dim
+    return (1.0 / (theta**exponents)).to(indexed(device))
 
 
 def rope_cos_sin(config: Qwen4Config, positions: torch.Tensor):

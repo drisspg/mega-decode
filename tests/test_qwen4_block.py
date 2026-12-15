@@ -20,7 +20,7 @@ def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, packed
     # All experts participate: avoid an unrelated near tie in the MoE's discrete top-k while
     # checking the composed block against FP32. The per-half tests check sparse expert unions.
     c = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
-    weights = ref.random_weights(c, seed=24)
+    weights = ref.random_weights(c, seed=24, device="cuda")
     kernels = ref.REFERENCE
     if packed:
         if torch.cuda.get_device_capability() != (10, 0):
@@ -29,7 +29,7 @@ def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, packed
         kernels = fp8_experts.KERNELS
     first = ref.CONV_RING - 1
     prompt = torch.arange(first, device="cuda", dtype=torch.long)
-    caches = [ref.Qwen4Cache.empty(c, 64) for _ in range(2)]
+    caches = [ref.Qwen4Cache.empty(c, 64, device="cuda") for _ in range(2)]
     for cache in caches:
         # Batched prompt uses W8A16; only the subsequent verify rows use W8A8 on SM100.
         ref.forward_tokens(weights, prompt, 0, cache)

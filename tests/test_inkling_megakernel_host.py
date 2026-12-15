@@ -16,7 +16,7 @@ from attn_gym.warpdrive.cache._key import module_closure
 from mega_decode.inkling import ref
 from mega_decode.megakernel.chat import Sampling
 
-from .test_megakernel_spec import HostDevice
+from .test_megakernel_spec import HostOps
 
 CONFIG = ref.InklingConfig()
 
@@ -329,13 +329,9 @@ def test_native_target_support(monkeypatch, arch, cutedsl, native):
     assert megakernel.supports_tcgen05(arch) is native
 
 
-@pytest.fixture
-def host_inkling_weights(monkeypatch):
-    """Small verifier and drafter weights and CPU-backed storage for the serving runners."""
+def small_inkling_weights() -> ref.InklingWeights:
+    """A small verifier on the CPU. Its experts' 48 gate/up tiles fill at most 48 CTAs."""
     import torch
-    from attn_gym.warpdrive.scheduling import WorkStream
-
-    from mega_decode.inkling import chat, dspark
 
     from .test_inkling_megakernel_visit import random_core_layer
 
@@ -352,28 +348,40 @@ def host_inkling_weights(monkeypatch):
 
     core_layer = random_core_layer(config, 1, seed=0, device="cpu")
     layer = dataclasses.replace(core_layer, attn_query=None)
-    weights = ref.InklingWeights(
+    return ref.InklingWeights(
         embed=bf16(config.vocab_size, h), embed_norm=bf16(h), final_norm=bf16(h),
         final_query=torch.zeros(h), lm_head=bf16(config.vocab_size, h),
         message_queries=torch.zeros(config.loop_layers, 4, h),
         layers=(layer, core_layer, core_layer, core_layer), config=config,
     )  # fmt: skip
+
+
+@pytest.fixture
+def host_inkling_weights(monkeypatch, cuda_on_cpu):
+    """Small verifier and drafter weights, CPU-backed storage for the serving runners, and the
+    CUDA devices their allocations request."""
+    import torch
+    from attn_gym.warpdrive.scheduling import WorkStream
+
+    from mega_decode.inkling import chat, dspark
+
+    weights = small_inkling_weights()
+    config, h = weights.config, weights.config.hidden_size
     cache = ref.InklingCache.empty(config, 64, device="cpu")
 
-    # Exercise the serving backend's default device='cuda' with real, CPU-backed buffers.
-    with HostDevice():
-        draft_weights = dspark.random_weights(
-            dspark.DSparkConfig(
-                hidden_size=h,
-                num_layers=1,
-                num_q_heads=6,
-                num_kv_heads=2,
-                intermediate_size=1024,
-                local_layers=(),
-            ),
-            config.vocab_size,
-            config.vocab_size,
-        )
+    draft_weights = dspark.random_weights(
+        dspark.DSparkConfig(
+            hidden_size=h,
+            num_layers=1,
+            num_q_heads=6,
+            num_kv_heads=2,
+            intermediate_size=1024,
+            local_layers=(),
+        ),
+        config.vocab_size,
+        config.vocab_size,
+        device="cpu",
+    )
     monkeypatch.setattr(chat, "load_dspark_weights", lambda *args: draft_weights)
     monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)  # acceptance is host-side here
     monkeypatch.setattr(
@@ -388,8 +396,25 @@ def host_inkling_weights(monkeypatch):
         "launch_args",
         lambda self, device: (torch.zeros(4, dtype=torch.int32), 24),
     )
-    with HostDevice():
-        yield weights, cache, draft_weights
+    return weights, cache, draft_weights, cuda_on_cpu.requested
+
+
+def test_random_drafter_weights_ignore_the_ambient_device():
+    """The draws are on the CPU for real weights, so an ambient default device (meta here,
+    which holds no values) neither moves nor empties them."""
+    import torch
+
+    from mega_decode.inkling import dspark
+
+    config = dspark.DSparkConfig(
+        hidden_size=768, num_layers=1, num_q_heads=6, num_kv_heads=2, intermediate_size=1024,
+        local_layers=(),
+    )  # fmt: skip
+    expected = dspark.random_weights(config, 32, 32, device="cpu")
+    with torch.device("meta"):
+        weights = dspark.random_weights(config, 32, 32, device="cpu")
+    assert torch.equal(weights.lm_head, expected.lm_head)
+    assert torch.equal(weights.markov_w1, expected.markov_w1)
 
 
 def test_drafter_conditionals_follow_the_sampled_tokens(monkeypatch):
@@ -406,16 +431,16 @@ def test_drafter_conditionals_follow_the_sampled_tokens(monkeypatch):
     )
     generator = torch.Generator().manual_seed(3)
     features = torch.randn(4, len(config.target_visits), config.hidden_size, generator=generator)
-    with HostDevice():
-        weights = dspark.random_weights(config, vocab=40, padded_vocab=48)
-        drafter = dspark.DSparkDrafter(weights, max_len=32, num_drafts=3, static=True)
+    weights = dspark.random_weights(config, vocab=40, padded_vocab=48, device="cpu")
+    drafter = dspark.DSparkDrafter(weights, max_len=32, num_drafts=3, static=True)
+    with HostOps():
         drafter.commit(features.bfloat16(), torch.arange(4))
 
     def proposal(draws: list[int], policy: Sampling) -> torch.Tensor:
         """The conditionals of ``policy``'s drafts after the context, scripting each draw."""
         scripted = iter(draws)
         monkeypatch.setattr(sampling, "categorical", lambda weights: torch.tensor(next(scripted)))
-        with HostDevice():
+        with HostOps():
             drafts, conditionals = drafter.sample(torch.tensor([7]), torch.tensor([4]), policy)
         assert drafts.tolist() == draws
         return conditionals
@@ -437,8 +462,8 @@ def test_chat_backend_retires_all_launch_epochs(host_inkling_weights, monkeypatc
 
     from mega_decode.inkling import chat
 
-    weights, cache, _ = host_inkling_weights
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (10, 0))
+    weights, cache, _, requested = host_inkling_weights
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 0))
     if speculative:
         backend = chat.MegakernelSpec(weights, cache, Path(), tokens_per_step=2)
         visits = backend.target.decoder.block_runners.visit
@@ -455,6 +480,7 @@ def test_chat_backend_retires_all_launch_epochs(host_inkling_weights, monkeypatc
     backend.reserve_steps((2**32 - 1) // weights.config.num_visits)
     backend.reserve_steps(1)
     assert all(not buf.any() for buf in buffers)
+    assert not requested  # every allocation follows the CPU-backed cache
 
 
 def test_speculative_decode_compiles_for_each_requested_device(host_inkling_weights, monkeypatch):
@@ -462,18 +488,11 @@ def test_speculative_decode_compiles_for_each_requested_device(host_inkling_weig
     import torch
     from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
 
-    from mega_decode.inkling import (
-        chat,
-        draft,
-        draft_common,
-        head_kernel,
-        megakernel,
-        msg_kernel,
-    )
+    from mega_decode.inkling import chat, draft_common, head_kernel, msg_kernel
     from mega_decode.megakernel import code_prefetch
 
     monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")
-    weights, cache, draft_weights = host_inkling_weights
+    weights, cache, _, requested = host_inkling_weights
     capabilities = [(10, 0), (12, 1)]
     current = 0
 
@@ -515,19 +534,7 @@ def test_speculative_decode_compiles_for_each_requested_device(host_inkling_weig
                 assert not compiled  # every launch found its precompiled binary
                 assert launched == expected
                 launched.clear()
-
-            # Direct runners can also name the non-current device. They must use its cached
-            # binaries, not ordinal 0's, even though the ambient target and device now agree.
-            current = 0
-            decoder = megakernel.InklingDecoder(weights, device="cuda:1")
-            drafter = draft.DSparkMegakernel(draft_weights, 128, num_drafts=1, device="cuda:1")
-            decoder(token, pos, cache)
-            features = weights.embed.new_zeros(
-                (1, len(draft_weights.config.target_visits), weights.config.hidden_size)
-            )
-            drafter.draft(token, pos, features, pos)
-            assert not compiled
-            assert launched == {(c[1], "sm_121a") for c in decoder.kernels() + drafter.kernels()}
+            assert not requested  # the backends allocate beside the CPU-backed cache
     finally:
         for fn in compilers:
             fn.cache_clear()
@@ -539,7 +546,7 @@ def test_unknown_device_target_is_rejected(monkeypatch):
 
     from mega_decode.megakernel.launch import device_gpu_arch
 
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (99, 9))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (99, 9))
     with pytest.raises(ValueError, match=r"CuTeDSL .* cannot target sm_999a"):
         device_gpu_arch("cuda:1")
 

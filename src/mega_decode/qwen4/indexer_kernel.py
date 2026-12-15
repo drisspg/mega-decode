@@ -11,12 +11,13 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.regmath import bf16_round, fp32_reciprocal, group_sum
 from mega_decode.qwen4 import geometry, ref
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
 from mega_decode.qwen4.select_kernel import GroupSelector
 
@@ -148,7 +149,7 @@ def compile_append(op: AppendHeads):
         return make_fake_compact_tensor(BFloat16, shape, assumed_align=2)
 
     length, groups = cute.sym_int(divisibility=GROUP), cute.sym_int()
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         *(bf(width) for width in PROJ_WIDTHS),
         bf(DIM),
@@ -228,7 +229,7 @@ class ScoreGroups(WarpSpecialized):
 @jit_cache
 def compile_scores(op: ScoreGroups):
     capacity = cute.sym_int()
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (INDEX_HEADS, INDEX_DIM), assumed_align=2),
         make_fake_compact_tensor(BFloat16, (capacity, INDEX_DIM), assumed_align=2),
@@ -241,7 +242,7 @@ def compile_scores(op: ScoreGroups):
 class AttnFront:
     """Per-decoder scratch for projections and selected groups, reusable across indexed layers."""
 
-    def __init__(self, config, *, max_len: int, device="cuda", checked: bool = False):
+    def __init__(self, config, *, max_len: int, device: torch.device, checked: bool = False):
         if (
             config.num_q_heads,
             config.num_kv_heads,

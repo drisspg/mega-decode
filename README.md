@@ -15,7 +15,9 @@ model check several candidate tokens in one pass over the weights.
 Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU**
 (such as B200 or GB200). The fused kernels use hardware features specific to
 these GPUs. Even the reference backends require CUDA. All three models support
-text and tool calls, not images or video.
+text and tool calls, not images or video. A model loads on the GPU current at
+launch, so choose it with `CUDA_VISIBLE_DEVICES`; Qwen4 refuses to start if the
+visible GPUs mix architectures.
 
 | Model | `--model` | HTTP model ID | Default cache in tokens, outside Pi |
 | --- | --- | --- | --- |

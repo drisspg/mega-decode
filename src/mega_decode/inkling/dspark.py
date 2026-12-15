@@ -47,6 +47,7 @@ follow vLLM's rounding points but not its kernels' summation orders.
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Protocol
 
@@ -66,6 +67,7 @@ from mega_decode.inkling.ref import (
     rms_norm,
     stop_tokens,
 )
+from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
 
 
@@ -191,7 +193,9 @@ class DSparkCache:
         return self.k.shape[2]
 
     @classmethod
-    def empty(cls, config: DSparkConfig, max_len: int, device="cuda") -> "DSparkCache":
+    def empty(
+        cls, config: DSparkConfig, max_len: int, *, device: torch.device | str
+    ) -> "DSparkCache":
         shape = (config.num_layers, config.num_kv_heads, max_len, config.head_dim)
         return cls(
             k=torch.zeros(shape, device=device, dtype=torch.bfloat16),
@@ -219,21 +223,28 @@ def fold_markov_head(
 
 
 def random_weights(
-    config: DSparkConfig, vocab: int, padded_vocab: int, seed: int = 0
+    config: DSparkConfig,
+    vocab: int,
+    padded_vocab: int,
+    seed: int = 0,
+    *,
+    device: torch.device | str,
 ) -> DSparkWeights:
-    """Random drafter weights on the GPU (seeded on the CPU, so the same on every device), the
+    """Random drafter weights on ``device`` (seeded on the CPU, so the same on every device), the
     target's shared embedding (``padded_vocab`` rows) and LM head (``vocab`` rows) included."""
     generator = torch.Generator().manual_seed(seed)
+    # Explicit, so an ambient default device cannot move the draws.
+    randn = partial(torch.randn, generator=generator, device="cpu")
     h, d = config.hidden_size, config.head_dim
 
     def matrix(rows, cols):
-        return (torch.randn(rows, cols, generator=generator) * cols**-0.5).cuda().bfloat16()
+        return (randn(rows, cols) * cols**-0.5).to(device).bfloat16()
 
     def norm(dim):
-        return (1 + 0.2 * torch.randn(dim, generator=generator)).cuda().bfloat16()
+        return (1 + 0.2 * randn(dim)).to(device).bfloat16()
 
     def vector(dim, scale=1.0):
-        return (scale * torch.randn(dim, generator=generator)).cuda()
+        return (scale * randn(dim)).to(device)
 
     q_dim, kv_dim = config.num_q_heads * d, config.num_kv_heads * d
     layers = tuple(
@@ -260,14 +271,14 @@ def random_weights(
     lm_head = matrix(vocab, h)
     fold_weight, fold_bias = fold_markov_head(lm_head, matrix(h, rank), vector(h, 0.1).bfloat16())
     taps = len(config.target_visits)
-    fuse = torch.randn(config.num_layers + 1, taps, generator=generator).softmax(-1)
+    fuse = randn(config.num_layers + 1, taps).softmax(-1)
     return DSparkWeights(
         layers=layers,
         norm=norm(h),
         mask_embed=vector(h).bfloat16(),
-        fuse_alpha=fuse.bfloat16().float().cuda(),
+        fuse_alpha=fuse.bfloat16().float().to(device),
         markov_norm=norm(h),
-        markov_w1=torch.randn(padded_vocab, rank, generator=generator).cuda().bfloat16(),
+        markov_w1=randn(padded_vocab, rank).to(device).bfloat16(),
         rnn_proj=matrix(3 * rank, 2 * rank + 2 * h),
         rnn_bias=vector(3 * rank, 0.1),
         fold_weight=fold_weight,
@@ -282,14 +293,15 @@ def random_weights(
 def load_dspark_weights(
     target: InklingWeights,
     path_or_repo: str | Path = MODEL,
-    device="cuda",
 ) -> DSparkWeights:
-    """The drafter of a checkpoint (``mtp.safetensors``, shape from ``config.json``) over the
-    ``target`` it drafts for, whose embedding, embedding norm and LM head it shares."""
+    """The drafter of a checkpoint (``mtp.safetensors``, shape from ``config.json``) on the
+    device of the ``target`` it drafts for, whose embedding, embedding norm and LM head it
+    shares."""
     from safetensors import safe_open  # optional: the drafter needs only torch
 
     checkpoint = checkpoint_dir(path_or_repo, drafter=True)
     config = DSparkConfig.from_checkpoint(checkpoint)
+    device = target.embed.device
     handle = safe_open(str(checkpoint / "mtp.safetensors"), "pt", device=str(device))
 
     def get(name: str) -> torch.Tensor:
@@ -730,8 +742,10 @@ def acceptance_summary(results: list[SpecResult], num_drafts: int) -> dict:
     accepted = [a for r in results for a in r.accepted]
     if not accepted:
         return {"steps": 0, "tokens": sum(len(r.tokens) for r in results)}
-    matches = torch.tensor([m for r in results for m in r.matches], dtype=torch.float64)
-    histogram = torch.bincount(torch.tensor(accepted), minlength=num_drafts + 1)
+    matches = torch.tensor(
+        [m for r in results for m in r.matches], dtype=torch.float64, device="cpu"
+    )
+    histogram = torch.bincount(torch.tensor(accepted, device="cpu"), minlength=num_drafts + 1)
     reached = [sum(a >= k for a in accepted) for k in range(num_drafts)]
     return {
         "steps": len(accepted),
@@ -762,7 +776,7 @@ def main(
     from transformers import AutoTokenizer
 
     path = checkpoint_dir(checkpoint, drafter=True)  # one snapshot for target and drafter
-    target = load_inkling_weights(path)
+    target = load_inkling_weights(path, device=current_device())
     draft = load_dspark_weights(target, path)
     tokenizer = AutoTokenizer.from_pretrained(path)
     stops = stop_tokens(tokenizer)
@@ -780,14 +794,16 @@ def main(
     for effort in efforts.split(","):
         for name, content in PROMPTS.items():
             messages = [{"role": "user", "content": content}]
-            prompt = torch.tensor(chat_prompt_ids(tokenizer, messages, effort), device="cuda")
+            prompt = torch.tensor(
+                chat_prompt_ids(tokenizer, messages, effort), device=target.embed.device
+            )
             max_len = spec_max_len(prompt.numel(), max_new, draft.config.block_size)
             start = len(unions)
             result = speculative_generate(
                 target, DSparkDrafter(draft, max_len), prompt, max_new, stops, kernels=kernels
             )
             results.setdefault(effort, []).append(result)
-            union = torch.tensor(unions[start:] or no_union, dtype=torch.float64)
+            union = torch.tensor(unions[start:] or no_union, dtype=torch.float64, device="cpu")
             runs.append(
                 {
                     "prompt": name,
@@ -811,7 +827,7 @@ def main(
     for group, members in results.items():
         summary[group] = acceptance_summary(members, draft.config.num_drafts)
         print(group, json.dumps(summary[group]))
-    union = torch.tensor(unions or no_union, dtype=torch.float64)
+    union = torch.tensor(unions or no_union, dtype=torch.float64, device="cpu")
     summary["expert_union"] = {
         "mean_by_tokens": union.mean(0).tolist(),
         "p10": union[:, -1].quantile(0.1).item(),

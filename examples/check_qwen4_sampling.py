@@ -36,6 +36,7 @@ from bench_qwen4_sampling import (
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import sampling
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import spec as qwen_spec
 
 CONFIRM_SEED = 20261214
@@ -71,7 +72,7 @@ def confirmation(
     logits = target_row(backend, len(ids), anchor).clone()
     law = checked_law(logits, policy)
     backend.prefill(ids, 0)
-    pos = torch.tensor([len(ids)], device="cuda", dtype=torch.int32)
+    pos = torch.tensor([len(ids)], device=backend.weights.embed.device, dtype=torch.int32)
     backend.reserve_steps(1)
     _, q = backend.drafter.sample(pos.new_tensor([anchor], dtype=torch.long), pos, policy)
     q = q[0].double().cpu().numpy()
@@ -131,10 +132,11 @@ def capture_target(
     """Capture a second decoder, identical except for device copies before acceptance."""
     backend = conversation.model.backend
     target = backend.decode.target
-    blocks = torch.empty(backend.tokens_per_step, device="cuda", dtype=torch.long)
+    device = backend.weights.embed.device
+    blocks = torch.empty(backend.tokens_per_step, device=device, dtype=torch.long)
     logits = torch.empty(
         (backend.tokens_per_step, backend.weights.config.vocab_size),
-        device="cuda",
+        device=device,
         dtype=torch.float32,
     )
 
@@ -392,7 +394,8 @@ def main(
     fixture = json.loads(FIXTURE.read_text())
     ids, anchor, _ = fixed_context(fixture["cases"][DIST_CASE])
     policy = checkpoint_settings(checkpoint)
-    conversation = load_chats(checkpoint, fixture, policy, plain=False)["spec"]
+    device = current_device()
+    conversation = load_chats(checkpoint, fixture, policy, plain=False, device=device)["spec"]
     qwen_spec.check_rewind(
         conversation.model.backend.weights.config, 1 + conversation.tokens_per_step()
     )
@@ -401,6 +404,7 @@ def main(
         "provenance": sampling_provenance(
             checkpoint,
             policy,
+            device=device,
             check=check.value,
             draws=draws,
             case=DIST_CASE,

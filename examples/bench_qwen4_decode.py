@@ -19,6 +19,7 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat, geometry, mtp, ref
 
 FIXTURE = Path(__file__).with_name("qwen4_trajectories.json")
@@ -31,6 +32,10 @@ class PretokenizedModel(chat.Qwen4ChatModel):
     backend: chat.Megakernel | chat.MegakernelSpec
     stops: set[int]
     max_len: int = 512
+
+    @property
+    def device(self) -> torch.device:
+        return self.backend.weights.embed.device
 
 
 def load_fixture() -> dict:
@@ -85,13 +90,16 @@ def main(
     rounds: Annotated[int, typer.Option(min=1)] = 5,
     json_out: Path | None = None,
 ):
-    geometry.check_device(torch.device("cuda"))
+    device = current_device()
+    geometry.check_device(device)
     fixture = load_fixture()
     cases = fixture["cases"]
     stops = set(fixture["stop_ids"])
-    print(f"Loading {checkpoint} on {torch.cuda.get_device_name()}", flush=True)
-    weights = ref.load_qwen4_weights(checkpoint)
-    cache = ref.Qwen4Cache.empty(weights.config, PretokenizedModel.max_len, weights.embed.device)
+    print(f"Loading {checkpoint} on {torch.cuda.get_device_name(device)}", flush=True)
+    weights = ref.load_qwen4_weights(checkpoint, device=device)
+    cache = ref.Qwen4Cache.empty(
+        weights.config, PretokenizedModel.max_len, device=weights.embed.device
+    )
     backends = {
         "plain": chat.Megakernel(weights, cache),
         "spec": chat.MegakernelSpec(weights, cache, mtp.load_mtp_weights(checkpoint, weights)),
@@ -103,6 +111,7 @@ def main(
             "rounds": rounds,
             "temperature": driver.GREEDY.temperature,
         },
+        device=weights.embed.device,
     )
     fp8 = weights.fp8
     output.update(

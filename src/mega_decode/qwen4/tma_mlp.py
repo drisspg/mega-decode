@@ -17,6 +17,7 @@ shared-expert addition.
 """
 
 import cutlass
+import torch
 from attn_gym.warpdrive import NamedBarrier
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
@@ -409,7 +410,14 @@ class TmaMlpKernel(TmaBlockKernel):
 
 class BlockMlpHalf(TmaBlockHalf):
     def __init__(
-        self, config, tokens: int, *, device="cuda", checked=False, leased=False, fp8=False
+        self,
+        config,
+        tokens: int,
+        *,
+        device: torch.device,
+        checked=False,
+        leased=False,
+        fp8=False,
     ):
         if (
             config.hc_count != 4

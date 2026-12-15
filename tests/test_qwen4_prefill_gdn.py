@@ -53,11 +53,11 @@ def prefill(fn, config, w, cache, x, splits):
 @torch.no_grad()
 def test_prefill_matches_oracle_layer_and_caches(name, splits):
     config = CONFIGS[name]
-    w = ref.random_weights(config, seed=11).layers[0].mixer
+    w = ref.random_weights(config, seed=11, device="cuda").layers[0].mixer
     rng = torch.Generator(device="cuda").manual_seed(7)
     x = torch.randn(sum(splits), config.hidden_size, device="cuda", generator=rng).bfloat16()
     # No indexed layers: a long cache costs only its token row.
-    test, oracle = (ref.Qwen4Cache.empty(config, 1 << 14) for _ in range(2))
+    test, oracle = (ref.Qwen4Cache.empty(config, 1 << 14, device="cuda") for _ in range(2))
     high_cache = fp32_copy(oracle)
     # Prefill from position 0 reads neither ring, and resumes read only rows it wrote.
     test.conv.fill_(float("nan"))
@@ -102,8 +102,10 @@ def test_prompt_lengths_reuse_a_bounded_set_of_kernels(requires_sm100):
     whole time tiles; the rule's with whether a state enters and with the length regime (short
     sequences scan whole, long ones chain pieces); neither with the exact length. The pointwise
     fusions take every length above one, and every layer's weights."""
-    layers = [ref.random_weights(CONFIG, seed=seed).layers[0].mixer for seed in (5, 6)]
-    cache = ref.Qwen4Cache.empty(CONFIG, 1 << 15)
+    layers = [
+        ref.random_weights(CONFIG, seed=seed, device="cuda").layers[0].mixer for seed in (5, 6)
+    ]
+    cache = ref.Qwen4Cache.empty(CONFIG, 1 << 15, device="cuda")
     rng = torch.Generator(device="cuda").manual_seed(3)
 
     def feed(w, lengths):

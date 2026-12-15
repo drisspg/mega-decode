@@ -37,6 +37,8 @@ class CountingBackend:
 
 
 class FakeModel:
+    device = torch.device("cuda")
+
     def __init__(self, stop_at: int):
         self.backend = CountingBackend(stop_at)
         self.label, self.max_len, self.stops = "fake", 1024, {STOP}
@@ -76,6 +78,73 @@ def test_quiet_libraries_pins_fp_fusion_and_hides_linear_tma_reports(monkeypatch
         )
     assert [str(w.message).endswith("kernel.py:12)") for w in record] == [True]
     assert os.environ["TRITON_DEFAULT_FP_FUSION"] == (preset or "1")
+
+
+def test_decode_graph_follows_the_resident_position(monkeypatch, cuda_on_cpu):
+    """The decode buffers, warm-up and capture use the device holding ``Chat.pos``, not the
+    model's device specifier, which an index-less "cuda" would resolve again on each call. That
+    device is made current, over another, through warm-up and capture, both on a side stream
+    there."""
+    current, on_stream, seen = ["another"], [False], []
+
+    @contextmanager
+    def select(device):
+        previous, current[0] = current[0], device
+        yield
+        current[0] = previous
+
+    class Stream:
+        def __init__(self, device, role="side"):
+            self.device, self.role = device, role
+
+        def wait_stream(self, other):
+            seen.append(("wait", self.role, other.role, self.device))
+
+    @contextmanager
+    def side_stream(stream):
+        on_stream[0] = stream
+        yield
+        on_stream[0] = False
+
+    class Graph:
+        replay = None
+
+    @contextmanager
+    def capture(graph, *, stream):
+        seen.append(("graph", current[0], stream.device))
+        yield
+        seen.append(("end", current[0], stream.device))
+
+    def step(token, pos):
+        seen.append(("step", current[0], bool(on_stream[0])))
+        return torch.zeros(VOCAB, device=pos.device)
+
+    monkeypatch.setattr(torch.cuda, "device", select)
+    monkeypatch.setattr(torch.cuda, "Stream", Stream)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda device=None: Stream(current[0] if device is None else device, "current"),
+    )
+    monkeypatch.setattr(torch.cuda, "stream", side_stream)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Graph)
+    monkeypatch.setattr(torch.cuda, "graph", capture)
+    backend = SimpleNamespace(capturable=True, step=step)
+    chat = Chat(SimpleNamespace(device=torch.device("cuda"), backend=backend, max_len=1024))
+    chat.decoder(Sampling())
+    resident = chat.pos.device
+    assert cuda_on_cpu.requested == [torch.device("cuda")]  # Chat.pos alone
+    # The side stream waits for the current one, warms up, is waited on, then captures.
+    order = [event for i, event in enumerate(seen) if i == 0 or event != seen[i - 1]]
+    assert order == [
+        ("wait", "side", "current", resident),
+        ("step", resident, True),
+        ("wait", "current", "side", resident),
+        ("graph", resident, resident),
+        ("step", resident, False),  # torch.cuda.graph selects its stream itself
+        ("end", resident, resident),
+    ]
+    assert current == ["another"]
 
 
 def test_failed_incremental_prefill_invalidates_prefix():
@@ -306,7 +375,7 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
         current = other
         lengths.append(len(out))
 
-    cuda = SimpleNamespace(current_stream=lambda *_: current, stream=use)
+    cuda = SimpleNamespace(current_stream=lambda device=None: current, stream=use)
     runtime = SimpleNamespace(cuda=cuda, empty_like=lambda *args, **kwargs: Readback())
     monkeypatch.setattr(chat_module, "torch", runtime)
     chat = Chat.__new__(Chat)
@@ -361,7 +430,7 @@ def test_failed_callback_rebuilds_rolling_cache(monkeypatch, capturable):
         return F.one_hot(torch.tensor((previous + token + 1) % VOCAB), VOCAB).float()
 
     stream = SimpleNamespace(synchronize=lambda: None)
-    cuda = SimpleNamespace(current_stream=lambda *_: stream, stream=nullcontext)
+    cuda = SimpleNamespace(current_stream=lambda device=None: stream, stream=nullcontext)
     monkeypatch.setattr(
         chat_module, "torch", SimpleNamespace(cuda=cuda, empty_like=lambda t, **_: t.clone())
     )
@@ -392,7 +461,7 @@ def test_disconnected_prefill_can_checkpoint_and_keep_the_prompt(monkeypatch):
     chat = Chat.__new__(Chat)
     chat.cached = []
     stream = SimpleNamespace(synchronize=lambda: None)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: stream)
     chat.model = SimpleNamespace(
         backend=None, max_len=32, prefill=lambda ids, start: torch.tensor([1.0])
     )

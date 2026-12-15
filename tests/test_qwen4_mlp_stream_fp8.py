@@ -180,10 +180,10 @@ def test_streamed_fp8_mlp_half_matches_the_oracle(experts, checked, hidden, widt
         moe_intermediate_size=width, shared_intermediate_size=width,
         layer_types=(ref.LINEAR,), ple_layers=(),
     )  # fmt: skip
-    layer = ref.random_weights(c, seed=2).layers[0]
+    layer = ref.random_weights(c, seed=2, device="cuda").layers[0]
     # Exact dots in any summation order: the kernel must match the oracle bit for bit.
     moe = sparse_moe(layer.moe)
-    bf16, fp8 = MlpHalf(c), MlpHalf(c, fp8=True, checked=checked)
+    bf16, fp8 = MlpHalf(c, device="cuda"), MlpHalf(c, fp8=True, checked=checked, device="cuda")
     assert fp8.launch.op.stream_fp8 and fp8.launch.op.get_name().endswith("_fp8a")
     h = streams(c)
     out, reference = torch.empty_like(h), torch.empty_like(h)
@@ -202,7 +202,7 @@ def test_streamed_fp8_mlp_half_matches_the_oracle(experts, checked, hidden, widt
         )  # fmt: skip
     check_experts(c, fp8, moe, exact=True)
     expected = torch.empty_like(h)
-    Mixer(c).inject(
+    Mixer(c, device="cuda").inject(
         h, fp8.launch.values("y").bfloat16(), fp8.launch.values("inject").bfloat16(), expected
     )
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
@@ -220,9 +220,9 @@ def test_streamed_fp8_down_ignores_stale_nan_lanes():
         shared_intermediate_size=256, num_experts=1, experts_per_token=1,
         layer_types=(ref.LINEAR,), ple_layers=(),
     )  # fmt: skip
-    layer = ref.random_weights(c).layers[0]
+    layer = ref.random_weights(c, device="cuda").layers[0]
     moe = sparse_moe(layer.moe)
-    stage = MlpHalf(c, fp8=True)
+    stage = MlpHalf(c, fp8=True, device="cuda")
     launch = stage.launch
     # On one CTA, shared gate/up gathers 512 mixed values into X. Routed down then overwrites
     # only the first 256; its TMA weights are zero-filled opposite the stale NaNs in X.
@@ -247,9 +247,9 @@ def test_streamed_fp8_down_ignores_stale_nan_lanes():
 @torch.no_grad()
 def test_streamed_fp8_mlp_half_dense_weights_in_a_graph():
     c = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=())
-    layer = fp8_layer(ref.random_weights(c, seed=3).layers[0])
+    layer = fp8_layer(ref.random_weights(c, seed=3, device="cuda").layers[0])
     moe = layer.moe
-    stage = MlpHalf(c, fp8=True)
+    stage = MlpHalf(c, fp8=True, device="cuda")
     h = streams(c)
     out = torch.empty_like(h)
     stage(layer.mlp_hc, moe, h, out)
@@ -276,19 +276,23 @@ def test_streamed_fp8_mlp_half_dense_weights_in_a_graph():
 @pytest.mark.parametrize("linear", [True, False], ids=["gdn", "indexed"])
 def test_checked_fp8_visit_matches_both_halves_on_replay(linear):
     c = ref.KERNEL_TEST_CONFIG
-    layer = fp8_layer(ref.random_weights(c).layers[0 if linear else 3])
+    layer = fp8_layer(ref.random_weights(c, device="cuda").layers[0 if linear else 3])
     h = torch.empty(c.hc_size, dtype=torch.bfloat16, device="cuda")
     split, expected, actual = (torch.empty_like(h) for _ in range(3))
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
     max_len = 8
-    half = gdn_half.GdnHalf(c) if linear else indexed_half.IndexedHalf(c, max_len=max_len)
-    mlp = MlpHalf(c, fp8=True)
-    visit = Visit(c, linear=linear, max_len=max_len, fp8=True, checked=True)
+    half = (
+        gdn_half.GdnHalf(c, device="cuda")
+        if linear
+        else indexed_half.IndexedHalf(c, max_len=max_len, device="cuda")
+    )
+    mlp = MlpHalf(c, fp8=True, device="cuda")
+    visit = Visit(c, linear=linear, max_len=max_len, fp8=True, checked=True, device="cuda")
     graph = torch.cuda.CUDAGraph()
     assert visit.launch.op.get_name().endswith("_fp8a")
     caches = []
     for _ in range(2):
-        cache = ref.Qwen4Cache.empty(c, max_len)
+        cache = ref.Qwen4Cache.empty(c, max_len, device="cuda")
         caches.append(
             (cache.conv[0], cache.state[0])
             if linear
@@ -318,9 +322,9 @@ def test_checked_fp8_visit_matches_both_halves_on_replay(linear):
 @torch.no_grad()
 def test_fp8_runner_visits_match_halves():
     c = ref.KERNEL_TEST_CONFIG
-    base = ref.random_weights(c, seed=0)
+    base = ref.random_weights(c, seed=0, device="cuda")
     weights = replace(base, layers=tuple(fp8_layer(layer) for layer in base.layers))
-    caches = [ref.Qwen4Cache.empty(c, 16) for _ in range(2)]
+    caches = [ref.Qwen4Cache.empty(c, 16, device="cuda") for _ in range(2)]
     halves, visits = (
         Qwen4Megakernel(weights, cache, layer_mode=mode)
         for cache, mode in zip(caches, ("halves", "visit"))
@@ -344,10 +348,10 @@ def test_fp8_runner_visits_match_halves():
 @pytest.mark.parametrize("layer_mode", ["halves", "visit"])
 def test_fp8_decode_steps_match_the_w8a8_oracle(layer_mode):
     c = ref.KERNEL_TEST_CONFIG
-    base = ref.random_weights(c)
+    base = ref.random_weights(c, device="cuda")
     weights = replace(base, layers=tuple(fp8_layer(layer) for layer in base.layers))
     weights_fp32 = fp32_copy(weights)
-    baseline, cache = (ref.Qwen4Cache.empty(c, 16) for _ in range(2))
+    baseline, cache = (ref.Qwen4Cache.empty(c, 16, device="cuda") for _ in range(2))
     decoder = Qwen4Megakernel(weights, cache, layer_mode=layer_mode)
     token = torch.zeros(1, device="cuda", dtype=torch.int64)
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)

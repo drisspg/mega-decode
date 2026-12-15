@@ -8,8 +8,9 @@ The warps share neither state nor scratch: stream order publishes a completed to
 from dataclasses import dataclass
 
 import cutlass
+import torch
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
@@ -20,6 +21,7 @@ from mega_decode.megakernel.regmath import (
     store_vec,
     warp_transpose_reduce,
 )
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 K_HEADS, V_HEADS, DIM = 16, 32, 128
 STRIPE = 8
@@ -164,7 +166,7 @@ class GdnStateKernel(WarpSpecialized):
 def compile_state_kernel(op: GdnStateKernel):
     vec = make_fake_compact_tensor
     gates = vec(BFloat16, (V_HEADS,), assumed_align=2)
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         gates,
         gates,
@@ -180,7 +182,7 @@ def compile_state_kernel(op: GdnStateKernel):
 class GdnState:
     """HF-layout one-token GDN update. Buffers are compact, and the ring has ≥2 slots."""
 
-    def __init__(self, config, *, device, checked: bool = False):
+    def __init__(self, config, *, device: torch.device, checked: bool = False):
         dims = (
             config.linear_k_heads,
             config.linear_v_heads,

@@ -19,6 +19,7 @@ from transformers import PreTrainedTokenizerBase
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat, ref
 
 LENGTHS = [2048, 8192, 32768, 131072]
@@ -122,16 +123,17 @@ def main(
     lengths = length or LENGTHS
     if len(set(lengths)) != len(lengths):
         raise ValueError("specify each prompt length only once")
+    device = current_device()
     options = chat.check_options(
-        str(checkpoint), chat.DEFAULT_BACKEND, CAPACITY, 0.0, False, None, None
+        str(checkpoint), chat.DEFAULT_BACKEND, CAPACITY, 0.0, False, None, None, device=device
     )
-    torch.cuda.reset_peak_memory_stats()
-    model = chat.load_chat_model(checkpoint, options)
+    torch.cuda.reset_peak_memory_stats(device)
+    model = chat.load_chat_model(checkpoint, options, device=device)
     conversation = driver.Chat(model)
     load_memory = {
-        "allocated_bytes": torch.cuda.memory_allocated(),
-        "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
-        "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+        "allocated_bytes": torch.cuda.memory_allocated(device),
+        "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+        "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
     }
     if prepare:
         driver.prepare(conversation, options.sampling)
@@ -146,33 +148,35 @@ def main(
             "samples_per_length": samples,
             "server_prepared": prepare,
         },
+        device=model.device,
     )
     output["load_memory"] = load_memory
     print(
-        f"{chat.__file__}: loaded {checkpoint.name} on {torch.cuda.get_device_name()}", flush=True
+        f"{chat.__file__}: loaded {checkpoint.name} on {torch.cuda.get_device_name(device)}",
+        flush=True,
     )
     rows = output["lengths"] = {}
     for n, ids in cases.items():
         conversation.restart()
         print(f"Warming {n} tokens", flush=True)
-        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.reset_peak_memory_stats(device)
         warm, count = conversation.prefill(ids)
         expected = warm.cpu()
         if count != n or not expected.isfinite().all():
             raise ValueError(f"invalid warm prefill at {n} tokens")
-        warm_peak = torch.cuda.max_memory_allocated()
-        warm_reserved = torch.cuda.max_memory_reserved()
+        warm_peak = torch.cuda.max_memory_allocated(device)
+        warm_reserved = torch.cuda.max_memory_reserved(device)
         del warm
-        allocated_before = torch.cuda.memory_allocated()
+        allocated_before = torch.cuda.memory_allocated(device)
         times = []
         started_at = time.time()  # correlate with externally sampled GPU clocks/power
-        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.reset_peak_memory_stats(device)
         for _ in range(samples):
             conversation.restart()
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device)
             start = time.perf_counter()
             logits, count = conversation.prefill(ids)
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(device)
             times.append(time.perf_counter() - start)
             actual = logits.cpu()
             if count != n or not torch.equal(actual.view(torch.int32), expected.view(torch.int32)):
@@ -186,10 +190,10 @@ def main(
             "allocated_before_bytes": allocated_before,
             "warm_peak_allocated_bytes": warm_peak,
             "warm_peak_reserved_bytes": warm_reserved,
-            "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
-            "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(device),
             "ids_sha256": hashlib.sha256(
-                torch.tensor(ids, dtype=torch.int32).numpy().tobytes()
+                torch.tensor(ids, dtype=torch.int32, device="cpu").numpy().tobytes()
             ).hexdigest(),
         }
         row["last_logits_sha256"] = hashlib.sha256(actual.numpy().tobytes()).hexdigest()

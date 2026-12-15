@@ -14,9 +14,11 @@ def test_leased_block_kernels_reuse_compiles_across_contexts(requires_sm100, rel
     config = replace(
         ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR, ref.INDEXED), ple_layers=(), num_experts=8
     )
-    weights = ref.random_weights(config, seed=34)
+    weights = ref.random_weights(config, seed=34, device="cuda")
     # Both caches span the first sparse selection; only the longer one's table has merge jobs.
-    small, large = (ref.Qwen4Cache.empty(config, capacity) for capacity in (2052, 8196))
+    small, large = (
+        ref.Qwen4Cache.empty(config, capacity, device="cuda") for capacity in (2052, 8196)
+    )
     rng = torch.Generator(device="cuda").manual_seed(7)
     for name in ("k", "v", "index_k", "index_groups"):
         history, longer = getattr(small, name), getattr(large, name)

@@ -32,12 +32,12 @@ def test_commit_kv_replay(h, heads, layers, tokens):
         model = MuseGlimmerAssistantModel._from_config(config, dtype=torch.bfloat16).eval()
     for layer in model.layers:
         layer.self_attn.k_norm.weight.uniform_(0.25, 1.5)
-    cache = ref.Cache.empty(config, 1031)
+    cache = ref.Cache.empty(config, 1031, device="cuda")
     commit = CommitKV(model, cache, tokens)
     x = torch.randn(tokens, h, device="cuda", dtype=torch.bfloat16)
     stride = 2 if tokens == 7 else 1
     positions = torch.arange(tokens * stride, device="cuda")[::stride]
-    graph = capture(lambda: commit(x, positions), reps=1).graph
+    graph = capture(lambda: commit(x, positions), reps=1, device=x.device).graph
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
         graph.replay()
         torch.cuda.synchronize()

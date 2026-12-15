@@ -102,7 +102,7 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monk
     # The final tap is the residual before the model's output norm.
     hf.norm = torch.nn.Identity()
     precise = copy.deepcopy(hf).double()
-    cache = ref.Cache.empty(config, 48)
+    cache = ref.Cache.empty(config, 48, device="cuda")
     ordinary = runner.Target(ref.weights_from_state_dict(config, state), cache, 16, TAPS)
     projection_names = [name for name in state if name.endswith("_proj.weight")]
     for name in projection_names:

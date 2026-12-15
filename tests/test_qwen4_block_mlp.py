@@ -14,7 +14,7 @@ def mlp_layer(experts):
     config = replace(
         ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=(), num_experts=experts
     )
-    layer = ref.random_weights(config, seed=17).layers[0]
+    layer = ref.random_weights(config, seed=17, device="cuda").layers[0]
     return config, layer.mlp_hc, layer.moe
 
 
@@ -67,7 +67,7 @@ def test_block_routes_overlap_and_replay(requires_sm100, tokens, experts, checke
     w.gate_up.masked_fill_(unused[:, None, None], torch.nan)
     w.down.masked_fill_(unused[:, None, None], torch.nan)
 
-    stage = BlockMlpHalf(c, tokens, checked=checked)
+    stage = BlockMlpHalf(c, tokens, checked=checked, device="cuda")
     out = torch.empty_like(h)
     stage(hc, w, h, out)
     torch.cuda.synchronize()
@@ -117,7 +117,7 @@ def test_block_expert_sum_rounds_in_ascending_id_order(requires_sm100):
     w.down[:8].zero_()
     w.down[:8, :, 0] = w.down.new_tensor([512, 1, 1, -512, 0, 0, 0, 0])[:, None]
     w.shared_down.zero_()
-    stage = BlockMlpHalf(c, 2)
+    stage = BlockMlpHalf(c, 2, device="cuda")
     out = torch.empty_like(h)
     stage(hc, w, h, out)
     assert torch.equal(out, h)

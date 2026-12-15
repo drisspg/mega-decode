@@ -6,6 +6,7 @@ inject publishes its residual features and the MLP mixer waits on those features
 grid barrier. PLE (when present) precedes this launch and the final mixer/head follow it.
 """
 
+import torch
 from attn_gym.warpdrive.cache import jit_cache
 
 from mega_decode.qwen4 import common, gdn_half, geometry, indexed_half, mlp_half
@@ -61,7 +62,14 @@ class Visit:
     """
 
     def __init__(
-        self, config, *, linear: bool, max_len: int, device="cuda", checked=False, fp8=False
+        self,
+        config,
+        *,
+        linear: bool,
+        max_len: int,
+        device: torch.device,
+        checked=False,
+        fp8=False,
     ):
         if fp8 and not geometry.streams_fp8(device):
             raise ValueError("FP8 visits require SM100")

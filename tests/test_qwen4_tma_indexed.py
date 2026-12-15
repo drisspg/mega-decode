@@ -22,15 +22,15 @@ def test_two_layers_rewind_across_attention_split(tokens, checked):
     torch.manual_seed(0)
     cfg = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), num_experts=8)
     capacity = 40
-    half = BlockIndexedHalf(cfg, tokens, max_len=capacity, checked=checked)
+    half = BlockIndexedHalf(cfg, tokens, max_len=capacity, checked=checked, device="cuda")
     ((compile_fn, op),) = half.kernels()
     compile_fn(op)
     assert op.checks().channels["w"].tma == "verified"
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
     cases = []
     for seed in (45, 48):
-        layer = ref.random_weights(cfg, seed=seed).layers[0]
-        cache = ref.Qwen4Cache.empty(cfg, capacity)
+        layer = ref.random_weights(cfg, seed=seed, device="cuda").layers[0]
+        cache = ref.Qwen4Cache.empty(cfg, capacity, device="cuda")
         args = tuple(x[0] for x in (cache.k, cache.v, cache.index_k, cache.index_groups))
         h = cache.k.new_empty((tokens, cfg.hc_size))
         cases.append((layer.attn_hc, layer.mixer, args, h, torch.empty_like(h)))

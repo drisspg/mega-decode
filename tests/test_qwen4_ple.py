@@ -32,8 +32,8 @@ def assert_in_budget(actual, eager, high):
 
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])
 def test_decode_ple_and_rewind(checked):
-    w = ref.random_weights(CFG, seed=42).layers[CFG.ple_layers[0]].ple
-    stage = Ple(CFG, checked=checked)
+    w = ref.random_weights(CFG, seed=42, device="cuda").layers[CFG.ple_layers[0]].ple
+    stage = Ple(CFG, checked=checked, device="cuda")
     if checked:  # Include signed, overflowing int64 hashes in the checked build.
         w = replace(w, multipliers=torch.tensor([2**62 + 11, -2000029, 3000017], device="cuda"))
     w32 = replace(
@@ -121,7 +121,7 @@ def test_ple_rounding_on_exact_projections(fp8):
         x = w.table.flatten()
     h = torch.cat([x, -2 * x, torch.zeros_like(x), x.roll(1) / 8])
     out = torch.empty_like(h)
-    stage = Ple(CFG, fp8=fp8)
+    stage = Ple(CFG, fp8=fp8, device="cuda")
     stage(w, h, tokens, ring, pos, out)
     assert torch.equal(stage.embed, x)
     expected = h + ref.ple(CFG, w, cache, 0, h[None], pos.long(), 11)[0]

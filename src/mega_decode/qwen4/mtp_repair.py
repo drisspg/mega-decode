@@ -191,49 +191,50 @@ class MTPRepair:
         h_in, h_proj, e_in, e_proj, low, proj = (
             x[:t] for x in (self.h_in, self.h_proj, self.e_in, self.e_proj, self.low, self.proj)
         )
-        _prepare[(t, 2)](
-            features,
-            positions,
-            ctx.target_tokens,
-            w.decoder.embed,
-            ctx.features,
-            w.pre_fc_norm_hidden,
-            w.pre_fc_norm_embedding,
-            h_in,
-            e_in,
-            *features.stride(),
-            positions.stride(0),
-            h,
-            n * h,
-            ctx.features.shape[0],
-            c.rms_eps,
-        )
-        torch.mm(h_in.view(-1, h), w.fc_hidden.T, out=h_proj.view(-1, h))
-        torch.mm(e_in, w.fc_embedding.T, out=e_proj)
-        _fuse_norm[(t, n)](h_proj, e_proj, hc.norm, h_in, h, n, c.rms_eps)
-        torch.mm(h_in, hc.down.T, out=low)
-        _silu[(t,)](low, n, c.hc_lowrank, triton.next_power_of_2(c.hc_lowrank))
-        torch.mm(low, hc.up.T, out=h_proj)
-        _mix[(t, h // 128)](h_proj, h_in, e_in, h, n, 128)
-        torch.mm(e_in, self.keys, out=proj)
-        # At worst the first token fills the last slot of a group.
-        groups = min(cache.max_len // c.index_group, 1 + triton.cdiv(t - 1, c.index_group))
-        _write_cache[(t * c.num_kv_heads + groups,)](
-            proj,
-            positions,
-            a.k_norm,
-            a.index_k_norm,
-            self.freq,
-            cache.k,
-            cache.v,
-            cache.index_k,
-            cache.index_groups,
-            cache.max_len,
-            t,
-            c.num_kv_heads,
-            c.head_dim,
-            c.index_head_dim,
-            c.rotary_dim,
-            c.index_group,
-            c.rms_eps,
-        )
+        with torch.cuda.device(features.device):
+            _prepare[(t, 2)](
+                features,
+                positions,
+                ctx.target_tokens,
+                w.decoder.embed,
+                ctx.features,
+                w.pre_fc_norm_hidden,
+                w.pre_fc_norm_embedding,
+                h_in,
+                e_in,
+                *features.stride(),
+                positions.stride(0),
+                h,
+                n * h,
+                ctx.features.shape[0],
+                c.rms_eps,
+            )
+            torch.mm(h_in.view(-1, h), w.fc_hidden.T, out=h_proj.view(-1, h))
+            torch.mm(e_in, w.fc_embedding.T, out=e_proj)
+            _fuse_norm[(t, n)](h_proj, e_proj, hc.norm, h_in, h, n, c.rms_eps)
+            torch.mm(h_in, hc.down.T, out=low)
+            _silu[(t,)](low, n, c.hc_lowrank, triton.next_power_of_2(c.hc_lowrank))
+            torch.mm(low, hc.up.T, out=h_proj)
+            _mix[(t, h // 128)](h_proj, h_in, e_in, h, n, 128)
+            torch.mm(e_in, self.keys, out=proj)
+            # At worst the first token fills the last slot of a group.
+            groups = min(cache.max_len // c.index_group, 1 + triton.cdiv(t - 1, c.index_group))
+            _write_cache[(t * c.num_kv_heads + groups,)](
+                proj,
+                positions,
+                a.k_norm,
+                a.index_k_norm,
+                self.freq,
+                cache.k,
+                cache.v,
+                cache.index_k,
+                cache.index_groups,
+                cache.max_len,
+                t,
+                c.num_kv_heads,
+                c.head_dim,
+                c.index_head_dim,
+                c.rotary_dim,
+                c.index_group,
+                c.rms_eps,
+            )

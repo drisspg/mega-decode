@@ -114,7 +114,7 @@ def tiny_weights() -> ref.Qwen4Weights:
         moe_intermediate_size=32, shared_intermediate_size=32, ple_layers=(0,),
         ple_embed_dim=64, heads_per_ngram=1,
     )  # fmt: skip
-    return ref.random_weights(config, seed=123)
+    return ref.random_weights(config, seed=123, device="cuda")
 
 
 def fp8_layer(layer: ref.LayerWeights) -> ref.LayerWeights:

@@ -25,7 +25,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
@@ -53,6 +53,7 @@ from mega_decode.megakernel.ring import (
     tma_partition,
     weight_stages,
 )
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv, input_row
 
 
@@ -203,7 +204,7 @@ class Route(WarpSpecialized):
 @jit_cache
 def compile_route(op: Route):
     fake = make_fake_compact_tensor
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         fake(BFloat16, (op.experts,)),
         fake(BFloat16, (1, op.hidden)),
@@ -341,7 +342,7 @@ def compile_experts(op: ExpertRows):
         dims, shared, shared_up, x, y = (e, 2 * i, h), (i, h), fake(BFloat16, (i, h)), (h,), i
     else:
         dims, shared, shared_up, x, y = (e, h, i), (h, i), None, (k + 1, i), h
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         fake(BFloat16, dims),
         fake(BFloat16, shared),
@@ -399,7 +400,7 @@ class Reduce(WarpSpecialized):
 def compile_reduce(op: Reduce):
     h = cute.sym_int(divisibility=128)
     fake = make_fake_compact_tensor
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op, fake(BFloat16, (op.k + 1, h)), fake(BFloat16, (op.k + 1,)), fake(BFloat16, (h,))
     )
 
@@ -407,7 +408,7 @@ def compile_reduce(op: Reduce):
 class Moe:
     """A one-token MoE stage. Scratch is private to this decoder, reused across layers."""
 
-    def __init__(self, config, *, device="cuda", checked=False):
+    def __init__(self, config, *, device: torch.device, checked=False):
         h, i = config.hidden_size, config.moe_intermediate_size
         k, e = config.experts_per_token, config.num_experts
         if h <= 0 or i <= 0 or h % TILE_K or i % TILE_K or 2 * e * i * h >= 2**31:

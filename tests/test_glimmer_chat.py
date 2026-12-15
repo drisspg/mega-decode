@@ -16,7 +16,7 @@ from transformers import (
 )
 from typer.testing import CliRunner
 
-from mega_decode import cli
+from mega_decode import cli, runtime
 from mega_decode.glimmer import chat, dflash, ref, runner, serve
 from mega_decode.megakernel import chat as driver
 
@@ -30,7 +30,7 @@ class Loaded(Exception):
     [(["--backend", "megakernel"], False), ([], True)],
     ids=["target-only", "speculative"],
 )
-def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, backend, drafted):
+def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, backend, drafted):
     """From the CLI to Glimmer's chat model: --max-len sizes the target's cache and the
     drafter's, only the speculative backend loads a DFlash drafter, which shares its verify width
     and taps with the target, --reasoning-effort reaches the prompts and the sampling options the
@@ -52,16 +52,15 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, backend, dra
     def target(weights, cache, tokens=1, taps=()):
         return ("target", cache.max_len, tokens, taps)
 
-    def load(family, model, options, **_):
+    def load(family, model, options, *, device, revision=None):
         assert options.sampling == driver.Sampling(0.7, 5, 0.9)
-        raise Loaded(family.load_chat_model(Path(model), options))
+        raise Loaded(family.load_chat_model(Path(model), options, device=device))
 
     def prompt_ids(tokenizer, messages, effort):
         efforts.append(effort)
         return [0]
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+    fake_gpu((10, 0))
     monkeypatch.setattr(driver, "load_chat", load)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
     monkeypatch.setattr(ref, "load_weights", lambda *_, **__: weights)
@@ -146,7 +145,7 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
         verify_tokens=width if spec else None,
         reasoning_effort="high",
     )
-    model = chat.load_chat_model(checkpoint, options)
+    model = chat.load_chat_model(checkpoint, options, device=torch.device("cuda"))
     live = driver.Chat(model)
     model.stops = set()
     driver.prepare(live, driver.GREEDY)
@@ -160,7 +159,7 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
         from mega_decode.glimmer.dflash import DFlash
         from mega_decode.glimmer.runner import Target
 
-        cache = ref.Cache.empty(model.weights.config, model.max_len)
+        cache = ref.Cache.empty(model.weights.config, model.max_len, device=model.device)
         other = DFlash(checkpoint / "assistant", model.weights, model.max_len, width)
         target = Target(model.weights, cache, width, other.taps)
         for start in range(0, len(ids), chat.CHUNK):
@@ -200,3 +199,73 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
     assert live.generate(followup, 5, driver.GREEDY, lambda *_: None).tokens == resumed.tokens
     sampled = live.generate(ids, 4, driver.Sampling(1.0, 8, 0.95), lambda *_: None)
     assert len(sampled.tokens) == 4 and all(0 <= t < 256 for t in sampled.tokens)
+
+
+def test_profile_loads_the_pinned_target_on_the_current_gpu(gpus, monkeypatch, tmp_path):
+    """The served profile downloads the target at its pin and loads it on the current GPU."""
+    hub = pytest.importorskip("huggingface_hub")
+    gpus({0: (10, 0), 1: (10, 0)}, current=1)
+    downloads = []
+
+    def snapshot_download(repo, *, revision, **_):
+        downloads.append((repo, revision))
+        return str(tmp_path)
+
+    monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(
+        chat, "GlimmerChatModel", lambda *_, device: SimpleNamespace(device=device)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(driver, "Chat", lambda model: SimpleNamespace(model=model))
+    monkeypatch.setattr(driver, "prepare", lambda session, sampling: None)
+    session = runtime.profile("glimmer").load()
+    assert downloads == [(serve.MODEL, chat.REVISION)]
+    assert session.model.device == torch.device("cuda", 1)
+
+
+def test_chat_model_builds_on_its_device_with_the_pinned_assistant(monkeypatch, tmp_path):
+    """The model's device reaches the weights, the B200 packing check and the cache, and a
+    checkpoint without assistant/ downloads the assistant at its pin."""
+    hub = pytest.importorskip("huggingface_hub")
+    device = torch.device("cuda", 1)
+    placed = {}
+    downloads = []
+
+    def properties(device):
+        placed["packing"] = device
+        return SimpleNamespace(major=10, minor=0, multi_processor_count=148)
+
+    def load_weights(checkpoint, *, device, pack_if):
+        placed["weights"] = device
+        assert pack_if(MuseGlimmerTextConfig())  # the 30B target's shape
+        return SimpleNamespace(config=None, embed=SimpleNamespace(device=device))
+
+    def empty(config, max_len, *, device):
+        placed["cache"] = device
+        return SimpleNamespace(k=SimpleNamespace(device=device))
+
+    def snapshot_download(repo, *, revision, **_):
+        downloads.append((repo, revision))
+        return str(tmp_path / "assistant-snapshot")
+
+    monkeypatch.setattr(
+        AutoTokenizer,
+        "from_pretrained",
+        lambda *_: SimpleNamespace(eos_token_id=1, convert_tokens_to_ids=lambda _: 2),
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
+    monkeypatch.setattr(ref, "load_weights", load_weights)
+    monkeypatch.setattr(ref.Cache, "empty", empty)
+    monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
+    monkeypatch.setattr(dflash, "DFlash", lambda *_: SimpleNamespace(taps=(0,)))
+    monkeypatch.setattr(
+        runner,
+        "Target",
+        lambda weights, cache, *_: SimpleNamespace(cache=cache, tokens=16, fast_head=False),
+    )
+    monkeypatch.setattr(chat, "SpecStep", lambda target, drafter, **_: None)
+    options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)
+    model = chat.load_chat_model(tmp_path, options, device=device)
+    assert model.device == device
+    assert placed == {"weights": device, "packing": device, "cache": device}
+    assert downloads == [(chat.ASSISTANT, chat.ASSISTANT_REVISION)]

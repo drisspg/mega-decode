@@ -662,7 +662,7 @@ class IndexedWorkspace:
     arguments. Only the group scores, the selection tree and its node and stripe flags scale
     with ``max_len``."""
 
-    def __init__(self, config, *, max_len: int, device, tokens: int | None = None):
+    def __init__(self, config, *, max_len: int, device: torch.device, tokens: int | None = None):
         if (
             config.hidden_size,
             config.num_q_heads,
@@ -691,9 +691,12 @@ class IndexedWorkspace:
         def flags(size):
             return torch.zeros((*prefix, size), dtype=torch.int32, device=device)
 
+        irows = empty(sum(PROJ_WIDTHS))
+        # Shared per device: key it by the allocated one, not a specifier like "cuda".
+        ifreq = ref.inverse_frequencies(config.rope_theta, config.rotary_dim, irows.device)
         self.buffers = {
-            "ifreq": ref.inverse_frequencies(config.rope_theta, config.rotary_dim, device),
-            "irows": empty(sum(PROJ_WIDTHS)),
+            "ifreq": ifreq,
+            "irows": irows,
             "iq": empty(HEADS, DIM),
             "igate": empty(HEADS * DIM),
             "iiq": empty(INDEX_HEADS, INDEX_DIM),
@@ -735,7 +738,7 @@ class IndexedWorkspace:
 class IndexedHalf:
     """One persistent launch for a layer's indexed-attention half. Reuse on one stream."""
 
-    def __init__(self, config, *, max_len: int, device="cuda", checked: bool = False):
+    def __init__(self, config, *, max_len: int, device: torch.device, checked: bool = False):
         self.workspace = IndexedWorkspace(config, max_len=max_len, device=device)
         op = IndexedKernel.get_or_build(
             config.hidden_size,

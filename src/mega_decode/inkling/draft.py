@@ -87,19 +87,19 @@ def rope_table(config: DSparkConfig, max_len: int, device) -> torch.Tensor:
 class DSparkMegakernel:
     """The DSpark drafter of ``weights`` as megakernel launches over a position-indexed cache
     of ``max_len`` positions, drafting ``num_drafts`` tokens (default the block's 7; ``k - 1``
-    for verify blocks of ``k``: the Markov steps past them are skipped). Calls must run one at
-    a time in stream order. ``trace``: compile the launches with that trace backend
-    (``"globaltimer"``)."""
+    for verify blocks of ``k``: the Markov steps past them are skipped). The cache, buffers and
+    launches go where the weights are (their LM head's device, as for ``InklingHeadMegakernel``),
+    so every launch reads one device's memory. Calls must run one at a time in stream order.
+    ``trace``: compile the launches with that trace backend (``"globaltimer"``)."""
 
     def __init__(
         self,
         weights: DSparkWeights,
         max_len: int,
         num_drafts: int | None = None,
-        device="cuda",
         trace: str | None = None,
     ):
-        c = weights.config
+        c, device = weights.config, weights.lm_head.device
         if c.block_size != TOKENS or c.head_dim != HEAD_DIM:
             raise ValueError(f"the draft launches need blocks of {TOKENS} and head dim {HEAD_DIM}")
         self.num_drafts = c.checked_drafts(num_drafts)
@@ -302,11 +302,13 @@ class MegakernelDrafter:
     (``dspark.speculative_generate``): host positions and tokens become device tensors."""
 
     def __init__(
-        self, weights: DSparkWeights, max_len: int, num_drafts: int | None = None, device="cuda"
+        self,
+        weights: DSparkWeights,
+        max_len: int,
+        num_drafts: int | None = None,
     ):
-        self.kernels = DSparkMegakernel(weights, max_len, num_drafts, device=device)
+        self.kernels = DSparkMegakernel(weights, max_len, num_drafts)
         self.num_drafts = self.kernels.num_drafts
-        self.device = device
 
     def commit(self, features: torch.Tensor, positions: torch.Tensor) -> None:
         self.kernels.commit_rows(features, int(positions[0]))
@@ -314,6 +316,7 @@ class MegakernelDrafter:
     def propose(self, anchor: int, pos: int) -> torch.Tensor:
         if pos + TOKENS > self.kernels.max_len:
             raise ValueError(f"a block at {pos} exceeds max_len {self.kernels.max_len}")
-        anchor_t = torch.tensor([anchor], device=self.device)
-        pos_t = torch.tensor([pos], device=self.device)
+        device = self.kernels.cache.k.device
+        anchor_t = torch.tensor([anchor], device=device)
+        pos_t = torch.tensor([pos], device=device)
         return self.kernels.propose(anchor_t, pos_t).clone()

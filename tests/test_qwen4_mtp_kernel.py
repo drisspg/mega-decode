@@ -33,7 +33,7 @@ def draft(requires_qwen4_gpu):
     config = replace(
         ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), vocab_size=64
     )
-    w = ref.random_weights(config, seed=51)
+    w = ref.random_weights(config, seed=51, device="cuda")
     h = config.hidden_size
     rng = torch.Generator(device=w.embed.device).manual_seed(23)
 

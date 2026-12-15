@@ -2,6 +2,7 @@
 
 import copy
 import json
+from dataclasses import fields
 
 import pytest
 import torch
@@ -59,6 +60,16 @@ def checkpoint(tiny_model, tmp_path):
     return tmp_path
 
 
+def test_weights_stage_onto_the_requested_gpu(checkpoint, tiny_model, cuda_on_cpu):
+    weights = ref.load_weights(checkpoint, device=torch.device("cuda", 1))
+    assert cuda_on_cpu.requested and set(cuda_on_cpu.requested) == {torch.device("cuda", 1)}
+    tensors = [weights.embed, weights.lm_head, weights.norm]
+    tensors += [getattr(layer, f.name) for layer in weights.layers for f in fields(layer)]
+    assert all(map(cuda_on_cpu.made_for_a_gpu, tensors))
+    expected = tiny_model.model.language_model.embed_tokens.weight
+    torch.testing.assert_close(weights.embed, expected, atol=0, rtol=0)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @torch.no_grad()
 def test_eager_chunks_and_decode_match_transformers(
@@ -94,7 +105,9 @@ def test_eager_chunks_and_decode_match_transformers(
                 )
 
 
-def test_packed_checkpoint_shares_prefill_weights(tmp_path, seed_cpu):
+@pytest.fixture
+def packable_checkpoint(tmp_path, seed_cpu):
+    """A one-layer checkpoint with packable projections, its config and its state dict."""
     config = MuseGlimmerTextConfig(
         num_hidden_layers=1,
         hidden_size=512,
@@ -115,7 +128,12 @@ def test_packed_checkpoint_shares_prefill_weights(tmp_path, seed_cpu):
     state[ref.TEXT_PREFIX + "layers.0.adapter.self_attn.q_proj.weight"] = torch.zeros(8, 512)
     save_file(state, tmp_path / "model.safetensors")
     (tmp_path / "config.json").write_text(json.dumps({"text_config": config.to_dict()}))
-    weights = ref.load_weights(tmp_path, "cpu", pack_if=lambda _: True)
+    return tmp_path, config, state
+
+
+def test_packed_checkpoint_shares_prefill_weights(packable_checkpoint):
+    checkpoint, config, state = packable_checkpoint
+    weights = ref.load_weights(checkpoint, device="cpu", pack_if=lambda _: True)
     ordinary = ref.weights_from_state_dict(config, state)
     for key, matrix in vars(ordinary.layers[0]).items():
         stored = getattr(weights.layers[0], key)
@@ -125,6 +143,34 @@ def test_packed_checkpoint_shares_prefill_weights(tmp_path, seed_cpu):
         torch.testing.assert_close(stored, matrix, rtol=0, atol=0)
     for key in ("embed", "lm_head"):
         assert torch.equal(getattr(weights, key), getattr(ordinary, key))
+
+
+def test_packed_projections_land_on_the_requested_device(packable_checkpoint):
+    """Packing happens after the transfer, so packed projections are on the device too."""
+    checkpoint, _, _ = packable_checkpoint
+    weights = ref.load_weights(checkpoint, device="meta", pack_if=lambda _: True)
+    layer = weights.layers[0]
+    packed = [getattr(layer, f.name) for f in fields(layer) if getattr(layer, f.name).ndim == 4]
+    assert len(packed) == 8 and {t.device for t in packed} == {torch.device("meta")}
+
+
+def test_packed_projections_load_onto_the_requested_gpu(
+    packable_checkpoint, cuda_on_cpu, monkeypatch
+):
+    """On GPU 1, every transfer names GPU 1, and each projection is packed from its copy there,
+    not from the checkpoint's host tensor."""
+    checkpoint, _, _ = packable_checkpoint
+    made_for_a_gpu = []
+
+    def pack_projection(tensor):
+        made_for_a_gpu.append(cuda_on_cpu.made_for_a_gpu(tensor))
+        return packing.pack_projection(tensor)
+
+    monkeypatch.setattr(ref, "pack_projection", pack_projection)
+    gpu1 = torch.device("cuda", 1)
+    ref.load_weights(checkpoint, device=gpu1, pack_if=lambda _: True)
+    assert made_for_a_gpu == [True] * 8
+    assert cuda_on_cpu.requested and set(cuda_on_cpu.requested) == {gpu1}
 
 
 def test_loader_rejects_non_bf16_decoder(tiny_model):
@@ -151,8 +197,8 @@ def assert_bf16_accuracy(actual: torch.Tensor, eager: torch.Tensor, precise: tor
 
 @torch.no_grad()
 def test_flash_prefill_suffix_rewrite_and_last_logits(requires_cuda, tiny_model, checkpoint):
-    weights = ref.load_weights(checkpoint)
-    cache = ref.Cache.empty(weights.config, 32)
+    weights = ref.load_weights(checkpoint, device="cuda")
+    cache = ref.Cache.empty(weights.config, 32, device="cuda")
     cache.k.fill_(torch.nan)
     cache.v.fill_(torch.nan)
     ids = torch.randint(3, weights.config.vocab_size, (19,)).cuda()

@@ -40,6 +40,9 @@ from .qwen4_tiny import (
     tiny_weights,
 )
 
+# check_options validates the reference backend without touching its device.
+CUDA = torch.device("cuda")
+
 
 @pytest.fixture
 def checkpoint(tmp_path):
@@ -51,17 +54,16 @@ def checkpoint(tmp_path):
 
 @pytest.mark.parametrize("shortlist", [False, True], ids=["default", "shortlist"])
 def test_chat_defaults_to_speculation_and_forwards_the_draft_vocab(
-    checkpoint, monkeypatch, shortlist
+    fake_gpu, checkpoint, monkeypatch, shortlist
 ):
     assert family_module(str(checkpoint)) is chat
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (10, 0))
+    fake_gpu((10, 0))
     loaded = []
 
     class Loaded(Exception):
         pass
 
-    def load_model(path, options):
+    def load_model(path, options, *, device):
         loaded.append((path, options))
         raise Loaded
 
@@ -217,10 +219,9 @@ def test_mtp_drafter_scores_and_samples_only_its_draft_vocabulary(monkeypatch):
     ],
 )
 def test_cli_rejects_qwen4_options_before_loading(
-    checkpoint, args, capability, error, monkeypatch
+    fake_gpu, checkpoint, args, capability, error, monkeypatch
 ):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    fake_gpu(capability)
     monkeypatch.setattr(chat, "load_chat_model", lambda *_: pytest.fail("loaded invalid model"))
     result = CliRunner().invoke(chat.app, ["--model", str(checkpoint), *args])
     assert result.exit_code == 2 and error in result.output, result.output
@@ -235,16 +236,18 @@ def test_cli_rejects_qwen4_options_before_loading(
     ],
 )
 def test_dev_cli_uses_resolved_sampling_for_each_turn(
-    checkpoint, monkeypatch, backend, args, expected
+    fake_gpu, checkpoint, monkeypatch, backend, args, expected
 ):
     (checkpoint / "generation_config.json").write_text(
         json.dumps({"do_sample": True, "temperature": 0.6, "top_k": 7, "top_p": 0.85})
     )
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+    fake_gpu((10, 0))
     # Keep real load_chat policy display and forwarding, without loading weights or graphs.
-    monkeypatch.setattr(chat, "load_chat_model", lambda path, options: options)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        chat, "load_chat_model", lambda path, options, device: SimpleNamespace(device=device)
+    )
+    synchronized = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synchronized.append(device))
     monkeypatch.setattr(chat.driver, "Chat", lambda model: SimpleNamespace(model=model))
     prepared = []
     monkeypatch.setattr(
@@ -264,6 +267,7 @@ def test_dev_cli_uses_resolved_sampling_for_each_turn(
     assert result.exit_code == 0, (result.output, result.exception)
     assert prepared == turns == [chat.driver.Sampling(*expected)]
     assert limits == [9]
+    assert synchronized == [torch.device("cuda", 0)]  # the model loaded on the current GPU
     temperature, top_k, top_p = expected
     assert result.output.count(f"Sampling: T={temperature:g}, top-k={top_k}, top-p={top_p:g}") == 1
 
@@ -284,7 +288,7 @@ def test_dev_cli_uses_resolved_sampling_for_each_turn(
 def test_malformed_generation_config_is_not_a_greedy_fallback(checkpoint, document, error):
     (checkpoint / "generation_config.json").write_text(document)
     with pytest.raises(typer.BadParameter) as exc:
-        chat.check_options(str(checkpoint), "reference", 128, None, False, None, None)
+        chat.check_options(str(checkpoint), "reference", 128, None, False, None, None, device=CUDA)
     assert "generation_config.json" in str(exc.value) and error in str(exc.value)
 
 
@@ -338,11 +342,13 @@ def test_only_confirmed_missing_hub_config_falls_back(monkeypatch, missing_file)
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
     if missing_file:
-        settings = chat.check_options(chat.MODEL, "reference", 128, None, False, None, None)
+        settings = chat.check_options(
+            chat.MODEL, "reference", 128, None, False, None, None, device=CUDA
+        )
         assert settings.sampling == (0.0, 0, 1.0)
     else:
         with pytest.raises(typer.BadParameter, match="offline"):
-            chat.check_options(chat.MODEL, "reference", 128, None, False, None, None)
+            chat.check_options(chat.MODEL, "reference", 128, None, False, None, None, device=CUDA)
 
 
 @pytest.mark.parametrize(
@@ -370,7 +376,9 @@ def test_invalid_filter_does_not_contact_hub(monkeypatch, filters):
         "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
     )
     with pytest.raises(typer.BadParameter, match="--top-"):
-        chat.check_options(chat.MODEL, "reference", 128, None, False, None, None, **filters)
+        chat.check_options(
+            chat.MODEL, "reference", 128, None, False, None, None, device=CUDA, **filters
+        )
 
 
 @pytest.mark.parametrize(
@@ -387,7 +395,7 @@ def test_explicit_policy_needs_no_generation_config(monkeypatch, temperature, fi
         "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
     )
     settings = chat.check_options(
-        chat.MODEL, "reference", 128, temperature, False, None, None, **filters
+        chat.MODEL, "reference", 128, temperature, False, None, None, device=CUDA, **filters
     )
     assert settings.sampling == expected
 
@@ -398,7 +406,7 @@ def test_checkpoint_do_sample_controls_default_temperature(checkpoint):
     )
     for override, expected in ((None, 0.0), (0.4, 0.4)):
         settings = chat.check_options(
-            str(checkpoint), "reference", 128, override, False, None, None
+            str(checkpoint), "reference", 128, override, False, None, None, device=CUDA
         )
         assert settings.sampling == (expected, 3, 1.0)
 
@@ -443,10 +451,10 @@ def resident_model(monkeypatch, tmp_path, options, tokenizer):
     (tmp_path / "config.json").write_text("{}")
     weights = SimpleNamespace(config=ref.Qwen4Config(), embed=torch.zeros(1))
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda _: tokenizer)
-    monkeypatch.setattr(ref, "load_qwen4_weights", lambda _: weights)
+    monkeypatch.setattr(ref, "load_qwen4_weights", lambda _, *, device: weights)
     empty = ref.Qwen4Cache.empty
-    monkeypatch.setattr(ref.Qwen4Cache, "empty", lambda *args: empty(*args, device="meta"))
-    return chat.Qwen4ChatModel(tmp_path, options)
+    monkeypatch.setattr(ref.Qwen4Cache, "empty", lambda *args, device: empty(*args, device="meta"))
+    return chat.Qwen4ChatModel(tmp_path, options, device=weights.embed.device)
 
 
 def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(
@@ -503,8 +511,8 @@ def test_batched_prefill_resumes_then_decodes_from_oracle_history(weights, monke
     """Cross chunk, PLE/conv ring and pool group boundaries; then compare eight decode steps."""
     monkeypatch.setattr(prefill, "CHUNK", 17)
     cfg = weights.config
-    cache = ref.Qwen4Cache.empty(cfg, 64)
-    eager = ref.Qwen4Cache.empty(cfg, 64)
+    cache = ref.Qwen4Cache.empty(cfg, 64, device="cuda")
+    eager = ref.Qwen4Cache.empty(cfg, 64, device="cuda")
     high = fp32_copy(eager)
     fp32 = fp32_copy(weights)
     ids = torch.randint(
@@ -557,7 +565,7 @@ def test_fp8_batched_prefill_matches_bf16_weights_on_short_chunks(requires_sm100
         tiny_weights().config, layer_types=(ref.INDEXED,), ple_layers=(), hidden_size=256,
         moe_intermediate_size=128, num_experts=8,
     )  # fmt: skip
-    source = ref.random_weights(cfg)
+    source = ref.random_weights(cfg, device="cuda")
     layer = source.layers[0]
     packed = fp8_layer(layer).moe
 
@@ -574,7 +582,7 @@ def test_fp8_batched_prefill_matches_bf16_weights_on_short_chunks(requires_sm100
 
     def run(moe):
         weights = replace(source, layers=(replace(layer, moe=moe),))
-        backend = chat.Reference(weights, ref.Qwen4Cache.empty(cfg, 16))
+        backend = chat.Reference(weights, ref.Qwen4Cache.empty(cfg, 16, device="cuda"))
         # Full chunk, two-row last chunk, then a resumed singleton on that live cache.
         return backend.prefill(list(range(9)), 0), backend.prefill([2], 9)
 
@@ -595,7 +603,9 @@ def test_fp8_batched_prefill_matches_bf16_weights_on_short_chunks(requires_sm100
 @torch.no_grad()
 def test_batched_prefill_compiled_ops_reuse_prompt_length_variants(weights):
     def exercise(capacity, lengths):
-        backend = chat.Reference(weights, ref.Qwen4Cache.empty(weights.config, capacity))
+        backend = chat.Reference(
+            weights, ref.Qwen4Cache.empty(weights.config, capacity, device="cuda")
+        )
         start = 0
         for count in lengths:
             logits = backend.prefill(list(range(count)), start)
@@ -621,7 +631,7 @@ def test_batched_moe_rounding_is_independent_of_first_compile_shape(requires_sm1
         ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=(), hidden_size=64,
         num_experts=256, moe_intermediate_size=32, shared_intermediate_size=64,
     )  # fmt: skip
-    w = ref.random_weights(cfg).layers[0].moe
+    w = ref.random_weights(cfg, device="cuda").layers[0].moe
     generator = torch.Generator(device="cuda").manual_seed(6)
     x = torch.randn(2048, cfg.hidden_size, device="cuda", generator=generator).bfloat16()
 
@@ -643,8 +653,10 @@ def test_prepared_chat_prefills_new_turns_without_compiling(requires_sm100):
     model.max_len = 8192
     cfg = ref.KERNEL_TEST_CONFIG
     model.backend = chat.Reference(
-        ref.random_weights(cfg), ref.Qwen4Cache.empty(cfg, model.max_len)
+        ref.random_weights(cfg, device="cuda"),
+        ref.Qwen4Cache.empty(cfg, model.max_len, device="cuda"),
     )
+    model.device = model.backend.weights.embed.device
     conversation = Chat(model)
     prepare(conversation, chat.driver.Sampling())
     graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
@@ -680,7 +692,7 @@ def test_compiled_row_shapes_have_independent_model_budgets():
 
 @pytest.mark.parametrize(("start", "ids"), [(0, []), (-1, [2]), (62, [2, 3, 4])])
 def test_invalid_batched_prefill_does_not_overwrite_prefix(weights, start, ids):
-    cache = ref.Qwen4Cache.empty(weights.config, 64)
+    cache = ref.Qwen4Cache.empty(weights.config, 64, device="cuda")
     cache.tokens.fill_(7)
     with pytest.raises(ValueError, match="out-of-bounds prefill"):
         prefill.prefill_prompt(weights, cache, ids, start)
@@ -724,7 +736,7 @@ def test_fast_greedy_decode_matches_oracle_and_graph_replay(requires_cuda):
         pytest.skip("requires SM100 or SM121")
     weights = tiny_weights()
     config = weights.config
-    oracle, eager, captured = (ref.Qwen4Cache.empty(config, 64) for _ in range(3))
+    oracle, eager, captured = (ref.Qwen4Cache.empty(config, 64, device="cuda") for _ in range(3))
     replay = backend(weights, captured)
     direct = backend(weights, eager)
     prompt = torch.tensor([2, 17, 8, 1, 51], device="cuda")
@@ -793,8 +805,8 @@ def test_spark_chunked_prefill_resumes_into_decode(requires_gb10, monkeypatch):
     weights = tiny_weights()
     config = weights.config
     monkeypatch.setattr(prefill, "SPARK_CHUNK", 512)
-    backend = chat.Spark(weights, ref.Qwen4Cache.empty(config, 544))
-    oracle = ref.Qwen4Cache.empty(config, 544)
+    backend = chat.Spark(weights, ref.Qwen4Cache.empty(config, 544, device="cuda"))
+    oracle = ref.Qwen4Cache.empty(config, 544, device="cuda")
     fp32, high = fp32_copy(weights), fp32_copy(oracle)
     ids = torch.arange(520, device="cuda") % config.vocab_size
     for first, end in [(0, 513), (513, 519), (519, 520)]:
@@ -812,7 +824,7 @@ def test_spark_chunked_prefill_resumes_into_decode(requires_gb10, monkeypatch):
 @torch.no_grad()
 def test_spark_fp8_matches_expanded_weights_across_replay(requires_gb10):
     cfg = replace(tiny_weights().config, hidden_size=256, moe_intermediate_size=128)
-    source = ref.random_weights(cfg)
+    source = ref.random_weights(cfg, device="cuda")
     fp8, expanded = [], []
     for layer in source.layers:
         moe = layer.moe
@@ -836,8 +848,9 @@ def test_spark_fp8_matches_expanded_weights_across_replay(requires_gb10):
         model.max_len = 64
         model.stops = set()
         model.backend = chat.Spark(
-            replace(source, layers=tuple(layers)), ref.Qwen4Cache.empty(cfg, 64)
+            replace(source, layers=tuple(layers)), ref.Qwen4Cache.empty(cfg, 64, device="cuda")
         )
+        model.device = source.embed.device
         conversation = Chat(model)
         greedy = chat.driver.Sampling()
         prepare(conversation, greedy)
@@ -852,7 +865,7 @@ def test_spark_fp8_matches_expanded_weights_across_replay(requires_gb10):
 @torch.no_grad()
 def test_prefill_rewinds_after_eight_discarded_steps(weights):
     config = weights.config
-    clean, overrun = (ref.Qwen4Cache.empty(config, 64) for _ in range(2))
+    clean, overrun = (ref.Qwen4Cache.empty(config, 64, device="cuda") for _ in range(2))
     length = ref.CONV_RING + 1  # wrapped rings and an unfinished indexer group
     rng = torch.Generator().manual_seed(2)
     prefix, discarded, suffix = (
@@ -881,7 +894,9 @@ def test_speculative_chat_resumes_after_a_discarded_replay(
     from transformers import AutoTokenizer
 
     device, c = weights.embed.device, weights.config
-    layer = ref.random_weights(replace(c, layer_types=(ref.INDEXED,), ple_layers=()), seed=17)
+    layer = ref.random_weights(
+        replace(c, layer_types=(ref.INDEXED,), ple_layers=()), seed=17, device="cuda"
+    )
     rng = torch.Generator(device=device).manual_seed(9)
 
     def rand(*shape):
@@ -895,7 +910,7 @@ def test_speculative_chat_resumes_after_a_discarded_replay(
         rand(h, h) / h**0.5,
         rand(h, h) / h**0.5,
     )
-    monkeypatch.setattr(ref, "load_qwen4_weights", lambda *_: weights)
+    monkeypatch.setattr(ref, "load_qwen4_weights", lambda _, device: weights)
     monkeypatch.setattr(mtp, "load_mtp_weights", lambda *_: draft_weights)
     tokenizer = SimpleNamespace(eos_token_id=0, convert_tokens_to_ids=lambda token: 0)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
@@ -903,14 +918,16 @@ def test_speculative_chat_resumes_after_a_discarded_replay(
     monkeypatch.setattr(prefill, "CHUNK", 5)
     capacity = 64
     options = ChatOptions("spec-torch", max_len=capacity, verify_tokens=None if k == 4 else k)
-    model = chat.load_chat_model(checkpoint, options)
+    model = chat.load_chat_model(checkpoint, options, device=weights.embed.device)
     assert model.backend.tokens_per_step == k
     # A nucleus below 1/vocab selects just the lowest-ID maximum, even in a tie.
     conversation = Chat(model)
     sampling = chat.driver.Sampling(temperature, top_p=0.5 / c.vocab_size)
-    cache = ref.Qwen4Cache.empty(c, capacity)
+    cache = ref.Qwen4Cache.empty(c, capacity, device="cuda")
     oracle = mtp.MTPDrafter(draft_weights, cache.tokens, k - 1, kernels=fast.FAST)
-    host = chat.SpecTorch(weights, ref.Qwen4Cache.empty(c, capacity), draft_weights, k)
+    host = chat.SpecTorch(
+        weights, ref.Qwen4Cache.empty(c, capacity, device="cuda"), draft_weights, k
+    )
     prompt = torch.arange(13, device=device)
     suffix = torch.arange(21, 28, device=device)
 

@@ -108,7 +108,7 @@ class Moe(TorchStage):
 
 
 class AttnFront(TorchStage):
-    def __init__(self, config, *, device, max_len):
+    def __init__(self, config, *, device: torch.device, max_len):
         super().__init__(config, device=device)
         self.group_ids = torch.arange(max_len // config.index_group, device=device)
 
@@ -142,7 +142,7 @@ class AttnFront(TorchStage):
 
 
 class AttnBack(TorchStage):
-    def __init__(self, config, *, device, max_len):
+    def __init__(self, config, *, device: torch.device, max_len):
         super().__init__(config, device=device)
         self.positions = torch.arange(max_len, device=device)
         self.group_ids = self.positions // config.index_group

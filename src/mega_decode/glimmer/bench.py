@@ -33,8 +33,8 @@ def main() -> None:
     assert isinstance(step.drafter.layers.op, DraftKernel)
     assert isinstance(step.drafter.context.op, ContextKernel)
     assert len(step.target.layers.layers) == 52 and len(step.drafter.layers.layers) == 5
-    anchor = torch.empty(1, device="cuda", dtype=torch.long)
-    start = torch.empty(1, device="cuda", dtype=torch.int32)
+    anchor = torch.empty(1, device=model.device, dtype=torch.long)
+    start = torch.empty(1, device=model.device, dtype=torch.int32)
     token, pos = torch.empty_like(anchor), torch.empty_like(start)
     out = anchor.new_empty(1 + step.tokens_per_step)
 
@@ -60,10 +60,10 @@ def main() -> None:
     sources = {p.stem: p for p in Path(__file__).parent.glob("*.py")}
     sources["spec"] = Path(__file__).parents[1] / "megakernel" / "spec.py"
     arguments = {"prefixes": prefixes, "rounds": rounds, "iters": iters, "seed": seed}
-    print(json.dumps(provenance(sources, arguments)))
-    print(torch.cuda.get_device_properties(0))
+    print(json.dumps(provenance(sources, arguments, device=model.device)))
+    print(torch.cuda.get_device_properties(model.device))
     print(f"Useful BF16 matrix bytes/step: {MATRIX_BYTES:,} (not DRAM traffic)")
-    graph = None
+    captured = None
     for length in prefixes:
         prefix = (ids * ((length + len(ids) - 1) // len(ids)))[:length]
         anchor.copy_(model.prefill(prefix, 0).argmax().reshape(1))
@@ -73,16 +73,16 @@ def main() -> None:
         out.fill_(-1)
         run()
         assert out.tolist()[: count + 1] == [count, *committed]
-        if graph is None:
-            graph = capture(run, reps=1, warmup=2).graph
+        if captured is None:
+            captured = capture(run, reps=1, device=model.device, warmup=2)
         out.fill_(-1)
-        graph.replay()
+        captured.graph.replay()
         assert out.tolist()[: count + 1] == [count, *committed]
 
-        settle([graph], 1.5)
+        settle([captured], 1.5)
         samples = []
         for _ in range(rounds):
-            stats = benchmark_cuda_graph_stats(graph, num_iters=iters, warmup_iters=1)
+            stats = benchmark_cuda_graph_stats(captured, num_iters=iters, warmup_iters=1)
             samples.append(round(stats.median_us / 1000, 5))
         ms = median(samples)
         assert out.tolist()[: count + 1] == [count, *committed]

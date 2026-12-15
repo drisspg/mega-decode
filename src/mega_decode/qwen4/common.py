@@ -33,7 +33,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from attn_gym.warpdrive.kernel import RoleContext
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
@@ -74,6 +74,7 @@ from mega_decode.megakernel.tagged import (
     scratch_offsets,
     tagged_views,
 )
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
 
 WORDS = 4
@@ -92,7 +93,7 @@ def mixer_smem_bytes(hidden: int, rank: int) -> int:
     return (2 * STREAMS * hidden + rank) * 2 + COMPUTE_WARPS * RED_VALUES * 4
 
 
-def half_stages(config, device, limit: int, *, extra: int = 0) -> int:
+def half_stages(config, device: torch.device, limit: int, *, extra: int = 0) -> int:
     fixed = mixer_smem_bytes(config.hidden_size, config.hc_lowrank) + extra
     return min(limit, ring_stages(fixed, None, smem_bytes=launch.device_smem_bytes(device)))
 
@@ -110,7 +111,7 @@ def half_rows(op, body_rows, *, half: int = 0) -> list[list[int]]:
     return rows
 
 
-def launch_of(op, rows, device):
+def launch_of(op, rows, device: torch.device):
     """A one-launch chain for ``op``: its table deals ``rows(ctas)``, in dependency order."""
     return launch.Launch(
         op, lambda _, ctas: launch.table_of(launch.deal(rows(ctas), ctas), WORDS), device
@@ -651,7 +652,7 @@ def compile_halves(op):
             fake(BFloat16, (STREAMS, hc), assumed_align=2),
         )
 
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         tuple(mixer() for _ in bodies),
         bodies,

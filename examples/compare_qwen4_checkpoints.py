@@ -25,6 +25,7 @@ from validate_qwen4_fp8 import load_hf_fp8
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat, geometry, mtp, ref
 
 app = typer.Typer()
@@ -107,15 +108,17 @@ def record(
         raise typer.BadParameter("--hf and --block select different backends")
     config_file = checkpoint / "config.json"
     config = ref.Qwen4Config.from_hf(json.loads(config_file.read_text()))
+    device = current_device()
     meta = provenance(
         {"recorder": Path(__file__), "fixture": FIXTURE, "config": config_file},
         {"checkpoint": str(checkpoint.resolve())},
+        device=device,
     )
     output.mkdir(parents=True, exist_ok=False)
     if hf:
         import transformers
 
-        model = load_hf_fp8(checkpoint)
+        model = load_hf_fp8(checkpoint, device)
         fp8 = True  # load_hf_fp8 verifies the native expert and embedding storage.
         score = partial(hf_logits, model)
         name = "hf_fp8_prompt_prefill_cached_single_token_decode"
@@ -128,11 +131,11 @@ def record(
             "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         }
     else:
-        geometry.check_device(torch.device("cuda"))
-        weights = ref.load_qwen4_weights(checkpoint)
+        geometry.check_device(device)
+        weights = ref.load_qwen4_weights(checkpoint, device=device)
         fp8 = weights.fp8
         cache = ref.Qwen4Cache.empty(
-            weights.config, PretokenizedModel.max_len, weights.embed.device
+            weights.config, PretokenizedModel.max_len, device=weights.embed.device
         )
         if block:
             backend = chat.MegakernelSpec(

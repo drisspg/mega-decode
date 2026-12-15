@@ -32,7 +32,7 @@ def test_layout_round_trip(fmt):
     to overflow) and the expert width's 4.5-subtile row: the kernel layout decodes to the
     oracle's bf16 weights and block values bit for bit (signed zeros and MXFP8 infinities
     included)."""
-    tensors = quant.random_checkpoint_experts(fmt, 4, 64, 1152, seed=0)
+    tensors = quant.random_checkpoint_experts(fmt, 4, 64, 1152, seed=0, device="cuda")
     q = quant.QuantExperts.from_checkpoint(*tensors)
     assert q.format == fmt and q.columns == 1152
     for got, global_scale in ((q.dequantize(), True), (q.block_values(), False)):
@@ -73,7 +73,9 @@ def random_layer(fmt: str, experts=16, hidden=256, width=128, seed=0):
     """A layer of random checkpoint-format experts with declared numerics (bf16 block values)
     and ``ExpertQuant``, as ``ref.load_inkling_weights`` loads it, and its checkpoint tensors."""
     tensors = [
-        quant.random_checkpoint_experts(fmt, experts, rows, columns, seed + i, (110, 116))
+        quant.random_checkpoint_experts(
+            fmt, experts, rows, columns, seed + i, (110, 116), device="cuda"
+        )
         for i, (rows, columns) in enumerate(((2 * width, hidden), (hidden, width)))
     ]
     numerics = [

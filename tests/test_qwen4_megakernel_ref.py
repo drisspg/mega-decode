@@ -32,7 +32,7 @@ def models(requires_sm100):
 )
 def test_prefill_and_decode_match_hf_bitwise(models, prompt_len, decode_steps, second_turn):
     hf, weights = models
-    cache = Qwen4Cache.empty(weights.config, max_len=128)
+    cache = Qwen4Cache.empty(weights.config, max_len=128, device="cuda")
     generator = torch.Generator().manual_seed(1)
     prompt = torch.randint(2, hf.config.vocab_size, (prompt_len,), generator=generator)
     prompt[[5, 21] if prompt_len > 21 else []] = hf.config.eos_token_id  # Reset PLE history.
@@ -68,7 +68,7 @@ def test_prefill_and_decode_match_hf_bitwise(models, prompt_len, decode_steps, s
 @torch.no_grad()
 def test_batched_prefill_matches_hf_at_bf16_precision(models, monkeypatch):
     hf, weights = models
-    cache = Qwen4Cache.empty(weights.config, max_len=128)
+    cache = Qwen4Cache.empty(weights.config, max_len=128, device="cuda")
     high = fp32_copy(cache)
     tokens = torch.randint(
         2, hf.config.vocab_size, (70,), generator=torch.Generator().manual_seed(7)
@@ -83,7 +83,7 @@ def test_batched_prefill_matches_hf_at_bf16_precision(models, monkeypatch):
 
 def test_checkpoint_loader_matches_hf_weights(models, tmp_path):
     hf, weights = models
-    loaded = load_qwen4_weights(save_tiny_checkpoint(hf, tmp_path))
+    loaded = load_qwen4_weights(save_tiny_checkpoint(hf, tmp_path), device="cuda")
     actual, expected = asdict(loaded), asdict(weights)
     assert actual.pop("config") == expected.pop("config")
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)

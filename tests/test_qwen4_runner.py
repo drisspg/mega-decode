@@ -32,12 +32,12 @@ pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
 )
 def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compiles):
     config = ref.KERNEL_TEST_CONFIG
-    weights = ref.random_weights(config, seed=0)
+    weights = ref.random_weights(config, seed=0, device="cuda")
     if torch.cuda.get_device_capability() == (12, 1) and (
         layer_mode not in (None, "halves") or kernel_stages is not None
     ):
         pytest.skip("only fused halves run on GB10")
-    baseline, eager, graphed = (ref.Qwen4Cache.empty(config, 64) for _ in range(3))
+    baseline, eager, graphed = (ref.Qwen4Cache.empty(config, 64, device="cuda") for _ in range(3))
     decoder, replay_decoder = (
         Qwen4Megakernel(weights, cache, layer_mode=layer_mode, kernel_stages=kernel_stages)
         for cache in (eager, graphed)
@@ -70,7 +70,7 @@ def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compi
         graph_token.copy_(scores.argmax())
         graph_pos.add_(1)
 
-    graph = capture(graph_step, reps=1)
+    graph = capture(graph_step, reps=1, device=graph_pos.device)
     prompt = torch.tensor([2, 17, 8, 51, 13], device="cuda")
     for cache in (baseline, eager, graphed):
         first = ref.forward_tokens(weights, prompt, 0, cache)
@@ -116,8 +116,16 @@ def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compi
 @torch.no_grad()
 def test_plain_chat_decodes_through_a_generation_reset():
     cfg = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=())
-    backend = chat.Megakernel(ref.random_weights(cfg), ref.Qwen4Cache.empty(cfg, 64))
-    model = SimpleNamespace(max_len=64, backend=backend, prefill=backend.prefill, stops=set())
+    backend = chat.Megakernel(
+        ref.random_weights(cfg, device="cuda"), ref.Qwen4Cache.empty(cfg, 64, device="cuda")
+    )
+    model = SimpleNamespace(
+        max_len=64,
+        backend=backend,
+        prefill=backend.prefill,
+        stops=set(),
+        device=backend.cache.k.device,
+    )
     conversation = Chat(model)
 
     def decode():
@@ -143,10 +151,13 @@ def test_cache_capacity_changes_neither_logits_nor_compiles():
     the stepped positions, with the same compiled kernels: capacity only sizes the indexed
     half's row table (past 32768 groups, another front and a deeper merge tree) and scratch."""
     config = ref.KERNEL_TEST_CONFIG
-    weights = ref.random_weights(config, seed=0)
+    weights = ref.random_weights(config, seed=0, device="cuda")
     used = 8200  # 2050 groups: both sides of the 2048 that one CTA selects from
     rng = torch.Generator(device="cuda").manual_seed(3)
-    small, large = ref.Qwen4Cache.empty(config, used), ref.Qwen4Cache.empty(config, 524288)
+    small, large = (
+        ref.Qwen4Cache.empty(config, used, device="cuda"),
+        ref.Qwen4Cache.empty(config, 524288, device="cuda"),
+    )
     small.tokens.random_(config.vocab_size, generator=rng)
     large.tokens[:used] = small.tokens
     for name in ("conv", "state", "ple_conv"):
@@ -186,8 +197,8 @@ def test_cache_capacity_changes_neither_logits_nor_compiles():
 def test_plain_step_consumes_batched_prefill_at_a_cached_prefix(monkeypatch):
     monkeypatch.setattr(chat.Megakernel, "BATCH_PREFILL_MIN_TOKENS", 0)
     config = ref.KERNEL_TEST_CONFIG
-    weights = ref.random_weights(config, seed=0)
-    cache, eager = (ref.Qwen4Cache.empty(config, 64) for _ in range(2))
+    weights = ref.random_weights(config, seed=0, device="cuda")
+    cache, eager = (ref.Qwen4Cache.empty(config, 64, device="cuda") for _ in range(2))
     backend = chat.Megakernel(weights, cache)
     start = 0
     for ids in ([2, 17, 8, 51, 13], [7, 1, 30]):
@@ -209,8 +220,10 @@ def test_plain_step_consumes_batched_prefill_at_a_cached_prefix(monkeypatch):
 def test_plain_short_prompt_matches_decode_steps_across_the_batch_threshold(monkeypatch):
     monkeypatch.setattr(chat.Megakernel, "BATCH_PREFILL_MIN_TOKENS", 5)
     cfg = ref.KERNEL_TEST_CONFIG
-    weights = ref.random_weights(cfg)
-    live, control = (chat.Megakernel(weights, ref.Qwen4Cache.empty(cfg, 64)) for _ in range(2))
+    weights = ref.random_weights(cfg, device="cuda")
+    live, control = (
+        chat.Megakernel(weights, ref.Qwen4Cache.empty(cfg, 64, device="cuda")) for _ in range(2)
+    )
     start = 0
     for ids, bad_start in (([], 0), ([2], -1), ([2, 3], 63)):
         with pytest.raises(ValueError, match="out-of-bounds prefill"):

@@ -18,7 +18,7 @@ CONFIG = ref.KERNEL_TEST_CONFIG
 
 class StagedGdn:
     def __init__(self, config, w, *, checked=False):
-        self.mix = Mixer(config, checked=checked)
+        self.mix = Mixer(config, checked=checked, device="cuda")
         self.front = GdnFront(config, device="cuda", checked=checked)
         self.state = GdnState(config, device="cuda", checked=checked)
         self.back = GdnBack(config, device="cuda", checked=checked)
@@ -52,13 +52,13 @@ def test_gdn_rejects_short_gemv_input(build):
 @pytest.mark.usefixtures("requires_qwen4_gpu", "release_cuda_memory")
 def test_gdn_layer_matches_stages_across_graph_replay_and_rollback(checked):
     c = CONFIG
-    layer = ref.random_weights(c, seed=13).layers[0]
+    layer = ref.random_weights(c, seed=13, device="cuda").layers[0]
     hc, w = layer.attn_hc, layer.mixer
     fused = GdnHalf(c, device="cuda", checked=checked)
     # Bounds instrumentation can change the compiler's FP32 contraction in both state kernels.
     staged = StagedGdn(c, w, checked=checked)
     rng = torch.Generator(device="cuda").manual_seed(347)
-    cache = ref.Qwen4Cache.empty(c, 36)
+    cache = ref.Qwen4Cache.empty(c, 36, device="cuda")
     conv, state = cache.conv[0].fill_(torch.nan), cache.state[0].fill_(torch.nan)
     expected_conv, expected_state = conv.clone(), state.clone()
     pos = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -89,7 +89,7 @@ def test_gdn_layer_matches_stages_across_graph_replay_and_rollback(checked):
             assert torch.equal(conv.view(torch.int16), expected_conv.view(torch.int16)), now
             assert torch.equal(state.view(torch.int32), expected_state.view(torch.int32)), now
     # A different context capacity and layer slot both use the same compiled function.
-    longer = ref.Qwen4Cache.empty(c, 64)
+    longer = ref.Qwen4Cache.empty(c, 64, device="cuda")
     before = compile_half.cache_info()
     fused(hc, w, longer.conv[1], longer.state[1], h, pos, actual)
     assert torch.equal(actual, expected)

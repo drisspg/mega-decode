@@ -11,12 +11,13 @@ from types import SimpleNamespace
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
 from mega_decode.megakernel.regmath import bf16_round, cta_sum, red_layout
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
 from mega_decode.qwen4.head_kernel import (
     RowGemv,
@@ -85,7 +86,7 @@ class EmbedKernel(WarpSpecialized):
 
 @jit_cache
 def compile_embed(op: EmbedKernel):
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         bf16(cute.sym_int(), op.hidden),
         make_fake_compact_tensor(Int64, (1,), assumed_align=8),
@@ -99,7 +100,7 @@ def compile_embed(op: EmbedKernel):
 class Embed:
     """Gather one token; ``step`` also records the token for subsequent PLE layers."""
 
-    def __init__(self, config, *, device="cuda", checked=False):
+    def __init__(self, config, *, device: torch.device, checked=False):
         check_streams(config)
         self.op = EmbedKernel.get_or_build(config.hidden_size, checked=checked)
         self.skip_history = torch.full((1,), -1, dtype=torch.int32, device=device)
@@ -173,7 +174,7 @@ def compile_reduction(op: StreamReduction):
         args = bf16(op.width), bf16(STREAMS, op.width), bf16(STREAMS)
     else:
         args = tuple(bf16(STREAMS * op.width) for _ in range(3))
-    return compile_tvm_ffi(op, *args)
+    return checked_compile_tvm_ffi(op, *args)
 
 
 class MixerDown(RowKernel):
@@ -238,13 +239,13 @@ def compile_mix(op: StreamMix):
         if op.inject
         else (bf16(hc), bf16(hc), bf16(h), None)
     )
-    return compile_tvm_ffi(op, *args)
+    return checked_compile_tvm_ffi(op, *args)
 
 
 class Mixer:
     """Scratch for a single decoder's stream-ordered HC stages, reused across all its layers."""
 
-    def __init__(self, config, *, device="cuda", checked=False):
+    def __init__(self, config, *, device: torch.device, checked=False):
         check_streams(config)
         h, hc, rank = config.hidden_size, config.hc_size, config.hc_lowrank
         self.rms = StreamReduction.get_or_build(h, config.rms_eps, checked=checked)

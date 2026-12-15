@@ -11,12 +11,13 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkCursor, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.constants import ROWS
 from mega_decode.megakernel.regmath import group_sum
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
 
 
@@ -82,7 +83,7 @@ class GdnConvKernel(WarpSpecialized):
 @jit_cache
 def compile_gdn_conv(op: GdnConvKernel):
     channels = cute.sym_int(divisibility=32)
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (channels,), assumed_align=2),
         make_fake_compact_tensor(BFloat16, (channels, 4), assumed_align=2),
@@ -156,7 +157,7 @@ class GdnNormKernel(WarpSpecialized):
 @jit_cache
 def compile_gdn_norm(op: GdnNormKernel):
     vector = make_fake_compact_tensor(BFloat16, (cute.sym_int(divisibility=128),), assumed_align=2)
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op, vector, vector, make_fake_compact_tensor(BFloat16, (128,), assumed_align=2), vector
     )
 
@@ -164,7 +165,7 @@ def compile_gdn_norm(op: GdnNormKernel):
 class GdnFront:
     """Project a mixed input and update one layer's convolution ring at device position ``pos``."""
 
-    def __init__(self, config, *, device, checked: bool = False):
+    def __init__(self, config, *, device: torch.device, checked: bool = False):
         rows = (
             config.linear_conv_dim,
             config.linear_v_dim * config.linear_v_heads,
@@ -187,7 +188,7 @@ class GdnFront:
 class GdnBack:
     """Normalize the state readout with its per-channel scale and sigmoid Z gate, then project."""
 
-    def __init__(self, config, *, device, checked: bool = False):
+    def __init__(self, config, *, device: torch.device, checked: bool = False):
         if config.linear_v_dim != 128 or config.output_gate != "sigmoid":
             raise ValueError("GdnBack needs 128-wide heads and sigmoid output gates")
         if config.hidden_size <= 0 or config.hidden_size % ROWS:

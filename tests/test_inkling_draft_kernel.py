@@ -42,7 +42,7 @@ MAX_LEN = 320
 
 @pytest.fixture(scope="module")
 def weights():
-    return random_weights(CONFIG, VOCAB, PADDED_VOCAB)
+    return random_weights(CONFIG, VOCAB, PADDED_VOCAB, device="cuda")
 
 
 def features(count: int, seed: int, config: DSparkConfig = CONFIG) -> torch.Tensor:
@@ -233,7 +233,7 @@ def test_spark_checkpoint_shape_drafts(monkeypatch):
 
         monkeypatch.setattr(DraftHeadKernel, "get_or_build", staticmethod(spark_head))
     c, vocab = DSparkConfig(), InklingConfig().vocab_size
-    weights = random_weights(c, vocab, vocab)
+    weights = random_weights(c, vocab, vocab, device="cuda")
     rows = features(8, 31, c)
     reference = DSparkDrafter(weights, 64)
     reference.commit(rows, torch.arange(8, device="cuda"))

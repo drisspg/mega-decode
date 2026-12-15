@@ -59,7 +59,7 @@ def test_b200_heads_replay_bitwise():
             propose(raw),
         )
 
-    captured = capture(step, reps=1)
+    captured = capture(step, reps=1, device=ids.device)
     for _ in range(8):
         ids.random_(len(table))
         table.normal_()
@@ -85,7 +85,7 @@ def test_softcap_replay_all_bf16_encodings():
     c = ref.MuseGlimmerTextConfig()
     args = c.output_multiplier, c.final_logit_softcapping
     raw = torch.zeros(65536, device="cuda", dtype=torch.bfloat16)
-    replay = capture(lambda: heads.softcap(raw, *args), reps=1)
+    replay = capture(lambda: heads.softcap(raw, *args), reps=1, device=raw.device)
     raw.view(torch.int16).copy_(torch.arange(65536, device="cuda"))
     replay.graph.replay()
     actual = replay.output.view(torch.int32)
@@ -112,7 +112,7 @@ def test_triton_launches_follow_input_device():
     # Peer access may let a launch on GPU 0 read GPU 1's memory, but that
     # launch won't be part of GPU 1's graph when the inputs change.
     with torch.cuda.device(device):
-        replay = capture(step, reps=1)
+        replay = capture(step, reps=1, device=device)
         w.normal_()
         x.normal_()
         replay.graph.replay()

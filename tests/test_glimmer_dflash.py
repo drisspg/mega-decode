@@ -1,6 +1,8 @@
 """Check DFlash against HF's candidate generator and replay a moving KV window."""
 
 import copy
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -88,6 +90,34 @@ def test_unsupported_assistant(tmp_path, models, change, reason):
     assistant.config.save_pretrained(tmp_path)
     with pytest.raises(ValueError, match=reason):
         DFlash(tmp_path, weights, 64, 16)
+
+
+def test_assistant_loads_on_the_targets_device_not_the_default(tmp_path, models):
+    """Here the default device is meta, which Transformers refuses to load onto; the drafter's
+    buffers follow the weights too."""
+    target, _ = models
+    weights = ref.weights_from_state_dict(target.config.text_config, target.state_dict())
+    with torch.device("meta"):
+        draft = DFlash(tmp_path, weights, 64, 2)
+    assert {p.device for p in draft.model.parameters()} == {weights.embed.device}
+    buffers = draft.offsets, draft.masks, draft.cache.k, draft.cu_q
+    assert {t.device for t in buffers} == {weights.embed.device}
+    elsewhere = replace(
+        weights, embed=weights.embed.to("meta"), lm_head=weights.lm_head.to("meta")
+    )
+    draft = DFlash(tmp_path, elsewhere, 64, 2)
+    buffers = draft.offsets, draft.masks, draft.cache.k, draft.cu_q
+    assert {t.device for t in (*draft.model.parameters(), *buffers)} == {torch.device("meta")}
+
+
+def test_assistant_names_the_targets_gpu_with_its_index(tmp_path, models, cuda_on_cpu):
+    """Moving the assistant and making its buffers request the target's GPU 1, not "cuda",
+    which names the current GPU."""
+    target, _ = models
+    weights = ref.weights_from_state_dict(target.config.text_config, target.state_dict())
+    gpu = torch.device("cuda", 1)
+    DFlash(tmp_path, replace(weights, embed=SimpleNamespace(device=gpu)), 64, 2)
+    assert cuda_on_cpu.requested and set(cuda_on_cpu.requested) == {gpu}
 
 
 def test_invalid_verify_width(tmp_path, models):

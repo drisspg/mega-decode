@@ -71,6 +71,7 @@ from mega_decode.inkling.act_quant import (
     mxfp8_block_values,
     quantize_dequantize,
 )
+from mega_decode.megakernel.device import indexed
 from mega_decode.megakernel.formats import NVFP4
 
 # Ring length of the convolution input history. Larger than the 3 earlier positions a kernel-4
@@ -223,7 +224,7 @@ class ExpertQuant:
             return self
         return ExpertQuant(self.activation, self.weight_amax[experts], self.weight_denominator)
 
-    def row_factors(self, experts: int, device=None) -> torch.Tensor:
+    def row_factors(self, experts: int, device: torch.device | str) -> torch.Tensor:
         """fp32 ``(experts + 1,)`` factors of ``row_scale``: each expert's ``w_amax``, then
         ``rcp(1536 * w_denominator)``; for unscaled (bf16) weights ones and ``fp32(1 / 1536)``.
         The megakernels read them (``megakernel.expert_numerics``)."""
@@ -319,7 +320,9 @@ class InklingCache:
     conv_mlp: torch.Tensor
 
     @classmethod
-    def empty(cls, config: InklingConfig, max_len: int, device="cuda") -> "InklingCache":
+    def empty(
+        cls, config: InklingConfig, max_len: int, *, device: torch.device | str
+    ) -> "InklingCache":
         visits, kv, d = config.num_visits, config.num_kv_heads, config.head_dim
 
         def zeros(*shape):
@@ -349,6 +352,12 @@ REVISIONS = {
     MODEL: "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
     PI_ADAPTER: "4e7750385d9ca0354f6dcdfb0cd58e1ffb30e68c",
 }
+
+
+def safetensors_device(device: torch.device | str) -> str:
+    """``device`` as ``safe_open`` takes it. A CUDA device needs its index: safetensors reads an
+    index-less one as ordinal 0 rather than the current device."""
+    return str(indexed(device))
 
 
 def checkpoint_dir(
@@ -447,7 +456,8 @@ def deinterleave_gate_up(w13: torch.Tensor) -> torch.Tensor:
 
 def load_inkling_weights(
     path_or_repo: str | Path = MODEL,
-    device="cuda",
+    *,
+    device: torch.device | str,
     experts=None,
     activation_quant: bool | None = None,
 ) -> InklingWeights:
@@ -477,7 +487,7 @@ def load_inkling_weights(
     )
     files = {}
     for shard in sorted(checkpoint.glob("model*.safetensors")):
-        handle = safe_open(str(shard), "pt", device=str(device))
+        handle = safe_open(str(shard), "pt", device=safetensors_device(device))
         files.update({name: handle for name in handle.keys() if name.startswith("model.llm.")})  # noqa: SIM118 (safe_open is not a dict)
 
     def get(name: str, dtype: torch.dtype | None = torch.bfloat16) -> torch.Tensor:

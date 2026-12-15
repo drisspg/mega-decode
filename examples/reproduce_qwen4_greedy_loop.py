@@ -13,6 +13,7 @@ import torch
 import typer
 
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat, ref
 
 FIXTURE = Path(__file__).with_name("qwen4_greedy_loop.json")
@@ -31,8 +32,8 @@ def reference_tail(
     weights: ref.Qwen4Weights, tokens: list[int], max_len: int, period: int
 ) -> list[dict]:
     first = len(tokens) - max(16, 3 * period)
-    cache = ref.Qwen4Cache.empty(weights.config, max_len)
-    ids = torch.tensor(tokens, device="cuda")
+    cache = ref.Qwen4Cache.empty(weights.config, max_len, device=weights.embed.device)
+    ids = torch.tensor(tokens, device=weights.embed.device)
     # Feed through first - 2. Each subsequent single-token call predicts the ID at pos.
     for start in range(0, first - 1, 128):
         ref.forward_tokens(weights, ids[start : min(start + 128, first - 1)], start, cache)
@@ -58,7 +59,8 @@ def main(output: Path) -> None:
     driver.quiet_libraries()
     fixture = json.loads(FIXTURE.read_text())
     request = fixture["request"]
-    if "GB200" not in torch.cuda.get_device_name():
+    device = current_device()
+    if "GB200" not in torch.cuda.get_device_name(device):
         raise ValueError("Use a GB200 for comparison to this recorded greedy trajectory")
     checkpoint = ref.checkpoint_dir(request["model"], revision=request["checkpoint_revision"])
     greedy = driver.Sampling(temperature=request["temperature"])
@@ -69,7 +71,7 @@ def main(output: Path) -> None:
         thinking=request["thinking"],
         verify_tokens=request["verify_tokens"],
     )
-    model = chat.Qwen4ChatModel(checkpoint, options)
+    model = chat.Qwen4ChatModel(checkpoint, options, device=device)
     conversation = driver.Chat(model)
     driver.compile_kernels(model.backend.kernels())
     prompt_ids = model.prompt_ids([{"role": "user", "content": request["prompt"]}])

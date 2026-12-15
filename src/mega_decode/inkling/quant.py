@@ -178,7 +178,8 @@ def random_checkpoint_experts(
     columns: int,
     seed: int,
     mx_scales: tuple[int, int] = (MIN_MX_SCALE, 254),
-    device="cuda",
+    *,
+    device: torch.device | str,
 ) -> tuple:
     """Random checkpoint-format expert tensors ``(weight, scale, amax, denominator)`` as
     ``ref.dequantize_experts`` takes them, over every non-NaN code: NVFP4 with every non-NaN
@@ -205,14 +206,18 @@ def random_checkpoint_experts(
 
 def load_quantized_inkling_weights(
     path_or_repo: str | Path = ref.MODEL,
-    device="cuda",
+    *,
+    device: torch.device | str,
     activation_quant: bool | None = None,
 ) -> ref.InklingWeights:
     """``ref.load_inkling_weights`` with every layer's ``w13``/``w2`` a ``QuantExperts`` in
     checkpoint row order (bf16 checkpoint experts, if any, are rejected); ``activation_quant``
     as ``ref.load_inkling_weights``'."""
     return ref.load_inkling_weights(
-        path_or_repo, device, QuantExperts.from_checkpoint, activation_quant
+        path_or_repo,
+        device=device,
+        experts=QuantExperts.from_checkpoint,
+        activation_quant=activation_quant,
     )
 
 

@@ -43,7 +43,7 @@ def selected_case(stage, cap, position, ids, w, generator):
 
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])
 def test_selected_cache_matches_dense_eager_and_reuses_compiles(checked):
-    stage = AttnBack(KERNEL_TEST_CONFIG, checked=checked)
+    stage = AttnBack(KERNEL_TEST_CONFIG, checked=checked, device="cuda")
     generator = torch.Generator(device="cuda").manual_seed(354)
     w = SimpleNamespace(
         o=(torch.randn(2048, 4096, device="cuda", generator=generator) / 64).bfloat16()
@@ -75,7 +75,7 @@ def test_selected_cache_matches_dense_eager_and_reuses_compiles(checked):
 
 def test_probabilities_and_sigmoid_are_bf16_before_multiplication():
     """Three equiprobable rows expose probability rounding; odd columns expose gate rounding."""
-    stage = AttnBack(KERNEL_TEST_CONFIG)
+    stage = AttnBack(KERNEL_TEST_CONFIG, device="cuda")
     kw = {"device": "cuda", "dtype": torch.bfloat16}
     q, gate = torch.zeros(16, 256, **kw), torch.zeros(4096, **kw)
     keys, values = torch.zeros(2, 4, 256, **kw), torch.zeros(2, 4, 256, **kw)

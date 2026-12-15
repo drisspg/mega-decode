@@ -161,7 +161,10 @@ class SpecStep:
     with ``chat.MultiTokenBackend.decode``'s contract: ``step(token, pos, out)`` feeds the
     anchor ``token`` at ``pos + 1``, writes ``[count, committed tokens ...]`` into ``out``
     (``(1 + tokens_per_step,)`` int64; entries past ``count`` are unused),
-    the new anchor into ``token`` and advances ``pos`` by ``count``. No host sync.
+    the new anchor into ``token`` and advances ``pos`` by ``count``, on ``pos``'s device. No host
+    sync. The first step builds the block's position offsets on ``pos``'s device, since
+    ``TargetBlock`` names none, and later steps reuse them, so it refuses stream capture there:
+    run it eagerly before capturing one, as ``capture_graph``'s warm-up does.
     ``compile_accept=True`` compiles greedy acceptance with a chunked vocabulary argmax;
     positive temperatures require a sampling drafter and use rejection sampling instead."""
 
@@ -173,7 +176,7 @@ class SpecStep:
             )
         self.target, self.drafter = target, drafter
         self.tokens_per_step = target.tokens
-        self.offsets = torch.arange(1, target.tokens + 1, device="cuda")
+        self.offsets: torch.Tensor | None = None
         self.split = compile_accept
         self.accept = (
             torch.compile(accept_drafts, fullgraph=True) if compile_accept else accept_drafts
@@ -186,7 +189,14 @@ class SpecStep:
         out: torch.Tensor,
         sampling: Sampling = GREEDY,
     ) -> None:
-        positions = pos.reshape(1) + self.offsets
+        if self.offsets is None:
+            if pos.is_cuda:
+                with torch.cuda.device(pos.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        raise RuntimeError("Run a speculative step eagerly before graph capture")
+            self.offsets = torch.arange(1, self.tokens_per_step + 1, device=pos.device)
+        offsets = self.offsets
+        positions = pos.reshape(1) + offsets
         anchor_pos = positions[:1]
         if sampling.temperature > 0:
             if not isinstance(self.drafter, SamplingDrafter):
@@ -199,5 +209,5 @@ class SpecStep:
             accept = sampling_region(accept_sampled, logits, sampling)
             accepted = accept(logits, drafts, q, token, pos, out, sampling)
         else:
-            accepted = self.accept(logits, drafts, token, pos, out, self.offsets, split=self.split)
+            accepted = self.accept(logits, drafts, token, pos, out, offsets, split=self.split)
         self.drafter.commit(features, positions, last=accepted)

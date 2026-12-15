@@ -11,6 +11,7 @@ stream order between tokens.
 """
 
 import cutlass
+import torch
 from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, cute
 
@@ -348,7 +349,7 @@ def compile_gdn_half(op: GdnKernel):
 class GdnHalf:
     """Use disjoint residual buffers; calls sharing one runner must be stream ordered."""
 
-    def __init__(self, config, *, device="cuda", checked=False):
+    def __init__(self, config, *, device: torch.device, checked=False):
         dims = (
             config.linear_k_heads,
             config.linear_v_heads,

@@ -33,7 +33,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 from cutlass._mlir.dialects import llvm
@@ -70,13 +70,14 @@ from mega_decode.megakernel.ring import (
 from mega_decode.megakernel.table import InstructionTable
 from mega_decode.megakernel.tagged import advance_epoch, fetch, publish
 from mega_decode.qwen4 import common, geometry
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
 
 NOP, LOW, MIX, SCALE = range(4)
 MIX_TILES = 2
 
 
-def block_stages(device: torch.device | str, fixed: int) -> int:
+def block_stages(device: torch.device, fixed: int) -> int:
     """Keep the eight-stage ring when it fits alongside the half's local storage."""
     fixed += 4 * (DBUF_FLOATS + COMPUTE_WARPS * RED_VALUES)
     return min(8, ring_stages(fixed, None, smem_bytes=launch.device_smem_bytes(device)))
@@ -428,7 +429,7 @@ class TmaBlockKernel(WarpSpecialized):
 def compile_tma_block(op: TmaBlockKernel, leased: bool = False):
     f = make_fake_compact_tensor
     h, r, t = op.hidden, op.rank, op.tokens
-    return compile_tvm_ffi(
+    return checked_compile_tvm_ffi(
         op,
         (
             f(BFloat16, (STREAMS * h,)),
@@ -448,7 +449,7 @@ def compile_tma_block(op: TmaBlockKernel, leased: bool = False):
 
 
 class TmaBlockHalf:
-    def __init__(self, op, *, device="cuda", rows=None, leased=False):
+    def __init__(self, op, *, device: torch.device, rows=None, leased=False):
         self.op = op
         self.workspace, self.ctas = op.work.launch_args(torch.device(device))
         rows = op.hc_rows() + (op.body_rows() if rows is None else rows)

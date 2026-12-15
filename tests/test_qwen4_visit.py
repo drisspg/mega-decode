@@ -19,22 +19,22 @@ pytestmark = pytest.mark.usefixtures("requires_sm100", "seed_torch")
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])
 def test_visit_matches_both_halves_and_reuses_compile(linear, checked):
     c = ref.KERNEL_TEST_CONFIG
-    layer = ref.random_weights(c).layers[0 if linear else 3]
+    layer = ref.random_weights(c, device="cuda").layers[0 if linear else 3]
     h = torch.empty(c.hc_size, dtype=torch.bfloat16, device="cuda")
     split, expected, actual = (torch.empty_like(h) for _ in range(3))
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
-    mlp = mlp_half.MlpHalf(c, checked=checked)
+    mlp = mlp_half.MlpHalf(c, checked=checked, device="cuda")
     # The same binary serves a one-group cache and a later capacity that wraps both rings.
     for max_len in (4, 36):
-        visit = Visit(c, linear=linear, max_len=max_len, checked=checked)
+        visit = Visit(c, linear=linear, max_len=max_len, checked=checked, device="cuda")
         half = (
-            gdn_half.GdnHalf(c, checked=checked)
+            gdn_half.GdnHalf(c, checked=checked, device="cuda")
             if linear
-            else indexed_half.IndexedHalf(c, max_len=max_len, checked=checked)
+            else indexed_half.IndexedHalf(c, max_len=max_len, checked=checked, device="cuda")
         )
         caches = []
         for _ in range(2):
-            cache = ref.Qwen4Cache.empty(c, max_len)
+            cache = ref.Qwen4Cache.empty(c, max_len, device="cuda")
             views = (
                 (cache.conv[0], cache.state[0])
                 if linear

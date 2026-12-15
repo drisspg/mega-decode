@@ -58,13 +58,15 @@ class ReferenceDFlash:
                 "DFlash hidden size, mask token or layer taps incompatible with target"
             )
 
-        model, info = MuseGlimmerAssistantModel.from_pretrained(
-            checkpoint,
-            config=config,
-            dtype=torch.bfloat16,
-            local_files_only=True,
-            output_loading_info=True,
-        )
+        # Transformers would place an unmapped model on the default device, not the weights'.
+        with torch.device("cpu"):
+            model, info = MuseGlimmerAssistantModel.from_pretrained(
+                checkpoint,
+                config=config,
+                dtype=torch.bfloat16,
+                local_files_only=True,
+                output_loading_info=True,
+            )
         if any(info.values()):
             raise ValueError(f"incomplete DFlash checkpoint: {info}")
         device = weights.embed.device
@@ -75,7 +77,7 @@ class ReferenceDFlash:
         self.offsets = torch.arange(config.block_size, device=device)
         self.masks = torch.full((config.block_size - 1,), config.mask_token_id, device=device)
         # Even the shortest verifier needs all noise rows: the masks attend to one another.
-        self.cache = ref.Cache.empty(config, max_len + config.block_size - tokens, device)
+        self.cache = ref.Cache.empty(config, max_len + config.block_size - tokens, device=device)
         # Chat warms up from position one before any prefill.
         self.cache.k[:, 0].zero_()
         self.cache.v[:, 0].zero_()

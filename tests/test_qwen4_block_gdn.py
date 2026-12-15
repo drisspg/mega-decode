@@ -45,16 +45,16 @@ def check_rows(actual, eager, high):
 @pytest.mark.parametrize("tokens,checked", [(2, False), (4, False), (4, True)])
 @torch.no_grad()
 def test_block_gdn_checks_every_intermediate_state_and_rewinds(tokens, checked):
-    layer = ref.random_weights(CONFIG, seed=501).layers[0]
+    layer = ref.random_weights(CONFIG, seed=501, device="cuda").layers[0]
     hc, w = layer.attn_hc, layer.mixer
     hc32, w32 = fp32_weights(hc), fp32_weights(w)
     rng = torch.Generator(device="cuda").manual_seed(92)
     h = w.qkv.new_empty(tokens, CONFIG.hc_size)
     output = torch.empty_like(h)
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
-    cache = ref.Qwen4Cache.empty(CONFIG, 36)
+    cache = ref.Qwen4Cache.empty(CONFIG, 36, device="cuda")
     conv, state = cache.conv[0], cache.state[0]
-    half = BlockGdnHalf(CONFIG, tokens, checked=checked)
+    half = BlockGdnHalf(CONFIG, tokens, checked=checked, device="cuda")
     [(compile_half, op)] = half.kernels()
     compile_half(op)
     graph = torch.cuda.CUDAGraph()

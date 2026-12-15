@@ -21,10 +21,10 @@ pytestmark = pytest.mark.usefixtures(
 
 class StagedIndexed:
     def __init__(self, c, max_len):
-        self.mix = Mixer(c)
-        self.front = AttnFront(c, max_len=max_len)
+        self.mix = Mixer(c, device="cuda")
+        self.front = AttnFront(c, max_len=max_len, device="cuda")
         # The staged attention back has the checkpoint's fixed 512 slots; -1 is an empty row.
-        self.back = AttnBack(replace(c, index_budget=BUDGET * c.index_group))
+        self.back = AttnBack(replace(c, index_budget=BUDGET * c.index_group), device="cuda")
         self.groups = torch.full((BUDGET,), -1, device="cuda", dtype=torch.int32)
         self.active_groups = self.groups[: c.index_budget // c.index_group]
 
@@ -72,7 +72,7 @@ def check_attention_and_inject(half, staged, baseline, h, w, position, actual):
 
 @pytest.fixture(scope="module")
 def indexed_layer(requires_qwen4_gpu):
-    weights = ref.random_weights(ref.KERNEL_TEST_CONFIG, seed=45)
+    weights = ref.random_weights(ref.KERNEL_TEST_CONFIG, seed=45, device="cuda")
     return weights.layers[weights.config.attention_layers[0]]
 
 
@@ -91,7 +91,10 @@ def test_indexed_replay_selection_cache_and_residual(indexed_layer, token_budget
         # below its top merge, on a one-group right subtree, at the last position, then rewind.
         (524288, (1, 2051, 262143, 262148, 524287, 3)),
     ]:
-        half, staged = IndexedHalf(c, max_len=cap, checked=checked), StagedIndexed(c, cap)
+        half, staged = (
+            IndexedHalf(c, max_len=cap, checked=checked, device="cuda"),
+            StagedIndexed(c, cap),
+        )
         cache = tuple(
             h.new_empty(shape)
             for shape in ((2, cap, 256), (2, cap, 256), (cap, 128), (cap // 4, 128))
@@ -152,7 +155,7 @@ def test_indexed_replay_selection_cache_and_residual(indexed_layer, token_budget
 def test_cooperative_launch_rejects_oversubscribed_grid(indexed_layer):
     """An impossible cooperative grid fails admission instead of spinning on unstarted CTAs."""
     c = ref.KERNEL_TEST_CONFIG
-    half = IndexedHalf(c, max_len=4)
+    half = IndexedHalf(c, max_len=4, device="cuda")
     device = indexed_layer.attn_hc.norm.device
     # Use only padding rows. If cooperative=True were dropped this would complete in waves
     # (not deadlock a shared GPU), and the expected admission error would be missing.

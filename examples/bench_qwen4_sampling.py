@@ -26,6 +26,7 @@ from bench_qwen4_decode import FIXTURE, PretokenizedModel
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import sampling, spec
 from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat, geometry, mtp, ref
 from mega_decode.qwen4 import spec as qwen_spec
 
@@ -152,8 +153,9 @@ def target_row(
 ) -> torch.Tensor:
     """From a prefilled cache, evaluate the target row predicting the first or second commit."""
     backend.reserve_steps(2 if first is not None else 1)
-    pos = torch.tensor([position], dtype=torch.int32, device="cuda")
-    token = torch.tensor([anchor], device="cuda")
+    device = backend.weights.embed.device
+    pos = torch.tensor([position], dtype=torch.int32, device=device)
+    token = torch.tensor([anchor], device=device)
     if isinstance(backend, chat.MegakernelSpec):
         # Independent causal-row reference with a dummy suffix; check_qwen4_sampling
         # compares it bitwise to the actual logits inside the sampled verification graph.
@@ -383,14 +385,17 @@ def checkpoint_settings(checkpoint: Path) -> driver.Sampling:
 
 
 def load_chats(
-    checkpoint: Path, fixture: dict, policy: driver.Sampling, *, plain: bool
+    checkpoint: Path, fixture: dict, policy: driver.Sampling, *, plain: bool, device: torch.device
 ) -> dict[str, driver.Chat]:
-    """Load weights once; capture production graphs using the benchmark's shared cache."""
+    """Load weights once onto ``device``; capture production graphs using the benchmark's shared
+    cache."""
     driver.quiet_libraries()
-    geometry.check_device(torch.device("cuda"))
-    print(f"Loading {checkpoint.name} on {torch.cuda.get_device_name()}", flush=True)
-    weights = ref.load_qwen4_weights(checkpoint)
-    cache = ref.Qwen4Cache.empty(weights.config, PretokenizedModel.max_len, weights.embed.device)
+    geometry.check_device(device)
+    print(f"Loading {checkpoint.name} on {torch.cuda.get_device_name(device)}", flush=True)
+    weights = ref.load_qwen4_weights(checkpoint, device=device)
+    cache = ref.Qwen4Cache.empty(
+        weights.config, PretokenizedModel.max_len, device=weights.embed.device
+    )
     backends = {"plain": chat.Megakernel(weights, cache)} if plain else {}
     backends["spec"] = chat.MegakernelSpec(
         weights, cache, mtp.load_mtp_weights(checkpoint, weights)
@@ -411,6 +416,7 @@ def sampling_provenance(
     checkpoint: Path,
     settings: driver.Sampling,
     *,
+    device: torch.device,
     extra_sources: tuple[Path, ...] = (),
     **arguments,
 ) -> dict:
@@ -434,6 +440,7 @@ def sampling_provenance(
             "cache_capacity": PretokenizedModel.max_len,
             **arguments,
         },
+        device=device,
     )
     for name in sources:
         result[name]["source"] = name
@@ -471,8 +478,11 @@ def main(
         f"{kind}/{effort}" for kind in ("code", "prose") for effort in ("off", "high")
     }
     settings = checkpoint_settings(checkpoint)
-    chats = load_chats(checkpoint, fixture, settings, plain=True)
-    result = sampling_provenance(checkpoint, settings, base_seed=SEED, rounds=rounds, draws=draws)
+    device = current_device()
+    chats = load_chats(checkpoint, fixture, settings, plain=True, device=device)
+    result = sampling_provenance(
+        checkpoint, settings, device=device, base_seed=SEED, rounds=rounds, draws=draws
+    )
     result["timing"] = timing(chats, cases, settings, rounds)
     json_out.write_text(json.dumps(result, indent=2) + "\n")
     result["distribution"] = distribution(chats, cases[DIST_CASE], settings, draws)

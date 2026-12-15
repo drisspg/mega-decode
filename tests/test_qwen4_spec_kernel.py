@@ -26,12 +26,14 @@ def make_backends(
     copies: int = 2,
 ) -> tuple[chat.MegakernelSpec, ...]:
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
-    weights = ref.random_weights(cfg, seed=17)
+    weights = ref.random_weights(cfg, seed=17, device="cuda")
     if fp8:
         weights = replace(weights, layers=tuple(map(fp8_layer, weights.layers)))
     if tied_head:
         weights.lm_head.zero_()  # Both real heads pick token zero; hidden states still vary.
-    draft = ref.random_weights(replace(cfg, layer_types=(ref.INDEXED,), ple_layers=()), seed=11)
+    draft = ref.random_weights(
+        replace(cfg, layer_types=(ref.INDEXED,), ple_layers=()), seed=11, device="cuda"
+    )
     if fp8 and torch.cuda.get_device_capability() == (10, 0):
         draft = replace(draft, layers=tuple(map(fp8_layer, draft.layers)))
     h = cfg.hidden_size
@@ -47,7 +49,7 @@ def make_backends(
     return tuple(
         chat.MegakernelSpec(
             weights,
-            ref.Qwen4Cache.empty(cfg, capacity),
+            ref.Qwen4Cache.empty(cfg, capacity, device="cuda"),
             draft_weights,
             verify_tokens,
             draft_token_ids=draft_token_ids,
@@ -63,7 +65,9 @@ def make_backends(
 def test_sampled_mtp_replays_seed_across_lazy_capture_and_cache_rewind(shortlist, count):
     (live,) = make_backends(3, tied_head=True, draft_token_ids=shortlist, copies=1)
     # Uniform heads: either both have the same four-token nucleus, or they are disjoint.
-    model = SimpleNamespace(max_len=64, backend=live, stops=set(), prefill=live.prefill)
+    model = SimpleNamespace(
+        max_len=64, backend=live, stops=set(), prefill=live.prefill, device=live.cache.k.device
+    )
     conversation = Chat(model)
     sampling = Sampling(1.0, 20, 3.5 / live.weights.config.vocab_size)
 
@@ -87,6 +91,7 @@ def test_prepare_warms_full_vocab_sampling_with_shortlisted_drafter():
     (live,) = make_backends(3, tied_head=True, draft_token_ids=(99, 98, 97), copies=1)
     model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
     model.backend, model.max_len, model.stops = live, live.cache.max_len, set()
+    model.device = live.cache.k.device
     conversation = Chat(model)
     sampling = Sampling(1.0, 20, 3.5 / live.weights.config.vocab_size)
     with torch.random.fork_rng(devices=[live.weights.embed.device]):
@@ -113,12 +118,14 @@ def test_spec_graph_matches_host_acceptance_after_batched_prefill(
     monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", 0)
     live, host = make_backends(verify_tokens, fp8=fp8)
     # Chat captures before prefill and starts the first verify immediately after the prompt.
-    conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
+    conversation = Chat(
+        SimpleNamespace(max_len=live.cache.max_len, backend=live, device=live.cache.k.device)
+    )
     run, input_token, rows = conversation.decoder(Sampling())
     assert rows.shape == (1, 1 + k)
     ids = torch.arange(33 if fp8 else ref.CONV_RING - 1, device="cuda")
     logits = live.prefill(ids.tolist(), 0)
-    cache = ref.Qwen4Cache.empty(live.weights.config, live.cache.max_len)
+    cache = ref.Qwen4Cache.empty(live.weights.config, live.cache.max_len, device="cuda")
     oracle = mtp.MTPDrafter(live.drafter.context.weights, cache.tokens, k - 1)
     prefill_mtp_oracle(live.weights, ids, 0, cache, oracle)
     assert_mtp_prefix_close(live.drafter.context, oracle, len(ids))
@@ -172,7 +179,9 @@ def test_sampled_chat_accepts_then_rejects_shortlist_drafts(monkeypatch):
     draws = torch.tensor([[0.25], [0.75]], device="cuda")
     monkeypatch.setattr(torch, "rand_like", lambda _: draws)
     monkeypatch.setattr(sampling_ops, "categorical", lambda q: q.new_full((), 2, dtype=torch.long))
-    conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
+    conversation = Chat(
+        SimpleNamespace(max_len=live.cache.max_len, backend=live, device=live.cache.k.device)
+    )
     run, anchor, rows = conversation.decoder(Sampling(1.0))
     live.prefill([1, 2, 3], 0)
     conversation.pos.fill_(2)
@@ -195,7 +204,7 @@ def test_spec_short_prompt_repairs_mtp_and_hands_its_caches_to_batched_prefill(m
     torch.compiler.reset()
     model.warm_prefill()
     monkeypatch.setattr(live, "_prompt_step", lambda: pytest.fail("capturing during user turn"))
-    cache = ref.Qwen4Cache.empty(live.weights.config, 16)
+    cache = ref.Qwen4Cache.empty(live.weights.config, 16, device="cuda")
     oracle = mtp.MTPDrafter(live.drafter.context.weights, cache.tokens, 2)
     start = 0
     for count in (6, 4, 5, 1):
@@ -235,7 +244,15 @@ def test_spec_chat_resumes_after_discarding_a_fully_accepted_block(monkeypatch, 
     monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", threshold)
     live, clean = make_backends(None, tied_head=True)
     resumed, fresh = (
-        Chat(SimpleNamespace(max_len=b.cache.max_len, backend=b, prefill=b.prefill, stops={0}))
+        Chat(
+            SimpleNamespace(
+                max_len=b.cache.max_len,
+                backend=b,
+                prefill=b.prefill,
+                stops={0},
+                device=b.cache.k.device,
+            )
+        )
         for b in (live, clean)
     )
     prompt = list(range(ref.CONV_RING + 1))

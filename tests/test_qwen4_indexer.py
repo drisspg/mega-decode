@@ -79,7 +79,7 @@ def test_scores_skip_prefix_and_unused_rows():
 
 @pytest.fixture(scope="module")
 def indexed_weights(requires_sm100):
-    w = ref.random_weights(ref.KERNEL_TEST_CONFIG)
+    w = ref.random_weights(ref.KERNEL_TEST_CONFIG, device="cuda")
     return w.layers[w.config.attention_layers[0]].mixer
 
 
@@ -94,7 +94,7 @@ def test_front_matches_oracle_through_close_and_rewind(indexed_weights, budget, 
     gen = torch.Generator(device="cuda").manual_seed(42)
     for length, positions in [(4, range(4)), (32, (*range(17), 13, 14, 15))]:
         front = AttnFront(cfg, max_len=length, device="cuda", checked=checked)
-        actual, expected = (ref.Qwen4Cache.empty(cfg, length) for _ in range(2))
+        actual, expected = (ref.Qwen4Cache.empty(cfg, length, device="cuda") for _ in range(2))
         for cache in (actual, expected):
             for t in (cache.k, cache.v, cache.index_k, cache.index_groups):
                 t.fill_(float("nan"))
@@ -148,8 +148,8 @@ def test_replayed_front_crosses_checkpoint_selection_budget(indexed_weights):
     """Cross 512 groups in one CUDA graph; the newest complete group can be picked or skipped."""
     cfg, w = ref.KERNEL_TEST_CONFIG, indexed_weights
     budget, length = cfg.index_budget // cfg.index_group, 2056
-    front = AttnFront(cfg, max_len=length)
-    cache = ref.Qwen4Cache.empty(cfg, length)
+    front = AttnFront(cfg, max_len=length, device="cuda")
+    cache = ref.Qwen4Cache.empty(cfg, length, device="cuda")
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
     x = torch.zeros(cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
     x[0] = 1
@@ -206,7 +206,7 @@ def test_all_projection_rows_against_fp32(indexed_weights):
     """Dense activations exercise the GEMVs' accumulation and all projection row layouts."""
     w, cfg = indexed_weights, ref.KERNEL_TEST_CONFIG
     front = AttnFront(cfg, max_len=4, device="cuda")
-    cache = ref.Qwen4Cache.empty(cfg, 4)
+    cache = ref.Qwen4Cache.empty(cfg, 4, device="cuda")
     x = torch.randn(
         cfg.hidden_size, device="cuda", generator=torch.Generator(device="cuda").manual_seed(7)
     ).bfloat16()

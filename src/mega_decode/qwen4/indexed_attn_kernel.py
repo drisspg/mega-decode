@@ -19,11 +19,12 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkCursor, WorkStream, role
-from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.regmath import group_reduce, group_sum, load_vec
+from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
 
 DIM, HEADS, KV_HEADS = 256, 16, 2
@@ -216,7 +217,7 @@ def compile_attention(op: AttentionRows):
         args = (partial, pos, vector, vector)
     else:
         raise TypeError(f"unknown attention phase: {type(op).__name__}")
-    return compile_tvm_ffi(op, *args)
+    return checked_compile_tvm_ffi(op, *args)
 
 
 class AttnBack:
@@ -227,7 +228,7 @@ class AttnBack:
     with -1), and 0 <= pos < max_len <= 1048576. The unfinished group is always implicit.
     """
 
-    def __init__(self, config, *, device="cuda", checked: bool = False):
+    def __init__(self, config, *, device: torch.device, checked: bool = False):
         if (config.num_q_heads, config.num_kv_heads, config.head_dim) != (HEADS, KV_HEADS, DIM):
             raise ValueError("indexed attention needs 16 query and 2 KV heads of dimension 256")
         if (config.index_budget, config.index_group, config.hidden_size) != (

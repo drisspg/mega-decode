@@ -13,6 +13,7 @@ from bench_qwen4_prefill import CAPACITY, prompts
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat
 
 PREFIX = 256
@@ -27,8 +28,11 @@ def main(
 ):
     if backend not in {"megakernel", "megakernel-spec"}:
         raise typer.BadParameter("choose megakernel or megakernel-spec", param_hint="--backend")
-    options = chat.check_options(str(checkpoint), backend, CAPACITY, 0.0, False, None, None)
-    model = chat.load_chat_model(checkpoint, options)
+    device = current_device()
+    options = chat.check_options(
+        str(checkpoint), backend, CAPACITY, 0.0, False, None, None, device=device
+    )
+    model = chat.load_chat_model(checkpoint, options, device=device)
     conversation = driver.Chat(model)
     driver.prepare(conversation, options.sampling)
     ids = prompts(model.tokenizer, corpus.read_text(encoding="utf-8-sig"), [2048])[2048]
@@ -46,10 +50,10 @@ def main(
                 conversation.restart()
                 conversation.prefill(ids[:PREFIX])
                 full = ids[: PREFIX + n]
-                torch.cuda.synchronize()
+                torch.cuda.synchronize(device)
                 start = time.perf_counter()
                 logits, count = conversation.prefill(full)
-                torch.cuda.synchronize()
+                torch.cuda.synchronize(device)
                 ms = 1000 * (time.perf_counter() - start)
                 assert count == n and logits.isfinite().all()
                 digest = hashlib.sha256(logits.cpu().numpy().tobytes()).hexdigest()
@@ -67,6 +71,7 @@ def main(
             "capacity": CAPACITY,
             "prefix": PREFIX,
         },
+        device=model.device,
     )
     result.update(
         batch_min_tokens=threshold,
@@ -78,7 +83,9 @@ def main(
         },
         last_logits_sha256=hashes,
         prefix_and_suffix_ids_sha256=hashlib.sha256(
-            torch.tensor(ids[: PREFIX + max(LENGTHS)], dtype=torch.int32).numpy().tobytes()
+            torch.tensor(ids[: PREFIX + max(LENGTHS)], dtype=torch.int32, device="cpu")
+            .numpy()
+            .tobytes()
         ).hexdigest(),
     )
     json_out.write_text(json.dumps(result, indent=2) + "\n")

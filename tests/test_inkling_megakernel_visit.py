@@ -342,7 +342,9 @@ def with_quantized_experts(
     """
     w13, w2 = (
         quant.QuantExperts.from_checkpoint(
-            *quant.random_checkpoint_experts(fmt, *weight.shape, seed + i, MX_SCALES)
+            *quant.random_checkpoint_experts(
+                fmt, *weight.shape, seed + i, MX_SCALES, device="cuda"
+            )
         )
         for i, weight in enumerate((w.w13, w.w2))
     )
