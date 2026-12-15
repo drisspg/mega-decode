@@ -149,6 +149,7 @@ def test_dev_cli_uses_resolved_sampling_for_each_turn(
         ('{"do_sample": "false"}', "do_sample"),
         ('{"do_sample": true, "temperature": "1"}', "temperature"),
         ('{"do_sample": false, "temperature": -1}', "temperature"),
+        ('{"do_sample": true, "temperature": 0}', "temperature"),
         ('{"top_k": true}', "top-k"),
         ('{"top_p": 1.1}', "top-p"),
     ],

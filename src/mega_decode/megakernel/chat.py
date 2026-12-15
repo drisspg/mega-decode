@@ -443,7 +443,7 @@ class Chat:
         capturing = (
             sampling.temperature > 0 and model.backend.capturable and sampling not in self.graphs
         )
-        with torch.random.fork_rng(devices=[self.pos.device]) if capturing else nullcontext():
+        with _fork_rng(self.pos.device) if capturing else nullcontext():
             run, fed, rows = self.decoder(sampling)  # before prefill: warm-up writes caches
         start = time.perf_counter()
         logits, prefilled = self.prefill(ids)
@@ -533,6 +533,10 @@ def check_sampling(sampling: Sampling) -> Sampling:
     return Sampling(float(temperature), top_k, float(top_p))
 
 
+def _fork_rng(device: torch.device):
+    return torch.random.fork_rng(devices=[device] if device.type == "cuda" else [])
+
+
 def sample(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
     """The next token as a one-element device tensor: no host sync."""
     if sampling.temperature <= 0:
@@ -609,8 +613,9 @@ def prepare(chat: Chat, sampling: Sampling):
         chat.cached = []  # warm-up overwrites real cache rows
         logits = chat.model.warm_prefill()
         if logits is not None and sampling.temperature > 0:
-            # A shortlisted drafter warms a different shape than the full-vocabulary seed.
-            with torch.random.fork_rng(devices=[logits.device]):
+            # Warm the full-vocab seed even with a shortlist. This extra draw must not
+            # advance the RNG beyond what the original decoder warm-up already consumed.
+            with _fork_rng(logits.device):
                 sample(logits, sampling)
         chat.decoder(sampling)
         torch.cuda.synchronize()

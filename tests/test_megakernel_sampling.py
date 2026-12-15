@@ -42,6 +42,23 @@ def test_nucleus_crosses_exact_mass_inside_a_tie_flood(p, count):
     torch.testing.assert_close(probabilities(logits, 1.0, 20, p), expected, atol=0, rtol=1e-7)
 
 
+@pytest.mark.parametrize("width", [32, 4096])
+def test_top_k_cannot_turn_an_invalid_logit_row_into_zero_mass(width):
+    logits = torch.zeros((2, width))
+    logits[0, -1] = torch.nan
+    p = probabilities(logits, 1.0, 20, 0.95)
+    assert p[0].isnan().all()
+    torch.testing.assert_close(p[1].sum(), torch.tensor(1.0))
+
+
+@pytest.mark.parametrize("k,p", [(0, 1.0), (0, 0.9), (3, 1.0), (3, 0.9)])
+def test_extreme_temperature_keeps_impossible_tokens_impossible(k, p):
+    logits = torch.tensor([1.0, -2.0, -torch.inf, -torch.inf], dtype=torch.bfloat16)
+    actual = probabilities(logits, 1e300, k, p)
+    torch.testing.assert_close(actual, torch.tensor([0.5, 0.5, 0.0, 0.0]))
+    assert probabilities(logits, 1.0, k, p).dtype == torch.float32
+
+
 def test_tiled_draw_weights_tiles_by_mass_not_population():
     # One token in the first tile, two in the last (partial) tile; the middle is empty.
     weights = torch.zeros(1031)

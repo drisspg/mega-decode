@@ -328,6 +328,8 @@ def checkpoint_sampling(model: str, revision: str) -> driver.Sampling:
                 data.get("temperature", 1.0), data.get("top_k", 50), data.get("top_p", 1.0)
             )
         )
+        if do_sample and sampling.temperature <= 0:
+            raise ValueError("temperature must be positive when do_sample is true")
         if sampling.temperature < 0:
             raise ValueError("temperature must be nonnegative")
         return sampling if do_sample else sampling._replace(temperature=0.0)

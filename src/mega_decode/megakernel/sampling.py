@@ -77,17 +77,21 @@ def _k_nucleus(logits: torch.Tensor, temperature: float, k: int, p: float) -> to
         ids = torch.arange(logits.shape[-1], device=logits.device)
         keep = (logits > cutoff) | ((logits == cutoff) & (ids <= last_id))
         normalizer = before + needed * unit
-    x = logits.double() if temperature < 1e-30 else logits.float()
-    weights = ((x - maximum) / temperature).exp() / normalizer.float()
-    return torch.where(keep, weights, 0.0).float()
+    # Mask *before* subtracting the maximum so an invalid (NaN) row stays invalid.
+    x = _temperature_logits(logits, temperature).masked_fill(~keep, -torch.inf)
+    return (((x - maximum) / temperature).exp() / normalizer.float()).float()
+
+
+def _temperature_logits(logits: torch.Tensor, temperature: float) -> torch.Tensor:
+    # Casting a tiny/huge finite temperature to fp32 can give a zero/infinite divisor.
+    return logits.float() if 1e-30 <= temperature <= 1e30 else logits.double()
 
 
 def _temperature_softmax(logits: torch.Tensor, temperature: float) -> torch.Tensor:
     if temperature == 1.0:
-        return logits.softmax(-1)
+        return logits.softmax(-1, dtype=torch.float32)
+    logits = _temperature_logits(logits, temperature)
     if temperature < 1e-30:
-        # Avoid overflow or a zero divisor before softmax subtracts the maximum.
-        logits = logits.double()
         logits = logits - logits.amax(-1, keepdim=True)
         temperature = max(temperature, sys.float_info.min)
     return (logits / temperature).softmax(-1).float()

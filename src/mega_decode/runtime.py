@@ -156,10 +156,12 @@ def profile(
         max_len=max_len,
         adapter=adapter or None,
         reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
-        sampling=driver.Sampling(
-            1.0 if temperature is None else temperature,
-            0 if top_k is None else top_k,
-            1.0 if top_p is None else top_p,
+        sampling=driver.check_sampling(
+            driver.Sampling(
+                1.0 if temperature is None else temperature,
+                0 if top_k is None else top_k,
+                1.0 if top_p is None else top_p,
+            )
         ),
         verify_tokens=verify_tokens,
         parallel_prefill=bool(parallel_prefill),
