@@ -1,7 +1,7 @@
 """Device-side code (``.text``) prefetch into L2 for CuTeDSL / warpdrive kernels.
 
 Vendored from attention-gym 0cac2080's ``warpdrive/code_prefetch.py`` and
-``_prefetch_cubin.py``, pending upstream support. Only Inkling's visit kernels opt in.
+``_prefetch_cubin.py``, pending upstream support. Inkling's visit kernel and Glimmer's B200 target opt in.
 
 Large megakernels whose SASS ``.text`` exceeds 100 KB–1 MB get evicted from L2 by
 intervening weight traffic between steps. When the next step launches a distinct kernel

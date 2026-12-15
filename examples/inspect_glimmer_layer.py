@@ -16,8 +16,7 @@ from attn_gym.warpdrive.profiler.perfetto import TraceBuilder
 from attn_gym.warpdrive.profiler.ranges import Range, is_wait_operation
 from attn_gym.warpdrive.trace_session import role_summary, write_trace
 
-from examples.trace_glimmer_layer import VARIANTS, make_op
-from mega_decode.glimmer.target_sm100 import CTAS
+from examples.trace_glimmer_layer import CTAS, make_op
 from mega_decode.megakernel.iket import add_phase_tracks, read_grid, recorded_roles, timeline_html
 
 PHASES = (
@@ -41,7 +40,7 @@ def compute_phases(ranges: list[Range], variant: str) -> list[Range]:
         if item.warp == 1 and (item.name in PHASES or item.name == sync):
             by_cta[item.cta[0]].append(item)
     phases = []
-    for i in range(CTAS):
+    for i in range(CTAS[variant]):
         track = sorted(by_cta[i], key=lambda r: (r.start_ns, r.end_ns))
         if (
             tuple(r.name for r in track if r.name != sync) != PHASES
@@ -63,7 +62,7 @@ def check_channels(ranges: list[Range], variant: str) -> None:
         else [("w", 8, (10,)), ("b", 9, (10,)), ("acc", 10, compute)]
     )
     for name, producer, readers in channels:
-        for i in range(CTAS):
+        for i in range(CTAS[variant]):
             sent = counts[i, producer, name + ".acquire"]
             if not sent or any(sent != counts[i, w, name + ".wait"] for w in readers):
                 raise ValueError(f"Missing or unmatched {name} epochs on CTA {i}")
@@ -73,7 +72,7 @@ def show_detail(item: Range, min_wait_ns: int) -> bool:
     # The overview already shows warp 1's phases. Keep the other compute lanes.
     if item.name in PHASES or item.name in ("handoff", "grid.sync"):
         return item.warp != 1
-    if item.name == "tile" or item.name.startswith("prefetch."):
+    if item.name in ("tile", "warm") or item.name.startswith("prefetch."):
         return True
     return is_wait_operation(item.name) and item.duration_ns >= min_wait_ns
 
@@ -100,7 +99,7 @@ def capture_layer(root: Path) -> None:
         str(root),
     ]
     subprocess.run([*probe, "--mode", "bench"], env=env, check=True)
-    for variant in VARIANTS:
+    for variant in CTAS:
         for mode in ("roles", "waits"):
             runner = ["run-iket", "--output-dir", str(root / variant / mode)]
             cmd = [
@@ -123,15 +122,15 @@ def main(
     capture: Annotated[
         bool, typer.Option(help="Capture on B200 into a new ROOT before rendering.")
     ] = False,
-    cta: Annotated[list[int] | None, typer.Option(min=0, max=CTAS - 1)] = None,
+    cta: Annotated[list[int] | None, typer.Option(min=0, max=max(CTAS.values()) - 1)] = None,
     min_wait_ns: Annotated[int, typer.Option(min=0)] = 128,
 ) -> None:
     """Use ROOT/{row,packed}/{timings.json,roles/,waits/}. Repeat --cta for detail tracks."""
     if capture:
         capture_layer(root)
-    ctas = cta or [0, 1, 64, 72, 80, 103, 104, 135]
     overview = TraceBuilder()
-    for variant in VARIANTS:
+    for variant, size in CTAS.items():
+        ctas = [c for c in (cta or [0, 1, 60, 64, 72, 80, 103, 104, 136]) if c < size]
         folder = root / variant
         rounds = json.loads((folder / "timings.json").read_text())
         print(f"{variant}: unmarked restore + layer {median(map(median, rounds)):.3f} µs")
@@ -140,7 +139,7 @@ def main(
             op = make_op(variant, mode)
             # Divergent polling can split the IKET range stack on warp zero.
             # Do not reconstruct its child intervals or count them as waits.
-            ranges = read_grid(raw, op, CTAS, exclude_warps=(0,))
+            ranges = read_grid(raw, op, size, exclude_warps=(0,))
             phases = compute_phases(ranges, variant)
             # W1 represents compute; the other roles occupy one warp each.
             representatives = [r for r in ranges if r.warp not in range(2, 8)]
@@ -161,6 +160,8 @@ def main(
                 f"Glimmer · {variant} · {mode} · W1 phases", phases, detail, shared_tile="tile"
             )
             (folder / f"{mode}.html").write_text(page)
+            if not ctas:
+                continue
             selected = [r for r in ranges if r.cta[0] in ctas]
             write_trace(
                 folder / f"{mode}.pftrace",

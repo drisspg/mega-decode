@@ -24,11 +24,16 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
+
+# Register CUDA launch errors with TVM-FFI even on a fresh-process disk cache hit.
+from cutlass.cutlass_dsl.tvm_ffi_provider import CUDADialectError
 from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer_attention, layer_norm, ref
 from mega_decode.glimmer.layer_params import LayerParams
 from mega_decode.glimmer.layer_sync import grid_sync
+from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.megakernel.code_prefetch import compile_with_prefetch
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -364,7 +369,8 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     weights = tuple(bf(*shape) for shape in op.shapes)
     if op.lookahead:
         weights = weights, weights[: op.lookahead], Int32(1)
-    return compile_tvm_ffi(
+    compile_fn = compile_with_prefetch if isinstance(op, TargetKernel) else compile_tvm_ffi
+    return compile_fn(
         op,
         weights,
         tuple(bf(n) for n in (op.h, op.h, norm, norm)),
@@ -392,6 +398,8 @@ class Layers:
 
     B200 packed target weights serve only the fixed 16-row verifier. Load
     row-major weights for a different width or to share them across widths.
+    Warm the packed target eagerly before capture: the first launch selects
+    the resident grid, which must not change once graphs share its counters.
     """
 
     def __init__(
@@ -432,8 +440,6 @@ class Layers:
 
             self.op = DraftKernel.get_or_build(config.rms_norm_eps, alias_check="strict")
         elif specialized and not draft and layers and layers[0].q.ndim == 4:
-            from .target_sm100 import TargetKernel
-
             self.op = TargetKernel.get_or_build(
                 config.rms_norm_eps,
                 config.post_norm_eps,
@@ -463,6 +469,7 @@ class Layers:
             )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
+        self._admitting = isinstance(self.op, TargetKernel)
         self.state = torch.zeros(self.op.state_words, device=device, dtype=torch.int32)
         self.freq = ref.inverse_frequency(config, device)
         self.scratch = tuple(
@@ -533,6 +540,12 @@ class Layers:
         return [(compile_layer, self.op, self.gpu_arch)]
 
     def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        if self._admitting:
+            with torch.cuda.device(x.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "Warm the packed Glimmer target eagerly before graph capture"
+                    )
         features = x.new_empty((self.tokens, max(self.ntaps, 1), self.h))
         launch = compile_layer(self.op, self.gpu_arch)
         for i, (matrices, norms, keys, values, window, rope, tap) in enumerate(self.layers):
@@ -543,7 +556,7 @@ class Layers:
                 more = i + 1 < len(self.layers)
                 lookahead = self.layers[i + 1][0] if more else matrices
                 weights = matrices, lookahead[: self.op.lookahead], int(more)
-            launch(
+            args = (
                 weights,
                 norms,
                 x,
@@ -557,6 +570,21 @@ class Layers:
                 rope,
                 features,
                 tap,
-                self.ctas,
             )
+            try:
+                launch(*args, self.ctas)
+            except CUDADialectError as error:
+                # A cooperative grid can be rejected even on a 148-SM device.
+                # Only retry a rejected first launch, before any in-place updates.
+                if (
+                    error.error_code != cuda.CUresult.CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE
+                    or not self._admitting
+                ):
+                    raise
+                compact = self.op.compact()
+                launch = compile_layer(compact, self.gpu_arch)
+                launch(*args, compact.ctas)
+                self.op, self.ctas = compact, compact.ctas
+            if self._admitting:
+                self._admitting = False
         return features[:, : self.ntaps]

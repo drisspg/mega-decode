@@ -1,9 +1,14 @@
 """B200 T16 verification from a FlashAttention prefill, without a checkpoint."""
 
 import copy
+import subprocess
+import sys
 
 import pytest
 import torch
+from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
+from cuda.bindings import driver as cuda
+from cutlass import Int32, cute
 from transformers import DynamicCache, MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import layer, packing, ref, runner
@@ -12,6 +17,36 @@ from .test_glimmer_layer import capture_layer_graph
 from .test_glimmer_ref import assert_bf16_accuracy
 
 TAPS = (1, 0)
+
+
+def test_cached_launch_error_without_in_process_compilation(requires_cuda):
+    # Recreate the TVM-FFI error returned by a cached object. Compiling any
+    # kernel first would register CuTe's error translator and mask a missing import.
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from mega_decode.glimmer import layer; "
+                "from tvm_ffi.core import Error; "
+                "error = Error('CUDADialectError', 'CUDA Error Code: 720', '').py_error(); "
+                "assert error.error_code == 720"
+            ),
+        ],
+        check=True,
+        timeout=60,
+    )
+
+
+@cute.kernel
+def noop():
+    pass
+
+
+@cute.jit
+def oversized_grid(state: cute.Tensor, stream: cuda.CUstream):
+    # Never run the real layer with more CTAs than its scratch can hold.
+    noop().launch(grid=(65536, 1, 1), block=(32, 1, 1), cooperative=True, stream=stream)
 
 
 def oracle(
@@ -35,8 +70,9 @@ def oracle(
 
 
 @pytest.mark.usefixtures("seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory")
+@pytest.mark.parametrize("oversized", [False, True])
 @torch.no_grad()
-def test_t16_prefill_and_replay_after_rejection(record_compiles):
+def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monkeypatch):
     if torch.cuda.get_device_properties("cuda").multi_processor_count != 148:
         pytest.skip("requires a 148-SM B200")
     config = MuseGlimmerTextConfig(
@@ -83,11 +119,38 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles):
     assert {w.data_ptr() for w in matrices} == packed
     listed = set(target.kernels())
     assert len(listed) == 1 and listed != set(ordinary.kernels())
-    calls = record_compiles(layer)
 
     ids = torch.arange(16, device="cuda")
     x = hf.embed_tokens(ids)
     pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    assert stack.ctas == 148
+    if oversized:
+        with (
+            torch.cuda.graph(torch.cuda.CUDAGraph()),
+            pytest.raises(RuntimeError, match="eagerly before graph capture"),
+        ):
+            stack(x, pos)
+        reject = compile_tvm_ffi(
+            oversized_grid,
+            make_fake_compact_tensor(Int32, (stack.state.numel(),)),
+            name="glimmer_oversized_grid",
+            gpu_arch=stack.gpu_arch,
+        )
+        compile_layer = layer.compile_layer
+
+        def with_rejection(op, arch):
+            if op.ctas == 148:
+                return lambda *args: reject(stack.state)
+            return compile_layer(op, arch)
+
+        monkeypatch.setattr(layer, "compile_layer", with_rejection)
+    first = stack(x.clone(), pos)
+    if oversized:
+        monkeypatch.setattr(layer, "compile_layer", compile_layer)
+        assert stack.ctas == 136
+    assert torch.equal(first, stack(x.clone(), pos))
+    listed = set(target.kernels())
+    calls = record_compiles(layer)
     graph, features = capture_layer_graph(stack, x, pos)
     assert calls == listed
 

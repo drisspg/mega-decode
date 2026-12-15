@@ -14,22 +14,22 @@ from mega_decode.megakernel.iket import add_phase_tracks, read_grid, recorded_ro
 def test_join_checks_each_warp_on_both_cluster_ranks(tmp_path):
     op = TargetKernel.get_or_build(1e-6, 1e-6, 1.0, alias_check="strict")
     path = tmp_path / "capture.trace.json"
-    locations = [{"ctaId": [i, 0, 0], "warpId": w} for i in range(2) for w in range(11)]
+    locations = [{"ctaId": [i, 0, 0], "warpId": w} for i in range(2) for w in range(12)]
     records = [
         {"warpLocIdxs": [i], "startTs": 10, "endTs": 11, "rangeNameIdx": max(0, loc["warpId"] - 7)}
         for i, loc in enumerate(locations)
     ]
     capture = {
-        "stringTable": ["compute", "load_weights", "load_activations", "mma"],
+        "stringTable": ["compute", "load_weights", "load_activations", "mma", "warm"],
         "locationTable": locations,
         "launches": [{"ranges": records}],
     }
     path.write_text(json.dumps(capture))
     ranges = read_grid(path, op, 2, exclude_warps=(0,))
-    assert {(r.cta[0], r.warp) for r in ranges} == {(i, w) for i in range(2) for w in range(1, 11)}
+    assert {(r.cta[0], r.warp) for r in ranges} == {(i, w) for i in range(2) for w in range(1, 12)}
     with pytest.raises(ValueError, match="grid"):
         read_grid(path, op, 3)
-    del records[12]  # Lose one compute warp, but not the whole role, on rank 1.
+    del records[13]  # Lose one compute warp, but not the whole role, on rank 1.
     path.write_text(json.dumps(capture))
     with pytest.raises(ValueError, match="Incomplete compute"):
         read_grid(path, op, 2, exclude_warps=(0,))

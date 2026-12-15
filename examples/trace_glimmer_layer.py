@@ -24,7 +24,7 @@ from mega_decode.megakernel.bench_support import (
 )
 from mega_decode.megakernel.constants import MMA_N
 
-VARIANTS = ("row", "packed")
+CTAS = {"row": target.QKVG_CTAS, "packed": target.FULL_CTAS}
 POS = 63
 PROJECTIONS = ("q", "k", "v", "gate", "o", "gate_proj", "up_proj", "down_proj")
 
@@ -91,7 +91,7 @@ def run_layer(variant: str, mode: str, folder: Path) -> Captured | None:
     initial = x.clone()
     pos = torch.tensor([POS], device="cuda")
     stack = layer.Layers(cfg, [weights], cache, target.T)
-    if stack.op is not make_op(variant, "bench") or stack.ctas != target.CTAS:
+    if stack.op is not make_op(variant, "bench") or stack.ctas != CTAS[variant]:
         raise RuntimeError(f"Unexpected {variant} layer dispatch")
     op = make_op(variant, mode)
     launch = layer.compile_layer(op, stack.gpu_arch)
@@ -171,7 +171,7 @@ def main(
     if variant is not None:
         raise typer.BadParameter("Bench always runs both variants")
     graphs = {}
-    for name in VARIANTS:
+    for name in CTAS:
         graph = run_layer(name, mode, output_dir / name)
         assert graph is not None
         graphs[name] = graph
