@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -130,38 +131,51 @@ def detail_tracks(
 
 
 def timeline_html(
-    title: str, phases: list[Range], detail: list[Range], *, shared_tile: str | None = None
+    title: str,
+    phases: list[Range],
+    detail: list[Range],
+    *,
+    prediction: list[list[Item]],
+    shared_tile: str | None = None,
 ) -> str:
-    """Compare a measured phase sequence with a typical CTA from the same launch.
+    """Join measured phases to an independent schedule in microseconds.
 
-    Warpdrive's timeline takes one host estimate per slot. Median boundaries
-    preserve order even when a CTA skips work; never sum overlapping roles.
+    Each predicted item names its marker in kind and its work in label. CTAs
+    with the same assignment sequence share a typical duration for each slot.
     """
-    origin = min(r.start_ns for r in phases)
-    by_cta = defaultdict(list)
+    by_cta = [[] for _ in prediction]
     for r in phases:
         by_cta[r.cta[0]].append(r)
-    rows = [[] for _ in by_cta]
+    groups = defaultdict(list)
+    for c, (plan, track) in enumerate(zip(prediction, by_cta, strict=True)):
+        track.sort(key=lambda r: (r.start_ns, r.end_ns))
+        if [r.name for r in track] != [item.kind for item in plan] or any(
+            a.end_ns > b.start_ns for a, b in pairwise(track)
+        ):
+            raise ValueError(f"Incomplete or overlapping phase sequence on CTA {c}")
+        groups[tuple(item.label for item in plan)].append(c)
+
+    origin = min(r.start_ns for r in phases)
+    rows = [[] for _ in prediction]
     items, measured = [], {}
-    for slot in zip(*(by_cta[i] for i in range(len(rows))), strict=True):
-        name = slot[0].name
-        if any(r.name != name for r in slot):
-            raise ValueError("Expected the same phase sequence on every CTA")
-        start = median(r.start_ns - origin for r in slot) / 1000
-        end = median(r.end_ns - origin for r in slot) / 1000
-        for r in slot:
-            i = len(items)
-            cta = r.cta[0]
-            rows[cta].append(i)
-            items.append(Item(name, kind=name, start=start, end=end))
-            measured[i] = (cta, (r.start_ns - origin) / 1000, (r.end_ns - origin) / 1000)
+    for peers in groups.values():
+        for slot, samples in enumerate(zip(*(by_cta[c] for c in peers), strict=True)):
+            typical = median(r.duration_ns for r in samples) / 1000
+            for r in samples:
+                c = r.cta[0]
+                item = prediction[c][slot]
+                label = f"{item.label}\nTypical: {typical:.2f} us ({len(peers)} CTAs)"
+                i = len(items)
+                rows[c].append(i)
+                items.append(replace(item, label=label))
+                measured[i] = (c, (r.start_ns - origin) / 1000, (r.end_ns - origin) / 1000)
 
     details = defaultdict(list)
     for r in detail:
         details[r.cta[0]].append(r)
     page = schedule_html(
         title,
-        "Measured IKET · Predicted = median CTA in this capture · click a CTA, drag to zoom",
+        "Measured IKET · Both compares with the schedule model · click a CTA, drag to zoom",
         items,
         rows,
         measured=measured,
@@ -170,22 +184,15 @@ def timeline_html(
             for c, ranges in details.items()
         },
         notes=[
+            "Typical: median duration for this slot among CTAs with the same work in this capture.",
             "Each item is a phase marker, even on a CTA that skips the work. Gaps need not be idle.",
             "Inner colors follow the owning phase, not the phase directly above. Unmatched ranges are gray.",
         ],
     )
     # Keep a hairline between dense lanes where Warpdrive drops the full pixel gap.
     page = page.replace("v.lh - (v.lh > 4)", "v.lh - (v.lh > 4 ? 1 : 0.25)")
-    # The pinned viewer hardcodes a scheduler-specific explanation even when
-    # the caller supplies the reference. Keep the tooltips consistent too.
-    default = (
+    return page.replace(
         "Predicted: the host scheduler&#x27;s cost model (estimated time per item plus a fixed "
-        "wait per dependency). An estimate, not a measurement."
-    )
-    page = page.replace(
-        default,
-        "Predicted: median start and end per slot across this capture's CTAs, not a throughput prediction.",
-    )
-    return page.replace('title="Scheduler estimate"', 'title="Median phase boundaries"').replace(
-        "Predicted (model):", "Predicted (CTA median):"
+        "wait per dependency). An estimate, not a measurement.",
+        "Predicted: an estimate from the kernel schedule and calibrated costs, not this launch.",
     )

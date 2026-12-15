@@ -339,22 +339,32 @@ use W/S to zoom and A/D to pan, or double-click to reset. Click a CTA (thread
 block) to see the other warps. Tiles and waits take the color of the phase
 they belong to, even when a loader is working ahead of compute. Gray means
 there is no matching phase. Add another CTA to compare on the same time axis.
-Try CTAs 71, 72 and 104 in both `row/` and `packed/`.
+Try CTAs 37, 80 and 104 in both `row/` and `packed/`.
+
+**Measured** shows warp 1 timestamps. **Predicted** uses a
+[model of this probe](examples/glimmer_schedule.py) calibrated on earlier B200
+captures, not the file you open. It estimates when inputs become available
+and how long each wave of BF16 tiles takes. It does not simulate individual
+loads or predict uninstrumented latency. **Both** puts the prediction above
+the measurement. Hover for **Typical**, the median duration in this capture
+for CTAs with the same modeled assignment across the layer.
 
 - **`roles.html`** shows the lighter capture without channel wait markers.
-  Both timelines show measured warp 1 phases by default. Warpdrive's optional
-  *Predicted* lane uses the median start and end of each phase across this
-  capture's CTAs. This highlights early and late blocks, not expected throughput.
+  Use this view first. Adding wait markers can move time from gaps into
+  `grid.sync` and change the durations of the projections themselves.
 - **`pipeline.html`** shows the kernel's static warp roles and communication
   channels. Select a role or channel to inspect its connections.
 - **`phases.pftrace`** aligns the two launches at the first phase on warp 1.
   Its counters include every CTA in a phase, even those skipping a tile.
   Look at `mlp.down`: the row-major grid divides 208 tiles among 136 CTAs, so
   72 CTAs do twice the work. The packed kernel assigns one wider tile to each
-  of 104 CTAs. The other 32 can finish without waiting for the last tile.
+  of 104 CTAs. Of the 148 packed CTAs, 104–147 take gate/up work instead of
+  Down. CTA 80 skips gate/up and enters Down early, so its Down marker
+  includes time waiting for activations.
 - **`{row,packed}/roles.pftrace`** shows nested phases and tiles. Row-major uses
   one weight loader and eight compute warps. Packed separates weight loads,
-  activation loads and tensor-core issue. Pairs of CTAs share activations and
+  activation loads and tensor-core issue. Warp 11 warms the instruction
+  stream on selected CTAs. Pairs of CTAs share activations and
   reuse each load across three gate/up pairs. Selective handoffs replace the
   full-grid barriers; a handoff can include prefetch work.
 - **`{row,packed}/waits.pftrace`** uses Attention Gym's Warpdrive postprocessor

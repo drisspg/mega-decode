@@ -5,8 +5,11 @@ import json
 import pytest
 from attn_gym.warpdrive.profiler.perfetto import TraceBuilder
 from attn_gym.warpdrive.profiler.ranges import Range
+from attn_gym.warpdrive.schedule_html import Item
 from attn_gym.warpdrive.trace_session import write_trace
 
+from examples.glimmer_schedule import predict
+from examples.trace_glimmer_layer import make_op
 from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.megakernel.iket import add_phase_tracks, read_grid, recorded_roles, timeline_html
 
@@ -51,22 +54,56 @@ def test_detail_filter_preserves_grid_counts_and_integer_time():
     assert tracks["CTAs in down"].samples == [(0, 1), (3, 2), (10, 2), (15, 1), (20, 0)]
 
 
-def test_timeline_keeps_measured_slices_separate_from_slot_medians():
+def test_timeline_separates_model_from_same_assignment_median():
     t = 2**60
     phases = [
         Range("down", t, t + 1500, (0, 0, 0), 1),
         Range("down", t + 500, t + 2500, (1, 0, 0), 1),
+        Range("down", t, t + 50, (2, 0, 0), 1),
     ]
+    owner = Item("owner", "down", start=0, end=3)
+    prediction = [[owner], [owner], [Item("skip", "down", start=0, end=0)]]
     wait = Range("w.wait", t + 750, t + 1000, (1, 0, 0), 10)
-    html = timeline_html("example", phases, [wait])
-    assert "host scheduler" not in html
-    assert "Scheduler estimate" not in html and "Predicted (model)" not in html
+    html = timeline_html("example", phases, [wait], prediction=prediction)
     data = json.loads(html.split('id="data">', 1)[1].split("</script>", 1)[0])
-    assert data["measured"] == {"0": [0, 0, 1.5], "1": [1, 0.5, 2.5]}
-    assert (data["start"], data["end"]) == ([0.25, 0.25], [2, 2])
+    assert data["measured"] == {"0": [0, 0, 1.5], "1": [1, 0.5, 2.5], "2": [2, 0, 0.05]}
+    assert data["end"] == [3, 3, 0]
+    assert "Typical: 1.75 us" in data["label"][0]
     assert data["tracks"] == {"1": [["w10 w.wait", [["w.wait", 0.75, 1, -1]]]]}
     with pytest.raises(ValueError, match="phase sequence"):
-        timeline_html("example", [phases[0], wait], [])
+        timeline_html("example", [phases[0], wait, phases[2]], [], prediction=prediction)
+
+
+@pytest.mark.parametrize("trace_waits", [False, True])
+def test_prediction_follows_projection_owners_and_cross_cta_dependencies(trace_waits):
+    row = predict("row", trace_waits=trace_waits)
+    packed = predict("packed", trace_waits=trace_waits)
+    for schedule in (row, packed):
+        for track in schedule:
+            end = 0
+            for item in track:
+                assert end <= item.start <= item.end
+                end = item.end
+
+    def active(schedule, name):
+        return {
+            c: item
+            for c, track in enumerate(schedule)
+            for item in track
+            if item.kind == name and item.end > item.start
+        }
+
+    down = active(row, "mlp.down")
+    assert len(down) == 136 and down[71].end > down[72].end
+    assert active(packed, "attention").keys() == set(range(64))
+    assert active(packed, "qkv.gate").keys() == set(range(136))
+    gu = active(packed, "mlp.gate_up")
+    assert gu.keys() == set(range(60)) | set(range(104, 148))
+    down = active(packed, "mlp.down")
+    assert down.keys() == set(range(104))
+    # Without gate/up, CTA 80 enters Down early but needs CTA 147's output.
+    assert down[80].start < gu[147].end < down[80].end
+    assert down[80].start < down[37].start
 
 
 def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
@@ -83,7 +120,8 @@ def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
         Range("attention", 50, 50, cta, 3),
         Range("output", 50, 95, cta, 3),
     ]
-    html = timeline_html("example", phases, detail, shared_tile="tile")
+    prediction = [[Item(r.name, r.name, start=0, end=0) for r in phases]]
+    html = timeline_html("example", phases, detail, prediction=prediction, shared_tile="tile")
     data = json.loads(html.split('id="data">', 1)[1].split("</script>", 1)[0])
     lanes = dict(data["tracks"]["0"])
     assert lanes["w2 phases"] == [["attention", 0.005, 0.045, 0], ["output", 0.045, 0.098, 1]]
@@ -93,13 +131,16 @@ def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
     assert lanes["w3 phases"][0] == ["attention", 0.05, 0.05, 0]
     with pytest.raises(ValueError, match="tile"):
         timeline_html(
-            "example", phases, detail + [Range("tile", 60, 90, cta, 8)], shared_tile="tile"
+            "example",
+            phases,
+            detail + [Range("tile", 60, 90, cta, 8)],
+            prediction=prediction,
+            shared_tile="tile",
         )
 
 
 def test_perfetto_counts_compute_and_connects_waits_after_excluding_warp_zero(tmp_path):
     proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
-    from examples.trace_glimmer_layer import make_op
 
     op = make_op("row", "waits")
     cta = (0, 0, 0)
