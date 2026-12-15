@@ -17,14 +17,18 @@ what positions before L left: the convolution inputs of positions L - 9 .. L - 1
 after position L - 1. The chat's decode over-run past a stop token (at most 8 positions) stays
 within that.
 
-Parity: with the same weights, ``forward_tokens`` at host positions follows HF's torch paths
+Parity: with the same BF16 weights, ``forward_tokens`` at host positions follows HF's torch paths
 (eager attention, ``experts_implementation="eager"``, the torch GDN and convolution functions
 rather than FLA's and causal-conv1d's kernels, which HF dispatches to when installed), op for op,
 bit for bit on the tiny test model and on short real prompts (prefill and decode): chunked gated
 delta rule for prompts, the recurrent one for one-token steps, HF's convolution call shapes and
 HF's candidate counts for the indexer's top-k. At a device position it reads whole caches behind
 masks instead (static shapes, CUDA-graph capturable), which changes the summation order of the
-attention and indexer GEMMs, and always uses the recurrent rule.
+attention and indexer GEMMs, and always uses the recurrent rule. With FP8 weights this
+W8A16 reference reconstructs each selected expert to BF16, retaining BF16 activations
+and the BF16 routed sum, as in batched prefill and GB10 decode. For SM100 decode use
+``fp8_experts.KERNELS``: it quantizes both inputs to the routed MLP, as does native HF
+(W8A8). Different dot-product reduction orders are not expected to be bit-identical.
 """
 
 import functools
@@ -548,27 +552,60 @@ def load_qwen4_weights(
     checkpoint = checkpoint_dir(path_or_repo, revision=revision)
     metadata = json.loads((checkpoint / "config.json").read_text())
     config = Qwen4Config.from_hf(metadata)
-    quant = metadata.get("quantization_config")
-    if quant and (
-        quant.get("quant_method") != "fp8" or quant.get("weight_block_size") != [FP8_BLOCK] * 2
-    ):
-        raise ValueError("expected Qwen4 FP8 with 128x128 weight blocks")
-    state = _load_text_state(checkpoint, config, device, fp8=bool(quant))
+    state = _load_text_state(checkpoint, config, device, fp8=is_fp8_checkpoint(metadata))
     return weights_from_state_dict(config, state)
 
 
+def is_fp8_checkpoint(metadata: dict) -> bool:
+    """Recognize the released FP8 storage; reject other formats before loading any shard."""
+    quant = metadata.get("quantization_config")
+    if quant is None and isinstance(text := metadata.get("text_config"), dict):
+        quant = text.get("quantization_config")
+    if quant is None:
+        return False
+    if (
+        not isinstance(quant, dict)
+        or quant.get("quant_method") != "fp8"
+        or quant.get("weight_block_size") != [FP8_BLOCK, FP8_BLOCK]
+        or quant.get("activation_scheme") != "dynamic"
+        or quant.get("weight_per_tensor", False) is not False
+        or quant.get("act_per_tensor", False) is not False
+        or quant.get("fmt", "e4m3") != "e4m3"
+        or quant.get("scale_fmt", "float") != "float"
+        or quant.get("expert_dtype", "fp8") != "fp8"
+    ):
+        raise ValueError("expected Qwen4 E4M3 FP8 with 128x128 FP32 weight scales")
+    modules = quant.get("modules_to_convert")
+    if modules is not None and (
+        not isinstance(modules, list)
+        or any(name != "ple.ple_embedding.ngram_embedding" for name in modules)
+    ):
+        raise ValueError("unsupported Qwen4 FP8 embedding conversion")
+    return True
+
+
 def _load_text_state(
-    checkpoint: Path, config: Qwen4Config, device: str | torch.device, *, fp8: bool = False
+    checkpoint: Path,
+    config: Qwen4Config,
+    device: str | torch.device,
+    *,
+    fp8: bool = False,
+    prefix: str = TEXT_PREFIX,
 ) -> dict[str, torch.Tensor]:
-    """Read the decoder tensors, stacking row-sharded PLE tables in checkpoint order."""
+    """Read target or draft tensors, packing experts and sharded PLE tables into final storage."""
     from safetensors import safe_open  # optional: the oracle needs only torch
 
-    shard_files = sorted(checkpoint.glob("*.safetensors"))
-
     def name_of(key: str) -> str | None:
-        if key.startswith(TEXT_PREFIX):
-            return key.removeprefix(TEXT_PREFIX)
-        return key if key == "lm_head.weight" else None
+        if key.startswith(prefix):
+            return key.removeprefix(prefix)
+        return key if prefix == TEXT_PREFIX and key == "lm_head.weight" else None
+
+    index = checkpoint / "model.safetensors.index.json"
+    if index.is_file():
+        names = json.loads(index.read_text())["weight_map"]
+        shard_files = [checkpoint / f for f in sorted({v for k, v in names.items() if name_of(k)})]
+    else:
+        shard_files = sorted(checkpoint.glob("*.safetensors"))
 
     # The PLE table's shards stack along rows, in shard order: size it first.
     shards: dict[str, dict[int, list[int]]] = {}  # table -> shard index -> shard shape
@@ -580,10 +617,20 @@ def _load_text_state(
                     expected = "F8_E4M3" if fp8 else "BF16"
                     if view.get_dtype() != expected:
                         raise ValueError(f"{key}: expected {expected}, got {view.get_dtype()}")
-                    shards.setdefault(match[1], {})[int(match[2])] = view.get_shape()
+                    parts = shards.setdefault(match[1], {})
+                    part = int(match[2])
+                    if part in parts:
+                        raise ValueError(f"{key}: duplicate n-gram embedding shard")
+                    parts[part] = view.get_shape()
     tables, row_starts = {}, {}
     for table, shapes in shards.items():
-        rows = [shapes[j][0] for j in range(len(shapes))]  # shards 0 .. n - 1
+        if (
+            shapes.keys() != set(range(len(shapes)))
+            or any(len(shape) != 2 for shape in shapes.values())
+            or len({shape[1] for shape in shapes.values()}) != 1
+        ):
+            raise ValueError(f"{table}: expected consecutive PLE shards with equal row width")
+        rows = [shapes[j][0] for j in range(len(shapes))]
         row_starts[table] = list(itertools.accumulate(rows, initial=0))
         tables[table] = torch.empty(
             row_starts[table][-1],
@@ -593,6 +640,7 @@ def _load_text_state(
         )
 
     state = {f"{table}.weight": tensor for table, tensor in tables.items()}
+    expert_keys = set()  # All file-backed expert views must be consumed by the packer.
     head_bounds = {}  # Keep these small tensors on CPU until their table bounds are checked.
     # GB10 copies file-backed pages to CUDA much more slowly than pinned staging buffers.
     stage = fp8 and torch.device(device).type == "cuda"
@@ -604,6 +652,9 @@ def _load_text_state(
                 value = source.get_tensor(key)
                 if fp8 and ".mlp.experts." in name:
                     # Keep file-backed views until the whole projection can be packed.
+                    if name in expert_keys:
+                        raise ValueError(f"{key}: duplicate expert tensor")
+                    expert_keys.add(name)
                     state[name] = value
                     continue
                 if stage:
@@ -616,30 +667,38 @@ def _load_text_state(
                 elif name.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes")):
                     head_bounds[name] = value
                 else:
+                    if (value.is_floating_point() and value.element_size() == 1) or name.endswith(
+                        "weight_scale_inv"
+                    ):
+                        raise ValueError(
+                            f"{key}: unexpected quantized tensor outside routed experts or PLE"
+                        )
                     state[name] = value.to(device, non_blocking=stage)
 
     heads = (config.ngram_size - 1) * config.heads_per_ngram
     for layer in config.ple_layers:
-        prefix = f"layers.{layer}.ple.ple_embedding"
-        rows = state[f"{prefix}.ngram_embedding.weight"].size(0)
-        offsets = head_bounds[f"{prefix}.ngram_heads_offsets"]
-        sizes = head_bounds[f"{prefix}.ngram_heads_vocab_sizes"]
+        embedding = f"layers.{layer}.ple.ple_embedding"
+        rows = state[f"{embedding}.ngram_embedding.weight"].size(0)
+        offsets = head_bounds[f"{embedding}.ngram_heads_offsets"]
+        sizes = head_bounds[f"{embedding}.ngram_heads_vocab_sizes"]
         if any(t.shape != (heads,) or t.dtype != torch.long for t in (offsets, sizes)):
-            raise ValueError(f"{prefix}: expected {heads} int64 hash head offsets and sizes")
+            raise ValueError(f"{embedding}: expected {heads} int64 hash head offsets and sizes")
         for head, (offset, size) in enumerate(zip(offsets.tolist(), sizes.tolist(), strict=True)):
             if size <= 0 or not 0 <= offset <= rows - size:
                 raise ValueError(
-                    f"{prefix}: head {head} offset {offset}, size {size} outside {rows} table rows"
+                    f"{embedding}: head {head} offset {offset}, size {size} outside {rows} table rows"
                 )
     state.update((name, value.to(device)) for name, value in head_bounds.items())
     if fp8:
         for table in tables:
             scale = state.get(f"{table}.weight_scale")
-            if scale is None or scale.numel() != 1:
-                raise ValueError(f"{table}: expected one FP8 embedding scale")
+            if scale is None or scale.numel() != 1 or scale.dtype != torch.bfloat16:
+                raise ValueError(f"{table}: expected one BF16 scale for the FP8 embedding")
             state[f"{table}.weight_scale"] = scale.view(1)
         for i in range(config.num_layers):
             _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config, device)
+        if unexpected := expert_keys.intersection(state):
+            raise ValueError(f"unexpected FP8 expert tensor: {next(iter(unexpected))}")
     return state
 
 
@@ -649,6 +708,8 @@ def _pack_fp8_experts(
     """Pack separate HF projections and their scales in the decoder's expert-major order."""
     stage = torch.device(device).type == "cuda"
     h, m = config.hidden_size, config.moe_intermediate_size
+    if h % FP8_BLOCK or m % FP8_BLOCK:
+        raise ValueError(f"FP8 expert dimensions must be multiples of {FP8_BLOCK}")
     for output, parts, rows, cols in (
         ("gate_up_proj", ("gate", "up"), m, h),
         ("down_proj", ("down",), h, m),

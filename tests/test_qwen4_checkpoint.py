@@ -54,6 +54,69 @@ def test_hub_checkpoint_revision_is_pinned_and_overridable(tmp_path):
         assert download.call_args.kwargs["revision"] == "my-revision"
 
 
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("quant_method", "mxfp8"),
+        ("activation_scheme", "static"),
+        ("weight_block_size", [1, 32]),
+        ("scale_fmt", "ue8m0"),
+        ("modules_to_convert", "ple.ple_embedding.ngram_embedding"),
+        ("modules_to_convert", ["lm_head"]),
+    ],
+)
+def test_reject_unsupported_fp8_metadata(field, value):
+    metadata = {
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "activation_scheme": "dynamic",
+    }
+    with pytest.raises(ValueError, match="FP8"):
+        ref.is_fp8_checkpoint({"text_config": {"quantization_config": {**metadata, field: value}}})
+
+
+def test_fp8_nested_config_and_optional_conversions():
+    quant = {
+        "quant_method": "fp8", "weight_block_size": [128, 128], "activation_scheme": "dynamic",
+        "modules_to_convert": None,
+    }  # fmt: skip
+    assert ref.is_fp8_checkpoint(
+        {"quantization_config": None, "text_config": {"quantization_config": quant}}
+    )
+    assert not ref.is_fp8_checkpoint({"text_config": None})
+
+
+@pytest.mark.parametrize(
+    "issue", ["missing-scale", "scale-shape", "wrong-codes", "unexpected-fp8"]
+)
+def test_reject_malformed_fp8_expert(tmp_path, issue):
+    cfg = ref.Qwen4Config(
+        hidden_size=128,
+        moe_intermediate_size=128,
+        num_experts=1,
+        layer_types=(ref.LINEAR,),
+        ple_layers=(),
+    )
+    state = {}
+    prefix = ref.TEXT_PREFIX + "layers.0.mlp.experts.0."
+    for part in ("gate", "up", "down"):
+        stem = prefix + part + "_proj.weight"
+        state[stem] = torch.empty((128, 128), dtype=torch.float8_e4m3fn)
+        state[stem + "_scale_inv"] = torch.ones(1, 1)
+    stem = prefix + "gate_proj.weight"
+    if issue == "missing-scale":
+        del state[stem + "_scale_inv"]
+    elif issue == "scale-shape":
+        state[stem + "_scale_inv"] = torch.ones(2, 1)
+    elif issue == "wrong-codes":
+        state[stem] = torch.empty((128, 128), dtype=torch.float8_e5m2)
+    else:
+        state[ref.TEXT_PREFIX + "norm.weight"] = torch.empty(128, dtype=torch.float8_e8m0fnu)
+    save_file(state, tmp_path / "model.safetensors")
+    with pytest.raises(ValueError, match=r"gate_proj.weight.*expected|norm.weight.*unexpected"):
+        ref._load_text_state(tmp_path, cfg, "cpu", fp8=True)
+
+
 def test_fp8_expert_and_embedding_shards(tmp_path):
     cfg = ref.Qwen4Config(
         hidden_size=256,
