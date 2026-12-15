@@ -1,11 +1,10 @@
 """One cooperative Warpdrive launch per Glimmer decoder or DFlash noise layer.
 
-Warp 8 streams only immutable weights, so it can run ahead across layer phases.
-The eight compute warps per CTA synchronize across the grid at activation dependencies.
+The portable kernel uses eight compute warps and one weight producer. B200
+uses separate target and draft schedules for the full block. In each case the
+weight producer runs ahead across phases, independent of activation barriers.
 No helper launches a kernel. The residual is updated in place; save taps before reuse.
 """
-
-from dataclasses import dataclass
 
 import cutlass
 import torch
@@ -28,6 +27,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, cute
 from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer_attention, layer_norm, ref
+from mega_decode.glimmer.layer_params import LayerParams
 from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.megakernel.constants import (
     BOX,
@@ -49,26 +49,12 @@ from mega_decode.megakernel.ring import (
 )
 
 
-@dataclass(frozen=True)
-class Params:
-    atoms: tuple
-    tiles: tuple
-    dest: StageView
-    norms: tuple
-    x: cute.Tensor
-    scratch: tuple
-    keys: cute.Tensor
-    values: cute.Tensor
-    pos: cute.Tensor
-    freq: cute.Tensor
-    state: cute.Tensor
-    window: Int32
-    rope: Int32
-    taps: cute.Tensor
-    tap: Int32
-
-
 class LayerKernel(WarpSpecialized):
+    fixed_tokens = None
+    lookahead = 0
+    scratch_align = 16
+    state_words = 1
+
     def __init__(
         self,
         h: int,
@@ -121,7 +107,7 @@ class LayerKernel(WarpSpecialized):
 
     @role(warps=COMPUTE_WARPS)
     @cute.jit
-    def load(self, p: Params, *, w: Producer):
+    def load(self, p: LayerParams, *, w: Producer):
         w = w.views(WS=p.dest)
         for i in cutlass.range_constexpr(len(self.shapes)):
             # The two SwiGLU matrices share an input fragment and alternate in the ring.
@@ -162,7 +148,7 @@ class LayerKernel(WarpSpecialized):
 
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
-    def compute(self, p: Params, *, w: Consumer, me: Local):
+    def compute(self, p: LayerParams, *, w: Consumer, me: Local):
         x = p.x
         tokens = x.shape[0]
         db = self.buffer("DB")
@@ -271,7 +257,7 @@ class LayerKernel(WarpSpecialized):
         stage = parts[0][0]
         dest = StageView(stage, axis=cute.rank(stage) - 1)
         self.run_roles(
-            Params(
+            LayerParams(
                 atoms,
                 tuple(p[1] for p in parts),
                 dest,
@@ -329,25 +315,48 @@ class LayerKernel(WarpSpecialized):
         ).launch(**self.launch_config(grid=(ctas, 1, 1)), cooperative=True, stream=stream)
 
 
+def b200_block(config, tokens: int, device: torch.device | str) -> bool:
+    """Dispatch only the measured 30B and assistant shapes, not smaller local checkpoints."""
+    draft = isinstance(config, MuseGlimmerAssistantConfig)
+    if not (
+        tokens == 16
+        and config.head_dim == 128
+        and config.hidden_size == 6656
+        and config.intermediate_size == 19968
+        and config.num_attention_heads == 32
+        and config.num_key_value_heads == (8 if draft else 2)
+    ):
+        return False
+    props = torch.cuda.get_device_properties(device)
+    return (props.major, props.minor, props.multi_processor_count) == (10, 0, 148)
+
+
 @jit_cache
-def compile_layer(op: LayerKernel, gpu_arch: str):
-    tokens, capacity = cute.sym_int(), cute.sym_int()
+def compile_layer(op: WarpSpecialized, gpu_arch: str):
+    tokens = op.fixed_tokens or cute.sym_int()
+    capacity = cute.sym_int()
 
     def bf(*shape):
         return make_fake_compact_tensor(BFloat16, shape)
 
     norm = 128 if op.draft else op.h
+    weights = tuple(bf(*shape) for shape in op.shapes)
+    if op.lookahead:
+        weights = weights, weights[: op.lookahead], Int32(1)
     return compile_tvm_ffi(
         op,
-        tuple(bf(*shape) for shape in op.shapes),
+        weights,
         tuple(bf(n) for n in (op.h, op.h, norm, norm)),
         bf(tokens, op.h),
-        tuple(bf(tokens, width) for width in op.widths),
+        tuple(
+            make_fake_compact_tensor(BFloat16, (tokens, width), assumed_align=op.scratch_align)
+            for width in op.widths
+        ),
         bf(capacity, op.nkv * 128),
         bf(capacity, op.nkv * 128),
         make_fake_compact_tensor(Int64, (1,), assumed_align=8),
         make_fake_compact_tensor(Float32, (64,)),
-        make_fake_compact_tensor(Int32, (1,)),
+        make_fake_compact_tensor(Int32, (op.state_words,)),
         Int32(1),
         Int32(1),
         bf(tokens, cute.sym_int(), op.h),
@@ -358,7 +367,11 @@ def compile_layer(op: LayerKernel, gpu_arch: str):
 
 
 class Layers:
-    """Single-stream residual stack with shared scratch. Each call mutates its embedding input."""
+    """Single-stream residual stack with shared scratch. Each call mutates its embedding input.
+
+    B200 packed target weights serve only the fixed 16-row verifier. Load
+    row-major weights for a different width or to share them across widths.
+    """
 
     def __init__(
         self,
@@ -390,33 +403,52 @@ class Layers:
         self.gpu_arch = device_gpu_arch(device)
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
         split_kv = self.gpu_arch == "sm_100a" and not draft
-        # The 30B target has 272 Q/K/V/gate tiles: two per CTA at 136.
-        if split_kv and self.ctas == 148 and (nq, nkv) == (32, 2):
-            self.ctas = 136
         if self.ctas < tokens:
             raise ValueError("Glimmer requires at least one resident CTA per token")
-        # T16 tuning: deeper TMA ring on SM100; keep GB10 shallow (README, Muse Glimmer).
-        stages, k_unroll = (6, 4) if self.gpu_arch == "sm_100a" else (2, 1)
-        self.op = LayerKernel.get_or_build(
-            h,
-            m,
-            nq,
-            nkv,
-            (tokens + MMA_N - 1) // MMA_N,
-            draft,
-            config.rms_norm_eps,
-            config.rms_norm_eps if draft else config.post_norm_eps,
-            1.0 if draft else config.qk_scale_factor,
-            stages,
-            k_unroll,
-            split_kv,
-            alias_check="strict",
-        )
-        self.state = torch.zeros(1, device=device, dtype=torch.int32)
+        specialized = b200_block(config, tokens, device)
+        if specialized and draft and not taps:
+            from .draft_sm100 import DraftKernel
+
+            self.op = DraftKernel.get_or_build(config.rms_norm_eps, alias_check="strict")
+        elif specialized and not draft and layers and layers[0].q.ndim == 4:
+            from .target_sm100 import TargetKernel
+
+            self.op = TargetKernel.get_or_build(
+                config.rms_norm_eps,
+                config.post_norm_eps,
+                config.qk_scale_factor,
+                alias_check="strict",
+            )
+        else:
+            # Two 32-row Q/K/V/gate tiles per CTA on the large row-major target.
+            if split_kv and self.ctas == 148 and (nq, nkv) == (32, 2):
+                self.ctas = 136
+            # GB10 has less shared memory per CTA for in-flight weight tiles.
+            stages, k_unroll = (6, 4) if self.gpu_arch == "sm_100a" else (2, 1)
+            self.op = LayerKernel.get_or_build(
+                h,
+                m,
+                nq,
+                nkv,
+                (tokens + MMA_N - 1) // MMA_N,
+                draft,
+                config.rms_norm_eps,
+                config.rms_norm_eps if draft else config.post_norm_eps,
+                1.0 if draft else config.qk_scale_factor,
+                stages,
+                k_unroll,
+                split_kv,
+                alias_check="strict",
+            )
+        if self.op.fixed_tokens is not None:
+            self.ctas = self.op.ctas
+        self.state = torch.zeros(self.op.state_words, device=device, dtype=torch.int32)
         self.freq = ref.inverse_frequency(config, device)
         self.scratch = tuple(
             torch.empty((tokens, n), device=device, dtype=torch.bfloat16) for n in self.op.widths
         )
+        if any(t.data_ptr() % self.op.scratch_align for t in self.scratch):
+            raise ValueError("unaligned Glimmer layer scratch")
         self.tokens, self.h, self.ntaps = tokens, h, len(taps)
         self.layers = []
         for i, layer in enumerate(layers):
@@ -472,7 +504,7 @@ class Layers:
                     or tensor.data_ptr() % 16
                 ):
                     raise ValueError(
-                        f"expected contiguous aligned BF16 projection {shape} on {device}"
+                        f"expected aligned contiguous BF16 projection {shape} on {device}"
                     )
             self.layers.append((matrices, norms, keys, values, window, int(rope), tap))
 
@@ -482,9 +514,16 @@ class Layers:
     def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         features = x.new_empty((self.tokens, max(self.ntaps, 1), self.h))
         launch = compile_layer(self.op, self.gpu_arch)
-        for matrices, norms, keys, values, window, rope, tap in self.layers:
+        for i, (matrices, norms, keys, values, window, rope, tap) in enumerate(self.layers):
+            weights = matrices
+            if self.op.lookahead:
+                # Prefetch the next layer's Q/K/V (plus gate for the target).
+                # The last layer needs valid but unused descriptors.
+                more = i + 1 < len(self.layers)
+                lookahead = self.layers[i + 1][0] if more else matrices
+                weights = matrices, lookahead[: self.op.lookahead], int(more)
             launch(
-                matrices,
+                weights,
                 norms,
                 x,
                 self.scratch,

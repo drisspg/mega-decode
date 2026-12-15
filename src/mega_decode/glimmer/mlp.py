@@ -1,6 +1,6 @@
 """Glimmer BF16 projection tiles for the MLP and DFlash context encoder.
 
-Each item owns 32 output channels for the whole token block. Warp 8 streams 32 x 256
+The portable path owns 32 output channels for the whole token block. Warp 8 streams 32 x 256
 weight tiles through one ring, alternating gate and up on each K step. Warps 0..7
 reuse each input fragment for both projections and each weight fragment for up to two
 8-token MMAs. The test probe isolates the same dense_tile operations that the
@@ -8,8 +8,6 @@ fused layer uses for SwiGLU and down.
 The context encoder instead projects concatenated taps, then joins compute warps
 across the cooperative grid so one CTA can normalize each complete output row.
 """
-
-from dataclasses import dataclass
 
 import cutlass
 import torch
@@ -34,6 +32,7 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.glimmer import layer_norm
+from mega_decode.glimmer.layer_params import ProjectionParams
 from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.megakernel.constants import (
     BOX,
@@ -55,18 +54,11 @@ from mega_decode.megakernel.ring import (
 )
 
 
-@dataclass(frozen=True)
-class ProjectionParams:
-    atoms: tuple
-    tiles: tuple
-    dest: StageView
-    x: cute.Tensor
-    out: cute.Tensor
-    norm: tuple
-
-
 class Projection(WarpSpecialized):
     """One K walk over the gate/up pair or the down matrix, in F.linear order."""
+
+    fixed_tokens = None
+    scratch_align = 16
 
     def __init__(
         self,
@@ -170,8 +162,8 @@ class Projection(WarpSpecialized):
 
 
 @jit_cache
-def compile_projection(op: Projection, gpu_arch: str):
-    tokens = cute.sym_int()
+def compile_projection(op: WarpSpecialized, gpu_arch: str):
+    tokens = op.fixed_tokens or cute.sym_int()
     outputs = (make_fake_compact_tensor(BFloat16, (tokens, op.rows)),)
     if op.norm_eps is not None:
         outputs += (
@@ -184,7 +176,7 @@ def compile_projection(op: Projection, gpu_arch: str):
             make_fake_compact_tensor(BFloat16, (op.rows, op.cols))
             for _ in range(2 if op.gate_up else 1)
         ),
-        make_fake_compact_tensor(BFloat16, (tokens, op.cols)),
+        make_fake_compact_tensor(BFloat16, (tokens, op.cols), assumed_align=op.scratch_align),
         outputs,
         Int32(1),
         gpu_arch=gpu_arch,
@@ -203,15 +195,22 @@ class CommitContext:
             raise ValueError("DFlash context projection requires tiled widths and int32 offsets")
         self.gpu_arch = device_gpu_arch(device)
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
-        self.op = Projection.get_or_build(
-            h,
-            k,
-            (tokens + MMA_N - 1) // MMA_N,
-            False,
-            2,
-            encoder.output_norm_enc.variance_epsilon,
-            alias_check="strict",
-        )
+        if (self.gpu_arch, self.ctas, tokens, h, k) == ("sm_100a", 148, 16, 6656, 33280):
+            from .draft_sm100 import ContextKernel
+
+            self.op = ContextKernel.get_or_build(
+                encoder.output_norm_enc.variance_epsilon, alias_check="strict"
+            )
+        else:
+            self.op = Projection.get_or_build(
+                h,
+                k,
+                (tokens + MMA_N - 1) // MMA_N,
+                False,
+                2,
+                encoder.output_norm_enc.variance_epsilon,
+                alias_check="strict",
+            )
         self.state = torch.zeros(1, device=device, dtype=torch.int32)
         self.out = self.weight.new_empty((tokens, h))
 
@@ -219,7 +218,14 @@ class CommitContext:
         return [(compile_projection, self.op, self.gpu_arch)]
 
     def __call__(self, features: torch.Tensor) -> torch.Tensor:
+        rows = features.flatten(1)
+        if rows.data_ptr() % self.op.scratch_align:
+            if rows.data_ptr() % 16:
+                raise ValueError("DFlash context rows must be 16-byte aligned")
+            # A contiguous offset view can satisfy the portable ABI but not
+            # the B200 kernel's wider loads. Allocator-backed taps need no copy.
+            rows = rows.clone()
         compile_projection(self.op, self.gpu_arch)(
-            (self.weight,), features.flatten(1), (self.out, self.norm, self.state), self.ctas
+            (self.weight,), rows, (self.out, self.norm, self.state), self.ctas
         )
         return self.out

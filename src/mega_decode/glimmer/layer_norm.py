@@ -14,28 +14,32 @@ from mega_decode.megakernel.regmath import cta_sum, fp32_reciprocal, red_layout
 
 
 @cute.jit
-def _stripe(row: cute.Tensor, me: Local) -> cute.Tensor:
+def stripe(row: cute.Tensor, me: Local) -> cute.Tensor:
     assert cute.size(row) % COMPUTE_THREADS == 0
     return cute.local_partition(row, cute.make_layout(COMPUTE_THREADS), me.tid)
 
 
 @cute.jit
-def _normalized(
-    row: cute.Tensor,
+def weighted(
+    values: cute.Tensor,
     weight: cute.Tensor,
     eps: cutlass.Constexpr,
     centered: cutlass.Constexpr,
     db: cute.Tensor,
     sync: NamedBarrier,
     me: Local,
+    slot: cutlass.Constexpr = None,
 ) -> cute.TensorSSA:
-    x = _stripe(row, me).load().to(Float32)
+    """RMSNorm of a thread's stripe. An explicit slot is reserved by the caller."""
+    x = values.load().to(Float32)
     squares = (x * x).reduce(cute.ReductionOp.ADD, Float32(0), 1)
-    red = cute.make_tensor(db.iterator, red_layout(1))
-    sync.sync()  # Like multi_gemv.finish, wait for the previous readers of DB.
-    total = cta_sum(red, sync, (squares,), 0, me.warp, me.lane)[0]
-    inv = cute.math.rsqrt(total * fp32_reciprocal(cute.size(row)) + Float32(eps))
-    w = _stripe(weight, me).load().to(Float32)
+    red = cute.make_tensor(db.iterator, red_layout(2))
+    if cutlass.const_expr(slot is None):
+        sync.sync()  # Like multi_gemv.finish, wait for the previous readers of DB.
+    total = cta_sum(red, sync, (squares,), 0 if slot is None else slot, me.warp, me.lane)[0]
+    width = cute.size(values) * COMPUTE_THREADS
+    inv = cute.math.rsqrt(total * fp32_reciprocal(width) + Float32(eps))
+    w = weight.load().to(Float32)
     if cutlass.const_expr(centered):
         result = (x * inv) * (1.0 + w)
     else:
@@ -57,8 +61,8 @@ def normalize(
     me: Local,
 ):
     """Write the normalized input to attention or the MLP, leaving x unchanged."""
-    values = _normalized(x[token, None], weight, eps, centered, db, sync, me)
-    _stripe(y[token, None], me).store(values)
+    values = weighted(stripe(x[token, None], me), stripe(weight, me), eps, centered, db, sync, me)
+    stripe(y[token, None], me).store(values)
 
 
 @cute.jit
@@ -76,8 +80,8 @@ def residual(
     """Add the BF16 projection to x in place, post-normalizing only on the target."""
     row = projection[token, None]
     if cutlass.const_expr(centered):
-        update = _normalized(row, post_weight, post_eps, True, db, sync, me)
+        update = weighted(stripe(row, me), stripe(post_weight, me), post_eps, True, db, sync, me)
     else:
-        update = _stripe(row, me).load()
-    dst = _stripe(x[token, None], me)
+        update = stripe(row, me).load()
+    dst = stripe(x[token, None], me)
     dst.store((dst.load().to(Float32) + update.to(Float32)).to(BFloat16))

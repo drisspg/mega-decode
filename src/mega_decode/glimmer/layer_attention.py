@@ -1,8 +1,8 @@
 """Glimmer attention inside the persistent layer's compute role.
 
-Prepare normalizes Q in place and appends K/V; the caller publishes all three at a
-full-grid barrier before attend reads them. A warp shares one KV stream across up
-to eight query heads of a single token, so they have identical masks. Each step
+Prepare normalizes Q in place and appends K/V; the caller publishes those writes
+before attend reads them. A warp shares one KV stream across up to eight
+query heads of a single token, so they have identical masks. Each step
 computes Q Kᵀ (8 x 16, reducing 128) and Vᵀ Pᵀ (128 x 8, reducing 16) in registers.
 """
 
@@ -23,8 +23,14 @@ from mega_decode.megakernel.regmath import (
 
 
 @cute.jit
+def rope_pair(pos, freq, lane, i: cutlass.Constexpr):
+    angle = Float32(pos) * freq[lane + 32 * i]
+    return bf16_round(cute.math.cos(angle)), bf16_round(cute.math.sin(angle))
+
+
+@cute.jit
 def _norm_rope(src, dst, head, lane, pos, freq, weight, eps: cutlass.Constexpr,
-               scale: cutlass.Constexpr, rope):  # fmt: skip
+               scale: cutlass.Constexpr, rope, rotation=None):  # fmt: skip
     # Lane l owns l, l+32 and their rotate-half partners l+64, l+96.
     base = head * HEAD_DIM + lane
     x = cute.make_rmem_tensor((4,), Float32)
@@ -42,13 +48,55 @@ def _norm_rope(src, dst, head, lane, pos, freq, weight, eps: cutlass.Constexpr,
             x[i] = bf16_round(x[i] * scale)
     if rope != 0:
         for i in cutlass.range_constexpr(2):
-            angle = Float32(pos) * freq[lane + 32 * i]
-            c, s = bf16_round(cute.math.cos(angle)), bf16_round(cute.math.sin(angle))
+            if cutlass.const_expr(rotation is None):
+                c, s = rope_pair(pos, freq, lane, i)
+            else:
+                c, s = rotation[i, 0], rotation[i, 1]
             a, b = x[i], x[i + 2]
             x[i] = bf16_round(a * c) - bf16_round(b * s)
             x[i + 2] = bf16_round(b * c) + bf16_round(a * s)
     for i in cutlass.range_constexpr(4):
         dst[base + 32 * i] = BFloat16(x[i])
+
+
+@cute.jit
+def _append_kv(me, k, v, keys, values, start, freq, weight, eps: cutlass.Constexpr,
+               rope, token, head, rotation=None):  # fmt: skip
+    slot = start + token
+    _norm_rope(
+        k[token, None],
+        keys[slot, None],
+        head,
+        me.lane,
+        slot,
+        freq,
+        weight,
+        eps,
+        1.0,
+        rope,
+        rotation,
+    )
+    tile = head * 32 + me.lane
+    cute.autovec_copy(
+        cute.local_tile(v[token, None], (4,), (tile,)),
+        cute.local_tile(values[slot, None], (4,), (tile,)),
+    )
+
+
+@cute.jit
+def prepare_block(me: Local, q, k, v, keys, values, pos, freq, q_norm, k_norm,
+                  nq: cutlass.Constexpr, nkv: cutlass.Constexpr, tokens: cutlass.Constexpr,
+                  eps: cutlass.Constexpr, scale: cutlass.Constexpr, rope):  # fmt: skip
+    """Deal Q and KV together on grids with at least tokens * (nq + nkv) compute warps."""
+    task = me.warp * cute.arch.grid_dim()[0] + cute.arch.block_idx()[0]
+    start = Int32(pos[0])
+    if task < tokens * nq:
+        t = task // nq
+        row = q[t, None]
+        _norm_rope(row, row, task % nq, me.lane, start + t, freq, q_norm, eps, scale, rope)
+    elif task < tokens * (nq + nkv):
+        i = task - tokens * nq
+        _append_kv(me, k, v, keys, values, start, freq, k_norm, eps, rope, i // nkv, i % nkv)
 
 
 @cute.jit
@@ -64,14 +112,7 @@ def prepare(me: Local, q, k, v, keys, values, pos, freq, q_norm, k_norm,
         row = q[t, None]
         _norm_rope(row, row, i % nq, me.lane, start + t, freq, q_norm, eps, scale, rope)
     for i in cutlass.range(warp, tokens * nkv, stride, unroll=1):
-        t, head = i // nkv, i % nkv
-        slot = start + t
-        _norm_rope(k[t, None], keys[slot, None], head, me.lane, slot, freq, k_norm, eps, 1.0, rope)
-        tile = head * 32 + me.lane
-        cute.autovec_copy(
-            cute.local_tile(v[t, None], (4,), (tile,)),
-            cute.local_tile(values[slot, None], (4,), (tile,)),
-        )
+        _append_kv(me, k, v, keys, values, start, freq, k_norm, eps, rope, i // nkv, i % nkv)
 
 
 @cute.jit
@@ -83,19 +124,29 @@ def _probabilities(query, keys, base, end, c, maximum, denom):
     for j in cutlass.range_constexpr(4):
         for b in cutlass.range_constexpr(2):
             scores[b] = mma_unit(scores[b], query[j], [Int32(0)] * 4, keys[b][j])
-    new_max = maximum
+    masked = []
+    high = maximum
     for b in cutlass.range_constexpr(2):
         for e in cutlass.range_constexpr(2):
             x = scores[b][e] * (LOG2E * HEAD_DIM**-0.5)
-            scores[b][e] = x if base + 8 * b + 2 * c + e < end else -Float32.inf
-            new_max = cute.arch.fmax(new_max, scores[b][e])
-    new_max = group_reduce(cute.arch.fmax, new_max, 4)
+            masked.append(x if base + 8 * b + 2 * c + e < end else -Float32.inf)
+            high = cute.arch.fmax(high, masked[-1])
+    return online_softmax(masked, high, maximum, denom)
+
+
+@cute.jit
+def online_softmax(scores, high, maximum, denom):
+    """Update one 16-key tile. Each lane holds two pairs, eight keys apart.
+
+    Keep the denominator in FP32; only the PV operands round to BF16.
+    """
+    new_max = group_reduce(cute.arch.fmax, high, 4)
     scale = cute.math.exp2(maximum - new_max)
     denom = denom * scale
     probs = []
     for b in cutlass.range_constexpr(2):
-        p0 = cute.math.exp2(scores[b][0] - new_max)
-        p1 = cute.math.exp2(scores[b][1] - new_max)
+        p0 = cute.math.exp2(scores[2 * b] - new_max)
+        p1 = cute.math.exp2(scores[2 * b + 1] - new_max)
         probs.append(pack_bf16x2(p0, p1))
         denom += p0 + p1
     return probs, new_max, denom, scale
@@ -125,41 +176,53 @@ SPLIT_FLOATS = COMPUTE_WARPS * 8 * (2 + HEAD_DIM)
 
 @cute.jit
 def _merge(me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, gate, out):
-    # Keep the MMA layout: lane (g,c) owns columns 8g+j and 64+8g+j of
-    # heads 2c and 2c+1. After the barrier warp j reduces those columns.
+    # Each lane (g,c) in a producing warp owns 8 channels in each half
+    # of heads 2c and 2c+1. Transpose (half, head parity, 4-channel group)
+    # into the consumer warp index so four channels share one softmax merge.
     g, c = me.lane // 4, me.lane % 4
+    h = 2 * c + (me.warp // 2) % 2
+    col = (
+        cutlass.min(head0 + h, stop - 1) * HEAD_DIM
+        + 64 * (me.warp // 4)
+        + 8 * g
+        + 4 * (me.warp % 2)
+    )
+    gates = load_frag(gate, col, 4)
     stats = cute.make_tensor(db.iterator, cute.make_layout((2, 8, COMPUTE_WARPS)))
     partial = cute.make_tensor(
-        db.iterator + cute.size(stats), cute.make_layout((32, 4, 8, COMPUTE_WARPS))
+        db.iterator + cute.size(stats), cute.make_layout((4, 32, 8, COMPUTE_WARPS))
     )
     total = group_sum(denom, 4)
     if c == 0:
         stats[0, g, me.warp] = maximum
         stats[1, g, me.warp] = total
-    for j in cutlass.range_constexpr(8):
-        for z in cutlass.range_constexpr(4):
-            partial[me.lane, z, j, me.warp] = acc[j][z]
+    for w in cutlass.range_constexpr(8):
+        frag = cute.make_rmem_tensor((4,), Float32)
+        for j in cutlass.range_constexpr(4):
+            frag[j] = acc[(w % 2) * 4 + j][w // 2]
+        cute.autovec_copy(frag, partial[None, me.lane, w, me.warp])
     sync()
-    for e in cutlass.range_constexpr(2):
-        h = 2 * c + e
-        high = -Float32.inf
-        for s in cutlass.range_constexpr(COMPUTE_WARPS):
-            high = cute.arch.fmax(high, stats[0, h, s])
-        # At least the first split sees a key. Empty splits have max=-inf
-        # and zeros for both the denominator and the unnormalized output.
-        den = Float32(0)
-        merged = [Float32(0), Float32(0)]
-        for s in cutlass.range_constexpr(COMPUTE_WARPS):
-            scale = cute.math.exp2(stats[0, h, s] - high)
-            den += scale * stats[1, h, s]
-            for m in cutlass.range_constexpr(2):
-                merged[m] += scale * partial[me.lane, 2 * m + e, me.warp, s]
-        if head0 + h < stop:
-            for m in cutlass.range_constexpr(2):
-                col = (head0 + h) * HEAD_DIM + 64 * m + 8 * g + me.warp
-                value = BFloat16(merged[m] / den)
-                sigmoid = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gate[col]))))
-                out[col] = BFloat16(Float32(value) * Float32(sigmoid))
+    # The first split sees at least one key. Empty splits have max=-inf
+    # and zeros for both the denominator and the unnormalized output.
+    high = -Float32.inf
+    for s in cutlass.range_constexpr(COMPUTE_WARPS):
+        high = cute.arch.fmax(high, stats[0, h, s])
+    den = Float32(0)
+    merged = [Float32(0)] * 4
+    for s in cutlass.range_constexpr(COMPUTE_WARPS):
+        scale = cute.math.exp2(stats[0, h, s] - high)
+        den += scale * stats[1, h, s]
+        vec = cute.make_rmem_tensor((4,), Float32)
+        cute.autovec_copy(partial[None, me.lane, me.warp, s], vec)
+        for j in cutlass.range_constexpr(4):
+            merged[j] += scale * vec[j]
+    if head0 + h < stop:
+        result = cute.make_rmem_tensor((4,), BFloat16)
+        for j in cutlass.range_constexpr(4):
+            value = BFloat16(merged[j] / den)
+            sigmoid = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gates[j]))))
+            result[j] = BFloat16(Float32(value) * Float32(sigmoid))
+        cute.autovec_copy(result, cute.local_tile(out, (4,), (col // 4,)))
     # Another task on this CTA can reuse the partials before the next grid sync.
     sync()
 

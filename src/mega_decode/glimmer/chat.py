@@ -65,7 +65,7 @@ class Speculative:
 
     def __init__(self, target, drafter):
         self.tokens_per_step = target.tokens
-        self.decode = SpecStep(target, drafter)
+        self.decode = SpecStep(target, drafter, compile_accept=target.fast_head)
 
     def kernels(self) -> list[tuple]:
         return self.decode.target.kernels() + self.decode.drafter.kernels()
@@ -76,6 +76,7 @@ class GlimmerChatModel:
         from transformers import AutoTokenizer
 
         from . import ref
+        from .layer import b200_block
         from .runner import Target
 
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint)
@@ -83,7 +84,10 @@ class GlimmerChatModel:
         self.effort = options.reasoning_effort
         self.max_len = options.max_len
         self.label = f"the {options.backend} backend"
-        self.weights = ref.load_weights(checkpoint)
+        self.weights = ref.load_weights(
+            checkpoint,
+            pack_if=partial(b200_block, tokens=options.verify_tokens or 1, device="cuda"),
+        )
         self.cache = ref.Cache.empty(self.weights.config, self.max_len, self.weights.embed.device)
         self.drafter = None
         if options.backend == "megakernel-spec":

@@ -4,6 +4,7 @@ Separate the HF model's context projection from its bidirectional denoising pass
 Each noise layer sees the committed prefix and the current bidirectional block.
 """
 
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -14,6 +15,10 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
 from mega_decode.megakernel.sampling import Sampling, sample_logits
 
 from . import ref
+
+
+def _argmax(raw: torch.Tensor) -> torch.Tensor:
+    return raw.float().argmax(-1)
 
 
 class ReferenceDFlash:
@@ -65,6 +70,7 @@ class ReferenceDFlash:
         device = weights.embed.device
         self.model = model.to(device).eval()
         self.embed, self.lm_head = weights.embed, weights.lm_head
+        self._embedding, self._norm, self._argmax = F.embedding, self.model.norm, _argmax
         self.num_drafts = tokens - 1
         self.offsets = torch.arange(config.block_size, device=device)
         self.masks = torch.full((config.block_size - 1,), config.mask_token_id, device=device)
@@ -150,16 +156,17 @@ class ReferenceDFlash:
         return x
 
     @torch.no_grad()
-    def logits(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    def _project(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """Denoise [anchor, mask, ...] once; only the requested masks need the LM head."""
-        model = self.model
-        pos = pos.reshape(1)
-        x = F.embedding(torch.cat((anchor.reshape(1), self.masks)), self.embed)
-        x = self._denoise(x, pos)
-        return F.linear(model.norm(x[1 : 1 + self.num_drafts]), self.lm_head).float()
+        x = self._embedding(torch.cat((anchor.reshape(1), self.masks)), self.embed)
+        x = self._denoise(x, pos.reshape(1))
+        return F.linear(self._norm(x[1 : 1 + self.num_drafts]), self.lm_head)
+
+    def logits(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        return self._project(anchor, pos).float()
 
     def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        return self.logits(anchor, pos).argmax(-1)
+        return self._argmax(self._project(anchor, pos))
 
     def sample(
         self, anchor: torch.Tensor, pos: torch.Tensor, sampling: Sampling
@@ -172,13 +179,21 @@ class DFlash(ReferenceDFlash):
     """Denoise all masks in one persistent launch per assistant layer."""
 
     def _init_layers(self, config, device):
+        from . import heads
         from .commit_kv import CommitKV
         from .layer import Layers
         from .mlp import CommitContext
 
+        tokens = self.num_drafts + 1
         self.layers = Layers(config, self.model.layers, self.cache, config.block_size)
-        self.context = CommitContext(self.model.encoder, self.num_drafts + 1)
-        self.kv = CommitKV(self.model, self.cache, self.num_drafts + 1)
+        self.context = CommitContext(self.model.encoder, tokens)
+        self.kv = CommitKV(self.model, self.cache, tokens)
+        if heads.supported(self.layers.op.fixed_tokens, tokens, self.lm_head):
+            self._embedding = heads.embedding
+            self._norm = partial(
+                heads.rms_norm, eps=config.rms_norm_eps, weight=self.model.norm.weight
+            )
+            self._argmax = torch.compile(heads.draft_argmax, fullgraph=True)
 
     def kernels(self):
         return self.layers.kernels() + self.context.kernels() + self.kv.kernels()

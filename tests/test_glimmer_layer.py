@@ -1,6 +1,7 @@
 """Check layer fusion on the production CUDA graph, not just its compile inventory."""
 
 import copy
+from graphlib import TopologicalSorter
 
 import pytest
 import torch
@@ -12,6 +13,48 @@ from mega_decode.megakernel import chat as driver
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_ref import assert_bf16_accuracy
+
+
+def capture_layer_graph(stack: layer.Layers, x: torch.Tensor, pos: torch.Tensor):
+    """Inspect the actual graph nodes, independent of process-wide CUPTI sessions."""
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.stream(stream):
+        stack(x, pos)
+        with torch.cuda.graph(graph, stream=stream):
+            features = stack(x, pos)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph.instantiate()
+    if not torch.cuda.graph_annotations.is_available():
+        # Older drivers lack grid metadata. Count the actual launches via CUPTI.
+        names = _graph_names(graph)
+        assert len(names) == len(stack.layers)
+        assert all(stack.op.get_name() in name for name in names)
+        return graph, features
+    nodes = graph.get_graph_data()["nodes"]
+    assert len(nodes) == len(stack.layers)
+    for node in nodes:
+        assert node["node_type"] == "kernel"
+        if node["kernel_name"] is not None:  # Driver lookup is best effort.
+            assert stack.op.get_name() in node["kernel_name"]
+        assert node["grid_dim"] == (stack.ctas, 1, 1)
+    return graph, features
+
+
+def _graph_names(graph: torch.cuda.CUDAGraph) -> list[str]:
+    # Single-stream capture. Follow the dependencies, not driver enumeration
+    # order. A second CUPTI session in the same process can return no events.
+    if torch.cuda.graph_annotations.is_available():
+        nodes = graph.get_graph_data()["nodes"]
+        if all(node["node_type"] != "kernel" or node["kernel_name"] for node in nodes):
+            order = TopologicalSorter({n["index"]: n["dependencies"] for n in nodes})
+            return [nodes[i]["kernel_name"] or nodes[i]["node_type"] for i in order.static_order()]
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as snapshot:
+        graph.replay()
+        torch.cuda.synchronize()
+    return [e.name for e in snapshot.events() if e.device_type == torch.autograd.DeviceType.CUDA]
 
 
 @pytest.mark.parametrize("width", [1, 16])
@@ -70,9 +113,10 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
         step()
     torch.cuda.current_stream().wait_stream(stream)
     assert calls == listed
-    g = torch.cuda.CUDAGraph()
+    g = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(g):
         logits, taps, proposal = step()
+    g.instantiate()
     for offset in [12, 39]:
         ids.add_(offset)
         model.cache.k.fill_(torch.nan)
@@ -89,10 +133,7 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
             expected = oracle.logits(ids[:1], pos)
             assert torch.isfinite(proposal).all()
             assert torch.nn.functional.cosine_similarity(proposal, expected).min() > 0.999
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as snapshot:
-        g.replay()
-        torch.cuda.synchronize()
-    names = [e.name for e in snapshot.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    names = _graph_names(g)
     if spec:
         assert "glimmer_commit_context" in names[-2] and "commit_kv" in names[-1]
     for kind, count in [("target", len(model.weights.layers)), ("draft", 1 if spec else 0)]:
