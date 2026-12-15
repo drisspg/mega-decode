@@ -8,7 +8,6 @@ import shutil
 import struct
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from elftools.elf.elffile import ELFFile
@@ -56,12 +55,9 @@ def test_compile_rejects_an_export_missing_the_traced_table(tmp_path, monkeypatc
     # Model a compiler exporting a different, structurally valid object from the one traced.
     other = _assemble_cubin(tmp_path, scratch, kernel="other")
 
-    def export_to_c(object_file_path, function_name):
-        Path(object_file_path).write_bytes(other)
-
-    def compile_tvm_ffi(trace):
+    def compile_tvm_ffi(trace, transform_object):
         trace()
-        return SimpleNamespace(export_to_c=export_to_c)
+        return transform_object(other)
 
     def trace():
         code_prefetch._TRACED_TABLES.get().add(_TAB_PREFIX + "expected")

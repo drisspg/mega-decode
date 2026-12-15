@@ -5,6 +5,7 @@ import struct
 
 import pytest
 import torch
+from attn_gym.warpdrive.cache import jit as cache_jit
 from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cutlass import Int32, Int64, Uint32, cute
 from cutlass._mlir import ir
@@ -12,7 +13,6 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from elftools.elf.elffile import ELFFile
 
-from mega_decode.megakernel import code_prefetch
 from mega_decode.megakernel._prefetch_cubin import (
     _EM_CUDA,
     _SINK_SYM,
@@ -159,13 +159,13 @@ def test_prefetch_survives_disk_reload(prefetch_capability, tmp_path, monkeypatc
     monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
     # A precompile worker only publishes the object; it must never instantiate its loader.
     loads = []
-    load_native = code_prefetch.CrossCompiledKernel
+    load_native = cache_jit._load_compiled
 
-    def record_load(obj):
-        loads.append(obj)
-        return load_native(obj)
+    def record_load(path):
+        loads.append(path)
+        return load_native(path)
 
-    monkeypatch.setattr(code_prefetch, "CrossCompiledKernel", record_load)
+    monkeypatch.setattr(cache_jit, "_load_compiled", record_load)
     compile_probe.cache_clear()
     built = compile_probe()
     assert not loads
@@ -199,7 +199,7 @@ def test_prefetch_survives_disk_reload(prefetch_capability, tmp_path, monkeypatc
         else:
             assert got_end - got_base == expected_size
             assert (got_word & 0xFFFFFFFF) == expected_word
-    assert len(loads) == 1  # only the first call of the uncached object needs the loader
+    assert len(loads) == 2  # the build loads on its first call; the disk entry loads on lookup
 
 
 @pytest.mark.parametrize(

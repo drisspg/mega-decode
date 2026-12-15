@@ -3,12 +3,12 @@
 Run [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini),
 [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), or
 [Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) locally with
-[Warpdrive](https://github.com/meta-pytorch/attention-gym/tree/f08d50c05b97aec0e47678ba146f576cbe7d06a4/attn_gym/warpdrive).
+[Warpdrive](https://github.com/meta-pytorch/attention-gym/tree/0aa11a00b6d3043de92421610665f8720c5a2e04/attn_gym/warpdrive).
 Use any model from a terminal, a streaming HTTP client, or [Pi](https://pi.dev).
 
 mega-decode owns [Inkling](src/mega_decode/inkling), [Qwen4](src/mega_decode/qwen4),
 [Glimmer](src/mega_decode/glimmer), and their [shared decoder](src/mega_decode/megakernel). Attention Gym is pinned to
-`f08d50c0` on `main` for Warpdrive and its attention kernels.
+`0aa11a00` on `main` for Warpdrive and its attention kernels.
 
 This is a single-user example for one GPU. The model runs in the same Python process as
 the HTTP server. Pi is the client, so you can try the same decoder with or without an agent.
@@ -328,9 +328,9 @@ As with Inkling, start interactive Pi in the workspace you want it to use.
 
 **How it decodes.** The [Qwen4 plain decoder](src/mega_decode/qwen4/runner.py) splits
 each layer into two cooperative launches: Gated DeltaNet or indexed attention, then a
-mixture-of-experts MLP. The launches use Warpdrive [warp roles](https://github.com/meta-pytorch/attention-gym/blob/f08d50c05b97aec0e47678ba146f576cbe7d06a4/docs/warpdrive/roles.md)
+mixture-of-experts MLP. The launches use Warpdrive [warp roles](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/roles.md)
 to overlap tile loads and compute, and [tagged words](src/mega_decode/megakernel/tagged.py)
-to pass intermediate values between thread blocks. Warpdrive's [compile cache](https://github.com/meta-pytorch/attention-gym/blob/f08d50c05b97aec0e47678ba146f576cbe7d06a4/docs/warpdrive/cache.md)
+to pass intermediate values between thread blocks. Warpdrive's [compile cache](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/cache.md)
 keys the compiled kernels on source, target and toolchain.
 
 For short uncached prompts and suffixes, the production megakernel backends (`megakernel`

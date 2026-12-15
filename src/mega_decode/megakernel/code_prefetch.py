@@ -22,18 +22,12 @@ known here, keep a null end pointer and never issue a prefetch load.
 from __future__ import annotations
 
 import contextvars
-import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
-from functools import cached_property
-from pathlib import Path
 from typing import Any
 
 import cutlass
 from attn_gym.warpdrive.cache import compile_tvm_ffi
-from attn_gym.warpdrive.cache.jit import EXPORT_FUNCTION_NAME
-from attn_gym.warpdrive.cache.tvm_ffi import CrossCompiledKernel
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import arith, llvm, scf
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -276,39 +270,13 @@ def prefetch_code(
     tables.add(tab_sym)
 
 
-@dataclass(frozen=True)
-class _NativeObject:
-    """Export checked bytes in compile workers; load those same bytes on first launch."""
-
-    data: bytes
-    ir_module: Any
-    artifacts: Any
-
-    @cached_property
-    def _launch(self) -> CrossCompiledKernel:
-        return CrossCompiledKernel(self)
-
-    def __call__(self, *args: Any) -> Any:
-        return self._launch(*args)
-
-    def export_to_c(
-        self, object_file_path: str, function_name: str = EXPORT_FUNCTION_NAME
-    ) -> None:
-        if function_name != EXPORT_FUNCTION_NAME or Path(object_file_path).suffix != ".o":
-            raise ValueError(f"prefetch requires a native .o export of {EXPORT_FUNCTION_NAME!r}")
-        Path(object_file_path).write_bytes(self.data)
-
-
 def compile_with_prefetch(entrypoint: Any, *args: Any, **kwargs: Any) -> Any:
-    """Compile with Warpdrive, then load and cache the same patched native object."""
+    """Compile with Warpdrive, patching the traced prefetch tables into the exported object."""
     with track_prefetch_code() as tables:
-        compiled = compile_tvm_ffi(entrypoint, *args, **kwargs)
-    if not tables:
-        return compiled  # checked builds and kernels without prefetch use Warpdrive unchanged
-    with tempfile.TemporaryDirectory() as directory:
-        obj = Path(directory) / "kernel.o"
-        compiled.export_to_c(object_file_path=str(obj), function_name=EXPORT_FUNCTION_NAME)
-        patched = patch_object_cubins(obj.read_bytes(), expected_tables=tables)
-    return _NativeObject(
-        patched, getattr(compiled, "ir_module", None), getattr(compiled, "artifacts", None)
-    )
+        # Tracing fills `tables` before Warpdrive exports the object and calls the transform.
+        return compile_tvm_ffi(
+            entrypoint,
+            *args,
+            **kwargs,
+            transform_object=lambda data: patch_object_cubins(data, expected_tables=tables),
+        )
