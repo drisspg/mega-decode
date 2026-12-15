@@ -1,4 +1,4 @@
-"""One-time operand checks for the SM100 Qwen4 batch-one decode stages.
+"""One-time operand checks for the Qwen4 batch-one decode stages.
 
 The weight GEMVs use the shared column tile. The GDN recurrence, grouped index search and
 256-dimensional attention have their own head layouts, not the shared dense KV stage's.
@@ -77,11 +77,11 @@ def check_capacity(max_len: int, index_group: int) -> None:
 
 
 def runs_on(device: torch.device) -> bool:
-    """Whether the decode stages run on ``device``: they are validated on SM100 only."""
+    """Whether the decode stages run on ``device``: SM100 or GB10."""
     return (
         device.type == "cuda"
         and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device) == (10, 0)
+        and torch.cuda.get_device_capability(device) in {(10, 0), (12, 1)}
     )
 
 
@@ -92,9 +92,7 @@ def check_device(device: torch.device) -> None:
             detected = f"SM{major}{minor}"
         else:
             detected = "no CUDA GPU" if device.type == "cuda" else str(device)
-        raise ValueError(
-            f"Qwen4 megakernel requires SM100 (compute capability 10.0), got {detected}"
-        )
+        raise ValueError(f"Qwen4 megakernel requires SM100 or SM121, got {detected}")
 
 
 def check_tensor(
@@ -144,14 +142,24 @@ def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache) -> None:
     v_heads, vd, kd = c.linear_v_heads, c.linear_v_dim, c.linear_k_dim
     v_width, conv = v_heads * vd, c.linear_conv_dim
     q, kv, d, idx = c.num_q_heads, c.num_kv_heads, c.head_dim, c.index_head_dim
+    fp8 = weights.fp8
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
     for i, layer in enumerate(weights.layers):
         p = f"layers.{i}."
         hyper(p + "attn_hc", layer.attn_hc, inject=True)
         hyper(p + "mlp_hc", layer.mlp_hc, inject=True)
         w = layer.moe
         tensor(p + "moe.router", w.router, (e, h))
-        tensor(p + "moe.gate_up", w.gate_up, (e, 2 * inter, h))
-        tensor(p + "moe.down", w.down, (e, h, inter))
+        tensor(p + "moe.gate_up", w.gate_up, (e, 2 * inter, h), dtype)
+        tensor(p + "moe.down", w.down, (e, h, inter), dtype)
+        if (w.gate_up_scale is not None) != fp8 or (w.down_scale is not None) != fp8:
+            raise ValueError(f"{p}inconsistent expert scales")
+        if fp8:
+            b = ref.FP8_BLOCK
+            tensor(
+                p + "gate_up_scale", w.gate_up_scale, (e, 2 * inter // b, h // b), torch.float32
+            )
+            tensor(p + "down_scale", w.down_scale, (e, h // b, inter // b), torch.float32)
         tensor(p + "moe.shared_gate", w.shared_gate, (shared, h))
         tensor(p + "moe.shared_up", w.shared_up, (shared, h))
         tensor(p + "moe.shared_down", w.shared_down, (h, shared))
@@ -191,7 +199,11 @@ def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache) -> None:
             width = c.ple_embed_dim
             if ple.table.ndim != 2 or ple.table.size(0) < heads:
                 raise ValueError(f"{p}ple.table: expected at least one row per hash head")
-            tensor(p + "ple.table", ple.table, (ple.table.size(0), width // heads))
+            tensor(p + "ple.table", ple.table, (ple.table.size(0), width // heads), dtype)
+            if (ple.table_scale is not None) != fp8:
+                raise ValueError(f"{p}inconsistent PLE scale")
+            if fp8:
+                tensor(p + "ple.table_scale", ple.table_scale, (1,))
             tensor(p + "ple.offsets", ple.offsets, (heads,), torch.long)
             tensor(p + "ple.vocab_sizes", ple.vocab_sizes, (heads,), torch.long)
             tensor(p + "ple.multipliers", ple.multipliers, (c.ngram_size,), torch.long)

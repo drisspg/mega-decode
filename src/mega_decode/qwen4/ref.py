@@ -219,6 +219,8 @@ class Moe:
     shared_up: torch.Tensor
     shared_down: torch.Tensor
     shared_expert_gate: torch.Tensor  # (1, hidden)
+    gate_up_scale: torch.Tensor | None = None
+    down_scale: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -233,6 +235,7 @@ class PLE:
     norm_query: torch.Tensor
     norm_conv: torch.Tensor
     conv: torch.Tensor  # (hc_size, kernel)
+    table_scale: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -251,6 +254,11 @@ class Qwen4Weights:
     layers: tuple[LayerWeights, ...]
     final_mixer: HyperConnection
     config: Qwen4Config = field(default_factory=Qwen4Config)
+
+    @property
+    def fp8(self) -> bool:
+        """Decode kernels share one expert and PLE storage format across all layers."""
+        return self.layers[0].moe.gate_up_scale is not None
 
 
 def weights_from_state_dict(config: Qwen4Config, state: dict[str, torch.Tensor]) -> Qwen4Weights:
@@ -299,6 +307,8 @@ def weights_from_state_dict(config: Qwen4Config, state: dict[str, torch.Tensor])
             router=state[e + "gate.weight"],
             gate_up=state[e + "experts.gate_up_proj"],
             down=state[e + "experts.down_proj"],
+            gate_up_scale=state.get(e + "experts.gate_up_proj_scale_inv"),
+            down_scale=state.get(e + "experts.down_proj_scale_inv"),
             shared_gate=state[e + "shared_expert.gate_proj.weight"],
             shared_up=state[e + "shared_expert.up_proj.weight"],
             shared_down=state[e + "shared_expert.down_proj.weight"],
@@ -309,6 +319,7 @@ def weights_from_state_dict(config: Qwen4Config, state: dict[str, torch.Tensor])
             q = p + "ple."
             ple = PLE(
                 table=state[q + "ple_embedding.ngram_embedding.weight"],
+                table_scale=state.get(q + "ple_embedding.ngram_embedding.weight_scale"),
                 multipliers=state[q + "ple_embedding.layer_multipliers"],
                 vocab_sizes=state[q + "ple_embedding.ngram_heads_vocab_sizes"],
                 offsets=state[q + "ple_embedding.ngram_heads_offsets"],
@@ -468,15 +479,22 @@ def random_weights(config: Qwen4Config, seed: int = 0, device="cuda") -> Qwen4We
 # Checkpoint loading -------------------------------------------------------------------------
 
 CHECKPOINT_REVISION = "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+FP8_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
+FP8_REVISION = "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+FP8_BLOCK = 128
 TEXT_PREFIX = "model.language_model."
 SHARD = re.compile(r"(.*\.ngram_embedding)\.shard_(\d+)\.weight$")
+
+
+def checkpoint_revision(model: str) -> str:
+    return FP8_REVISION if model == FP8_MODEL else CHECKPOINT_REVISION
 
 
 def checkpoint_dir(
     path_or_repo: str | Path,
     tqdm_class: type | None = None,
     *,
-    revision: str = CHECKPOINT_REVISION,
+    revision: str | None = None,
 ) -> Path:
     """The local directory of a checkpoint: a Hub repo at ``revision`` (downloaded if needed,
     drawing progress with ``tqdm_class``), a checkpoint directory, or a file inside one. A download
@@ -491,7 +509,7 @@ def checkpoint_dir(
     return Path(
         snapshot_download(
             str(path_or_repo),
-            revision=revision,
+            revision=checkpoint_revision(str(path_or_repo)) if revision is None else revision,
             allow_patterns=["config.json", "generation_config.json", "*.safetensors*",
                             "tokenizer-compat/*"],
             tqdm_class=tqdm_class,
@@ -520,20 +538,27 @@ def load_qwen4_weights(
     path_or_repo: str | Path,
     device: str | torch.device = "cuda",
     *,
-    revision: str = CHECKPOINT_REVISION,
+    revision: str | None = None,
 ) -> Qwen4Weights:
     """Load a Qwen4 safetensors checkpoint's text decoder (sharded, in the released naming:
     ``model.language_model.*``, the PLE table split into ``ngram_embedding.shard_<j>``) with its
     ``config.json``: a Hub repo, a checkpoint directory, or a file inside one. The vision tower
-    and the MTP head are skipped."""
+    and the MTP head are skipped. Official FP8 checkpoints retain their E4M3 storage
+    and scales for prefill and decode."""
     checkpoint = checkpoint_dir(path_or_repo, revision=revision)
-    config = Qwen4Config.from_hf(json.loads((checkpoint / "config.json").read_text()))
-    state = _load_text_state(checkpoint, config, device)
+    metadata = json.loads((checkpoint / "config.json").read_text())
+    config = Qwen4Config.from_hf(metadata)
+    quant = metadata.get("quantization_config")
+    if quant and (
+        quant.get("quant_method") != "fp8" or quant.get("weight_block_size") != [FP8_BLOCK] * 2
+    ):
+        raise ValueError("expected Qwen4 FP8 with 128x128 weight blocks")
+    state = _load_text_state(checkpoint, config, device, fp8=bool(quant))
     return weights_from_state_dict(config, state)
 
 
 def _load_text_state(
-    checkpoint: Path, config: Qwen4Config, device: str | torch.device
+    checkpoint: Path, config: Qwen4Config, device: str | torch.device, *, fp8: bool = False
 ) -> dict[str, torch.Tensor]:
     """Read the decoder tensors, stacking row-sharded PLE tables in checkpoint order."""
     from safetensors import safe_open  # optional: the oracle needs only torch
@@ -552,25 +577,33 @@ def _load_text_state(
             for key in checkpoint_keys(source):
                 if (name := name_of(key)) and (match := SHARD.match(name)):
                     view = source.get_slice(key)
-                    if view.get_dtype() != "BF16":
-                        raise ValueError(f"{key}: expected a bf16 table, got {view.get_dtype()}")
+                    expected = "F8_E4M3" if fp8 else "BF16"
+                    if view.get_dtype() != expected:
+                        raise ValueError(f"{key}: expected {expected}, got {view.get_dtype()}")
                     shards.setdefault(match[1], {})[int(match[2])] = view.get_shape()
     tables, row_starts = {}, {}
     for table, shapes in shards.items():
         rows = [shapes[j][0] for j in range(len(shapes))]  # shards 0 .. n - 1
         row_starts[table] = list(itertools.accumulate(rows, initial=0))
         tables[table] = torch.empty(
-            row_starts[table][-1], shapes[0][1], device=device, dtype=torch.bfloat16
+            row_starts[table][-1],
+            shapes[0][1],
+            device=device,
+            dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16,
         )
 
     state = {f"{table}.weight": tensor for table, tensor in tables.items()}
     head_bounds = {}  # Keep these small tensors on CPU until their table bounds are checked.
+    # GB10 copies file-backed pages to CUDA much more slowly than pinned staging buffers.
+    stage = fp8 and torch.device(device).type == "cuda"
     for path in shard_files:
         with safe_open(str(path), framework="pt", device="cpu") as source:
             for key in checkpoint_keys(source):
                 if (name := name_of(key)) is None:
                     continue
                 value = source.get_tensor(key)
+                if stage:
+                    value = value.pin_memory()
                 if match := SHARD.match(name):
                     start = row_starts[match[1]][int(match[2])]
                     tables[match[1]][start : start + value.shape[0]].copy_(value)
@@ -593,7 +626,55 @@ def _load_text_state(
                     f"{prefix}: head {head} offset {offset}, size {size} outside {rows} table rows"
                 )
     state.update((name, value.to(device)) for name, value in head_bounds.items())
+    if fp8:
+        for table in tables:
+            scale = state.get(f"{table}.weight_scale")
+            if scale is None or scale.numel() != 1:
+                raise ValueError(f"{table}: expected one FP8 embedding scale")
+            state[f"{table}.weight_scale"] = scale.view(1)
+        for i in range(config.num_layers):
+            _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config)
     return state
+
+
+def _pack_fp8_experts(state: dict[str, torch.Tensor], prefix: str, config: Qwen4Config) -> None:
+    """Pack separate HF projections and their scales in the decoder's expert-major order."""
+    h, m = config.hidden_size, config.moe_intermediate_size
+    for output, parts, rows, cols in (
+        ("gate_up_proj", ("gate", "up"), m, h),
+        ("down_proj", ("down",), h, m),
+    ):
+        keys = [
+            f"{prefix}{i}.{part}_proj.weight" for i in range(config.num_experts) for part in parts
+        ]
+        for suffix, divisor, dtype in (
+            ("", 1, torch.float8_e4m3fn),
+            ("_scale_inv", FP8_BLOCK, torch.float32),
+        ):
+            shape = rows // divisor, cols // divisor
+            tensors = []
+            for key in keys:
+                value = state.pop(key + suffix, None)
+                if value is None or value.shape != shape or value.dtype != dtype:
+                    raise ValueError(f"{key}{suffix}: expected {dtype} {shape}")
+                tensors.append(value)
+            state[prefix + output + suffix] = torch.stack(tensors).view(
+                config.num_experts, -1, shape[1]
+            )
+
+
+def expert_matrix(
+    weight: torch.Tensor, scale: torch.Tensor | None, ids: int | torch.Tensor | None = None
+) -> torch.Tensor:
+    """Gather before expanding FP8 blocks so decode only materializes routed experts."""
+    if scale is None:
+        return weight if ids is None else weight[ids]
+    if ids is not None:
+        weight = weight.view(torch.uint8)[ids].view(weight.dtype)
+        scale = scale[ids]
+    b = FP8_BLOCK
+    blocks = weight.float().view(*scale.shape[:-1], b, scale.shape[-1], b)
+    return blocks.mul_(scale[..., None, :, None]).view(weight.shape).bfloat16()
 
 
 # Caches -------------------------------------------------------------------------------------
@@ -859,7 +940,13 @@ def ngram_ids(config: Qwen4Config, w: PLE, tokens: torch.Tensor, positions: torc
 def ple_values(config, w: PLE, tokens, h, positions):
     """Gated n-gram values and their normalized convolution inputs, (tokens, hc_size)."""
     n, size = config.hc_count, config.hidden_size
-    embeddings = F.embedding(ngram_ids(config, w, tokens, positions), w.table).flatten(-2)
+    ids = ngram_ids(config, w, tokens, positions)
+    if w.table_scale is None:
+        embeddings = F.embedding(ids, w.table)
+    else:
+        rows = F.embedding(ids, w.table.view(torch.uint8)).view(w.table.dtype)
+        embeddings = rows.bfloat16() * w.table_scale
+    embeddings = embeddings.flatten(-2)
     key = rms_norm(F.linear(embeddings, w.key), w.norm_key, config.rms_eps, group=size)
     value = F.linear(embeddings, w.value)
     query = rms_norm(h, w.norm_query, config.rms_eps, group=size)
@@ -1059,8 +1146,10 @@ def moe(config: Qwen4Config, w: Moe, x: torch.Tensor) -> torch.Tensor:
     out = torch.zeros_like(x)
     for e in experts.unique().tolist():  # ascending
         slot, token = torch.where(experts.T == e)
-        gate, up = F.linear(x[token], w.gate_up[e]).chunk(2, dim=-1)
-        y = F.linear(F.silu(gate) * up, w.down[e]) * weights[token, slot, None]
+        gate_up = expert_matrix(w.gate_up, w.gate_up_scale, e)
+        down = expert_matrix(w.down, w.down_scale, e)
+        gate, up = F.linear(x[token], gate_up).chunk(2, dim=-1)
+        y = F.linear(F.silu(gate) * up, down) * weights[token, slot, None]
         out.index_add_(0, token, y.to(out.dtype))
     return out + shared_expert(w, x)
 

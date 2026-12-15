@@ -60,6 +60,7 @@ from mega_decode.megakernel.regmath import (
     red_layout,
 )
 from mega_decode.megakernel.ring import (
+    ring_stages,
     tma_atom,
     tma_partition,
     weight_stages,
@@ -89,6 +90,11 @@ HALF_STRIDE = 256  # the second half's opcode range in a visit table
 def mixer_smem_bytes(hidden: int, rank: int) -> int:
     """Two BF16 stream vectors, the BF16 rank vector, and the FP32 CTA reduction slot."""
     return (2 * STREAMS * hidden + rank) * 2 + COMPUTE_WARPS * RED_VALUES * 4
+
+
+def half_stages(config, device, limit: int, *, extra: int = 0) -> int:
+    fixed = mixer_smem_bytes(config.hidden_size, config.hc_lowrank) + extra
+    return min(limit, ring_stages(fixed, None, smem_bytes=launch.device_smem_bytes(device)))
 
 
 def half_rows(op, body_rows, *, half: int = 0) -> list[list[int]]:

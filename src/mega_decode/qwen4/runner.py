@@ -79,6 +79,12 @@ class Qwen4Megakernel:
                 f"expected one of {get_args(LayerMode)} for each of {c.num_layers} layers"
             )
 
+        fp8 = weights.fp8
+        if (fp8 or torch.cuda.get_device_capability(device) == (12, 1)) and (
+            set(self.layer_modes) != {"halves"} or kernel_stages is not None
+        ):
+            raise ValueError("GB10 and FP8 require fused halves with all kernel stages")
+
         self.linear = {
             layer: (cache.conv[i], cache.state[i]) for i, layer in enumerate(c.linear_layers)
         }
@@ -97,6 +103,8 @@ class Qwen4Megakernel:
                 if torch_stage is stages.AttnFront or cls is stages.AttnBack
                 else {}
             )
+            if cls is ple_kernel.Ple:
+                kwargs["fp8"] = fp8
             stage = cls(c, device=device, **kwargs)
             self.stage_runners.append(stage)
             return stage
@@ -117,7 +125,7 @@ class Qwen4Megakernel:
         self.mlp_halves, self.attention_halves, self.visits = {}, {}, {}
         fused = [i for i, mode in enumerate(self.layer_modes) if mode in ("halves", "mlp")]
         if fused:
-            half = mlp_half.MlpHalf(c, device=device)
+            half = mlp_half.MlpHalf(c, device=device, fp8=fp8)
             self.stage_runners.append(half)
             self.mlp_halves.update(dict.fromkeys(fused, half))
         for linear, layer_ids, half_cls in (

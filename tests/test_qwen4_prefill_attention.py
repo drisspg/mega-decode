@@ -11,7 +11,7 @@ from mega_decode.qwen4.ref import INDEXED, IndexedAttention, Qwen4Cache, Qwen4Co
 
 from .qwen4_tiny import compare_logits, fp32_copy
 
-pytestmark = pytest.mark.usefixtures("requires_sm100", "fp32_bf16_matmul_reductions")
+pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu", "fp32_bf16_matmul_reductions")
 
 # Two complete groups per query: rows at positions < 11 attend densely.
 TINY = Qwen4Config(

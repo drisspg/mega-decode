@@ -56,7 +56,8 @@ class BlockTarget:
         # The halves of each kind share scratch and must remain stream ordered.
         self.generations = torch.arange(2 * c.num_layers, device=device, dtype=torch.int32)
         self.slots = self.generations.split(1)
-        self.mlp = BlockMlpHalf(c, tokens, device=device, leased=True)
+        fp8 = weights.fp8
+        self.mlp = BlockMlpHalf(c, tokens, device=device, leased=True, fp8=fp8)
         self.linear = (
             BlockGdnHalf(c, tokens, device=device, leased=True) if c.linear_layers else None
         )
@@ -65,7 +66,7 @@ class BlockTarget:
             if c.attention_layers
             else None
         )
-        self.ple = Ple(c, device=device) if c.ple_layers else None
+        self.ple = Ple(c, device=device, fp8=fp8) if c.ple_layers else None
         self.ple_rings = {layer: cache.ple_conv[i] for i, layer in enumerate(c.ple_layers)}
         self.linear_caches = {
             layer: (cache.conv[i], cache.state[i]) for i, layer in enumerate(c.linear_layers)

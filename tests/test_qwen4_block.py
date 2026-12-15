@@ -11,7 +11,7 @@ from mega_decode.qwen4.block import BlockTarget
 
 from .qwen4_tiny import compare_logits, fp32_copy
 
-pytestmark = pytest.mark.usefixtures("requires_sm100")
+pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
 
 
 @pytest.mark.parametrize("tokens", [2, 3, 4])

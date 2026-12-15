@@ -9,13 +9,14 @@ from mega_decode.qwen4.tma_gdn import BlockGdnHalf
 from .test_qwen4_block_gdn import CONFIG, check_rows, fp32_weights, reference
 
 pytestmark = pytest.mark.usefixtures(
-    "requires_sm100", "seed_torch", "release_cuda_memory", "fp32_bf16_matmul_reductions"
+    "requires_qwen4_gpu", "release_cuda_memory", "fp32_bf16_matmul_reductions"
 )
 
 
 @pytest.mark.parametrize("tokens,checked", [(2, True), (3, False), (4, False)])
 @torch.inference_mode()
 def test_two_layers_share_tma_workspace_across_rewind(tokens, checked):
+    torch.manual_seed(0)
     # One graph alternates between unrelated weights and caches on the same half. Stale
     # flags can pass a single-layer replay if its scratch already holds the desired value.
     half = BlockGdnHalf(CONFIG, tokens, checked=checked)

@@ -39,6 +39,20 @@ def softplus(x):
 
 
 @cute.jit
+def rounded_madd(acc, vector, scalar):
+    # Match both rounding points across architectures, vector widths and bounds checks.
+    result = cute.make_rmem_tensor((vector.shape[0],), Float32)
+    for j in cutlass.range_constexpr(0, vector.shape[0], 2):
+        product = cute.arch.mul_packed_f32x2(
+            (vector[j], vector[j + 1]), (scalar, scalar), rnd="rn"
+        )
+        result[j], result[j + 1] = cute.arch.add_packed_f32x2(
+            (acc[j], acc[j + 1]), product, rnd="rn"
+        )
+    return result
+
+
+@cute.jit
 def update_stripe(ring, token, head, stripe, lane, q, k, v, a, b, a_log, dt_bias):
     """Advance all K rows of eight V columns. Each lane supplies four Q/K dims and its V."""
     rows = DIM // 32
@@ -64,7 +78,7 @@ def update_stripe(ring, token, head, stripe, lane, q, k, v, a, b, a_log, dt_bias
     dot = cute.make_rmem_tensor((STRIPE,), Float32)
     dot.fill(0.0)
     for r in cutlass.range_constexpr(rows):
-        dot.store(dot.load() + state[None, r].load() * k[r])
+        dot.store(rounded_madd(dot, state[None, r], k[r]).load())
     mem = warp_transpose_reduce(dot, lane, STRIPE)
     beta = Float32(BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(b)))))
     delta = (Float32(v) - mem) * beta
@@ -74,19 +88,10 @@ def update_stripe(ring, token, head, stripe, lane, q, k, v, a, b, a_log, dt_bias
 
     dot.fill(0.0)
     for r in cutlass.range_constexpr(rows):
-        updated = cute.make_rmem_tensor((STRIPE,), Float32)
-        # Match the production ring's two rounding points even when bounds checking
-        # changes ptxas contraction. Do not let instrumentation change the next token.
-        for j in cutlass.range_constexpr(0, STRIPE, 2):
-            product = cute.arch.mul_packed_f32x2(
-                (deltas[j], deltas[j + 1]), (k[r], k[r]), rnd="rn"
-            )
-            updated[j], updated[j + 1] = cute.arch.add_packed_f32x2(
-                (state[j, r], state[j + 1, r]), product, rnd="rn"
-            )
+        updated = rounded_madd(state[None, r], deltas, k[r])
         row = ring[token % slots, head, r * 32 + lane, None]
         store_vec(row, stripe * STRIPE, updated, STRIPE)
-        dot.store(dot.load() + updated.load() * q[r])
+        dot.store(rounded_madd(dot, updated, q[r]).load())
     return BFloat16(warp_transpose_reduce(dot, lane, STRIPE))
 
 

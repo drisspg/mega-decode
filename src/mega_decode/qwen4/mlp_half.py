@@ -3,18 +3,19 @@
 After the mixer rows, the load warp streams 32 x 256 tiles through the weight ring to the
 8 compute warps. Router tiles publish bf16 logits; one warp routes on device and publishes
 ascending IDs and weights. The shared expert's weights do not depend on routing. Each routed
-gate/up tile reads 16 pairs from its selected expert, interleaved by the TMA descriptor, not
-by a checkpoint copy. The down rows share one tagged input per slot and publish rounded,
-weighted columns. The inject rows sum those columns in ascending slot order, so waiting for
+gate/up tile reads 16 pairs from its selected expert. BF16 pairs interleave through TMA;
+for FP8 the compute warps load and scale weights directly from checkpoint layout. The down
+rows share one tagged input per slot and publish rounded, weighted columns. The inject rows
+sum those columns in ascending slot order, so waiting for
 routed columns cannot stall the shared expert's next tile. Every polled payload carries its epoch.
 """
 
 import cutlass
 from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
-from cutlass import BFloat16, Float32, Int32, cute
+from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, cute
 
-from mega_decode.megakernel.constants import BACKOFF_NS, ROWS, TILE_K
-from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value
+from mega_decode.megakernel.constants import BACKOFF_NS, ROWS, ROWS_PER_WARP, TILE_K
+from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value, reduce_tile
 from mega_decode.megakernel.launch import device_smem_bytes
 from mega_decode.megakernel.regmath import bf16_round, bf16x8_to_f32, load_tile
 from mega_decode.megakernel.ring import load_tiles, ring_stages
@@ -25,6 +26,7 @@ from mega_decode.qwen4.moe_kernel import (
     shared_gate_weight,
     swiglu,
 )
+from mega_decode.qwen4.ref import FP8_BLOCK
 
 ROUTER, ROUTE, GATEUP, DOWN = range(16, 20)
 DOWN_TILES = 4  # one activation gather for 128 output rows of the same expert
@@ -33,9 +35,10 @@ DOWN_TILES = 4  # one activation gather for 128 output rows of the same expert
 class MlpRows:
     """The MLP body of either an MLP-only launch or a whole layer visit."""
 
+    fp8 = False
     body_names = (
         "w_router", "w_gate_up", "w_down", "w_shared_gate", "w_shared_up", "w_shared_down",
-        "w_shared_scalar",
+        "w_shared_scalar", "gate_up_scale", "down_scale",
     )  # fmt: skip
 
     def init_mlp(self, width: int, experts: int, top_k: int):
@@ -52,8 +55,17 @@ class MlpRows:
 
     def fake_body_args(self) -> tuple:
         h, i, e = self.hidden, self.width, self.experts
-        shapes = [(e, h), (e, 2 * i, h), (e, h, i), (i, h), (i, h), (h, i), (1, h)]
-        return tuple(make_fake_compact_tensor(BFloat16, shape) for shape in shapes)
+        fake = make_fake_compact_tensor
+        dtype = Float8E4M3FN if self.fp8 else BFloat16
+        args = (
+            fake(BFloat16, (e, h)), fake(dtype, (e, 2 * i, h)), fake(dtype, (e, h, i)),
+            fake(BFloat16, (i, h)), fake(BFloat16, (i, h)), fake(BFloat16, (h, i)),
+            fake(BFloat16, (1, h)),
+        )  # fmt: skip
+        if self.fp8:
+            b = FP8_BLOCK
+            args += (fake(Float32, (e, 2 * i // b, h // b)), fake(Float32, (e, h // b, i // b)))
+        return args
 
     def body_scratch(self) -> dict[str, int]:
         return {
@@ -75,14 +87,16 @@ class MlpRows:
         return rows
 
     def body_matrices(self, body) -> tuple:
-        router, gu, down, shared_gate, shared_up, shared_down, _ = body
+        router, gu, down, shared_gate, shared_up, shared_down, _ = body[:7]
         i, h, e = self.width, self.hidden, self.experts
-        # Row 2*j+f of expert e is physical row f*I+j of the (E,2I,H) gate/up tensor.
-        pairs = cute.make_layout(((2, i, e), h), stride=((i * h, h, 2 * i * h), 1))
         if cutlass.const_expr(self.router_rows != ROWS):
             router = cute.make_tensor(
                 router.iterator, cute.make_layout((e * h // TILE_K, TILE_K), stride=(TILE_K, 1))
             )
+        if self.fp8:
+            return router, shared_gate, shared_up, shared_down
+        # Row 2*j+f of expert e is physical row f*I+j of the (E,2I,H) gate/up tensor.
+        pairs = cute.make_layout(((2, i, e), h), stride=((i * h, h, 2 * i * h), 1))
         flat = cute.make_layout((e * h, i), stride=(i, 1))
         return (
             router, cute.make_tensor(gu.iterator, pairs), cute.make_tensor(down.iterator, flat),
@@ -104,26 +118,24 @@ class MlpRows:
             else:
                 w = load_tiles(w, p.atoms[0], p.tiles[0], a, 0, h_tiles, "W")
         elif op >= GATEUP:
-            expert = Int32(0)
-            if b < self.top_k:
-                held = cute.make_rmem_tensor((1,), Float32)
-                fetch([(p.expert_ids, b, 1)], held, epoch, uniform=True, backoff=BACKOFF_NS)
-                expert = Int32(held[0])
-            if op == GATEUP:
-                if b < self.top_k:
-                    tile = expert * (2 * self.width // ROWS) + a
-                    w = load_tiles(w, p.atoms[1], p.tiles[1], tile, 0, h_tiles, "W")
+            n = self.width // TILE_K
+            if b == self.top_k:
+                if op == GATEUP:
+                    w = load_tiles(w, p.atoms[-3], p.tiles[-3], a, 0, h_tiles, "W")
+                    w = load_tiles(w, p.atoms[-2], p.tiles[-2], a, 0, h_tiles, "W")
                 else:
-                    w = load_tiles(w, p.atoms[3], p.tiles[3], a, 0, h_tiles, "W")
-                    w = load_tiles(w, p.atoms[4], p.tiles[4], a, 0, h_tiles, "W")
+                    for t in cutlass.range_constexpr(DOWN_TILES):
+                        w = load_tiles(w, p.atoms[-1], p.tiles[-1], a + t, 0, n, "W")
             else:
-                n = self.width // TILE_K
-                for t in cutlass.range_constexpr(DOWN_TILES):
-                    if b < self.top_k:
-                        tile = expert * (self.hidden // ROWS) + a + t
-                        w = load_tiles(w, p.atoms[2], p.tiles[2], tile, 0, n, "W")
+                if cutlass.const_expr(not self.fp8):
+                    expert = Int32(common.tagged_value(p.expert_ids, b, epoch))
+                    if op == GATEUP:
+                        tile = expert * (2 * self.width // ROWS) + a
+                        w = load_tiles(w, p.atoms[1], p.tiles[1], tile, 0, h_tiles, "W")
                     else:
-                        w = load_tiles(w, p.atoms[5], p.tiles[5], a + t, 0, n, "W")
+                        for t in cutlass.range_constexpr(DOWN_TILES):
+                            tile = expert * (self.hidden // ROWS) + a + t
+                            w = load_tiles(w, p.atoms[2], p.tiles[2], tile, 0, n, "W")
         return w
 
     @cute.jit
@@ -190,7 +202,53 @@ class MlpRows:
         return w
 
     @cute.jit
+    def expert_tile(self, p, w, tile, expert, me, gate_up: cutlass.Constexpr):
+        k = self.hidden if gate_up else self.width
+        value, row = Float32(0), Int32(0)
+        if cutlass.const_expr(self.fp8):
+            if expert >= 0:
+                if cutlass.const_expr(gate_up):
+                    weights, scales = p.w_gate_up, p.gate_up_scale
+                else:
+                    weights, scales = p.w_down, p.down_scale
+                acc = cute.make_rmem_tensor((ROWS_PER_WARP, 2), Float32)
+                acc.fill(0.0)
+                first = tile * ROWS + me.warp * ROWS_PER_WARP
+                for kt in cutlass.range(k // TILE_K, unroll_full=True):
+                    vec = kt * 32 + me.lane
+                    x = bf16x8_to_f32(load_tile(p.xs[0, None], vec, 8))
+                    for r in cutlass.range_constexpr(ROWS_PER_WARP):
+                        # Match the BF16 TMA interleave, but index scales in physical rows.
+                        if cutlass.const_expr(gate_up):
+                            row = (first + r) // 2 + (r % 2) * self.width
+                        else:
+                            row = first + r
+                        scale = scales[expert, row // FP8_BLOCK, vec * 8 // FP8_BLOCK]
+                        raw = load_tile(weights[expert, row, None], vec, 8)
+                        v = (raw.load().to(Float32) * scale).to(BFloat16).to(Float32)
+                        lo, hi = acc[r, 0], acc[r, 1]
+                        for j in cutlass.range_constexpr(0, 8, 2):
+                            lo, hi = cute.arch.fma_packed_f32x2(
+                                (v[j], v[j + 1]), (x[j], x[j + 1]), (lo, hi)
+                            )
+                        acc[r, 0], acc[r, 1] = lo, hi
+                value, row = reduce_tile(acc, me.warp, me.lane)
+            else:
+                value, row, w = gemv_tile(w, p.xs, 0, k // TILE_K, me.warp, me.lane)
+        else:
+            value, row, w = gemv_tile(w, p.xs, 0, k // TILE_K, me.warp, me.lane)
+        return value, row, w
+
+    @cute.jit
     def compute_body(self, p, w, op, a, b, epoch, me):
+        # The shared expert always consumes the BF16 ring. Fetch a routed ID once for
+        # all four down tiles, just as the load warp does for BF16 routed weights.
+        if cutlass.const_expr(self.fp8):
+            expert = Int32(-1)
+            if (op >= GATEUP) & (b < self.top_k):
+                expert = Int32(common.tagged_value(p.expert_ids, b, epoch))
+        else:
+            expert = None
         if op == ROUTER:
             self.gather_row(p.mixed, self.hidden, epoch, me)
             w = self.project_router(p, w, a, epoch, me)
@@ -210,14 +268,14 @@ class MlpRows:
             weight = cute.make_rmem_tensor((1,), Float32)
             fetch([(p.route_weights, b, 1)], weight, epoch, uniform=True)
             for t in cutlass.range_constexpr(DOWN_TILES):
-                v, row, w = gemv_tile(w, p.xs, 0, self.width // TILE_K, me.warp, me.lane)
+                v, row, w = self.expert_tile(p, w, a + t, expert, me, False)
                 if owns_row(me.lane):
                     col = (a + t) * ROWS + row
                     term = bf16_round(bf16_round(v) * weight[0])
                     publish(p.weighted_down, b * self.hidden + col, term, epoch)
         else:
             self.gather_row(p.mixed, self.hidden, epoch, me)
-            v, row, w = gemv_tile(w, p.xs, 0, self.hidden // TILE_K, me.warp, me.lane)
+            v, row, w = self.expert_tile(p, w, a, expert, me, True)
             if b < self.top_k:
                 up = pair_value(v)
                 if owns_pair(me.lane):
@@ -233,17 +291,27 @@ class MlpRows:
 
 class MlpKernel(MlpRows, common.HalfKernel):
     def __init__(
-        self, hidden: int, rank: int, eps: float, width: int, experts: int, top_k: int, stages: int
+        self,
+        hidden: int,
+        rank: int,
+        eps: float,
+        width: int,
+        experts: int,
+        top_k: int,
+        stages: int,
+        fp8: bool,
     ):
         super().__init__(hidden, rank, eps, stages)
+        self.fp8 = fp8
         self.init_mlp(width, experts, top_k)
 
     def get_name(self) -> str:
-        return f"qwen4_mlp_half_h{self.hidden}_r{self.rank}_i{self.width}_e{self.experts}k{self.top_k}"
+        name = f"qwen4_mlp_half_h{self.hidden}_r{self.rank}_i{self.width}_e{self.experts}k{self.top_k}"
+        return name + "_fp8" if self.fp8 else name
 
 
-def body_args(w) -> tuple:
-    return (
+def body_args(w, fp8=False) -> tuple:
+    args = (
         w.router,
         w.gate_up,
         w.down,
@@ -252,6 +320,9 @@ def body_args(w) -> tuple:
         w.shared_down,
         w.shared_expert_gate,
     )
+    if fp8:
+        args += (w.gate_up_scale, w.down_scale)
+    return args
 
 
 @jit_cache
@@ -266,12 +337,12 @@ class MlpHalf:
     contiguous bf16 stream vectors of ``hc_size``; weights are in checkpoint layout.
     """
 
-    def __init__(self, config, *, device="cuda", checked=False):
+    def __init__(self, config, *, device="cuda", checked=False, fp8=False):
         if config.hc_count != 4 or not config.norm_topk_prob:
             raise ValueError("MLP half requires four streams and renormalized routing")
         if config.moe_intermediate_size != config.shared_intermediate_size:
             raise ValueError("shared and routed experts must have equal widths")
-        # A whole router or routed gate/up tile can be prefetched without waiting for ring reuse.
+        # FP8 routed weights bypass the ring. Size the remaining BF16 stages for the device.
         fixed = common.mixer_smem_bytes(config.hidden_size, config.hc_lowrank)
         smem_bytes = device_smem_bytes(device)
         fit = ring_stages(fixed, None, smem_bytes=smem_bytes, min_stages=1)
@@ -283,6 +354,7 @@ class MlpHalf:
             config.num_experts,
             config.experts_per_token,
             min(config.hidden_size // TILE_K, fit),
+            fp8,
             checked=checked,
             alias_check="strict",
         )
@@ -298,7 +370,7 @@ class MlpHalf:
             compile_mlp_half,
             self.launch,
             (hc,),
-            (body_args(moe),),
+            (body_args(moe, self.launch.op.fp8),),
             h,
             h_out,
             generation_slot=generation_slot,

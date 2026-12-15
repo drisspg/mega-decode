@@ -45,8 +45,6 @@ def check_draft_token_ids(ids: Sequence[int], vocab_size: int) -> None:
 
 def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
     """Read only ``mtp.*`` tensors from the local checkpoint onto the target's device."""
-    from safetensors import safe_open
-
     cfg = json.loads((checkpoint / "config.json").read_text())
     text = cfg.get("text_config", cfg)
     mtp = text.get("mtp", {})
@@ -65,6 +63,25 @@ def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
     config = replace(
         target.config, layer_types=(ref.INDEXED,), ple_layers=(), rope_theta=mtp["rope_theta"]
     )
+    state = _load_mtp_state(
+        checkpoint, config, target.embed.device, fp8=bool(cfg.get("quantization_config"))
+    )
+    state["embed_tokens.weight"] = target.embed
+    state["lm_head.weight"] = target.lm_head
+    return MTPWeights(
+        ref.weights_from_state_dict(config, state),
+        state["pre_fc_norm_embedding.weight"],
+        state["pre_fc_norm_hidden.weight"],
+        state["fc_embedding.weight"],
+        state["fc_hidden.weight"],
+    )
+
+
+def _load_mtp_state(
+    checkpoint: Path, config: ref.Qwen4Config, device: torch.device, *, fp8: bool
+) -> dict[str, torch.Tensor]:
+    from safetensors import safe_open
+
     index = checkpoint / "model.safetensors.index.json"
     if index.is_file():
         names = json.loads(index.read_text())["weight_map"]
@@ -73,21 +90,19 @@ def load_mtp_weights(checkpoint: Path, target: ref.Qwen4Weights) -> MTPWeights:
         ]
     else:
         shards = sorted(checkpoint.glob("*.safetensors"))
-    state = {"embed_tokens.weight": target.embed, "lm_head.weight": target.lm_head}
+    state = {}
     for shard in shards:
         with safe_open(str(shard), framework="pt") as source:
             for key in ref.checkpoint_keys(source):
                 if key.startswith("mtp."):
-                    state[key.removeprefix("mtp.")] = source.get_tensor(key).to(
-                        target.embed.device
-                    )
-    return MTPWeights(
-        ref.weights_from_state_dict(config, state),
-        state["pre_fc_norm_embedding.weight"],
-        state["pre_fc_norm_hidden.weight"],
-        state["fc_embedding.weight"],
-        state["fc_hidden.weight"],
-    )
+                    state[key.removeprefix("mtp.")] = source.get_tensor(key).to(device)
+    if fp8:
+        # Only the routed experts are FP8. Expand this one layer once for BF16 MlpHalf.
+        prefix = "layers.0.mlp.experts."
+        ref._pack_fp8_experts(state, prefix, config)
+        for key in (prefix + "gate_up_proj", prefix + "down_proj"):
+            state[key] = ref.expert_matrix(state[key], state.pop(key + "_scale_inv"))
+    return state
 
 
 def fuse_inputs(weights: MTPWeights, hidden: torch.Tensor, tokens: torch.Tensor) -> torch.Tensor:

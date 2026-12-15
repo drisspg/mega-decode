@@ -14,7 +14,7 @@ the HTTP server. Pi is the client, so you can try the same decoder with or witho
 
 ## Quick start (Inkling)
 
-Inkling is the default, tested on a DGX Spark (GB10) running Linux. For Qwen4 on a GB200,
+Inkling is the default, tested on a DGX Spark (GB10) running Linux. For Qwen4 on Spark or GB200,
 see [Qwen4](#qwen4-35b-a3b) below. Use a CUDA 13.2-compatible driver,
 Git, a C compiler and [uv](https://docs.astral.sh/uv/). The first run downloads the
 checkpoint and [Pi adapter](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted)
@@ -171,10 +171,20 @@ Unpacked weights automatically use the PyTorch reference backend. All profiles r
 
 ## Qwen4-35B-A3B
 
-Qwen4 runs on **one SM100 CUDA GPU** (compute capability 10.0, tested on GB200), **not**
-the DGX Spark. The bf16 checkpoint alone is about 106 GB; leave GPU memory for the caches
-and workspace as well. Use the same `uv sync --locked` setup as above. The first run
-fetches the [pinned checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb)
+On **DGX Spark (GB10)** the CLI selects the `megakernel-spec` backend
+with a 32,768-token context and the [official FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e)
+(60 GB download). Routed experts and the n-gram embedding table stay in FP8 storage.
+The fused Warpdrive kernels read FP8 weights directly and apply scales for BF16
+computation. Activations stay in BF16 instead of using the checkpoint's dynamic FP8
+quantization, so logits can differ from native FP8 inference. The MTP drafter expands
+its single expert layer to BF16 once at load. Batched prefill uses a packed Gated
+DeltaNet recurrence and paged sparse attention beyond the dense window.
+Use `--backend megakernel` for single-token Warpdrive decode or
+`--backend spark` for the slower PyTorch comparison.
+
+On **SM100**, the BF16 checkpoint alone is about 106 GB; leave GPU memory for the caches
+and workspace as well. Use the same `uv sync --locked` setup as above. The first SM100 run
+fetches the [pinned BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb)
 and compiles the kernels. To use a local snapshot, put `--checkpoint DIR` before the command.
 
 ```bash
@@ -183,7 +193,7 @@ uv run --locked mega-decode --model qwen4 pi --no-tools 'What is the capital of 
 uv run --locked mega-decode --model qwen4 serve
 ```
 
-Qwen4 defaults to the base checkpoint, no adapter, and a **524,288-token context**. On
+Qwen4 defaults to the base checkpoint, no adapter, and on SM100 a **524,288-token context**. On
 `generate`, `chat`, `serve` and `pi`, use `--max-len` for a smaller cache, `--verify-tokens`
 for the speculative block width (2, 3 or 4 tokens, including the anchor), and `--thinking`
 to enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 --verify-tokens 3 --thinking`.
@@ -205,11 +215,14 @@ For short uncached prompts and suffixes, the production megakernel backends (`me
 and `megakernel-spec`) replay the known tokens through a captured fixed-width CUDA graph
 (`StepPrefill` in [the chat driver](src/mega_decode/qwen4/chat.py)) without proposing drafts
 or sampling (`megakernel-spec` commits the target features to MTP), provided the suffix is
-below the backend's threshold (**48** tokens for `megakernel`, **96** for `megakernel-spec`)
+below the replay threshold (**96** tokens for `megakernel-spec`; for `megakernel`,
+**32** on GB10 or **48** on SM100)
 and any block padding fits in the cache (padded rows are causal and overwritten before use,
 like rejected drafts). Longer suffixes, suffixes too close to the cache end to pad, and all
-developer backends (`reference`, `torch`, `spec-torch`, `staged`, `visit`) use
-[token-batched prefill](src/mega_decode/qwen4/prefill.py) in chunks of up to 16,384 tokens.
+developer backends (`reference`, `torch`, `spec-torch`, `spark`, `staged`, `visit`) use
+[token-batched prefill](src/mega_decode/qwen4/prefill.py) in chunks of up to 8,192 tokens
+on GB10 or 16,384 on SM100. GB10 chunks of 32 tokens or more use FlexGEMM with
+PyTorch's bundled QuACK backend for both grouped expert projections.
 
 In token-batched prefill, dense projections use BF16 matrix multiplies; routed tokens are
 sorted by expert for two grouped GEMMs, and each token's eight routed contributions are
@@ -440,7 +453,7 @@ uv run --locked ruff check src tests examples
 uv run --locked ruff format --check src tests examples
 ```
 
-The Qwen4 developer CLI exposes all seven backends, including `reference`, `torch`,
+The Qwen4 developer CLI exposes all eight backends, including `reference`, `torch`,
 `spec-torch`, `staged`, and `visit`. Run `uv run --locked python -m mega_decode.qwen4.chat --help`
 for the options; omit `--prompt` for an interactive session. Use `--revision` there to
 override the default Hub snapshot. Use `mega-decode --model qwen4 serve` for HTTP.
@@ -448,7 +461,7 @@ override the default Hub snapshot. Use `mega-decode --model qwen4 serve` for HTT
 The [shared package notes](src/mega_decode/megakernel/AGENTS.md) describe the BF16 and quantized
 GEMVs, launch epochs, cache keys and speculative driver used by the model packages.
 
-Qwen4 kernel tests require an SM100 GPU. Tests that compare against Hugging Face also need
+Fused Qwen4 kernel tests run on SM100 or GB10; some staged tests require SM100. Tests that compare against Hugging Face also need
 Transformers with `qwen4_moe` (tested with source revision `cff9901b` on `PYTHONPATH` and
 `USE_HUB_KERNELS=0`); neither that source nor real weights are needed for the CLI tests.
 Use the no-tools Pi commands above for a real-checkpoint smoke test. To benchmark one

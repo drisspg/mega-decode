@@ -93,12 +93,12 @@ def gated_value(value, inv_rms, weight, gate):
 class TmaGdnKernel(bc.TmaBlockKernel):
     body_names = GdnRows.body_names
 
-    def __init__(self, tokens: int, hidden: int, rank: int, eps: float):
-        super().__init__(tokens, hidden, rank, eps, stages=8, aux_width=VALUES)
+    def __init__(self, tokens: int, hidden: int, rank: int, eps: float, stages: int):
+        super().__init__(tokens, hidden, rank, eps, stages, aux_width=VALUES)
         self.nbody_flags = 0
 
     def get_name(self):
-        return f"qwen4_tma_gdn_t{self.tokens}_h{self.hidden}_r{self.rank}{self.trace_key()}"
+        return f"qwen4_tma_gdn_t{self.tokens}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
 
     def body_matrices(self, body):
         return body[:5]
@@ -335,6 +335,7 @@ class BlockGdnHalf:
             config.hidden_size,
             config.hc_lowrank,
             config.rms_eps,
+            bc.block_stages(device, bc.input_bytes(tokens, config.hidden_size, VALUES)),
             checked=checked,
             alias_check="strict",
         )

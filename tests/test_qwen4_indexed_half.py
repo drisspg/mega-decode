@@ -15,7 +15,7 @@ from mega_decode.qwen4.mixer_kernel import Mixer
 from .qwen4_tiny import compare_logits
 
 pytestmark = pytest.mark.usefixtures(
-    "requires_sm100", "release_cuda_memory", "fp32_bf16_matmul_reductions"
+    "requires_qwen4_gpu", "release_cuda_memory", "fp32_bf16_matmul_reductions"
 )
 
 
@@ -71,7 +71,7 @@ def check_attention_and_inject(half, staged, baseline, h, w, position, actual):
 
 
 @pytest.fixture(scope="module")
-def indexed_layer(requires_sm100):
+def indexed_layer(requires_qwen4_gpu):
     weights = ref.random_weights(ref.KERNEL_TEST_CONFIG, seed=45)
     return weights.layers[weights.config.attention_layers[0]]
 

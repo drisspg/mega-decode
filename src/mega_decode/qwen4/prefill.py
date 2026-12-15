@@ -1,9 +1,12 @@
 """Token-batched Qwen4 prompt processing, shared by all decode backends."""
 
 from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
 
 import torch
 import torch.nn.functional as F
+from torch._higher_order_ops.flex_gemm import flex_gemm
 
 from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, ref
 
@@ -44,6 +47,24 @@ KERNELS = ref.Kernels(
 )
 
 
+# GB10's eager grouped_mm reads offsets on the host. QuACK consumes them on device.
+@torch.compile(fullgraph=True, dynamic=True)
+def quack_grouped_mm(x: torch.Tensor, w: torch.Tensor, *, offs: torch.Tensor) -> torch.Tensor:
+    return flex_gemm(
+        F.grouped_mm,
+        (x, w),
+        lambda y: y,
+        gemm_kwargs={"offs": offs},
+        kernel_options={"backend": "QUACK", "tuned": False},
+    )
+
+
+SPARK_KERNELS = replace(
+    KERNELS, moe=partial(fast.grouped_moe, grouped_mm=quack_grouped_mm), ple=ref.ple
+)
+SPARK_CHUNK = 8192
+
+
 @torch.no_grad()
 def prefill_prompt(
     weights: ref.Qwen4Weights,
@@ -51,6 +72,9 @@ def prefill_prompt(
     ids: list[int],
     start: int,
     commit: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    *,
+    kernels: ref.Kernels = KERNELS,
+    chunk_size: int | None = None,
 ) -> torch.Tensor:
     """Feed the uncached suffix and score its last row, with batched bf16 rounding on all
     backends. The prefix through ``start - 1`` must be live (or ``start == 0``). Each chunk
@@ -63,10 +87,12 @@ def prefill_prompt(
             f"empty or out-of-bounds prefill [{start}, {end}) for capacity {cache.max_len}"
         )
     tokens = torch.tensor(ids, device=weights.embed.device)
-    for chunk in tokens.split(CHUNK):
+    for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
         end = start + chunk.numel()
         rows = torch.arange(start, end, device=tokens.device)
-        h = ref.hidden_states(weights, chunk, rows, start, cache, KERNELS)
+        # Choose per chunk: a long prompt can end in a one-row suffix.
+        ops = fast.FAST if kernels is SPARK_KERNELS and chunk.numel() < 32 else kernels
+        h = ref.hidden_states(weights, chunk, rows, start, cache, ops)
         if commit is not None:
             commit(h, rows)
         start = end

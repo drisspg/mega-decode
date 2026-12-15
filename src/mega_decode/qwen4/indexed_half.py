@@ -93,6 +93,7 @@ F_PV = F_SOFTMAX + HEADS
 F_GATE = F_PV + KV_HEADS * SPLITS
 N_FLAGS = F_GATE + HEADS * (DIM // GATE_COLS)
 ATTN_ROUNDS = math.ceil(SLOTS / COMPUTE_THREADS)  # softmax stripes in the reduction buffer
+SELECT_WORDS = max(2 * BUDGET, ATTN_ROUNDS * COMPUTE_THREADS // 2)
 
 
 def selection_shape(max_len: int) -> tuple[int, int]:
@@ -212,8 +213,7 @@ class IndexedRows:
     def body_layouts(self):
         # The sorting network, QK reduction and softmax reuse the same storage. Every
         # new reduction starts after its input-acquire barrier.
-        words = max(2 * BUDGET, ATTN_ROUNDS * COMPUTE_THREADS // 2)
-        return {"iselect": cute.make_layout(words)}
+        return {"iselect": cute.make_layout(SELECT_WORDS)}
 
     def body_scratch(self):
         return {"iout_partial": self.hidden * O_PARTS}
@@ -644,12 +644,12 @@ class IndexedRows:
 
 
 class IndexedKernel(IndexedRows, common.HalfKernel):
-    def __init__(self, hidden: int, rank: int, eps: float):
-        super().__init__(hidden, rank, eps, stages=10)
+    def __init__(self, hidden: int, rank: int, eps: float, stages: int = 10):
+        super().__init__(hidden, rank, eps, stages=stages)
         self.init_indexed()
 
     def get_name(self):
-        return f"warpdrive_qwen4_indexed_half_h{self.hidden}_r{self.rank}{self.trace_key()}"
+        return f"warpdrive_qwen4_indexed_half_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
 
 
 @jit_cache
@@ -741,6 +741,7 @@ class IndexedHalf:
             config.hidden_size,
             config.hc_lowrank,
             config.rms_eps,
+            stages=common.half_stages(config, device, 10, extra=8 * SELECT_WORDS),
             checked=checked,
             alias_check="strict",
         )

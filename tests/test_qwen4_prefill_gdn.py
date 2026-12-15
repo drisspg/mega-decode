@@ -16,7 +16,7 @@ from mega_decode.qwen4.prefill_gdn import linear_attention
 from .qwen4_tiny import compare_logits, fp32_copy
 
 pytestmark = pytest.mark.usefixtures(
-    "requires_sm100", "release_cuda_memory", "fp32_bf16_matmul_reductions"
+    "requires_qwen4_gpu", "release_cuda_memory", "fp32_bf16_matmul_reductions"
 )
 # One GDN layer and few experts: the tests use only the mixer.
 CONFIG = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=(), num_experts=8)
@@ -97,7 +97,7 @@ def compiled_kernel_count() -> int:
 
 
 @torch.no_grad()
-def test_prompt_lengths_reuse_a_bounded_set_of_kernels():
+def test_prompt_lengths_reuse_a_bounded_set_of_kernels(requires_sm100):
     """The convolution's kernels vary with whether a history enters and whether the length fills
     whole time tiles; the rule's with whether a state enters and with the length regime (short
     sequences scan whole, long ones chain pieces); neither with the exact length. The pointwise

@@ -95,25 +95,32 @@ def test_cli_rejects_qwen4_options_before_loading(
     assert result.exit_code == 2 and error in result.output, result.output
 
 
-def test_dev_cli_uses_the_requested_revision_for_config_and_weights(checkpoint, monkeypatch):
+@pytest.mark.parametrize(
+    "model,args,pin",
+    [
+        ("user/fork", ["--revision", "candidate"], "candidate"),
+        (ref.FP8_MODEL, [], ref.FP8_REVISION),
+    ],
+)
+def test_dev_cli_uses_the_requested_revision_for_config_and_weights(
+    checkpoint, monkeypatch, model, args, pin
+):
     import huggingface_hub
 
     def config(repo, filename, *, revision):
-        assert (repo, filename, revision) == ("user/fork", "config.json", "candidate")
+        assert (repo, filename, revision) == (model, "config.json", pin)
         return str(checkpoint / filename)
 
     class Resolved(Exception):
         pass
 
     def weights(repo, *, revision, **kwargs):
-        assert (repo, revision) == ("user/fork", "candidate")
+        assert (repo, revision) == (model, pin)
         raise Resolved
 
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", config)
     monkeypatch.setattr(huggingface_hub, "snapshot_download", weights)
-    result = CliRunner().invoke(
-        chat.app, ["--backend", "reference", "--model", "user/fork", "--revision", "candidate"]
-    )
+    result = CliRunner().invoke(chat.app, ["--backend", "reference", "--model", model, *args])
     assert isinstance(result.exception, Resolved), (result.output, result.exception)
 
 
@@ -329,10 +336,19 @@ def test_grouped_experts_keep_bf16_additions_in_expert_order(weights, grouped):
 
 
 @torch.no_grad()
-def test_fast_greedy_decode_matches_oracle_and_graph_replay(weights):
+def test_fast_greedy_decode_matches_oracle_and_graph_replay(requires_cuda):
     """Replay two steps at changing positions across a wrap of both persistent rings."""
+    if torch.cuda.get_device_capability() == (12, 1):
+        backend = chat.Spark
+    elif torch.cuda.get_device_capability() == (10, 0):
+        backend = chat.Torch
+    else:
+        pytest.skip("requires SM100 or SM121")
+    weights = tiny_weights()
     config = weights.config
     oracle, eager, captured = (ref.Qwen4Cache.empty(config, 64) for _ in range(3))
+    replay = backend(weights, captured)
+    direct = backend(weights, eager)
     prompt = torch.tensor([2, 17, 8, 1, 51], device="cuda")
     graph_token = torch.zeros(1, device="cuda", dtype=torch.long)
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
@@ -340,7 +356,7 @@ def test_fast_greedy_decode_matches_oracle_and_graph_replay(weights):
     def two_steps():
         logits = []
         for _ in range(2):
-            out = fast.decode_step(weights, graph_token, pos, captured)
+            out = replay.step(graph_token, pos)
             graph_token.copy_(out.argmax())
             pos.add_(1)
             logits.append(out)
@@ -365,7 +381,7 @@ def test_fast_greedy_decode_matches_oracle_and_graph_replay(weights):
         for j in range(2):
             t = prompt.numel() + i + j
             expected = ref.forward_tokens(weights, token, t, oracle)
-            logits = fast.decode_step(weights, token, pos.new_tensor([t]), eager)
+            logits = direct.step(token, pos.new_tensor([t]))
             torch.testing.assert_close(graphed[j], logits, atol=0, rtol=0)
             # Both return bf16 LM-head products cast to fp32; allow a few ulps of the
             # row's scale for different reduction orders in grouped GEMM and masked attention.
@@ -373,6 +389,91 @@ def test_fast_greedy_decode_matches_oracle_and_graph_replay(weights):
             torch.testing.assert_close(logits, expected, atol=atol, rtol=0)
             token = expected.argmax().reshape(1)
             assert logits.argmax() == token[0], f"greedy token at position {t}"
+
+
+@torch.no_grad()
+def test_spark_grouped_mm_reads_changed_offsets(requires_cuda):
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("requires GB10")
+    # Integer inputs make the BF16 result exact, even with a different reduction tree.
+    x = (
+        torch.arange(64, device="cuda", dtype=torch.bfloat16)
+        .view(64, 1)
+        .expand(-1, 128)
+        .contiguous()
+    )
+    eye = torch.eye(128, dtype=x.dtype, device=x.device)
+    w = torch.stack([eye, -eye, 2 * eye]).transpose(1, 2)
+    offs = torch.empty(3, device=x.device, dtype=torch.int32)
+    for ends in ([0, 17, 64], [33, 33, 64], [16, 64, 64]):
+        offs.copy_(offs.new_tensor(ends))
+        actual = prefill.quack_grouped_mm(x, w, offs=offs)
+        expected = torch.nn.functional.grouped_mm(x, w, offs=offs)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_spark_chunked_prefill_resumes_into_decode(requires_cuda, monkeypatch):
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("requires GB10")
+    weights = tiny_weights()
+    config = weights.config
+    monkeypatch.setattr(prefill, "SPARK_CHUNK", 512)
+    backend = chat.Spark(weights, ref.Qwen4Cache.empty(config, 544))
+    oracle = ref.Qwen4Cache.empty(config, 544)
+    fp32, high = fp32_copy(weights), fp32_copy(oracle)
+    ids = torch.arange(520, device="cuda") % config.vocab_size
+    for first, end in [(0, 513), (513, 519), (519, 520)]:
+        chunk = ids[first:end]
+        if end == len(ids):
+            actual = backend.step(chunk, ids.new_tensor([first]))
+        else:
+            actual = backend.prefill(chunk.tolist(), first)
+        expected = ref.forward_tokens(weights, chunk, first, oracle)
+        precise = ref.forward_tokens(fp32, chunk, first, high)
+        metrics = compare_logits(actual, expected, precise)
+        assert metrics["passed"], metrics
+
+
+@torch.no_grad()
+def test_spark_fp8_matches_expanded_weights_across_replay(requires_cuda):
+    if torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("requires GB10")
+    cfg = replace(tiny_weights().config, hidden_size=256, moe_intermediate_size=128)
+    source = ref.random_weights(cfg)
+    fp8, expanded = [], []
+    for layer in source.layers:
+        moe = layer.moe
+        gate = (moe.gate_up * 256).to(torch.float8_e4m3fn)
+        down = (moe.down * 256).to(torch.float8_e4m3fn)
+        scales = torch.full((cfg.num_experts, 2, 2), 1 / 256, device="cuda")
+        packed = replace(
+            moe, gate_up=gate, gate_up_scale=scales, down=down, down_scale=scales[:, :, :1]
+        )
+        dense = replace(moe, gate_up=gate.bfloat16() / 256, down=down.bfloat16() / 256)
+        p = q = layer.ple
+        if p is not None:
+            table = (p.table * 16).to(torch.float8_e4m3fn)
+            p = replace(p, table=table, table_scale=table.new_ones(1, dtype=torch.bfloat16) / 16)
+            q = replace(q, table=table.bfloat16() / 16)
+        fp8.append(replace(layer, moe=packed, ple=p))
+        expanded.append(replace(layer, moe=dense, ple=q))
+
+    def generate(layers):
+        model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
+        model.max_len = 64
+        model.stops = set()
+        model.backend = chat.Spark(
+            replace(source, layers=tuple(layers)), ref.Qwen4Cache.empty(cfg, 64)
+        )
+        conversation = Chat(model)
+        prepare(conversation, 0.0)
+        first = conversation.generate([2, 17, 8], 5, 0.0, lambda *_: None)
+        second = conversation.generate(conversation.cached + [9], 5, 0.0, lambda *_: None)
+        assert second.prompt_tokens == 1
+        return first.tokens, second.tokens
+
+    assert generate(fp8) == generate(expanded)
 
 
 @torch.no_grad()

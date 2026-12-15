@@ -14,7 +14,7 @@ from mega_decode.qwen4.runner import Qwen4Megakernel
 
 from .qwen4_tiny import compare_logits, fp32_copy
 
-pytestmark = pytest.mark.usefixtures("requires_sm100")
+pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
 
 
 @torch.no_grad()
@@ -33,6 +33,10 @@ pytestmark = pytest.mark.usefixtures("requires_sm100")
 def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compiles):
     config = ref.KERNEL_TEST_CONFIG
     weights = ref.random_weights(config, seed=0)
+    if torch.cuda.get_device_capability() == (12, 1) and (
+        layer_mode not in (None, "halves") or kernel_stages is not None
+    ):
+        pytest.skip("only fused halves run on GB10")
     baseline, eager, graphed = (ref.Qwen4Cache.empty(config, 64) for _ in range(3))
     decoder, replay_decoder = (
         Qwen4Megakernel(weights, cache, layer_mode=layer_mode, kernel_stages=kernel_stages)
@@ -89,9 +93,10 @@ def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compi
             rewind_token = token.clone()
         if step >= rewind:
             original.append(logits.clone())
-        token.copy_(expected.argmax())
-        assert graph_token.item() == token.item(), (
-            f"position {step}: expected {token.item()}, got {graph_token.item()}; "
+        # BF16 may tie exactly on GB10. Follow the graph's choice among oracle maxima.
+        token.copy_(graph_token)
+        assert expected.flatten()[token.item()] == expected.max(), (
+            f"position {step}: expected {expected.argmax().item()}, got {graph_token.item()}; "
             f"oracle top two: {expected.topk(2)}; max logit error: {(logits - expected).abs().max()}"
         )
 

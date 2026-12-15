@@ -12,13 +12,14 @@ from .qwen4_tiny import compare_logits
 from .test_qwen4_block_indexed import as_float, oracle
 
 pytestmark = pytest.mark.usefixtures(
-    "requires_sm100", "seed_torch", "release_cuda_memory", "fp32_bf16_matmul_reductions"
+    "requires_qwen4_gpu", "release_cuda_memory", "fp32_bf16_matmul_reductions"
 )
 
 
 @pytest.mark.parametrize("tokens,checked", [(2, True), (3, False), (4, False)])
 @torch.inference_mode()
 def test_two_layers_rewind_across_attention_split(tokens, checked):
+    torch.manual_seed(0)
     cfg = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), num_experts=8)
     capacity = 40
     half = BlockIndexedHalf(cfg, tokens, max_len=capacity, checked=checked)

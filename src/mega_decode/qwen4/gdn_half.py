@@ -37,6 +37,7 @@ from mega_decode.qwen4.gdn_state_kernel import (
     DIM,
     K_HEADS,
     V_HEADS,
+    rounded_madd,
     softplus,
 )
 
@@ -61,21 +62,6 @@ def output_matrix(w):
         w.iterator,
         cute.make_layout(((OUT_CHUNKS, m), (TILE_K, k // span)), stride=((TILE_K, k), (1, span))),
     )
-
-
-@cute.jit
-def rounded_madd(acc, vector, scalar):
-    # The oracle lowers this as separate scalar FMUL then FADD2. Force both
-    # rounding points: an unqualified vector expression contracts into FFMA2.
-    result = cute.make_rmem_tensor((VEC,), Float32)
-    for j in cutlass.range_constexpr(0, VEC, 2):
-        product = cute.arch.mul_packed_f32x2(
-            (vector[j], vector[j + 1]), (scalar, scalar), rnd="rn"
-        )
-        result[j], result[j + 1] = cute.arch.add_packed_f32x2(
-            (acc[j], acc[j + 1]), product, rnd="rn"
-        )
-    return result
 
 
 @cute.jit
@@ -373,11 +359,13 @@ class GdnHalf:
             raise ValueError("GdnHalf requires four conv taps, 16 Q/K and 32 V heads of width 128")
         if config.output_gate != "sigmoid" or config.hc_count != 4:
             raise ValueError("GdnHalf requires four streams and sigmoid output gates")
+        if common.STREAMS * config.hidden_size < VALUES:
+            raise ValueError(f"GDN needs at least {VALUES} elements in the GEMV input buffer")
         op = GdnKernel.get_or_build(
             config.hidden_size,
             config.hc_lowrank,
             config.rms_eps,
-            stages=8,
+            stages=common.half_stages(config, device, 8),
             checked=checked,
             alias_check="strict",
         )

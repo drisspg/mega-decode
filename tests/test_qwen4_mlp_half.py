@@ -95,6 +95,45 @@ def test_mlp_half_matches_stages_on_changing_routes(requires_sm100, experts, che
             stage(hc, weights, h, out)
 
 
+def test_fp8_mlp_half_matches_expanded_weights_on_replay(requires_qwen4_gpu):
+    c = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.LINEAR,), ple_layers=())
+    layer = ref.random_weights(c, seed=2).layers[0]
+    gen = torch.Generator(device="cuda").manual_seed(17)
+
+    def quantize(w):
+        e, m, k = w.shape
+        shape = (e, m // ref.FP8_BLOCK, k // ref.FP8_BLOCK)
+        scale = (torch.rand(shape, device="cuda", generator=gen) + 0.5) / 256
+        return (w * 256).to(torch.float8_e4m3fn), scale
+
+    gate, gs = quantize(layer.moe.gate_up)
+    down, ds = quantize(layer.moe.down)
+    weights = replace(layer.moe, gate_up=gate, gate_up_scale=gs, down=down, down_scale=ds)
+    expanded = replace(
+        layer.moe, gate_up=ref.expert_matrix(gate, gs), down=ref.expert_matrix(down, ds)
+    )
+    stage, oracle = MlpHalf(c, fp8=True), MlpHalf(c)
+    h = torch.randn(c.hc_size, device="cuda", generator=gen).bfloat16()
+    out, expected = torch.empty_like(h), torch.empty_like(h)
+    stage(layer.mlp_hc, weights, h, out)
+    ids = stage.launch.values("expert_ids").clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stage(layer.mlp_hc, weights, h, out)
+    for _ in range(2):
+        h.neg_()
+        oracle(layer.mlp_hc, expanded, h, expected)
+        graph.replay()
+        # FP8 rounds each scaled weight before the same FMA and reduction tree as BF16.
+        for key in ("expert_ids", "activations", "weighted_down", "y"):
+            torch.testing.assert_close(
+                stage.launch.values(key), oracle.launch.values(key), rtol=0, atol=0
+            )
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert not torch.equal(ids, stage.launch.values("expert_ids"))
+        ids = stage.launch.values("expert_ids").clone()
+
+
 @cute.jit
 def delayed_scale_sum(red, csync, vals, slot: cutlass.Constexpr, warp, lane):
     """SCALE's single-value cta_sum with a late reader of the warp partials."""

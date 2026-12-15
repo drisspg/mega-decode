@@ -14,7 +14,7 @@ import torch
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, WorkStream, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
-from cutlass import BFloat16, Float32, Int32, Int64, cute
+from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, cute
 
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
 from mega_decode.megakernel.regmath import (
@@ -34,15 +34,16 @@ TAPS, DILATION = 4, 3
 
 
 class NgramGather(WarpSpecialized):
-    def __init__(self, eos: int):
+    def __init__(self, eos: int, fp8: bool = False):
         self.eos = eos
+        self.fp8 = fp8
         self.work = WorkStream()
 
     @role(warps=0, raw=True)
     @cute.jit
     def gather(self, p, me: Local):
         _, (head, _, _) = self.work.single_item()
-        table, multipliers, sizes, offsets, tokens, position, ids, embed = p.tensors
+        table, scale, multipliers, sizes, offsets, tokens, position, ids, embed = p.tensors
         pos = position[0]
         # A current EOS is itself hashed with its history. Only intervening EOS blocks a token.
         previous = Int64(self.eos)
@@ -62,7 +63,11 @@ class NgramGather(WarpSpecialized):
         for i in cutlass.range_constexpr(HEAD_WIDTH // 32):
             col = me.lane + 32 * i
             # row is Int64 *before* CuTe multiplies it by the 128-element row stride.
-            embed[head * HEAD_WIDTH + col] = table[row, col]
+            value = table[row, col]
+            if cutlass.const_expr(self.fp8):
+                # E4M3 is exact in BF16; round only the scaled product before the GEMVs.
+                value = (value.to(Float32) * scale[0].to(Float32)).to(BFloat16)
+            embed[head * HEAD_WIDTH + col] = value
 
     @cute.kernel
     def kernel(self, tensors, bound):
@@ -73,6 +78,7 @@ class NgramGather(WarpSpecialized):
     def __call__(
         self,
         table: cute.Tensor,
+        scale: cute.Tensor | None,
         multipliers: cute.Tensor,
         sizes: cute.Tensor,
         offsets: cute.Tensor,
@@ -84,9 +90,8 @@ class NgramGather(WarpSpecialized):
     ):
         bound = self.work.bind((NGRAM_HEADS, 1, 1))
         self.kernel.set_name_prefix("qwen4_ngram_gather")
-        self.kernel((table, multipliers, sizes, offsets, tokens, pos, ids, embed), bound).launch(
-            **self.launch_config(bound), stream=stream
-        )
+        tensors = (table, scale, multipliers, sizes, offsets, tokens, pos, ids, embed)
+        self.kernel(tensors, bound).launch(**self.launch_config(bound), stream=stream)
 
 
 @jit_cache
@@ -94,7 +99,12 @@ def compile_gather(op: NgramGather):
     fake = make_fake_compact_tensor
     return compile_tvm_ffi(
         op,
-        fake(BFloat16, (cute.sym_int64(), HEAD_WIDTH), assumed_align=2),
+        fake(
+            Float8E4M3FN if op.fp8 else BFloat16,
+            (cute.sym_int64(), HEAD_WIDTH),
+            assumed_align=1 if op.fp8 else 2,
+        ),
+        fake(BFloat16, (1,), assumed_align=2) if op.fp8 else None,
         fake(Int64, (3,), assumed_align=8),
         fake(Int64, (NGRAM_HEADS,), assumed_align=8),
         fake(Int64, (NGRAM_HEADS,), assumed_align=8),
@@ -228,7 +238,7 @@ class Ple:
     ``(CONV_RING, hc_size)`` and no other reader or writer uses this stage's scratch in flight.
     """
 
-    def __init__(self, config, *, device="cuda", checked: bool = False):
+    def __init__(self, config, *, device="cuda", checked: bool = False, fp8: bool = False):
         if (config.ngram_size, config.heads_per_ngram, config.ple_embed_dim) != (
             3,
             HEADS_PER_NGRAM,
@@ -237,7 +247,7 @@ class Ple:
             raise ValueError(
                 "PLE requires 16 × 128 embedding heads, four 2048-wide streams and four taps"
             )
-        self.gather = NgramGather.get_or_build(config.eos_token_id, checked=checked)
+        self.gather = NgramGather.get_or_build(config.eos_token_id, fp8=fp8, checked=checked)
         self.rows = RowGemv(EMBED_WIDTH, device=device, checked=checked)
         self.residual = PleResidual.get_or_build(
             config.rms_eps, checked=checked, alias_check="strict"
@@ -256,7 +266,15 @@ class Ple:
 
     def __call__(self, w, h, tokens, ple_ring, pos, h_out) -> None:
         compile_gather(self.gather)(
-            w.table, w.multipliers, w.vocab_sizes, w.offsets, tokens, pos, self.ids, self.embed
+            w.table,
+            w.table_scale.view(1) if w.table_scale is not None else None,
+            w.multipliers,
+            w.vocab_sizes,
+            w.offsets,
+            tokens,
+            pos,
+            self.ids,
+            self.embed,
         )
         self.rows(w.key, self.embed, self.key)
         self.rows(w.value, self.embed, self.value)

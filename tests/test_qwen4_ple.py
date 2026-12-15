@@ -14,7 +14,7 @@ from mega_decode.qwen4.ple_kernel import (
 )
 
 pytestmark = pytest.mark.usefixtures(
-    "requires_sm100", "fp32_bf16_matmul_reductions", "release_cuda_memory"
+    "requires_qwen4_gpu", "fp32_bf16_matmul_reductions", "release_cuda_memory"
 )
 CFG = ref.KERNEL_TEST_CONFIG
 
@@ -39,9 +39,9 @@ def test_decode_ple_and_rewind(checked):
     w32 = replace(
         w,
         **{
-            f.name: getattr(w, f.name).float()
+            f.name: tensor.float()
             for f in fields(w)
-            if getattr(w, f.name).is_floating_point()
+            if (tensor := getattr(w, f.name)) is not None and tensor.is_floating_point()
         },
     )
     gen = torch.Generator(device="cuda").manual_seed(13)
@@ -84,7 +84,8 @@ def test_decode_ple_and_rewind(checked):
         assert after.hits > before.hits
 
 
-def test_ple_rounding_on_exact_projections():
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_ple_rounding_on_exact_projections(fp8):
     # Each projection row has one nonzero, so a different GEMV reduction cannot explain a
     # flipped output bit. Stream-specific norm weights and history expose rounding before SiLU,
     # before adding the convolution, and before adding the original streams.
@@ -112,32 +113,49 @@ def test_ple_rounding_on_exact_projections():
     tokens = torch.ones(12, device="cuda", dtype=torch.int64)
     pos = torch.tensor([11], device="cuda", dtype=torch.int32)
     cache = SimpleNamespace(tokens=tokens, ple_conv=ring.clone()[None])
-    x = w.table.flatten()
+    if fp8:
+        scale = torch.tensor([0.013], **dtype)
+        w = replace(w, table=(w.table / scale).to(torch.float8_e4m3fn), table_scale=scale)
+        x = (w.table.bfloat16() * scale).flatten()
+    else:
+        x = w.table.flatten()
     h = torch.cat([x, -2 * x, torch.zeros_like(x), x.roll(1) / 8])
     out = torch.empty_like(h)
-    Ple(CFG)(w, h, tokens, ring, pos, out)
+    stage = Ple(CFG, fp8=fp8)
+    stage(w, h, tokens, ring, pos, out)
+    assert torch.equal(stage.embed, x)
     expected = h + ref.ple(CFG, w, cache, 0, h[None], pos.long(), 11)[0]
     torch.testing.assert_close(ring, cache.ple_conv[0], rtol=0, atol=0)
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-def test_gather_above_int32_row_offset():
+@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
+def test_gather_above_int32_row_offset(fp8):
     # 2^32 elements from the low sentinels: a truncated offset would still be a legal address
     # but would return the wrong row. Only the 32 sentinel rows are ever initialized/read.
     base = 2**32 // 128
     nheads = 16
-    table = torch.empty((base + nheads, 128), device="cuda", dtype=torch.bfloat16)
-    expected = torch.arange(nheads * 128, device="cuda").view(nheads, 128).bfloat16()
+    dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+    table = torch.empty((base + nheads, 128), device="cuda", dtype=dtype)
+    values = torch.arange(nheads * 128, device="cuda").view(nheads, 128)
+    if fp8:
+        # Exercise every finite E4M3 encoding, including signed subnormals and ±448.
+        bits = values.byte()
+        bits[(bits & 0x7F) == 0x7F] = 0
+        values = bits.view(dtype)
     table[:nheads] = -1
-    table[base:] = expected
+    table[base:] = values
+    scale = torch.tensor([0.013], device="cuda", dtype=torch.bfloat16) if fp8 else None
+    expected = values.bfloat16() if scale is None else values.bfloat16() * scale
     offsets = torch.arange(base, base + nheads, device="cuda")
     ids = torch.empty_like(offsets)
     embed = torch.empty_like(expected).flatten()
-    op = NgramGather.get_or_build(CFG.eos_token_id)
+    op = NgramGather.get_or_build(CFG.eos_token_id, fp8=fp8)
     for small in (True, False):
         start = offsets - base if small else offsets
         compile_gather(op)(
             table[:nheads] if small else table,
+            scale,
             torch.ones(3, device="cuda", dtype=torch.int64),
             torch.ones_like(offsets),
             start,
@@ -148,7 +166,7 @@ def test_gather_above_int32_row_offset():
         )
         assert torch.equal(ids, start)
         if small:
-            assert (embed == -1).all()
+            assert (embed == (-1 if scale is None else -scale)).all()
             before = compile_gather.cache_info()
         else:
             assert torch.equal(embed, expected.flatten())

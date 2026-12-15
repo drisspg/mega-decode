@@ -82,13 +82,15 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
     body_names = ix.IndexedRows.body_names
     nbody_flags = ix.F_APPEND + ix.APPEND_HEADS
 
-    def __init__(self, tokens, hidden, rank, eps):
-        super().__init__(tokens, hidden, rank, eps, stages=8, aux_width=HEADS * DIM)
+    def __init__(self, tokens, hidden, rank, eps, stages):
+        super().__init__(tokens, hidden, rank, eps, stages, aux_width=HEADS * DIM)
         self.init_indexed()
-        self.smem_plan.buffer("itile", BFloat16, align=16)
+        # All QK/PV jobs precede OPROJ. copy_x joins all compute warps before
+        # overwriting the 32-row KV tile with the (at least two) gated rows.
+        self.smem_plan.buffer("itile", BFloat16, overlaps=self.smem_plan["A"])
 
     def get_name(self):
-        return f"qwen4_tma_indexed_t{self.tokens}_h{self.hidden}_r{self.rank}{self.trace_key()}"
+        return f"qwen4_tma_indexed_t{self.tokens}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
 
     @property
     def csync(self):
@@ -278,11 +280,13 @@ class BlockIndexedHalf:
     def __init__(self, config, tokens, *, max_len, device="cuda", checked=False, leased=False):
         geometry.check_config(config)
         geometry.check_capacity(max_len, GROUP)
+        fixed = 8 * ix.SELECT_WORDS + bc.input_bytes(tokens, config.hidden_size, HEADS * DIM)
         op = TmaIndexedKernel.get_or_build(
             tokens,
             config.hidden_size,
             config.hc_lowrank,
             config.rms_eps,
+            bc.block_stages(device, fixed),
             checked=checked,
             alias_check="strict",
         )

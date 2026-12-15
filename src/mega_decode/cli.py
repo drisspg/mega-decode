@@ -47,7 +47,8 @@ def configure(
     backend: Annotated[
         Backend | None,
         typer.Option(
-            help="Use megakernel for target-only decode; otherwise speculate when available."
+            help="Use megakernel for target-only decode; otherwise speculate when available. "
+            "On GB10, spark selects Qwen4 PyTorch decode."
         ),
     ] = None,
     draft_vocab: Annotated[

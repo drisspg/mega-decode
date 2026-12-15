@@ -1,6 +1,7 @@
 """The shipped Qwen4 MTP head: reference equations, indexed KV repair and chained drafts."""
 
 import json
+from dataclasses import replace
 
 import pytest
 import torch
@@ -19,6 +20,32 @@ def small_config():
         index_heads=2, index_head_dim=8, index_budget=8, num_experts=4, experts_per_token=2,
         moe_intermediate_size=16, shared_intermediate_size=16, ple_layers=(),
     )  # fmt: skip
+
+
+def test_fp8_mtp_shards_expand_routed_experts_without_loading_target(tmp_path):
+    from safetensors.torch import save_file
+
+    cfg = replace(small_config(), hidden_size=128, moe_intermediate_size=128, num_experts=2)
+    prefix = "layers.0.mlp.experts."
+    index = {"model.language_model.embed_tokens.weight": "absent.safetensors"}
+    for i in range(cfg.num_experts):
+        tensors = {}
+        for j, part in enumerate(("gate", "up", "down")):
+            key = f"mtp.{prefix}{i}.{part}_proj.weight"
+            tensors[key] = torch.full((128, 128), 1 + j).to(torch.float8_e4m3fn)
+            tensors[key + "_scale_inv"] = torch.tensor([[0.25 * (i + 1)]])
+        shard = f"expert-{i}.safetensors"
+        save_file(tensors, tmp_path / shard)
+        index.update(dict.fromkeys(tensors, shard))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    state = mtp._load_mtp_state(tmp_path, cfg, torch.device("cpu"), fp8=True)
+    assert set(state) == {prefix + "gate_up_proj", prefix + "down_proj"}
+    gate, up = state[prefix + "gate_up_proj"].chunk(2, dim=1)
+    for factor, matrix in enumerate((gate, up, state[prefix + "down_proj"]), 1):
+        expected = torch.tensor([0.25, 0.5], dtype=torch.bfloat16) * factor
+        torch.testing.assert_close(
+            matrix, expected[:, None, None].expand(2, 128, 128), atol=0, rtol=0
+        )
 
 
 def test_target_kv_replaces_recursive_draft_kv_on_rewind():

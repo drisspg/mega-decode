@@ -48,24 +48,38 @@ def compile_rows(fn: Callable) -> Callable:
     return call
 
 
-def grouped_moe(config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor) -> torch.Tensor:
-    """Run only the routed experts, with static-size buffers and no host routing decisions."""
+# Fuse FP8 conversion, block scaling and BF16 rounding without a full FP32 layer.
+expand_experts = torch.compile(ref.expert_matrix, fullgraph=True, dynamic=False)
+
+
+def grouped_moe(
+    config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor, *, grouped_mm: Callable = F.grouped_mm
+) -> torch.Tensor:
+    """Run routed experts. Only eager FP8 prefill compacts the active weight set."""
     weights, experts = ref.route(config, w, x)
     tokens, k = experts.shape
     # Radix-sort IDs, not wide integers: one byte covers the checkpoint's 256 experts.
     key_dtype = torch.uint8 if config.num_experts <= 256 else torch.int32
     sorted_experts, order = experts.flatten().to(key_dtype).sort()
-    # The end row of each expert's group (empty groups repeat the preceding offset).
-    offsets = torch.searchsorted(
-        sorted_experts,
-        torch.arange(config.num_experts, device=x.device, dtype=key_dtype),
-        right=True,
-        out_int32=True,
-    )
-    gate, up = F.grouped_mm(x[order // k], w.gate_up.transpose(1, 2), offs=offsets).chunk(
-        2, dim=-1
-    )
-    down = F.grouped_mm(F.silu(gate) * up, w.down.transpose(1, 2), offs=offsets)
+    ids = None
+    if w.gate_up_scale is not None and tokens * k < config.num_experts:
+        # Short suffixes touch few experts. Avoid expanding a full layer for each one.
+        active, counts = sorted_experts.unique_consecutive(return_counts=True)
+        ids = active.long()
+        offsets = counts.cumsum(0, dtype=torch.int32)
+    else:
+        # The end row of each expert's group (empty groups repeat the preceding offset).
+        offsets = torch.searchsorted(
+            sorted_experts,
+            torch.arange(config.num_experts, device=x.device, dtype=key_dtype),
+            right=True,
+            out_int32=True,
+        )
+    expand = expand_experts if w.gate_up_scale is not None and ids is None else ref.expert_matrix
+    gate_up = expand(w.gate_up, w.gate_up_scale, ids)
+    gate, up = grouped_mm(x[order // k], gate_up.transpose(1, 2), offs=offsets).chunk(2, dim=-1)
+    down_proj = expand(w.down, w.down_scale, ids)
+    down = grouped_mm(F.silu(gate) * up, down_proj.transpose(1, 2), offs=offsets)
     # HF rounds each contribution and adds them in ascending expert order. Sort the k
     # slots of each token, not the expanded activation matrix, and fuse the gathers/sum.
     if tokens == 1:
@@ -81,6 +95,21 @@ def grouped_moe(config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor) -> torch.T
     routed = contributions[0]
     for contribution in contributions[1:]:
         routed = routed + contribution
+    return routed + ref.shared_expert(w, x)
+
+
+def gathered_moe(config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor) -> torch.Tensor:
+    """Single-token decode on GB10, where grouped_mm reads offsets on the host."""
+    weights, experts = ref.route(config, w, x)
+    ids, slots = experts[0].sort()
+    gate_up = ref.expert_matrix(w.gate_up, w.gate_up_scale, ids)
+    gate, up = (gate_up @ x[0]).chunk(2, dim=-1)
+    down_proj = ref.expert_matrix(w.down, w.down_scale, ids)
+    down = torch.bmm(down_proj, (F.silu(gate) * up).unsqueeze(-1)).squeeze(-1)
+    # Preserve the oracle's ascending expert order and bf16 rounding after every add.
+    routed = torch.zeros_like(x)
+    for contribution in (down * weights[0, slots, None]).unbind():
+        routed.add_(contribution)
     return routed + ref.shared_expert(w, x)
 
 

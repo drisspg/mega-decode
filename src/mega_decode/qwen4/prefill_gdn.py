@@ -66,10 +66,15 @@ def gated_delta_rule(q, k, v, g, beta, state: torch.Tensor | None):
             state = F.pad(state, (0, dim - v_dim, 0, dim - k_dim))
     if state is not None:
         state = state.transpose(-1, -2).contiguous()  # the kernels' (.., v_dim, k_dim)
+    # The dense Triton recurrence needs 160 KiB of shared memory for 128-wide heads.
+    # GB10 has 99 KiB; one packed sequence uses the smaller tiled recurrence instead.
+    offsets = None
+    if dim == 128 and torch.cuda.get_device_capability(q.device) == (12, 1):
+        offsets = torch.arange(2, device=q.device, dtype=torch.int32) * q.shape[0]
     # Fixed configurations: benchmarking candidates (Triton, off SM100) can change bits.
     out, final = chunk_gdn(
         q[None], k[None], v[None], g[None], beta[None], state,
-        scale=k_dim**-0.5, output_final_state=True, kernel_options={"autotune": False},
+        cu_seqlens=offsets, scale=k_dim**-0.5, output_final_state=True, kernel_options={"autotune": False},
     )  # fmt: skip
     return out[0, ..., :v_dim], final.transpose(-1, -2)[..., :k_dim, :v_dim]
 

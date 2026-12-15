@@ -14,7 +14,7 @@ from . import test_qwen4_mtp_kernel as mtp_cases
 from .qwen4_tiny import fp32_copy
 
 draft = mtp_cases.draft
-pytestmark = pytest.mark.usefixtures("requires_sm100", "fp32_bf16_matmul_reductions")
+pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu", "fp32_bf16_matmul_reductions")
 
 
 def check_rows(actual, low, high):
@@ -24,6 +24,21 @@ def check_rows(actual, low, high):
     for metric in (lambda x: x.abs().amax(-1), lambda x: x.square().mean(-1).sqrt()):
         error, baseline = metric(a - h), metric(b - h)
         assert (error <= 2 * baseline + slack).all(), (error, baseline)
+
+
+@torch.no_grad()
+def test_prefill_commit_restores_wrapped_prefix_and_successor(draft):
+    ids, hidden, rows = mtp_cases.target_history(draft, 48)
+    actual, low = (mtp.MTPDrafter(draft, ids, 1) for _ in range(2))
+    high = mtp.MTPDrafter(fp32_copy(draft), ids, 1)
+    high.cache = fp32_copy(high.cache)
+    for chunk in (slice(0, 36), slice(36, 37)):
+        actual.prefill_commit(hidden[chunk], rows[chunk])
+        low.commit(hidden[chunk], rows[chunk])
+        high.commit(hidden[chunk].float(), rows[chunk])
+        torch.testing.assert_close(actual.features, low.features, atol=0, rtol=0)
+        for name in ("k", "v", "index_k", "index_groups"):
+            check_rows(*(getattr(x.cache, name) for x in (actual, low, high)))
 
 
 @torch.no_grad()

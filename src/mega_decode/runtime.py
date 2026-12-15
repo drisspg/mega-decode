@@ -15,11 +15,12 @@ from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
 from .qwen4 import chat as qwen4_chat
+from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
 from .qwen4.serve import Qwen4Server
 
 Model = Literal["inkling", "qwen4"]
-Backend = Literal["megakernel", "megakernel-spec"]
+Backend = Literal["megakernel", "megakernel-spec", "spark"]
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,12 @@ class Profile(ABC):
         return serve.make_handler(self.server(self.load(), self.settings.temperature))
 
 
+def prepare_runtime() -> None:
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1):
+        os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
+    driver.quiet_libraries()
+
+
 class Inkling(Profile):
     provider = "inkling"
     server = inkling_serve.Server
@@ -51,9 +58,7 @@ class Inkling(Profile):
     def load(self) -> driver.Chat:
         if not torch.cuda.is_available():
             raise typer.BadParameter("Inkling requires a CUDA GPU")
-        if torch.cuda.get_device_capability() == (12, 1):
-            os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
-        driver.quiet_libraries()
+        prepare_runtime()
         return driver.load_chat(inkling_chat, self.checkpoint, self.settings)
 
 
@@ -62,10 +67,9 @@ class Qwen4(Profile):
     server = Qwen4Server
 
     def load(self) -> driver.Chat:
-        driver.quiet_libraries()
-        return driver.load_chat(
-            qwen4_chat, self.checkpoint, self.settings, revision=qwen4_chat.CHECKPOINT_REVISION
-        )
+        prepare_runtime()
+        revision = qwen4_ref.checkpoint_revision(self.checkpoint)
+        return driver.load_chat(qwen4_chat, self.checkpoint, self.settings, revision=revision)
 
 
 def profile(
@@ -96,21 +100,29 @@ def profile(
         ):
             if value is not None:
                 raise typer.BadParameter(f"{name} applies only to --model inkling")
-        model_id = str(checkpoint or QWEN4_MODEL)
+        spark = torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
+        if backend is None:
+            backend = qwen4_chat.DEFAULT_BACKEND
+        if max_len is None:
+            max_len = 32768 if spark else 524288
+        model_id = str(checkpoint or (qwen4_ref.FP8_MODEL if spark else QWEN4_MODEL))
         settings = qwen4_chat.check_options(
             model_id,
-            backend=backend or qwen4_chat.DEFAULT_BACKEND,
-            max_len=524288 if max_len is None else max_len,
+            backend=backend,
+            max_len=max_len,
             temperature=0.0 if temperature is None else temperature,
             thinking=bool(thinking),
             verify_tokens=verify_tokens,
             draft_vocab=draft_vocab,
+            revision=qwen4_ref.checkpoint_revision(model_id),
         )
         return Qwen4(model_id, settings)
 
     for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
         if value is not None:
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
+    if backend == "spark":
+        raise typer.BadParameter("--backend spark applies only to --model qwen4")
     available = "megakernel-spec"
     if checkpoint is not None:
         if not (checkpoint / "hf_quant_config.json").is_file():

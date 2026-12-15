@@ -49,7 +49,7 @@ def test_gdn_rejects_short_gemv_input(build):
 
 
 @pytest.mark.parametrize("checked", [False, True], ids=["production", "checked"])
-@pytest.mark.usefixtures("requires_sm100", "release_cuda_memory")
+@pytest.mark.usefixtures("requires_qwen4_gpu", "release_cuda_memory")
 def test_gdn_layer_matches_stages_across_graph_replay_and_rollback(checked):
     c = CONFIG
     layer = ref.random_weights(c, seed=13).layers[0]

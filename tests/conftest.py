@@ -17,12 +17,17 @@ def requires_cuda() -> None:
 
 
 @pytest.fixture(scope="session")
-def requires_sm100() -> None:
-    # Check at setup, not collection: the HTTP, CLI and CPU oracles don't need a GPU.
-    from mega_decode.qwen4.geometry import runs_on
+def requires_qwen4_gpu(requires_cuda) -> None:
+    from mega_decode.qwen4 import geometry
 
-    if not runs_on(torch.device("cuda")):
-        pytest.skip("Qwen4 megakernel tests require an SM100 GPU")
+    if not geometry.runs_on(torch.device("cuda")):
+        pytest.skip("Qwen4 kernels require SM100 or SM121")
+
+
+@pytest.fixture(scope="session")
+def requires_sm100(requires_cuda) -> None:
+    if torch.cuda.get_device_capability() != (10, 0):
+        pytest.skip("requires an SM100 GPU")
 
 
 @pytest.fixture

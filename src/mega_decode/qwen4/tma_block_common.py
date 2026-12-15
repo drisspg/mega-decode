@@ -47,6 +47,7 @@ from mega_decode.megakernel.constants import (
     COMPUTE_WARPS,
     DBUF_FLOATS,
     MMA_N,
+    RED_VALUES,
     ROWS,
     STAGE_BYTES,
     TILE_K,
@@ -62,6 +63,7 @@ from mega_decode.megakernel.regmath import (
 from mega_decode.megakernel.ring import (
     box_layout,
     load_boxes,
+    ring_stages,
     swizzled_atom,
     tma_partition,
 )
@@ -72,6 +74,16 @@ from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual
 
 NOP, LOW, MIX, SCALE = range(4)
 MIX_TILES = 2
+
+
+def block_stages(device: torch.device | str, fixed: int) -> int:
+    """Keep the eight-stage ring when it fits alongside the half's local storage."""
+    fixed += 4 * (DBUF_FLOATS + COMPUTE_WARPS * RED_VALUES)
+    return min(8, ring_stages(fixed, None, smem_bytes=launch.device_smem_bytes(device)))
+
+
+def input_bytes(tokens: int, hidden: int, aux_width: int) -> int:
+    return 2 * tokens * (hidden + aux_width + 2 * X_PAD)
 
 
 @dsl_user_op

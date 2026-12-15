@@ -1,16 +1,17 @@
 """Qwen4-35B-A3B text chat. The production megakernels replay short prompts; longer prompts
 and the developer backends use token-batched prefill. Decode backends:
 
-- ``megakernel`` (SM100 only): cooperative layer fusion over the oracle's
+- ``megakernel`` (SM100 and GB10): cooperative layer fusion over the oracle's
   position-indexed caches in CUDA graphs. ``visit`` forces one cooperative launch per layer;
   ``staged`` runs the same model with stream-ordered stage kernels. Their GEMV reductions
   can produce different greedy tokens from torch on close logits;
+- ``spark``: chunked batched prefill and graphed single-token PyTorch decode on GB10;
 - ``torch``: ``fast.decode_step``, captured by the chat's CUDA graphs. Its grouped expert
   GEMMs are capturable on SM90-SM110 only (elsewhere ``grouped_mm`` syncs);
 - ``spec-torch``: greedy speculative decoding with the checkpoint's MTP head, a captured torch
   verify block (``--verify-tokens``) and device-side acceptance.
   Like ``torch`` it requires SM90–SM110. Near ties may round differently than in one-token decode;
-- ``megakernel-spec`` (default): greedy block verification on SM100, one MTP draft/verify/accept step
+- ``megakernel-spec`` (default): greedy block verification on SM100 and GB10, one MTP draft/verify/accept step
   per graph replay. ``--draft-vocab`` optionally restricts MTP to a JSON array of token IDs;
   verification always uses the full vocabulary. Like ``spec-torch``, its greedy decisions
   are in block-forward rounding;
@@ -44,6 +45,9 @@ class Reference:
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache):
         self.weights, self.cache = weights, cache
+        self.gb10 = weights.embed.is_cuda and torch.cuda.get_device_capability(
+            weights.embed.device
+        ) == (12, 1)
 
     def kernels(self) -> list[tuple]:
         return []
@@ -54,6 +58,16 @@ class Reference:
     def batched_prefill(self, ids: list[int], start: int) -> torch.Tensor:
         context = self.prefill_context
         commit = context.prefill_commit if context is not None else None
+        if self.gb10:
+            return prefill.prefill_prompt(
+                self.weights,
+                self.cache,
+                ids,
+                start,
+                commit,
+                kernels=prefill.SPARK_KERNELS,
+                chunk_size=prefill.SPARK_CHUNK,
+            )
         return prefill.prefill_prompt(self.weights, self.cache, ids, start, commit)
 
     prefill = batched_prefill
@@ -77,6 +91,19 @@ class Torch(Reference):
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return fast.decode_step(self.weights, token, pos, self.cache)
+
+
+class Spark(Reference):
+    """Keep grouped GEMMs outside capture on GB10."""
+
+    capturable = True
+    max_replay_steps = 1
+    decode_kernels = ref.Kernels(moe=fast.gathered_moe)
+
+    def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        return ref.forward_tokens(
+            self.weights, token, pos, self.cache, kernels=self.decode_kernels
+        )
 
 
 class SpecBackend:
@@ -173,6 +200,8 @@ class Megakernel(StepPrefill):
 
         super().__init__(weights, cache, 1)
         self.runner = Qwen4Megakernel(weights, cache, layer_mode=layer_mode)
+        if self.gb10:
+            self.BATCH_PREFILL_MIN_TOKENS = min(self.BATCH_PREFILL_MIN_TOKENS, 32)
         if any(mode != "halves" for mode in self.runner.layer_modes):  # unmeasured schedules
             self.BATCH_PREFILL_MIN_TOKENS = 0
         if self.runner.epochs is not None:
@@ -235,6 +264,7 @@ BACKENDS = {
     **SPEC_BACKENDS,
     "reference": Reference,
     "torch": Torch,
+    "spark": Spark,
     "megakernel": Megakernel,
     "staged": partial(Megakernel, layer_mode="staged"),
     "visit": partial(Megakernel, layer_mode="visit"),
@@ -247,7 +277,7 @@ def checkpoint_dir(
     tqdm_class: type | None = None,
     *,
     options: ChatOptions,
-    revision: str = CHECKPOINT_REVISION,
+    revision: str | None = None,
 ) -> Path:
     # All Qwen4 backends use the same checkpoint files.
     return ref.checkpoint_dir(path_or_repo, tqdm_class, revision=revision)
@@ -261,7 +291,11 @@ def read_draft_vocab(path: Path, model: str, revision: str) -> tuple[int, ...]:
                 "expected a JSON array of token IDs", param_hint="--draft-vocab"
             )
         vocab_size = ref.Qwen4Config.vocab_size
-        if (model, revision) != (MODEL, CHECKPOINT_REVISION) or Path(model).exists():
+        if (
+            Path(model).exists()
+            or model not in (MODEL, ref.FP8_MODEL)
+            or revision != ref.checkpoint_revision(model)
+        ):
             config = driver.model_config(model, revision=revision)
             text = config.get("text_config", config)
             vocab_size = text.get("vocab_size") if isinstance(text, dict) else None
@@ -312,8 +346,14 @@ def check_options(
         try:
             geometry.check_capacity(max_len, group)
             geometry.check_device(torch.device("cuda"))
+            if backend in {"visit", "staged"} and torch.cuda.get_device_capability() != (10, 0):
+                raise ValueError(f"{backend} requires SM100")
         except ValueError as error:
             raise typer.BadParameter(str(error)) from error
+    elif backend == "spark" and not (
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 1)
+    ):
+        raise typer.BadParameter("the spark backend requires a GB10 GPU (SM121)")
     elif max_len % group:
         raise typer.BadParameter(f"--max-len must be a multiple of {group}")
     return ChatOptions(backend, max_len, temperature, thinking, verify_tokens, draft_ids)
@@ -332,6 +372,10 @@ class Qwen4ChatModel:
         from transformers import AutoTokenizer
 
         self.tokenizer = AutoTokenizer.from_pretrained(ref.tokenizer_dir(checkpoint))
+        if options.backend not in {"spark", "megakernel", "megakernel-spec"} and json.loads(
+            (checkpoint / "config.json").read_text()
+        ).get("quantization_config"):
+            raise ValueError("Qwen4 FP8 checkpoints require a megakernel or spark")
         weights = ref.load_qwen4_weights(checkpoint)
         config = weights.config
         # After discarding a chat replay, prefill at L needs the conv inputs back to L - lookback
@@ -372,6 +416,15 @@ class Qwen4ChatModel:
     def warm_prefill(self) -> None:
         """Warm batched kernels and short-prompt replay before the first request rebuilds
         the caches from position zero."""
+        if self.backend.gb10:
+            end = min(self.max_len, self.backend.weights.config.index_budget + 64)
+            self.backend.batched_prefill([0] * end, 0)
+            if self.backend.prefill_context is not None:
+                # Dynamo specializes a single-row MTP projection separately.
+                self.backend.batched_prefill([0], 0)
+            if isinstance(self.backend, StepPrefill):
+                self.prefill([0], 0)
+            return
         # Warm dense, mixed and sparse-only attention, including one-token resumes. At eight
         # experts per token the short and full chunks also straddle grouped MoE's 4096-row
         # specialization (8 * rows < 32767) when capacity permits.
@@ -417,7 +470,7 @@ app = typer.Typer(add_completion=False, help="Qwen4 developer CLI; all decode ba
 @app.command()
 def main(
     model: str = typer.Option(MODEL, help=f"the model: {driver.SUPPORTED_MODELS}"),
-    revision: str = typer.Option(CHECKPOINT_REVISION, help="Hub revision for config and weights"),
+    revision: str | None = typer.Option(None, help="Hub revision for config and weights"),
     backend: str = typer.Option(DEFAULT_BACKEND, help=f"decode backend: {', '.join(BACKENDS)}"),
     max_len: int = typer.Option(4096, help="cache capacity (tokens)"),
     max_new_tokens: int | None = typer.Option(
@@ -430,6 +483,8 @@ def main(
     prompt: str | None = typer.Option(None, help="answer one prompt and exit"),
 ):
     driver.quiet_libraries()
+    if revision is None:
+        revision = ref.checkpoint_revision(model)
     options = check_options(
         model,
         backend,

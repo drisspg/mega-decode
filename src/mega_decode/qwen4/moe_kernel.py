@@ -41,6 +41,7 @@ from mega_decode.megakernel.regmath import (
     as_bits,
     as_float,
     bf16_round,
+    group_reduce,
     group_sum,
     load_vec,
 )
@@ -82,7 +83,7 @@ def route_slot(scores, top, experts: cutlass.Constexpr, k: cutlass.Constexpr, la
     Lane l holds logits l, l + 32, ... (-inf past the last expert), and their local max.
     """
     n = (experts + 31) // 32
-    top = cute.arch.warp_redux_sync(top, "fmax")
+    top = group_reduce(cutlass.max, top, 32)
     total = Float32(0)
     for i in cutlass.range_constexpr(n):
         scores[i] = cute.math.exp(scores[i] - top)
@@ -120,7 +121,7 @@ def route_slot(scores, top, experts: cutlass.Constexpr, k: cutlass.Constexpr, la
             best = scores[0]
             for i in cutlass.range_constexpr(1, n):
                 best = cutlass.max(best, scores[i])
-            best = cute.arch.warp_redux_sync(best, "fmax")
+            best = group_reduce(cutlass.max, best, 32)
             winner = Int32(experts)
             for i in cutlass.range_constexpr(n):
                 winner = cutlass.min(

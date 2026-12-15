@@ -23,11 +23,11 @@ from mega_decode.qwen4.mtp_kernel import (
 
 from .qwen4_tiny import compare_logits, fp32_copy
 
-pytestmark = pytest.mark.usefixtures("requires_sm100", "fp32_bf16_matmul_reductions")
+pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu", "fp32_bf16_matmul_reductions")
 
 
 @pytest.fixture(scope="module")
-def draft(requires_sm100):
+def draft(requires_qwen4_gpu):
     config = replace(
         ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), vocab_size=64
     )

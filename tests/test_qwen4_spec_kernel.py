@@ -11,14 +11,36 @@ from mega_decode.qwen4 import chat, mtp, prefill, ref
 
 from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
 
-pytestmark = pytest.mark.usefixtures("requires_sm100")
+pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
+
+
+def fp8_layer(layer: ref.LayerWeights) -> ref.LayerWeights:
+    def pack(weight):
+        e, m, k = weight.shape
+        scale = torch.linspace(0.5, 1.5, m * k // ref.FP8_BLOCK**2, device=weight.device)
+        scale = scale.view(1, m // ref.FP8_BLOCK, k // ref.FP8_BLOCK).repeat(e, 1, 1) / 256
+        return (weight * 256).to(torch.float8_e4m3fn), scale
+
+    w, ple = layer.moe, layer.ple
+    gate, gs = pack(w.gate_up)
+    down, ds = pack(w.down)
+    moe = replace(w, gate_up=gate, gate_up_scale=gs, down=down, down_scale=ds)
+    if ple is not None:
+        ple = replace(
+            ple,
+            table=(ple.table * 16).to(torch.float8_e4m3fn),
+            table_scale=ple.table.new_full((1,), 1 / 16),
+        )
+    return replace(layer, moe=moe, ple=ple)
 
 
 def make_backends(
-    verify_tokens: int | None, *, tied_head: bool = False, capacity: int = 64
+    verify_tokens: int | None, *, tied_head: bool = False, capacity: int = 64, fp8: bool = False
 ) -> tuple[chat.MegakernelSpec, ...]:
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
     weights = ref.random_weights(cfg, seed=17)
+    if fp8:
+        weights = replace(weights, layers=tuple(map(fp8_layer, weights.layers)))
     if tied_head:
         weights.lm_head.zero_()  # Both real heads pick token zero; hidden states still vary.
     draft = ref.random_weights(replace(cfg, layer_types=(ref.INDEXED,), ple_layers=()), seed=11)
@@ -40,17 +62,26 @@ def make_backends(
     )
 
 
-@pytest.mark.parametrize("verify_tokens,k", [(None, 3), (4, 4)], ids=["default-T3", "T4"])
+@pytest.mark.parametrize(
+    "verify_tokens,k,fp8",
+    [(None, 3, False), (4, 4, False), (None, 3, True)],
+    ids=["default-T3", "T4", "fp8-T3"],
+)
 @torch.no_grad()
-def test_spec_graph_matches_host_acceptance_after_batched_prefill(verify_tokens, k, monkeypatch):
+def test_spec_graph_matches_host_acceptance_after_batched_prefill(
+    verify_tokens, k, fp8, monkeypatch
+):
+    if fp8 and torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("GB10 FlexGEMM prefill")
+    monkeypatch.setattr(prefill, "SPARK_CHUNK", 32)
     monkeypatch.setattr(prefill, "CHUNK", 17)
     monkeypatch.setattr(chat.MegakernelSpec, "BATCH_PREFILL_MIN_TOKENS", 0)
-    live, host = make_backends(verify_tokens)
+    live, host = make_backends(verify_tokens, fp8=fp8)
     # Chat captures before prefill and starts the first verify immediately after the prompt.
     conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
     run, input_token, rows = conversation.decoder(0.0)
     assert rows.shape == (1, 1 + k)
-    ids = torch.arange(ref.CONV_RING - 1, device="cuda")
+    ids = torch.arange(33 if fp8 else ref.CONV_RING - 1, device="cuda")
     logits = live.prefill(ids.tolist(), 0)
     cache = ref.Qwen4Cache.empty(live.weights.config, live.cache.max_len)
     oracle = mtp.MTPDrafter(live.drafter.context.weights, cache.tokens, k - 1)

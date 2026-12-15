@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,6 +19,32 @@ from mega_decode.runtime import profile
 def sm100_host(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+
+
+def test_qwen4_spark_profile(monkeypatch, tmp_path):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (12, 1))
+    monkeypatch.delenv("CUTE_DSL_ARCH", raising=False)
+    monkeypatch.setattr(
+        driver, "model_config", lambda *a, **kw: pytest.fail("unexpected Hub lookup")
+    )
+    vocab = tmp_path / "ids.json"
+    vocab.write_text("[1, 2]")
+    selected = profile("qwen4", draft_vocab=vocab)
+    assert selected.settings.draft_token_ids == (1, 2)
+    assert selected.settings.backend == "megakernel-spec"
+    assert selected.checkpoint == "Qwen/Qwen4-35B-A3B-FP8"
+    config, _ = cli.pi_config(selected, 9876)
+    provider = config["providers"]["qwen4"]
+    assert provider["models"][0]["contextWindow"] == selected.settings.max_len == 32768
+
+    def load(family, checkpoint, settings, *, revision):
+        assert checkpoint == selected.checkpoint
+        assert revision == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
+        assert os.environ["CUTE_DSL_ARCH"] == "sm_121a"
+
+    monkeypatch.setattr(driver, "load_chat", load)
+    selected.load()
 
 
 def test_default_profile():
@@ -388,11 +415,12 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
         (["--model", "qwen4", "--backend", "megakernel", "--draft-vocab"], "--draft-vocab"),
         (["--draft-vocab"], "--model qwen4"),
         (["--model", "qwen4"], "SM100"),
+        (["--backend", "spark"], "--model qwen4"),
     ],
 )
 def test_cli_rejects_before_downloading_weights(tmp_path, monkeypatch, args, message):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (12, 1))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *args: (12, 0))
     monkeypatch.setattr(driver, "download", lambda *_: pytest.fail("unexpected download"))
     if "--draft-vocab" in args:
         vocab = tmp_path / "ids.json"
