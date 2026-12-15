@@ -5,9 +5,10 @@ import json
 import pytest
 from attn_gym.warpdrive.profiler.perfetto import TraceBuilder
 from attn_gym.warpdrive.profiler.ranges import Range
+from attn_gym.warpdrive.trace_session import write_trace
 
 from mega_decode.glimmer.target_sm100 import TargetKernel
-from mega_decode.megakernel.iket import add_phase_tracks, read_grid
+from mega_decode.megakernel.iket import add_phase_tracks, read_grid, recorded_roles, timeline_html
 
 
 def test_join_checks_each_warp_on_both_cluster_ranks(tmp_path):
@@ -48,3 +49,46 @@ def test_detail_filter_preserves_grid_counts_and_integer_time():
     (item,) = tracks["CTA 1"].slices
     assert (item.name, item.start_ns, item.end_ns) == ("down", 3, 10)
     assert tracks["CTAs in down"].samples == [(0, 1), (3, 2), (10, 2), (15, 1), (20, 0)]
+
+
+def test_timeline_keeps_measured_slices_separate_from_slot_medians():
+    t = 2**60
+    phases = [
+        Range("down", t, t + 1500, (0, 0, 0), 1),
+        Range("down", t + 500, t + 2500, (1, 0, 0), 1),
+    ]
+    wait = Range("w.wait", t + 750, t + 1000, (1, 0, 0), 10)
+    html = timeline_html("example", phases, [wait])
+    assert "host scheduler" not in html
+    assert "Scheduler estimate" not in html and "Predicted (model)" not in html
+    data = json.loads(html.split('id="data">', 1)[1].split("</script>", 1)[0])
+    assert data["measured"] == {"0": [0, 0, 1.5], "1": [1, 0.5, 2.5]}
+    assert (data["start"], data["end"]) == ([0.25, 0.25], [2, 2])
+    assert data["tracks"] == {"1": [["w10 w.wait", [["w.wait", 0.75, 1, -1]]]]}
+    with pytest.raises(ValueError, match="phase sequence"):
+        timeline_html("example", [phases[0], wait], [])
+
+
+def test_perfetto_counts_compute_and_connects_waits_after_excluding_warp_zero(tmp_path):
+    proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
+    from examples.trace_glimmer_layer import make_op
+
+    op = make_op("row", "waits")
+    cta = (0, 0, 0)
+    ranges = [Range("load", 0, 1000, cta, 8), Range("w.acquire", 10, 20, cta, 8)]
+    for warp in range(1, 8):
+        ranges.extend([Range("compute", 0, 2000, cta, warp), Range("w.wait", 50, 700, cta, warp)])
+    path = tmp_path / "waits.pftrace"
+    write_trace(path, recorded_roles(op, ranges), ranges, split_waits=True)
+    packets = proto.Trace.FromString(path.read_bytes()).packet
+    tracks = {p.track_descriptor.name: p.track_descriptor.uuid for p in packets}
+    assert "compute w1" in tracks and "compute w0" not in tracks
+    active = tracks["Active working roles"]
+    assert (
+        max(p.track_event.counter_value for p in packets if p.track_event.track_uuid == active)
+        == 2
+    )
+    (source,) = [f for p in packets for f in p.track_event.flow_ids]
+    assert [
+        p.track_event.track_uuid for p in packets if source in p.track_event.terminating_flow_ids
+    ] == [tracks["compute w1"]]

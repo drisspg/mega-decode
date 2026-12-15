@@ -327,29 +327,26 @@ uv run --locked python examples/check_qwen4_sampling.py seeds /path/to/snapshot 
 Compare the row-major and packed target schedules on a 148-SM B200. The
 [capture example](examples/trace_glimmer_layer.py) uses the same synthetic BF16
 inputs for both schedules: one sliding layer, 16 tokens and 63 cached positions.
-No checkpoint is needed. Run on an idle GPU with a fresh output directory:
+No checkpoint is needed. Run the [inspector](examples/inspect_glimmer_layer.py)
+from the checkout on an idle GPU. Pick a new directory for each capture:
 
 ```bash
-export CUTE_DSL_ARCH=sm_100a CUTE_DSL_NO_CACHE=1
-out=$(mktemp -d)
-export WARPDRIVE_CACHE_DIR="$out/cache"
-for variant in row packed; do
-  dir="$out/$variant"
-  uv run --locked python examples/trace_glimmer_layer.py --variant "$variant" --mode bench --output-dir "$dir"
-  for mode in roles waits; do
-    uv run --locked run-iket --output-dir "$dir/$mode" profile --postprocess all -- \
-      python examples/trace_glimmer_layer.py --variant "$variant" --mode "$mode" --output-dir "$dir"
-  done
-done
-uv run --locked --with perfetto python -m examples.inspect_glimmer_layer "$out"
+timeout -k 5s 20m uv run --locked --with perfetto python -m examples.inspect_glimmer_layer glimmer-traces --capture
 ```
 
-Use the unmarked graph timings (input restore plus layer) for speed. Each IKET
-capture checks the layer output, cache and scratch against its own unmarked run.
-The [inspector](examples/inspect_glimmer_layer.py) writes three Perfetto views:
+Open **`glimmer-traces/packed/waits.html`** locally. Drag across time to zoom,
+use W/S to zoom and A/D to pan, or double-click to reset. Click a CTA (thread
+block) to expand its tiles, prefetches and waits. Add another CTA to compare
+side by side. Try CTAs 71, 72 and 104 in both `row/` and `packed/`.
 
+- **`roles.html`** shows the lighter capture without channel wait markers.
+  Both timelines show measured warp 1 phases by default. Warpdrive's optional
+  *Predicted* lane uses the median start and end of each phase across this
+  capture's CTAs. This highlights early and late blocks, not expected throughput.
+- **`pipeline.html`** shows the kernel's static warp roles and communication
+  channels. Select a role or channel to inspect its connections.
 - **`phases.pftrace`** aligns the two launches at the first phase on warp 1.
-  The counters count CTAs inside a phase, including those skipping a tile.
+  Its counters include every CTA in a phase, even those skipping a tile.
   Look at `mlp.down`: the row-major grid divides 208 tiles among 136 CTAs, so
   72 CTAs do twice the work. The packed kernel assigns one wider tile to each
   of 104 CTAs. The other 32 can finish without waiting for the last tile.
@@ -360,10 +357,23 @@ The [inspector](examples/inspect_glimmer_layer.py) writes three Perfetto views:
   full-grid barriers; a handoff can include prefetch work.
 - **`{row,packed}/waits.pftrace`** uses Attention Gym's Warpdrive postprocessor
   for faded waits, channel counters and inferred blocking arrows where available.
-  Repeat `--cta` to choose detail tracks and use `--min-wait-ns` to set the folding
-  threshold (default 128). Warp 0 is omitted because divergent polling can split
-  its IKET records. Unmarked gaps are not necessarily idle time. Waits overlap
-  across warps and instrumentation changes timing; don't add them as savings.
+  Warp 0 is omitted from the measured views because divergent polling can
+  split its IKET records. Gaps need not be idle time.
+
+Rebuild views without a GPU by omitting `--capture`. Select detailed Perfetto
+tracks with repeated `--cta` flags and adjust the minimum displayed wait in
+nanoseconds (default 128). The HTML views keep all CTAs selectable:
+
+```bash
+uv run --locked --with perfetto python -m examples.inspect_glimmer_layer glimmer-traces --cta 71 --cta 72 --min-wait-ns 256
+```
+
+Reserve the GPU before capture (for example, prefix the command with `gpu-run --timeout 30 auto --`
+if installed). Use the unmarked graph timings (input restore plus layer) for
+speed. They alternate which schedule goes first in each round. Each IKET
+capture checks its output, cache and scratch against its own unmarked run.
+Waits overlap across warps and instrumentation changes timing; don't add them
+as savings.
 
 ### Reusing decoder primitives
 

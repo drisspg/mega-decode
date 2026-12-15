@@ -1,8 +1,7 @@
 """Time or trace one synthetic B200 Glimmer verification layer at position 63.
 
-Run bench first in a separate output directory for each variant. It saves the
-unmarked outputs and graph timings (input restore + layer, microseconds). Then
-run roles or waits under run-iket for exactly one marked launch, without a graph.
+Bench interleaves both unmarked graphs (input restore + layer, microseconds).
+Run roles or waits under run-iket for exactly one marked launch, without a graph.
 """
 
 import json
@@ -16,9 +15,16 @@ from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer, packing, ref
 from mega_decode.glimmer import target_sm100 as target
-from mega_decode.megakernel.bench_support import benchmark_cuda_graph_stats, settle
+from mega_decode.megakernel.bench_support import (
+    Captured,
+    benchmark_cuda_graph_stats,
+    capture,
+    graph_rounds,
+    provenance,
+)
 from mega_decode.megakernel.constants import MMA_N
 
+VARIANTS = ("row", "packed")
 POS = 63
 PROJECTIONS = ("q", "k", "v", "gate", "o", "gate_proj", "up_proj", "down_proj")
 
@@ -62,16 +68,8 @@ def rand(*shape: int) -> torch.Tensor:
     return torch.empty(shape, dtype=torch.bfloat16).uniform_(-0.02, 0.02)
 
 
-@torch.no_grad()
-def main(
-    variant: Annotated[Literal["row", "packed"], typer.Option()],
-    mode: Annotated[Literal["bench", "roles", "waits"], typer.Option()],
-    output_dir: Path = Path("."),
-) -> None:
+def run_layer(variant: str, mode: str, folder: Path) -> Captured | None:
     cfg = config()
-    if not layer.b200_block(cfg, target.T, "cuda"):
-        raise RuntimeError("This example requires a 148-SM B200")
-    torch.cuda.set_stream(torch.cuda.Stream())
     torch.manual_seed(718)
 
     # Pack on CPU so both variants see the same logical weights and no setup
@@ -93,7 +91,8 @@ def main(
     initial = x.clone()
     pos = torch.tensor([POS], device="cuda")
     stack = layer.Layers(cfg, [weights], cache, target.T)
-    assert stack.op is make_op(variant, "bench") and stack.ctas == target.CTAS
+    if stack.op is not make_op(variant, "bench") or stack.ctas != target.CTAS:
+        raise RuntimeError(f"Unexpected {variant} layer dispatch")
     op = make_op(variant, mode)
     launch = layer.compile_layer(op, stack.gpu_arch)
     print(variant, mode, op.get_name(), stack.ctas, "CTAs")
@@ -122,37 +121,72 @@ def main(
         stack.ctas,
     )
     outputs = (x, keys[: POS + target.T], values[: POS + target.T], *stack.scratch)
-    gold = output_dir / "gold.pt"
+    gold = folder / "gold.pt"
     launch(*args)
     if mode == "bench":
         expected = [t.cpu() for t in outputs]
         for t in (x, keys[POS : POS + target.T], values[POS : POS + target.T], *stack.scratch):
             t.fill_(torch.nan)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+
+        def step():
             x.copy_(initial)
             launch(*args)
-        graph.replay()
+
+        # The direct launch warmed this kernel. Do not overwrite the poison
+        # before checking the first replay. Captured keeps the inputs alive.
+        captured = capture(step, reps=1, warmup=0)
+        captured.graph.replay()
     else:
         expected = torch.load(gold, weights_only=True)
 
     for i, (actual, reference) in enumerate(zip(outputs, expected, strict=True)):
         result = actual.cpu()
-        assert torch.isfinite(result).all(), i
-        assert torch.equal(result.view(torch.int16), reference.view(torch.int16)), i
+        if not torch.isfinite(result).all() or not torch.equal(
+            result.view(torch.int16), reference.view(torch.int16)
+        ):
+            raise RuntimeError(f"Invalid or non-bitwise {variant} {mode} output {i}")
     if mode != "bench":
         print("BITWISE_OK", variant, mode)
-        return
+        return None
 
-    output_dir.mkdir(parents=True, exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     torch.save(expected, gold)
-    settle([graph], 1.0)
-    rounds = [
-        benchmark_cuda_graph_stats(graph, num_iters=41, warmup_iters=5).samples_us
-        for _ in range(5)
-    ]
-    (output_dir / "timings.json").write_text(json.dumps(rounds))
-    print("BENCH_OK", variant, "restore + layer (us)", median(map(median, rounds)))
+    return captured
+
+
+@torch.no_grad()
+def main(
+    output_dir: Annotated[Path, typer.Option()],
+    mode: Annotated[Literal["bench", "roles", "waits"], typer.Option()],
+    variant: Annotated[Literal["row", "packed"] | None, typer.Option()] = None,
+) -> None:
+    if not layer.b200_block(config(), target.T, "cuda"):
+        raise RuntimeError("This example requires a 148-SM B200")
+    torch.cuda.set_stream(torch.cuda.Stream())
+    if mode != "bench":
+        if variant is None:
+            raise typer.BadParameter("Select --variant for a marked launch")
+        run_layer(variant, mode, output_dir / variant)
+        return
+    if variant is not None:
+        raise typer.BadParameter("Bench always runs both variants")
+    graphs = {}
+    for name in VARIANTS:
+        graph = run_layer(name, mode, output_dir / name)
+        assert graph is not None
+        graphs[name] = graph
+    rounds = {name: [] for name in graphs}
+    for _, name, captured in graph_rounds(graphs, rounds=6):
+        stats = benchmark_cuda_graph_stats(captured.graph, num_iters=41, warmup_iters=5)
+        rounds[name].append(stats.samples_us)
+    for name, samples in rounds.items():
+        (output_dir / name / "timings.json").write_text(json.dumps(samples))
+        print("BENCH_OK", name, "restore + layer (us)", median(map(median, samples)))
+    metadata = provenance(
+        {"probe": Path(__file__), "row": Path(layer.__file__), "packed": Path(target.__file__)},
+        {"position": POS, "tokens": target.T, "order": "alternating row/packed"},
+    )
+    (output_dir / "provenance.json").write_text(json.dumps(metadata, indent=2))
 
 
 if __name__ == "__main__":
