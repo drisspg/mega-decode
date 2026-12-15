@@ -24,8 +24,9 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
                     "from mega_decode.qwen4.visit_kernel import compile_visit; "
                     "from mega_decode.inkling.visit_kernel import compile_visit_kernel; "
                     "from mega_decode.glimmer.layer import compile_layer; "
+                    "from mega_decode.glimmer.mlp import compile_projection; "
                     "print(compile_visit.cache_namespace(), compile_visit_kernel.cache_namespace(), "
-                    "compile_layer.cache_namespace())"
+                    "compile_layer.cache_namespace(), compile_projection.cache_namespace())"
                 ),
             ],
             cwd=tmp_path,
@@ -41,8 +42,8 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     # Only Inkling's native prefetch compiler consumes these object-format rules.
     with (package / "megakernel/_prefetch_cubin.py").open("a") as patcher:
         patcher.write("\n# New revision of the native export format.\n")
-    qwen, inkling, glimmer = namespaces()
-    assert qwen == before[0] and inkling != before[1] and glimmer == before[2]
+    qwen, inkling, glimmer, projection = namespaces()
+    assert qwen == before[0] and inkling != before[1] and [glimmer, projection] == before[2:]
     # visit_kernel -> qwen4.common -> megakernel.gemv
     with (package / "megakernel/gemv.py").open("a") as helper:
         helper.write("\n# New revision of the transitive device code.\n")
@@ -56,3 +57,16 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     after_attention = namespaces()
     assert after_attention[:2] == before_attention[:2]
     assert after_attention[2] != before_attention[2]
+    # The B200 kernels are imported locally by the dispatchers. Draft and
+    # context share the same projection device helpers.
+    with (package / "glimmer/target_sm100.py").open("a") as target:
+        target.write("\n# New revision of the tensor-core target.\n")
+    after_target = namespaces()
+    assert after_target[2] != after_attention[2]
+    assert after_target[3] == after_attention[3]
+    with (package / "glimmer/draft_sm100.py").open("a") as draft:
+        draft.write("\n# New revision of the 48-row tiles.\n")
+    after_draft = namespaces()
+    assert after_draft[2] != after_target[2]
+    assert after_draft[3] != after_target[3]
+    assert after_draft[:2] == after_attention[:2]

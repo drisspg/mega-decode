@@ -35,3 +35,12 @@ def test_context_replay(h, taps, tokens, requires_cuda, fp32_bf16_matmul_reducti
         raw = x.flatten(1).double() @ encoder.fc.weight.double().T
         high = raw * torch.rsqrt(raw.square().mean(-1, keepdim=True) + config.rms_norm_eps)
         assert_bf16_accuracy(out, eager, high * encoder.output_norm_enc.weight.double())
+
+    # A contiguous slice can meet the portable 16-byte ABI without meeting
+    # the B200 kernel's 32-byte vector-load alignment.
+    offset = x.new_empty(x.numel() + 8)[8:].view_as(x)
+    offset.copy_(x)
+    expected = out.clone()
+    out.fill_(torch.nan)
+    assert op(offset) is out
+    assert torch.equal(out, expected)

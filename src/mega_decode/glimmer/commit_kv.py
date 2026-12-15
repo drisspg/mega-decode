@@ -83,6 +83,17 @@ class CommitKV:
         if config.rope_parameters["rope_type"] != "default":
             raise ValueError("DFlash commit requires default RoPE")
         self.cache, self.tokens = cache, tokens
+        # Only 80 CTAs for the full assistant: use the spare shared memory to
+        # keep six K slices in flight on B200 (221,200 bytes per CTA).
+        props = torch.cuda.get_device_properties(cache.k.device)
+        self.stages = (
+            6
+            if (
+                (tokens, self.h, self.nkv, config.num_hidden_layers) == (16, 6656, 8, 5)
+                and (props.major, props.minor, props.multi_processor_count) == (10, 0, 148)
+            )
+            else 2
+        )
         self.freq = model.rotary_emb.inv_freq.float()
         self.projections = tuple(
             projection.weight
@@ -109,21 +120,22 @@ class CommitKV:
             or positions.device != context.device
         ):
             raise ValueError(f"expected device int64 positions [{self.tokens}]")
-        _commit_kv[(self.nkv, len(self.projections))](
-            context,
-            positions,
-            self.projections,
-            self.norms,
-            self.freq,
-            self.cache.k,
-            self.cache.v,
-            self.tokens,
-            self.cache.max_len,
-            positions.stride(0),
-            self.h,
-            self.nkv,
-            self.eps,
-            num_warps=8,
-            num_stages=2,
-            enable_fp_fusion=False,
-        )
+        with torch.cuda.device(context.device):
+            _commit_kv[(self.nkv, len(self.projections))](
+                context,
+                positions,
+                self.projections,
+                self.norms,
+                self.freq,
+                self.cache.k,
+                self.cache.v,
+                self.tokens,
+                self.cache.max_len,
+                positions.stride(0),
+                self.h,
+                self.nkv,
+                self.eps,
+                num_warps=8,
+                num_stages=self.stages,
+                enable_fp_fusion=False,
+            )

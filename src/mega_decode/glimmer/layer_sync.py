@@ -1,10 +1,11 @@
-"""Grid barrier for a Glimmer layer's compute warps, excluding its weight producer.
+"""Grid barriers for Glimmer compute warps, excluding the weight producer.
 
-Use the phase counter from CUDA's cooperative_groups/details/sync.h with Warpdrive
+The single-counter barrier uses CUDA's cooperative_groups/details/sync.h scheme with
 named barriers in place of whole-block barriers. Each CTA adds one except CTA 0,
 which makes the increments sum to 2**31. Only the last arrival flips the sign bit
 and clears the count. It can't flip again until every CTA has seen the change and
-arrived at the next barrier, even across graph replays.
+arrived at the next barrier, even across graph replays. The fixed B200 grids instead use
+groups of eight CTAs to spread arrivals across cache lines.
 """
 
 import cutlass
@@ -32,3 +33,62 @@ def grid_sync(state: cute.Tensor, sync: NamedBarrier, tid: Int32) -> None:
         while (current ^ old) >= 0:
             current = cute.arch.load(state.iterator, Int32, sem="acquire", scope="gpu")
     sync.sync()
+
+
+# One release counter per group of eight CTAs. Pad counters to separate cache lines.
+COHORT_SIZE = 8
+COUNTER_STRIDE = 32
+
+
+@cute.jit
+def arrive_group(counters, tid):
+    """One lane publishes this CTA's writes, returning the next whole-group count."""
+    prior = Int32(0)
+    if tid == 0:
+        group = cute.arch.block_idx()[0] // COHORT_SIZE
+        prior = cute.arch.atomic_add(
+            counters + group * COUNTER_STRIDE, Int32(1), sem="release", scope="gpu"
+        )
+    prior = cute.arch.shuffle_sync(prior, offset=0)
+    return (Uint32(prior) & Uint32(2**32 - COHORT_SIZE)) + Uint32(COHORT_SIZE)
+
+
+def writer_groups(writers: int) -> int:
+    groups = (writers + COHORT_SIZE - 1) // COHORT_SIZE
+    assert 1 <= groups <= 32
+    return groups
+
+
+@cute.jit
+def _pending(ptr, boundary):
+    arrived = cute.arch.load(ptr, Int32, sem="acquire", scope="gpu")
+    # Subtract modulo 2**32 before interpreting the distance as signed.
+    return Int32(Uint32(arrived) - boundary) < 0
+
+
+@cute.jit
+def wait_for_group(ptr, boundary):
+    pending = _pending(ptr, boundary)
+    while pending:
+        pending = _pending(ptr, boundary)
+
+
+@cute.jit
+def join_groups(ptr, lane, writers: cutlass.Constexpr, readers: cutlass.Constexpr):
+    """Join leading writer cohorts in one warp per CTA of a cooperative grid.
+
+    Every CTA arrives, including non-writers, so each local prior count gives
+    the same next multiple of eight even across stream-ordered replays and
+    uint32 wrap. Reader CTAs acquire every writer cohort's release sequence.
+    Partial cohorts wait for the remaining CTAs too. Give independent edges
+    separate counters: unlike a full grid join, non-readers can run ahead.
+    """
+    groups = writer_groups(writers)
+    goal = arrive_group(ptr, lane)
+    if cute.arch.block_idx()[0] < readers:
+        # Keep control uniform even on the last iteration before the TMA issue.
+        src = ptr + lane % groups * COUNTER_STRIDE
+        pending = _pending(src, goal)
+        while cute.arch.vote_any_sync(pending):
+            pending = _pending(src, goal)
+        cute.arch.sync_warp()

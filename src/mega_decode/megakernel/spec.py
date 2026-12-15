@@ -131,21 +131,22 @@ def greedy_prefix(
     return count, matches
 
 
-def accept_drafts(logits, drafts, token, pos, out, offsets, *, split: bool):
-    """Write the target's greedy tokens and advance by the first mismatch (or the whole block).
+def split_argmax(logits: torch.Tensor) -> torch.Tensor:
+    """Reduce vocabulary rows in independent chunks, then pick the first winning chunk.
 
-    The compiled path reduces a large vocabulary in independent 512-element chunks, then
-    picks the first winning chunk. Both reductions keep the first maximum, including NaNs,
-    just like ``argmax``. Padding with -inf cannot win over a valid earlier entry.
+    Both reductions keep the first maximum, including NaNs, just like ``argmax``.
+    Padding with -inf cannot win over a valid earlier entry.
     """
-    if split:
-        chunk = 512
-        padded = torch.nn.functional.pad(logits, (0, -logits.shape[-1] % chunk), value=-torch.inf)
-        scores, lanes = padded.reshape(logits.shape[0], -1, chunk).max(-1)
-        tiles = scores.argmax(-1, keepdim=True)
-        verified = (lanes.gather(1, tiles) + chunk * tiles).flatten()
-    else:
-        verified = logits.argmax(-1)
+    chunk = 512
+    padded = torch.nn.functional.pad(logits, (0, -logits.shape[-1] % chunk), value=-torch.inf)
+    scores, lanes = padded.reshape(logits.shape[0], -1, chunk).max(-1)
+    tiles = scores.argmax(-1, keepdim=True)
+    return (lanes.gather(1, tiles) + chunk * tiles).flatten()
+
+
+def accept_drafts(logits, drafts, token, pos, out, offsets, *, split: bool):
+    """Write the target's greedy tokens and advance by the first mismatch (or the whole block)."""
+    verified = split_argmax(logits) if split else logits.argmax(-1)
     count, _ = greedy_prefix(drafts, verified, offsets)
     last = count - 1
     out[0].copy_(count)

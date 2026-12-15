@@ -1,6 +1,7 @@
 """Sharded Glimmer checkpoints, eager HF parity and chunked FlashAttention prefill."""
 
 import copy
+import json
 
 import pytest
 import torch
@@ -9,10 +10,11 @@ from transformers import (
     MuseGlimmerConfig,
     MuseGlimmerForConditionalGeneration,
     MuseGlimmerTextConfig,
+    MuseGlimmerTextModel,
     MuseGlimmerVisionConfig,
 )
 
-from mega_decode.glimmer import ref
+from mega_decode.glimmer import packing, ref
 
 
 @pytest.fixture
@@ -90,6 +92,39 @@ def test_eager_chunks_and_decode_match_transformers(tiny_model, checkpoint, devi
                 )
 
 
+def test_packed_checkpoint_shares_prefill_weights(tmp_path, seed_cpu):
+    config = MuseGlimmerTextConfig(
+        num_hidden_layers=1,
+        hidden_size=512,
+        intermediate_size=768,
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=128,
+        layer_types=["full_attention"],
+        layer_rope_theta=[0],
+        vocab_size=128,
+        eos_token_id=1,
+        bos_token_id=2,
+    )
+    model = MuseGlimmerTextModel._from_config(config, dtype=torch.bfloat16)
+    state = model.state_dict(prefix=ref.TEXT_PREFIX)
+    state["lm_head.weight"] = model.embed_tokens.weight.detach().clone()
+    # An unrelated local adapter is not one of the eight decode projections.
+    state[ref.TEXT_PREFIX + "layers.0.adapter.self_attn.q_proj.weight"] = torch.zeros(8, 512)
+    save_file(state, tmp_path / "model.safetensors")
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": config.to_dict()}))
+    weights = ref.load_weights(tmp_path, "cpu", pack_if=lambda _: True)
+    ordinary = ref.weights_from_state_dict(config, state)
+    for key, matrix in vars(ordinary.layers[0]).items():
+        stored = getattr(weights.layers[0], key)
+        if matrix.ndim == 2:
+            assert stored.is_contiguous() and stored.shape[-2:] == (256, 64)
+            stored = packing.unpack_projection(stored)
+        torch.testing.assert_close(stored, matrix, rtol=0, atol=0)
+    for key in ("embed", "lm_head"):
+        assert torch.equal(getattr(weights, key), getattr(ordinary, key))
+
+
 def test_loader_rejects_non_bf16_decoder(tiny_model):
     state = tiny_model.state_dict()
     key = "model.language_model.layers.1.self_attn.gate_proj.weight"
@@ -102,11 +137,13 @@ def assert_bf16_accuracy(actual: torch.Tensor, eager: torch.Tensor, precise: tor
     # Flash normalizes online, unlike eager's BF16 probability matrix. Compare every
     # row to HF with promoted weights, allowing another eager error budget and one
     # BF16 rounding at that row's scale for the different reduction order.
-    scale = precise.abs().amax(-1)
-    slack = torch.finfo(torch.bfloat16).eps * scale
-    for error in (torch.amax, torch.mean):
-        observed = error((actual - precise).abs(), dim=-1)
-        baseline = error((eager - precise).abs(), dim=-1)
+    # L2 bounds relative RMS without dividing by zero. Use the matching
+    # norm for each budget so a single large channel cannot hide row-wide drift.
+    for order in (2, torch.inf):
+        scale = torch.linalg.vector_norm(precise, ord=order, dim=-1)
+        slack = torch.finfo(torch.bfloat16).eps * scale
+        observed = torch.linalg.vector_norm(actual - precise, ord=order, dim=-1)
+        baseline = torch.linalg.vector_norm(eager - precise, ord=order, dim=-1)
         assert (observed <= 2 * baseline + slack).all(), (observed, baseline, slack)
 
 
