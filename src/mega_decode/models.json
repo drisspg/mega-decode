@@ -36,6 +36,37 @@
         }
       ]
     },
+    "glimmer": {
+      "name": "Muse Glimmer megakernel (local)",
+      "baseUrl": "http://127.0.0.1:8765/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "compat": {
+        "supportsReasoningEffort": true,
+        "thinkingFormat": "openai",
+        "supportsDeveloperRole": false,
+        "supportsStore": false,
+        "maxTokensField": "max_tokens"
+      },
+      "models": [
+        {
+          "id": "muse-glimmer-30b",
+          "name": "Muse Glimmer 30B (megakernel)",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": "low",
+            "minimal": "low",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": "xhigh"
+          },
+          "contextWindow": 131072,
+          "maxTokens": 65536,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    },
     "qwen4": {
       "name": "Qwen4 megakernel (local)",
       "baseUrl": "http://127.0.0.1:8765/v1",

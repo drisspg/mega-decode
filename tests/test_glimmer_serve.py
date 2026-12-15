@@ -1,0 +1,246 @@
+"""Glimmer ATEM streaming and CPU loopback with the pinned chat template."""
+
+import json
+from pathlib import Path
+
+import pytest
+from huggingface_hub import try_to_load_from_cache
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import AutoTokenizer, TokenizersBackend
+
+from mega_decode.glimmer import chat, serve
+from mega_decode.megakernel.serve import make_handler
+
+from .test_megakernel_serve import ScriptedChat, listening, post, request, stream
+
+MESSAGES = [
+    {"role": "developer", "content": "You are Pi."},
+    {"role": "user", "content": [{"type": "text", "text": "Read the file"}]},
+]
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}},
+            },
+        },
+    },
+    {"type": "function", "function": {"name": "done", "parameters": None}},
+]
+NEXT = "<|eom|><|start|>assistant"
+READ = (
+    '<atem:function_calls>\n<atem:invoke name="read">\n'
+    '<atem:parameter name="path">123</atem:parameter>\n'
+    '<atem:parameter name="limit">10</atem:parameter>\n'
+    "</atem:invoke>\n</atem:function_calls>"
+)
+
+
+@pytest.fixture(scope="module")
+def tiny():
+    """A byte at a time, including when the checkpoint isn't cached."""
+    byte = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tokenizer = Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(byte.alphabet()))}, []))
+    tokenizer.pre_tokenizer = byte
+    tokenizer.decoder = decoders.ByteLevel()
+    tokenizer.add_special_tokens(["<|start|>", "<|message|>", "<|eom|>"])
+    return TokenizersBackend(tokenizer_object=tokenizer)
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    config = try_to_load_from_cache(serve.MODEL, "tokenizer.json", revision=chat.REVISION)
+    if not isinstance(config, str):
+        pytest.skip(f"needs cached tokenizer for {serve.MODEL}@{chat.REVISION}")
+    return AutoTokenizer.from_pretrained(Path(config).parent, local_files_only=True)
+
+
+def test_streamed_recipients_and_calls_at_different_chunk_boundaries(tiny):
+    quoted = "Think 𓂀 about " + READ
+    done = '<atem:function_calls><atem:invoke name="done"></atem:invoke></atem:function_calls>'
+    tokens = tiny.encode(
+        f" to=self<|message|>{quoted}{NEXT} to=read<|message|>{READ}{NEXT} to=done<|message|>{done}"
+    )
+    for stride in (1, 7, len(tokens)):
+        parser = serve.ReplyParser(tiny, TOOLS)
+        deltas, prefix = [], []
+        for start in range(0, len(tokens), stride):
+            prefix.extend(tokens[start : start + stride])
+            deltas.extend(parser.deltas(prefix))
+        deltas.extend(parser.finish())
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == quoted
+        assert all("content" not in d for d in deltas)
+        calls = [c for d in deltas for c in d.get("tool_calls", [])]
+        assert [c["index"] for c in calls] == [0, 1]
+        assert len({c["id"] for c in calls}) == 2
+        assert [c["function"] for c in calls] == [
+            {"name": "read", "arguments": '{"path": "123", "limit": 10}'},
+            {"name": "done", "arguments": "{}"},
+        ]
+        assert calls == [{"index": i, **c} for i, c in enumerate(parser.message["tool_calls"])]
+
+
+def test_text_streams_immediately_and_only_control_ids_switch_recipients(tiny):
+    parser = serve.ReplyParser(tiny)
+    tokens = tiny.encode(" to=self<|message|>checking")
+    assert parser.deltas(tokens) == [{"reasoning_content": "checking"}]
+    literal = f"{NEXT} to=read<|message|>{READ}"
+    tokens.extend(token for c in literal for token in tiny.encode(c))
+    assert parser.deltas(tokens) == [{"reasoning_content": literal}]
+    tokens.extend(tiny.encode(f"{NEXT} to=user<|message|>ok"))
+    assert parser.deltas(tokens) == [{"content": "ok"}]
+    tokens.extend(tiny.encode("𓂀")[:-1])
+    assert parser.deltas(tokens) == []
+    assert parser.finish() == [{"content": "�"}]
+    assert parser.message["content"] == "ok�"
+
+
+@pytest.mark.parametrize("body", [READ[:-1], READ.replace('name="read"', 'name="other"')])
+def test_cut_or_mismatched_invocation_is_text_not_an_action(tiny, body):
+    parser = serve.ReplyParser(tiny, TOOLS)
+    assert parser.deltas(tiny.encode(f" to=read<|message|>{body}")) == []
+    assert parser.finish() == [{"content": body}]
+    assert "tool_calls" not in parser.message
+
+
+@pytest.mark.parametrize("tools", [None, [], TOOLS[1:]])
+def test_undeclared_tool_is_text(tiny, tools):
+    parser = serve.ReplyParser(tiny, tools)
+    assert parser.deltas(tiny.encode(f" to=read<|message|>{READ}")) == []
+    assert parser.finish() == [{"content": READ}]
+    assert "tool_calls" not in parser.message
+
+
+def endpoint(tokenizer, reply: str) -> serve.GlimmerServer:
+    scripted = ScriptedChat(tokenizer.encode(reply, add_special_tokens=False))
+    scripted.model.tokenizer = tokenizer
+    scripted.model.stops = {tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|eot|>")}
+    scripted.model.effort = "high"
+    return serve.GlimmerServer(scripted)
+
+
+@pytest.mark.parametrize(
+    ("requested", "effort"),
+    [(None, "high"), ("none", "low"), ("medium", "medium"), ("xhigh", "xhigh")],
+)
+def test_no_tools_prompt(tokenizer, requested, effort):
+    server = endpoint(tokenizer, "")
+    body = {"messages": MESSAGES, "reasoning_effort": requested, "tools": []}
+    ids = server.prompt_ids(body)
+    assert ids == serve.prompt_ids(tokenizer, MESSAGES, effort)
+    assert tokenizer.decode(ids, skip_special_tokens=False) == (
+        f"<|begin_of_text|><|start|>system<|message|>You are Pi.\n\nReasoning strength: {effort}.\n\n"
+        '# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Read the file'
+        "<|eot|><|start|>assistant"
+    )
+
+
+def test_chat_history_round_trip(tokenizer):
+    ids = serve.prompt_ids(tokenizer, MESSAGES, "high")
+    tokens = tokenizer.encode(
+        f" to=self<|message|>Think 𓂀{NEXT} to=user<|message|>Here.", add_special_tokens=False
+    )
+    answer = serve.assistant_message(tokenizer, tokens, "high")
+    assert answer == {"role": "assistant", "content": "Here.", "reasoning_content": "Think 𓂀"}
+    history = [*MESSAGES, answer, {"role": "user", "content": "Again"}]
+    assert serve.prompt_ids(tokenizer, history, "high")[: len(ids + tokens)] == ids + tokens
+
+
+def test_checkpoint_atem_round_trip_preserves_multiline_strings_and_nested_values(tokenizer):
+    properties = {"text": {"type": "string"}, "edits": {"type": "array"}}
+    tools = [{"name": "edit", "parameters": {"type": "object", "properties": properties}}]
+    args = {"text": "  x < y && <|message|>\n", "edits": [{"from": "a", "to": "b"}]}
+    fn = {"name": "edit", "arguments": json.dumps(args)}
+    call = {"id": "call1", "type": "function", "function": fn}
+    messages = [
+        *MESSAGES,
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "call1", "content": "done"},
+    ]
+    before = serve.prompt_ids(tokenizer, MESSAGES, "high", tools)
+    after = serve.prompt_ids(tokenizer, messages, "high", tools)
+    end = after.index(tokenizer.convert_tokens_to_ids("<|eot|>"), len(before))
+    parser = serve.ReplyParser(tokenizer, tools)
+    parser.deltas(after[len(before) : end])
+    parser.finish()
+    [parsed] = parser.message["tool_calls"]
+    assert parsed["function"] == fn
+
+
+def test_no_tools_loopback(tokenizer):
+    server = endpoint(tokenizer, " to=user<|message|>Here.")
+    with listening(server) as port:
+        chunks = stream(port, MESSAGES, tools=[])
+    assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+    assert "".join(c["choices"][0]["delta"]["content"] for c in chunks[:-2]) == "Here."
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_loopback_tool_result_reuses_only_unchanged_generated_history(tokenizer, edited):
+    # The extra whitespace isn't reproduced by the template when Pi echoes the call.
+    server = endpoint(tokenizer, f" to=self<|message|>Check.{NEXT} to=read<|message|>\n\n{READ}")
+    with listening(server) as port:
+        chunks = stream(port, MESSAGES, tools=TOOLS)
+        deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == "Check."
+        [call] = deltas[-1]["tool_calls"]
+        assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
+        assert json.loads(call["function"]["arguments"]) == {"path": "123", "limit": 10}
+        call["function"]["arguments"] = (
+            '{"path":"456","limit":10}' if edited else '{"path":"123","limit":10}'
+        )
+        history = [
+            *MESSAGES,
+            {
+                "role": "assistant",
+                "reasoning_content": "Check.",
+                "content": None,
+                "tool_calls": [call],
+            },
+            {"role": "tool", "tool_call_id": call["id"], "content": "file contents"},
+        ]
+        usage = chunks[-1]["usage"]
+        expected = usage["prompt_tokens"] + usage["completion_tokens"]
+        server.chat.reply = tokenizer.encode(
+            " to=user<|message|>Thanks.", add_special_tokens=False
+        )
+        chunks = stream(port, history, tools=TOOLS)
+    start, suffix = server.chat.model.prefills[-1]
+    assert chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == start
+    decoded = tokenizer.decode(suffix, skip_special_tokens=False)
+    if edited:
+        assert start == 0 and ">456</atem:parameter>" in decoded
+    else:
+        assert start == expected
+        assert decoded == (
+            '<|eot|><|start|>tool read<|message|><tool_output name="read">\nfile contents\n'
+            "</tool_output><|eot|><|start|>assistant"
+        )
+
+
+def test_disconnect_replays_only_last_prompt_token(tokenizer):
+    server = endpoint(tokenizer, " to=user<|message|>ok")
+    ids = serve.prompt_ids(tokenizer, MESSAGES, "high")
+
+    def disconnect(chunk):
+        if chunk == b"data: [DONE]\n\n":
+            raise BrokenPipeError
+
+    post(make_handler(server), disconnect, messages=MESSAGES)
+    with listening(server) as port:
+        stream(port, MESSAGES, tools=[])
+    assert server.chat.model.prefills == [(0, ids), (len(ids) - 1, ids[-1:])]
+
+
+def test_invalid_request_rejected_before_prefill(tokenizer):
+    server = endpoint(tokenizer, "")
+    with listening(server) as port:
+        with request(port, MESSAGES, reasoning_effort="max") as response:
+            assert response.status == 400 and b"reasoning_effort" in response.read()
+        image = {"role": "user", "content": [{"type": "image_url", "image_url": {}}]}
+        with request(port, [image]) as response:
+            assert response.status == 400 and b"text messages only" in response.read()
+    assert not server.chat.model.prefills

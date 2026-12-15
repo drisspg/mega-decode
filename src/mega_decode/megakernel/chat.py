@@ -12,7 +12,7 @@ then warms representative prefill shapes and captures its decode step. Each turn
 for processing its actual prompt; uncommon shapes can incur additional setup.
 
 Each turn prefills the new prompt tokens, then decodes. A backend whose step is CUDA-graph
-capturable decodes inside one graph of steps feeding up to SYNC_EVERY positions per replay,
+capturable decodes inside one graph of steps feeding up to SYNC_EVERY positions or one wider block,
 sampling on the device; the host reads the tokens (and each step's count) once per replay and
 streams their text while the next replay decodes. Other backends run the same steps eagerly.
 The conversation's caches carry over between turns; when the chat template re-renders an
@@ -52,7 +52,7 @@ from rich.text import Text
 
 from .sampling import GREEDY, Sampling, sample_logits
 
-SYNC_EVERY = 8  # positions a replay may feed between host reads of the sampled tokens
+SYNC_EVERY = 8  # Target readback interval; a wider verify block runs once per replay.
 
 # config.json model_type -> the developer CLI's checkpoint and ChatModel loaders.
 FAMILIES = {"qwen4_moe": "mega_decode.qwen4.chat"}
@@ -84,7 +84,7 @@ class MultiTokenBackend(Protocol):
     into ``out[0]`` and them into ``out[1 : 1 + count]`` (``out``: ``(1 + tokens_per_step,)``
     int64), the last one into ``token`` (not fed yet), and advances ``pos`` by ``count``. It
     may write the caches at up to ``tokens_per_step`` positions from ``pos + 1``.
-    ``tokens_per_step`` is at most SYNC_EVERY; ``capturable`` as ``DecodeBackend``'s. A backend
+    A block wider than SYNC_EVERY runs alone. A backend
     may set ``max_replay_steps`` to bound the number of complete steps per host readback."""
 
     capturable: bool
@@ -351,7 +351,7 @@ class Chat:
 
     @torch.no_grad()
     def decoder(self, sampling: Sampling):
-        """``(run, token in, rows out)``: ``run()`` feeds at most SYNC_EVERY positions (and
+        """``(run, token in, rows out)``: ``run()`` feeds up to SYNC_EVERY positions or one block (and
         at most the backend's ``max_replay_steps`` steps), replaying one CUDA graph when the
         backend is capturable. Each output row is ``[count, tokens ...]``."""
         sampling = check_sampling(sampling)
@@ -359,7 +359,9 @@ class Chat:
             return self.graphs[sampling]
         backend = self.model.backend
         per_step = self.tokens_per_step()
-        steps = min(SYNC_EVERY // per_step, getattr(backend, "max_replay_steps", SYNC_EVERY))
+        steps = min(
+            max(1, SYNC_EVERY // per_step), getattr(backend, "max_replay_steps", SYNC_EVERY)
+        )
         token = torch.zeros(1, device="cuda", dtype=torch.long)
         out = torch.ones(steps, 1 + per_step, device="cuda", dtype=torch.long)
         run = partial(self.steps, token, out, sampling)
@@ -367,8 +369,7 @@ class Chat:
         if backend.capturable:
             if reserve is not None:
                 reserve(2 * steps)  # warm-up and capture, before switching streams
-            # Warm-up and capture run real steps at positions 1 .. SYNC_EVERY (at most): the
-            # cached prefix is gone, so the next prefill rebuilds from position 0.
+            # Warm-up writes real cache rows. Rebuild the next prefix from position 0.
             self.cached = []
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
@@ -391,11 +392,11 @@ class Chat:
         return self.graphs[sampling]
 
     def tokens_per_step(self) -> int:
-        """The backend's tokens per step, checked against SYNC_EVERY."""
+        """One full step must fit after the warm-up anchor."""
         backend = self.model.backend
         per_step = backend.tokens_per_step if isinstance(backend, MultiTokenBackend) else 1
-        if not 1 <= per_step <= SYNC_EVERY:
-            raise ValueError(f"tokens_per_step must be in 1 .. {SYNC_EVERY}, got {per_step}")
+        if not 1 <= per_step < self.model.max_len:
+            raise ValueError(f"invalid block width {per_step} for max_len = {self.model.max_len}")
         return per_step
 
     def reply(
@@ -415,10 +416,8 @@ class Chat:
         return reply
 
     def room(self, ids: list[int]) -> int:
-        """The most tokens a reply to the prompt ``ids`` may have. A run feeds up to SYNC_EVERY
-        positions, writing cache rows past the last kept token; this much room keeps every row
-        inside the caches."""
-        return self.model.max_len - len(ids) - SYNC_EVERY - 1
+        """Leave room for an in-flight replay even if the reply stops at its first token."""
+        return self.model.max_len - len(ids) - max(SYNC_EVERY, self.tokens_per_step()) - 1
 
     def generate(
         self,
@@ -453,7 +452,7 @@ class Chat:
         prefill_s = time.perf_counter() - start
         if on_prefill is not None and on_prefill() is False:
             return Reply([], prefilled, prefill_s, 0.0, False)
-        # One run decodes up to SYNC_EVERY tokens on the GPU; the host then reads them, looks for
+        # One run decodes a batch on the GPU; the host then reads them, looks for
         # a stop token and streams text. A replayed graph decodes the next run meanwhile; an
         # eager run blocks the host, so the text streams first. Steps past a stop are discarded
         # (their cache rows are overwritten by the next prefill).

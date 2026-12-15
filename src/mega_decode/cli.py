@@ -1,7 +1,7 @@
-"""Generate or chat with Inkling or Qwen4, serve a streaming endpoint, or launch Pi on one GPU.
+"""Generate or chat with Inkling, Qwen4 or Glimmer, serve a streaming endpoint, or launch Pi on one GPU.
 
 At positive temperature, speculation uses rejection sampling against the filtered target
-distribution. Filters default to off for Inkling and to the checkpoint settings for Qwen4.
+distribution. Filters default to off for Inkling and Glimmer and to the checkpoint settings for Qwen4.
 HTTP and Pi ignore per-request sampling fields; set them here at startup.
 """
 
@@ -27,7 +27,9 @@ HERE = Path(__file__).parent
 MaxLen = Annotated[int | None, typer.Option(help="Cache capacity in tokens.")]
 VerifyTokens = Annotated[
     int | None,
-    typer.Option(help="Speculative width including the anchor: Inkling 2/4/8; Qwen4 2/3/4."),
+    typer.Option(
+        help="Speculative width including the anchor: Inkling 2/4/8; Qwen4 2/3/4; Glimmer 2–16."
+    ),
 ]
 Thinking = Annotated[
     bool | None, typer.Option(help="Enable Qwen4 thinking (Pi defaults to high; otherwise off).")
@@ -57,7 +59,8 @@ def configure(
     temperature: Annotated[
         float | None,
         typer.Option(
-            min=0, help="0: greedy. Inkling defaults to 1.0; Qwen4 samples per checkpoint."
+            min=0,
+            help="0: greedy. Inkling and Glimmer default to 1.0; Qwen4 samples per checkpoint.",
         ),
     ] = None,
     top_k: Annotated[
@@ -104,7 +107,8 @@ def configure(
     reasoning_effort: Annotated[
         str | None,
         typer.Option(
-            help="Inkling effort: none, minimal, low, medium, high (default), xhigh, max or 0–0.99."
+            help="Inkling effort: none, minimal, low, medium, high (default), xhigh, max or 0–0.99. "
+            "Glimmer: low, medium, high (default) or xhigh."
         ),
     ] = None,
 ):
@@ -204,6 +208,8 @@ def pi_config(selected: Profile, port: int) -> tuple[dict, str]:
         normalized = parse_effort(effort)
         if normalized == 0:
             level = "off"
+        elif normalized in levels:
+            level = normalized
         else:
             level = next(
                 (k for k, v in levels.items() if v == normalized),

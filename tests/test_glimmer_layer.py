@@ -1,0 +1,137 @@
+"""Check layer fusion on the production CUDA graph, not just its compile inventory."""
+
+import copy
+
+import pytest
+import torch
+from transformers import MuseGlimmerForConditionalGeneration
+
+from mega_decode.glimmer import chat, layer, mlp
+from mega_decode.glimmer.dflash import ReferenceDFlash
+from mega_decode.megakernel import chat as driver
+
+from .test_glimmer_chat import checkpoint  # noqa: F401
+from .test_glimmer_ref import assert_bf16_accuracy
+
+
+@pytest.mark.parametrize("width", [1, 16])
+@torch.no_grad()
+def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
+    spec = width > 1
+    options = driver.ChatOptions(
+        "megakernel-spec" if spec else "megakernel",
+        max_len=128,
+        verify_tokens=width if spec else None,
+        reasoning_effort="high",
+    )
+    model = chat.load_chat_model(checkpoint, options)
+    target = model.backend.decode.target if spec else model.backend
+    hf = (
+        MuseGlimmerForConditionalGeneration.from_pretrained(
+            checkpoint, dtype=torch.bfloat16, attn_implementation="eager"
+        )
+        .cuda()
+        .eval()
+    )
+    precise = copy.deepcopy(hf).double()
+    ids = torch.arange(width, device="cuda") + 5
+    pos = torch.zeros(1, dtype=torch.long, device="cuda")
+    if spec:
+        oracle = ReferenceDFlash(checkpoint / "assistant", model.weights, 128, width)
+        positions = torch.arange(width, device="cuda")
+
+    # Within each group of eight MMA rows the token count is dynamic.
+    for other_width in [9, 12] if spec else [2, 8]:
+        stack = layer.Layers(
+            model.weights.config, model.weights.layers, model.cache, other_width, target.taps
+        )
+        assert stack.kernels() == target.kernels()
+    listed = set(model.backend.kernels())
+    calls = record_compiles(layer, mlp)
+    cursor = pos.int()
+
+    def step():
+        logits, taps = target(ids, cursor)
+        proposal = model.drafter.logits(ids[:1], pos) if spec else None
+        if spec:
+            model.drafter.commit(taps, positions, last=pos)
+        return logits, taps, proposal
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        step()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert calls == listed
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        logits, taps, proposal = step()
+    for offset in [12, 39]:
+        ids.add_(offset)
+        model.cache.k.fill_(torch.nan)
+        model.cache.v.fill_(torch.nan)
+        g.replay()
+        eager = hf(ids[None], output_hidden_states=True)
+        high = precise(ids[None], output_hidden_states=True)
+        assert_bf16_accuracy(logits, eager.logits[0], high.logits[0])
+        for j, i in enumerate(target.taps):
+            assert_bf16_accuracy(
+                taps[:, j], eager.hidden_states[i + 1][0], high.hidden_states[i + 1][0]
+            )
+        if spec:
+            expected = oracle.logits(ids[:1], pos)
+            assert torch.isfinite(proposal).all()
+            assert torch.nn.functional.cosine_similarity(proposal, expected).min() > 0.999
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as snapshot:
+        g.replay()
+        torch.cuda.synchronize()
+    names = [e.name for e in snapshot.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    if spec:
+        assert "glimmer_commit_context" in names[-2] and "commit_kv" in names[-1]
+    for kind, count in [("target", len(model.weights.layers)), ("draft", 1 if spec else 0)]:
+        hits = [i for i, name in enumerate(names) if "glimmer_layer_" + kind in name]
+        assert len(hits) == count
+        if hits:
+            assert hits[-1] - hits[0] + 1 == count
+
+
+@torch.no_grad()
+def test_fused_draft_replays_with_rejection_and_window_rewind(checkpoint):  # noqa: F811
+    width = 16
+    options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=width)
+    model = chat.load_chat_model(checkpoint, options)
+    draft = model.drafter
+    oracle = ReferenceDFlash(checkpoint / "assistant", model.weights, 128, width)
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    anchor = torch.tensor([17], device="cuda")
+    features = model.weights.embed.new_empty(
+        (width, len(draft.taps), model.weights.config.hidden_size)
+    )
+    offsets = torch.arange(width, device="cuda")
+
+    def step():
+        logits = draft.logits(anchor, pos)
+        draft.commit(features, pos + offsets, last=pos)
+        return logits
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        features.zero_()
+        step()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        logits = step()
+    # Reject partial blocks, cross the 24-token window, then rewind into the prefix.
+    for start in (0, 16, 19, 33, 45, 21):
+        pos.fill_(start)
+        anchor.add_(1)
+        features.normal_()
+        for cache in (draft.cache, oracle.cache):
+            cache.k[:, start:].fill_(torch.nan)
+            cache.v[:, start:].fill_(torch.nan)
+        graph.replay()
+        expected = oracle.logits(anchor, pos)
+        assert torch.nn.functional.cosine_similarity(logits, expected).min() > 0.999
+        oracle.commit(features, pos + offsets)

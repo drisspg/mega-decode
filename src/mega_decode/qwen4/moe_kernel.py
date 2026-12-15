@@ -44,6 +44,7 @@ from mega_decode.megakernel.regmath import (
     group_reduce,
     group_sum,
     load_vec,
+    swiglu,
 )
 from mega_decode.megakernel.ring import (
     load_tiles,
@@ -220,13 +221,6 @@ class ExpertParams:
     ids: cute.Tensor
     xs: cute.Tensor
     out: cute.Tensor
-
-
-@cute.jit
-def swiglu(gate, up):
-    gate = bf16_round(gate)
-    silu = bf16_round(gate / (Float32(1) + cute.math.exp(-gate)))
-    return BFloat16(silu * bf16_round(up))
 
 
 class ExpertRows(WarpSpecialized):

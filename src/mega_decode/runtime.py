@@ -10,6 +10,8 @@ from typing import ClassVar, Literal
 import torch
 import typer
 
+from .glimmer import chat as glimmer_chat
+from .glimmer import serve as glimmer_serve
 from .inkling import chat as inkling_chat
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
@@ -19,14 +21,14 @@ from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
 from .qwen4.serve import Qwen4Server
 
-Model = Literal["inkling", "qwen4"]
+Model = Literal["inkling", "qwen4", "glimmer"]
 Backend = Literal["megakernel", "megakernel-spec", "spark"]
 Precision = Literal["fp8", "bf16"]
 
 
 @dataclass(frozen=True)
 class Profile(ABC):
-    """One resident chat, exposed through the same terminal and HTTP drivers for both models."""
+    """One resident chat, exposed through the same terminal and HTTP drivers."""
 
     checkpoint: str
     settings: driver.ChatOptions
@@ -73,6 +75,17 @@ class Qwen4(Profile):
         return driver.load_chat(qwen4_chat, self.checkpoint, self.settings, revision=revision)
 
 
+class Glimmer(Profile):
+    provider = "glimmer"
+    server = glimmer_serve.GlimmerServer
+
+    def load(self) -> driver.Chat:
+        prepare_runtime()
+        return driver.load_chat(
+            glimmer_chat, self.checkpoint, self.settings, revision=glimmer_chat.REVISION
+        )
+
+
 def profile(
     model: Model,
     checkpoint: Path | None = None,
@@ -94,16 +107,20 @@ def profile(
 ) -> Profile:
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
-    if model == "qwen4":
+    if model != "inkling":
         for name, value in (
             ("--loops", loops),
             ("--parallel-prefill", parallel_prefill),
             ("--adapter", adapter),
-            ("--reasoning-effort", reasoning_effort),
             ("--show-thinking", show_thinking or None),
         ):
             if value is not None:
                 raise typer.BadParameter(f"{name} applies only to --model inkling")
+    if model == "qwen4":
+        if reasoning_effort is not None:
+            raise typer.BadParameter(
+                "--reasoning-effort applies only to --model inkling or glimmer"
+            )
         if checkpoint is not None and precision is not None:
             raise typer.BadParameter(
                 "--precision selects a Hub checkpoint; omit it with --checkpoint"
@@ -137,6 +154,27 @@ def profile(
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
     if backend == "spark":
         raise typer.BadParameter("--backend spark applies only to --model qwen4")
+    sampling = driver.check_sampling(
+        driver.Sampling(
+            1.0 if temperature is None else temperature,
+            0 if top_k is None else top_k,
+            1.0 if top_p is None else top_p,
+        )
+    )
+    if model == "glimmer":
+        selected = backend or "megakernel-spec"
+        if selected == "megakernel-spec" and verify_tokens is None:
+            verify_tokens = glimmer_chat.BLOCK
+        settings = driver.ChatOptions(
+            backend=selected,
+            max_len=glimmer_chat.MAX_LEN if max_len is None else max_len,
+            sampling=sampling,
+            verify_tokens=verify_tokens,
+            reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
+        )
+        glimmer_chat.check_options(settings)
+        return Glimmer(str(checkpoint or glimmer_serve.MODEL), settings)
+
     available = "megakernel-spec"
     if checkpoint is not None:
         if not (checkpoint / "hf_quant_config.json").is_file():
@@ -166,13 +204,7 @@ def profile(
         max_len=max_len,
         adapter=adapter or None,
         reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
-        sampling=driver.check_sampling(
-            driver.Sampling(
-                1.0 if temperature is None else temperature,
-                0 if top_k is None else top_k,
-                1.0 if top_p is None else top_p,
-            )
-        ),
+        sampling=sampling,
         verify_tokens=verify_tokens,
         parallel_prefill=bool(parallel_prefill),
         loops=loops,

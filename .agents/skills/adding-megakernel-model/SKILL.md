@@ -11,7 +11,9 @@ instruction tables and launches. Import shared decoder code from `mega_decode.me
 Warpdrive from the Attention Gym revision pinned in `pyproject.toml` and `uv.lock`. Do not import
 Attention Gym examples or kernels from a sibling model. [Inkling](../../../src/mega_decode/inkling)
 is the example for quantized experts and a DSpark drafter; [Qwen4](../../../src/mega_decode/qwen4)
-is the example for a hybrid Gated DeltaNet / indexed-attention model with MTP.
+is the example for a hybrid Gated DeltaNet / indexed-attention model with MTP. See
+[Glimmer](../../../src/mega_decode/glimmer/layer.py) for a cooperative layer shared by a
+dense target and its DFlash assistant.
 
 ## Agree on the execution boundary
 
@@ -19,6 +21,11 @@ Before splitting work, identify what runs together in a persistent launch for de
 verification and drafting. Carry the agreed boundaries into delegated tasks. If “megakernel”
 could mean materially different schedules and the request and repo don't settle it, ask
 before choosing. Ask before relaxing an agreed boundary, too.
+
+When delegating a fused layer, split work at device-function boundaries. Agree on tensor layouts,
+which warps participate, who owns scratch and where writes become visible. The layer owner
+assembles the schedule and checks it end to end. Standalone launches can test the pieces
+without becoming the production path.
 
 The oracle and a capturable baseline are useful milestones. A CUDA graph can replay thousands
 of separate kernels, so neither graph capture nor matching logits establishes fusion. Before
@@ -75,16 +82,24 @@ gpu-run --timeout 3600 auto -- timeout --kill-after=5s 600s \
 
 Use the new family's model name and pinned checkpoint for its real smoke. Tests on tiny weights
 do not replace a real prompt; see the [README](../../../README.md#development) for current
-hardware, checkpoint and Transformers requirements. Measure warm ms per committed token at a
-fixed context in both AB and BA order, on the same device. Use `megakernel.bench_support` for
-fixed-position graph replays; report prefill time separately and, for speculation, report
-committed tokens per verification step on the same prompts.
+hardware, checkpoint and Transformers requirements.
+
+Use `megakernel.bench_support` for warm fixed-position graph replays in both AB and BA
+order on the same device. Compare **ms per step** at short and long contexts with the same
+anchor and prefilled prefix. Include a context beyond the sliding window when applicable.
+Synthetic KV isolates scaling but cannot validate acceptance. Attribute device time by phase
+before optimizing launch counts.
+
+For **ms per committed token**, time generation separately from prefill. Compare complete
+turns on the same prompts, sampling settings and verify width: copying a prompt can inflate
+short-prefix acceptance. Report tokens per verification step, whether that includes the
+bonus token, and whether you pooled steps or averaged per request.
 
 Extract code to `megakernel/` only when it has a current user and no family semantics. Update
 importers, not compatibility aliases. Extend [the import-boundary test](../../../tests/test_megakernel_package.py)
 for a new family and [the compile-key test](../../../tests/test_megakernel_cache.py) for any new
 source dependency. For a device-code move, compare the uncached emitted PTX before and after;
-for a runner change, replay both families on the hardware each supports. Document the family's
+for a runner change, replay each affected family on supported hardware. Document the family's
 invocation and limits in `README.md` and new shared contracts in the package notes.
 
 ```bash

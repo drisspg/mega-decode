@@ -1,0 +1,203 @@
+"""Muse Glimmer's text chat template and streamed ATEM replies.
+
+The prompt ends at ``<|start|>assistant``. Each message continues with
+`` to=RECIPIENT<|message|>BODY``. The model can address itself, a tool or the user;
+``<|eom|>`` separates messages within a reply, whereas ``<|eot|>`` stops generation.
+"""
+
+import json
+import re
+import uuid
+from io import StringIO
+
+from tokenizers.decoders import DecodeStream
+
+from mega_decode.megakernel import serve
+
+MODEL = "meta-models/Muse-Glimmer-30B"
+EFFORTS = ("low", "medium", "high", "xhigh")
+START, MESSAGE, EOM = "<|start|>", "<|message|>", "<|eom|>"
+TEXT_FIELDS = {"self": "reasoning_content", "user": "content"}
+
+
+def functions(tools: list[dict] | None) -> list[dict]:
+    """Fill the fields Glimmer's template serializes even for a parameterless function."""
+    result = []
+    for tool in tools or []:
+        if not isinstance(tool, dict):
+            raise TypeError("each tool must be a function definition")
+        fn = {"description": "", **tool.get("function", tool)}
+        if fn.get("parameters") is None:
+            fn["parameters"] = {"type": "object"}
+        if not isinstance(fn["parameters"], dict):
+            raise TypeError("function parameters must be a JSON schema object")
+        result.append(fn)
+    return result
+
+
+def render(
+    tokenizer, messages: list[dict], effort: str, tools: list[dict] | None, generation_prompt: bool
+) -> list[int]:
+    if effort in ("off", "none", "minimal"):
+        effort = "low"  # Glimmer has no non-reasoning mode.
+    if effort not in EFFORTS:
+        raise ValueError(f"Glimmer reasoning_effort must be one of {', '.join(EFFORTS)}")
+    if not messages:
+        raise ValueError("Glimmer needs at least one message")
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list) and any(part["type"] != "text" for part in content):
+            raise ValueError("Glimmer supports text messages only")
+    return tokenizer.apply_chat_template(
+        messages,
+        tools=functions(tools) or None,
+        reasoning_strength=effort,
+        add_generation_prompt=generation_prompt,
+        tokenize=True,
+        return_dict=False,
+    )
+
+
+def prompt_ids(
+    tokenizer, messages: list[dict], effort: str, tools: list[dict] | None = None
+) -> list[int]:
+    return render(tokenizer, serve.template_messages(messages), effort, tools, True)
+
+
+# ATEM deliberately isn't XML: the template writes string values unescaped and verbatim.
+INVOKE = re.compile(r'\s*<atem:function_calls>\s*<atem:invoke name="([^"]+)">')
+PARAMETER = re.compile(r'\s*<atem:parameter name="([^"]+)">(.*?)</atem:parameter>', re.DOTALL)
+END = re.compile(r"\s*</atem:invoke>\s*</atem:function_calls>\s*")
+
+
+def tool_call(recipient: str, body: str, parameters: dict) -> dict | None:
+    """Accept only a complete invocation addressed to the named tool."""
+    invoke = INVOKE.match(body)
+    if not invoke or invoke[1] != recipient:
+        return None
+    pos = invoke.end()
+    arguments = {}
+    while parameter := PARAMETER.match(body, pos):
+        key, value = parameter.groups()
+        schema = parameters.get(key)
+        if not isinstance(schema, dict) or schema.get("type") != "string":
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                pass  # Unquoted strings and invalid arguments stay as written.
+        arguments[key] = value
+        pos = parameter.end()
+    if not END.fullmatch(body, pos):
+        return None
+    return {
+        "id": f"call_{uuid.uuid4().hex[:24]}",
+        "type": "function",
+        "function": {"name": recipient, "arguments": json.dumps(arguments)},
+    }
+
+
+class ReplyParser(serve.StreamingReply):
+    """Stream text by recipient, buffering just the current header or ATEM invocation.
+
+    Only control token IDs switch channels. A quoted call in reasoning or a truncated
+    invocation must never become a tool action.
+    """
+
+    def __init__(self, tokenizer, tools: list[dict] | None = None):
+        self.tokenizer = tokenizer.backend_tokenizer
+        self.decoder = DecodeStream()
+        self.tags = {tokenizer.convert_tokens_to_ids(tag): tag for tag in (START, MESSAGE, EOM)}
+        self.eom = tokenizer.convert_tokens_to_ids(EOM)
+        self.parameters = {}
+        for fn in functions(tools):
+            properties = fn["parameters"].get("properties", {})
+            if not isinstance(properties, dict):
+                raise TypeError("function parameter properties must be an object")
+            self.parameters[fn["name"]] = properties
+        self.consumed = 0
+        self.recipient: str | None = None  # None while reading the header
+        self.buffer = StringIO()
+        self.text = {field: StringIO() for field in TEXT_FIELDS.values()}
+        self.calls: list[dict] = []
+
+    @property
+    def message(self) -> dict:
+        message = {"role": "assistant", "content": None}
+        message.update(
+            (field, text.getvalue()) for field, text in self.text.items() if text.tell()
+        )
+        if self.calls:
+            message["tool_calls"] = self.calls.copy()
+        return message
+
+    def deltas(self, tokens: list[int]) -> list[dict]:
+        new = tokens[self.consumed :]
+        self.consumed = len(tokens)
+        return self.parse(new)
+
+    def finish(self) -> list[dict]:
+        # Chat removes the stop. Close the final message and flush incomplete UTF-8.
+        return self.parse([self.eom])
+
+    def parse(self, tokens: list[int]) -> list[dict]:
+        deltas = []
+        start = 0
+        for i, token in enumerate(tokens):
+            tag = self.tags.get(token)
+            # Inside a message only EOM has meaning, even in unescaped ATEM arguments.
+            if self.recipient is not None and tag != EOM:
+                tag = None
+            if not tag and i + 1 < len(tokens):
+                continue
+            chunk = self.decoder.step(self.tokenizer, tokens[start : i + 1]) or ""
+            start = i + 1
+            if delta := self.consume(chunk.removesuffix(tag or ""), tag):
+                deltas.append(delta)
+        return deltas
+
+    def consume(self, text: str, tag: str | None) -> dict | None:
+        recipient = self.recipient
+        if tag == EOM:
+            self.recipient = None
+        field = TEXT_FIELDS.get(recipient)
+        if field is None:
+            self.buffer.write(text)
+            if not tag:
+                return None
+            text = self.buffer.getvalue()
+            self.buffer = StringIO()
+            if tag == MESSAGE:
+                header = text.strip().removeprefix("assistant ")
+                self.recipient = header.removeprefix("to=") if header.startswith("to=") else "user"
+                return None
+            if recipient in self.parameters and (
+                call := tool_call(recipient, text, self.parameters[recipient])
+            ):
+                self.calls.append(call)
+                return {"tool_calls": [{"index": len(self.calls) - 1, **call}]}
+            field = "content"  # A malformed or incomplete call is text, not an action.
+        if not text:
+            return None
+        self.text[field].write(text)
+        return {field: text}
+
+
+def assistant_message(tokenizer, ids: list[int], effort: str) -> dict:
+    """All reasoning strengths use the same recipient headers."""
+    parser = ReplyParser(tokenizer)
+    parser.deltas(ids)
+    parser.finish()
+    return parser.message
+
+
+class GlimmerServer(serve.Server):
+    def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
+        effort = body.get("reasoning_effort") or self.chat.model.effort
+        return render(self.tokenizer, messages, effort, body.get("tools"), generation_prompt)
+
+    def parser(self, body: dict) -> ReplyParser:
+        return ReplyParser(self.tokenizer, body.get("tools"))
+
+    def rewind(self, ids: list[int], prefilled: int) -> None:
+        # Both caches are position-indexed. Refeed one token to recover the prompt logits.
+        self.chat.cached = ids[:-1]

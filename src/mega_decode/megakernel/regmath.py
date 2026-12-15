@@ -6,7 +6,7 @@ import operator
 import struct
 
 import cutlass
-from cutlass import Float32, Int32, Uint32, cute
+from cutlass import BFloat16, Float32, Int32, Uint32, cute
 from cutlass._mlir.dialects import llvm
 from cutlass._mlir_helpers.arith import bitcast
 from cutlass.cute.arch import rcp_approx
@@ -51,6 +51,14 @@ def bf16_round(x):
     conversion is quarter-rate and the norms round every element."""
     bits = as_bits(x)
     return as_float((bits + 0x7FFF + ((bits >> 16) & 1)) & Int32(-65536))
+
+
+@cute.jit
+def swiglu(gate, up):
+    """Uncapped SwiGLU with separate BF16 rounding of gate, up, SiLU and product."""
+    gate = bf16_round(gate)
+    silu = bf16_round(gate / (Float32(1) + cute.math.exp(-gate)))
+    return BFloat16(silu * bf16_round(up))
 
 
 @cute.jit

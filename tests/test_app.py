@@ -155,6 +155,7 @@ def test_local_profiles(tmp_path, files, backend):
     "args, options, model, thinking, wire_effort, context",
     [
         ([], [], "inkling/inkling-2-mini", "high", "high", 131072),
+        (["--model", "glimmer"], [], "glimmer/muse-glimmer-30b", "high", "high", 131072),
         (
             ["--reasoning-effort", "0.25"],
             ["--max-len", "4096"],
@@ -322,6 +323,47 @@ def test_pi_preserves_named_levels_at_effort_extremes(effort, level):
     assert chat.parse_effort(levels[level]) == chat.parse_effort(effort)
 
 
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi"]])
+def test_glimmer_launch(launch, command):
+    family, checkpoint, options = launch(["--model", "glimmer", *command])
+    assert family.__name__ == "mega_decode.glimmer.chat"
+    assert checkpoint == "meta-models/Muse-Glimmer-30B"
+    assert options.backend == "megakernel-spec" and options.verify_tokens == 16
+    assert options.max_len == 131072 and options.sampling == driver.Sampling(1.0)
+    assert options.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
+def test_glimmer_pi_named_effort(effort):
+    _, level = cli.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
+    assert level == effort
+
+
+def test_glimmer_local_target_only(launch, tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    _, checkpoint, options = launch(
+        [
+            "--model",
+            "glimmer",
+            "--checkpoint",
+            str(tmp_path),
+            "--backend",
+            "megakernel",
+            "--temperature",
+            "0",
+            "--reasoning-effort",
+            "medium",
+            "serve",
+            "--max-len",
+            "1024",
+        ]
+    )
+    assert checkpoint == str(tmp_path)
+    assert options.backend == "megakernel" and options.verify_tokens is None
+    assert options.max_len == 1024 and options.sampling == driver.Sampling()
+    assert options.reasoning_effort == "medium"
+
+
 def test_target_only_inkling_disables_drafter_and_can_override_loops(launch):
     _, _, options = launch(
         ["--backend", "megakernel", "--loops", "2", "--adapter", "", "generate", "Hi"]
@@ -373,6 +415,11 @@ def test_qwen4_launch_overrides_reach_resident_chat(launch, command):
         (["--model", "qwen4", "--loops", "1", "generate", "Hi"], "--model inkling"),
         (["--model", "qwen4", "--reasoning-effort", "low", "serve"], "--model inkling"),
         (["pi", "--thinking"], "--model qwen4"),
+        (["--model", "glimmer", "pi", "--verify-tokens", "17"], "2 .. 16"),
+        (["--model", "glimmer", "pi", "--max-len", "16"], "block width"),
+        (["--model", "glimmer", "--backend", "spark", "chat"], "qwen4"),
+        (["--model", "glimmer", "--loops", "2", "chat"], "--model inkling"),
+        (["--model", "glimmer", "--reasoning-effort", "max", "chat"], "xhigh"),
         (["serve", "--show-thinking"], "No such option"),
     ],
 )

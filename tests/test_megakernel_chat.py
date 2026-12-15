@@ -199,6 +199,21 @@ class SpecCountingBackend(CountingBackend):
 
 
 @needs_cuda
+def test_wide_verify_step_reserves_the_entire_block():
+    model = FakeModel(stop_at=STOP)
+    model.backend = backend = SpecCountingBackend(STOP, [1])
+    backend.tokens_per_step = 16
+    model.max_len = 32
+    chat = Chat(model)
+    prompt = [1, 2, 3]
+    cap = chat.room(prompt)
+    turn = chat.generate(prompt, cap, Sampling(), lambda *_: None)
+    assert turn.tokens == list(range(3, 3 + cap))
+    assert backend.written[3 : 3 + cap + 15].all()
+    assert not backend.written[model.max_len :].any()
+
+
+@needs_cuda
 def test_multi_token_steps_commit_variable_counts():
     """A multi-token backend's variable counts reach the reply in order, stops and the token cap
     cut inside a step's tokens, the next prefill starts after the fed tokens, and a run writes no

@@ -81,7 +81,7 @@ from mega_decode.megakernel.constants import (
     SMEM_BYTES,
     TILE_K,
 )
-from mega_decode.megakernel.multi_gemv import mma_bf16
+from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import (
     bf16_round,
     cta_sum,
@@ -774,10 +774,9 @@ class DraftBackboneKernel(DraftKernel):
             kw = load_words16(keys[8 * warp + g, None], 32 * c + 8 * t)
             for mt in cutlass.range_constexpr(2):
                 a = [acc[mt, e] for e in range(4)]
-                a = mma_bf16(a, (qa[mt, c, 0], qa[mt, c, 4], qa[mt, c, 1], qa[mt, c, 5]),
-                             (kw[0], kw[1]))  # fmt: skip
-                a = mma_bf16(a, (qa[mt, c, 2], qa[mt, c, 6], qa[mt, c, 3], qa[mt, c, 7]),
-                             (kw[2], kw[3]))  # fmt: skip
+                lo = [qa[mt, c, e] for e in range(4)]
+                hi = [qa[mt, c, 4 + e] for e in range(4)]
+                a = mma_unit(a, lo, hi, kw)
                 for e in cutlass.range_constexpr(4):
                     acc[mt, e] = a[e]
         scale = fp32(HEAD_DIM**-0.5 * LOG2E)

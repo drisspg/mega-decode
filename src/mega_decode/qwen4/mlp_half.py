@@ -29,7 +29,7 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value, reduce_tile
 from mega_decode.megakernel.launch import device_smem_bytes
-from mega_decode.megakernel.regmath import bf16_round, bf16x8_to_f32, load_tile
+from mega_decode.megakernel.regmath import bf16_round, bf16x8_to_f32, load_tile, swiglu
 from mega_decode.megakernel.ring import load_tiles, ring_stages
 from mega_decode.megakernel.tagged import fetch, publish
 from mega_decode.qwen4 import common, geometry
@@ -37,7 +37,6 @@ from mega_decode.qwen4.block_fp8 import STAGE_K, fp8_block, fp8_tile, lane_block
 from mega_decode.qwen4.moe_kernel import (
     route_slot,
     shared_gate_weight,
-    swiglu,
 )
 from mega_decode.qwen4.ref import FP8_BLOCK
 

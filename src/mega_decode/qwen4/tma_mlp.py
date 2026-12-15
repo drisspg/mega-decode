@@ -28,7 +28,7 @@ from mega_decode.megakernel.constants import (
     TILE_K,
 )
 from mega_decode.megakernel.multi_gemv import finish, lane_units, mma_unit, tile_rows
-from mega_decode.megakernel.regmath import bf16_round, load_frag, load_vec, load_words16
+from mega_decode.megakernel.regmath import bf16_round, load_frag, load_vec, load_words16, swiglu
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.megakernel.tagged import fetch, publish
 from mega_decode.qwen4 import geometry, mlp_half
@@ -36,7 +36,6 @@ from mega_decode.qwen4.block_fp8 import STAGE_K, multiply_fp8, store_fp8_chunk
 from mega_decode.qwen4.moe_kernel import (
     route_slot,
     shared_gate_weight,
-    swiglu,
 )
 from mega_decode.qwen4.ref import FP8_BLOCK
 from mega_decode.qwen4.tma_block_common import (

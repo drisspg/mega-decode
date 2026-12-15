@@ -23,7 +23,9 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
                 (
                     "from mega_decode.qwen4.visit_kernel import compile_visit; "
                     "from mega_decode.inkling.visit_kernel import compile_visit_kernel; "
-                    "print(compile_visit.cache_namespace(), compile_visit_kernel.cache_namespace())"
+                    "from mega_decode.glimmer.layer import compile_layer; "
+                    "print(compile_visit.cache_namespace(), compile_visit_kernel.cache_namespace(), "
+                    "compile_layer.cache_namespace())"
                 ),
             ],
             cwd=tmp_path,
@@ -39,9 +41,18 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     # Only Inkling's native prefetch compiler consumes these object-format rules.
     with (package / "megakernel/_prefetch_cubin.py").open("a") as patcher:
         patcher.write("\n# New revision of the native export format.\n")
-    qwen, inkling = namespaces()
-    assert qwen == before[0] and inkling != before[1]
+    qwen, inkling, glimmer = namespaces()
+    assert qwen == before[0] and inkling != before[1] and glimmer == before[2]
     # visit_kernel -> qwen4.common -> megakernel.gemv
     with (package / "megakernel/gemv.py").open("a") as helper:
         helper.write("\n# New revision of the transitive device code.\n")
     assert namespaces()[0] != qwen
+    with (package / "megakernel/multi_gemv.py").open("a") as helper:
+        helper.write("\n# New revision of the block MMA helper.\n")
+    before_attention = namespaces()
+    assert before_attention[2] != glimmer
+    with (package / "glimmer/layer_attention.py").open("a") as helper:
+        helper.write("\n# New revision of the in-layer attention helper.\n")
+    after_attention = namespaces()
+    assert after_attention[:2] == before_attention[:2]
+    assert after_attention[2] != before_attention[2]

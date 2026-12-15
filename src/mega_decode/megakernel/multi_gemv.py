@@ -1,4 +1,4 @@
-"""Multi-token GEMVs on tensor cores (Inkling's multi-token launches and DSpark drafter): a
+"""Multi-token GEMVs on tensor cores: a
 32-row weight tile against up to eight GEMV input rows (tokens) per ``mma.sync.m16n8k16`` (bf16
 inputs, fp32 accumulators), the tokens as the MMA's N = 8 columns. Its geometry (``MMA_N``,
 ``BOX``, ``QBOX``, ``X_PAD``, ``DBUF_FLOATS``) lives in ``constants`` and its TMA boxes in
@@ -39,10 +39,10 @@ from cutlass import BFloat16, Float32, Int32, cute
 from cutlass.cute.nvgpu.warp import LdMatrix8x8x16bOp
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from .constants import MMA_N
+from .constants import MMA_N, ROWS, TILE_K
 from .formats import BF16, BLOCKS, MXFP8, NVFP4
 from .quant_gemv import mx_scale, mxfp8_bf16x8, nvfp4_bf16x8
-from .regmath import inline_asm, load_frag, load_words16
+from .regmath import inline_asm, load_frag, load_words16, swiglu
 
 # The tile row of MMA row g (of each 8-row half) per weight format, as the ``(shape, stride)``
 # of a layout of g (see the module docstring): bf16 0, 1, .. 7; NVFP4 0, 2, 4, 6, 1, 3, 5, 7;
@@ -218,3 +218,55 @@ def partial_sum(dbuf, row, token):
     for q in cutlass.range_constexpr(1, 4):
         v = v + dbuf[(q * 32 + row) * MMA_N + token]
     return v
+
+
+@cute.jit
+def dense_tile(
+    w,
+    x,
+    out,
+    tile,
+    groups: cutlass.Constexpr,
+    gate_up: cutlass.Constexpr,
+    db,
+    sync,
+    me,
+    k_unroll: cutlass.Constexpr = 1,
+):
+    """Project a contiguous BF16 token block into 32 output columns, returning the advanced ring.
+
+    All compute warps consume one WS stage per 256 input columns, or alternating gate/up
+    stages for SwiGLU. Each of the ceil(tokens / 8) groups reuses the same weights.
+    The caller schedules tiles and orders subsequent reads of out.
+    """
+    count = 2 if gate_up else 1
+    quarter = me.warp // 2
+    r0, r1 = tile_rows(me.warp, me.lane)
+    units = lane_units(quarter, me.lane)
+    # Pad the last MMA with a valid row; no padded column is stored.
+    tokens = x.shape[0]
+    rows = [cutlass.min(g * MMA_N + me.lane // 4, tokens - 1) for g in range(groups)]
+    acc = [[[Float32(0)] * 4 for _ in rows] for _ in range(count)]
+    for k in cutlass.range(x.shape[1] // TILE_K, unroll=k_unroll):
+        xs = [
+            [load_words16(x[row, None], k * TILE_K + unit * 8) for row in rows] for unit in units
+        ]
+        for i in cutlass.range_constexpr(count):
+            with w.consume() as stage:
+                boxes = stage.view("WS")
+                for j in cutlass.range_constexpr(len(units)):
+                    col = units[j] % 8 * 8
+                    a = load_words16(boxes[r0, None, quarter], col)
+                    b = load_words16(boxes[r1, None, quarter], col)
+                    for g in cutlass.range_constexpr(groups):
+                        acc[i][g] = mma_unit(acc[i][g], a, b, xs[j][g])
+    col = tile * ROWS + me.tid // MMA_N
+    for g in cutlass.range_constexpr(groups):
+        values = [finish(a[g], db, sync, me.warp, me.lane, me.tid) for a in acc]
+        t = g * MMA_N + me.tid % MMA_N
+        if t < tokens:
+            if cutlass.const_expr(gate_up):
+                out[t, col] = swiglu(values[0], values[1])
+            else:
+                out[t, col] = BFloat16(values[0])
+    return w

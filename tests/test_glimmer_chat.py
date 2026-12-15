@@ -1,0 +1,134 @@
+"""Glimmer's native target and DFlash through the shared chat driver."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from transformers import (
+    AutoTokenizer,
+    MuseGlimmerAssistantConfig,
+    MuseGlimmerAssistantModel,
+    MuseGlimmerConfig,
+    MuseGlimmerForConditionalGeneration,
+    MuseGlimmerTextConfig,
+    MuseGlimmerVisionConfig,
+)
+
+from mega_decode.glimmer import chat, ref
+from mega_decode.megakernel import chat as driver
+
+
+@pytest.fixture
+def checkpoint(tmp_path, monkeypatch, seed_cpu, requires_cuda):
+    if torch.cuda.get_device_capability() not in {(10, 0), (12, 1)}:
+        pytest.skip("Glimmer target requires SM100 or SM121")
+    rope = {"rope_type": "default", "rope_theta": 500000.0}
+    config = MuseGlimmerConfig(
+        text_config=MuseGlimmerTextConfig(
+            num_hidden_layers=4,
+            hidden_size=512,
+            intermediate_size=1024,
+            num_attention_heads=32,
+            num_key_value_heads=2,
+            head_dim=128,
+            sliding_window=19,
+            vocab_size=256,
+            eos_token_id=1,
+            bos_token_id=2,
+            rope_parameters=rope,
+        ),
+        vision_config=MuseGlimmerVisionConfig(
+            num_hidden_layers=1, hidden_size=64, intermediate_size=64, num_attention_heads=4
+        ),
+        out_hidden_size=64,
+        projector_hidden_size=64,
+    )
+    target = MuseGlimmerForConditionalGeneration._from_config(
+        config, dtype=torch.bfloat16, attn_implementation="eager"
+    )
+    target.save_pretrained(tmp_path)
+    draft = MuseGlimmerAssistantConfig(
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        target_layer_ids=[0, 2],
+        mask_token_id=255,
+        sliding_window=24,
+        rope_parameters=rope,
+    )
+    MuseGlimmerAssistantModel._from_config(draft, dtype=torch.bfloat16).save_pretrained(
+        tmp_path / "assistant"
+    )
+    tokenizer = SimpleNamespace(eos_token_id=1, convert_tokens_to_ids=lambda _: 2)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
+    monkeypatch.setattr(chat, "CHUNK", 13)
+    return tmp_path
+
+
+@pytest.mark.parametrize("width", [1, 2, 16])
+@torch.no_grad()
+def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
+    spec = width != 1
+    options = driver.ChatOptions(
+        "megakernel-spec" if spec else "megakernel",
+        max_len=128,
+        verify_tokens=width if spec else None,
+        reasoning_effort="high",
+    )
+    model = chat.load_chat_model(checkpoint, options)
+    live = driver.Chat(model)
+    model.stops = set()
+    driver.prepare(live, driver.GREEDY)
+    ids = list(range(23))
+    # Compare each captured step with host verification of the same block arithmetic.
+    run, token, rows = live.decoder(driver.GREEDY)
+    first = live.prefill(ids)[0].argmax().reshape(1)
+    token.copy_(first)
+    live.pos.fill_(len(ids) - 1)
+    if spec:
+        from mega_decode.glimmer.dflash import DFlash
+        from mega_decode.glimmer.runner import Target
+
+        cache = ref.Cache.empty(model.weights.config, model.max_len)
+        other = DFlash(checkpoint / "assistant", model.weights, model.max_len, width)
+        target = Target(model.weights, cache, width, other.taps)
+        for start in range(0, len(ids), chat.CHUNK):
+            chunk = torch.tensor(ids[start : start + chat.CHUNK], device="cuda")
+            _, features = ref.forward_tokens(model.weights, cache, chunk, start, taps=other.taps)
+            other.commit(features, torch.arange(start, start + len(chunk), device="cuda"))
+        anchor, pos = first, len(ids)
+        for _ in range(4):
+            positions = torch.arange(pos, pos + width, device="cuda")
+            drafts = other.propose(anchor, positions[:1])
+            scores, hidden = target(torch.cat((anchor, drafts)), positions[:1])
+            expected = scores.argmax(-1)
+            accepted = next(
+                (i for i, ok in enumerate((drafts == expected[:-1]).tolist()) if not ok), width - 1
+            )
+            other.commit(hidden, positions, last=positions[accepted : accepted + 1] - pos)
+            run()
+            count, *committed = rows[0].tolist()
+            assert count == accepted + 1
+            assert committed[:count] == expected[:count].tolist()
+            pos += count
+            anchor = expected[accepted : accepted + 1]
+            assert live.pos.item() == pos - 1 and token.item() == anchor.item()
+    else:
+        run()
+        assert live.pos.item() == len(ids) - 1 + driver.SYNC_EVERY
+        assert rows[:, 0].eq(1).all()
+    # A capped answer leaves speculative rows past the live prefix. The next turn
+    # must overwrite them and agree with a clean prefill at the same chunk boundaries.
+    live.restart()
+    reply = live.generate(ids, 3, driver.GREEDY, lambda *_: None)
+    followup = ids + reply.tokens + [65, 66]
+    resumed = live.generate(followup, 5, driver.GREEDY, lambda *_: None)
+    assert resumed.prompt_tokens == 2
+    live.restart()
+    live.prefill(followup[:-2])
+    assert live.generate(followup, 5, driver.GREEDY, lambda *_: None).tokens == resumed.tokens
+    sampled = live.generate(ids, 4, driver.Sampling(1.0, 8, 0.95), lambda *_: None)
+    assert len(sampled.tokens) == 4 and all(0 <= t < 256 for t in sampled.tokens)

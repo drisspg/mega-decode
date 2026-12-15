@@ -1,12 +1,13 @@
 # mega-decode
 
-Run [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) or
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) locally with
+Run [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini),
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), or
+[Muse Glimmer 30B](https://huggingface.co/meta-models/Muse-Glimmer-30B) locally with
 [Warpdrive](https://github.com/meta-pytorch/attention-gym/tree/f08d50c05b97aec0e47678ba146f576cbe7d06a4/attn_gym/warpdrive).
-Use either model from a terminal, a streaming HTTP client, or [Pi](https://pi.dev).
+Use any model from a terminal, a streaming HTTP client, or [Pi](https://pi.dev).
 
 mega-decode owns [Inkling](src/mega_decode/inkling), [Qwen4](src/mega_decode/qwen4),
-and their [shared decoder](src/mega_decode/megakernel). Attention Gym is pinned to
+[Glimmer](src/mega_decode/glimmer), and their [shared decoder](src/mega_decode/megakernel). Attention Gym is pinned to
 `f08d50c0` on `main` for Warpdrive and its attention kernels.
 
 This is a single-user example for one GPU. The model runs in the same Python process as
@@ -54,13 +55,14 @@ npm install -g @earendil-works/pi-coding-agent
 uv run --locked mega-decode pi --no-tools 'What is the capital of France?'
 ```
 
-Pi starts the model server and client together. Both Inkling and Qwen4 default to
+Pi starts the model server and client together. All three models default to
 131,072 context tokens in Pi. Override this with `pi --max-len N`.
 Run the interactive command **from the workspace you want Pi to edit**:
 
 ```bash
 uv run --project /path/to/mega-decode --locked mega-decode pi
 uv run --project /path/to/mega-decode --locked mega-decode --model qwen4 pi
+uv run --project /path/to/mega-decode --locked mega-decode --model glimmer pi
 ```
 
 Pi can run shell commands and change files with your permissions. Use a disposable
@@ -85,7 +87,7 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 ```
 
 This endpoint serves one conversation at a time and always streams SSE. It has no
-authentication. Don't expose it to the network. Both models fix sampling at startup:
+authentication. Don't expose it to the network. All three models fix sampling at startup:
 put `--temperature`, `--top-k` and `--top-p` **before** `generate`, `chat`, `serve` or
 `pi`. HTTP request fields `temperature`, `top_k` and `top_p` are ignored, including
 requests from Pi. Use `mega-decode --temperature 0 serve` for greedy decoding. Requests
@@ -176,6 +178,46 @@ The built-in profile uses 131,072 context tokens. For a local merged Inkling che
 local Inkling checkpoints default to 40,960 tokens.
 Packed weights use the megakernel, speculating when `mtp.safetensors` is present.
 Unpacked weights automatically use the PyTorch reference backend. All profiles require CUDA.
+
+## Muse Glimmer 30B
+
+Use the BF16 text decoder on a single DGX Spark (SM121) or SM100 GPU. The first
+speculative run downloads Meta's [target](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/1297fd7dfeac4598948a5d15886968435c81c2b7)
+(59.6 GB) and [DFlash assistant](https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant/tree/c676cce91658f9568aaf264a416211e2782735b7)
+(5.1 GB). The target shards include vision weights, but the loader skips those tensors.
+
+```bash
+uv run --locked mega-decode --model glimmer generate 'What is the capital of France?'
+uv run --locked mega-decode --model glimmer pi
+uv run --locked mega-decode --model glimmer serve
+```
+
+The default is a 131,072-token cache, high reasoning effort, temperature 1.0 and a
+16-token verify block. Set `--reasoning-effort` to low, medium, high or xhigh before
+the command. Use `--temperature 0` for greedy verification or `--backend megakernel`
+for single-token decode without the assistant. Pass `--verify-tokens 2` through
+`--verify-tokens 16` after the command to verify a shorter prefix or the full block.
+The assistant always denoises all 16 positions. With `--checkpoint DIR`, a local
+`DIR/assistant/` takes precedence over the pinned Hub assistant. The HTTP model ID
+is `muse-glimmer-30b`. Text and tool calls are supported; images and video are not.
+
+Prefill uses chunked FlashAttention. Decode uses one cooperative [Warpdrive
+launch](src/mega_decode/glimmer/layer.py) per target layer and per [DFlash
+noise layer](src/mega_decode/glimmer/dflash.py). Each layer keeps projections,
+attention, norms, residuals and the MLP in the same kernel. Embedding, vocabulary
+heads, acceptance and the assistant's context update run outside those layer
+kernels in the same CUDA graph. Each verification block commits context in two
+launches: tap projection with RMSNorm, then all five layers’ K/V projections with
+key normalization, RoPE and cache writes. Positive temperatures use rejection
+sampling against the target distribution. As with Inkling, filters default to off;
+`--top-k` and `--top-p` apply to both the drafter and the target.
+
+**Layer tuning.** For greedy 16-token verification at a fixed 2,048-token prefix,
+balancing the Q/K/V and gate tiles across CTAs, increasing the TMA ring from two
+to six stages and unrolling the K loop four ways reduced a full step on one B200
+from 27.44 to 21.41 ms. Spark keeps two stages and no K unroll: in isolation,
+its down projection streamed 234 GB/s of BF16 weights at two stages versus
+228 GB/s at five. These are effective weight rates, not DRAM counter readings.
 
 ## Qwen4-35B-A3B
 
@@ -586,8 +628,24 @@ The Qwen4 developer CLI exposes all eight backends, including `reference`, `torc
 for the options; omit `--prompt` for an interactive session. Use `--revision` there to
 override the default Hub snapshot. Use `mega-decode --model qwen4 serve` for HTTP.
 
-The [shared package notes](src/mega_decode/megakernel/AGENTS.md) describe the BF16 and quantized
-GEMVs, launch epochs, cache keys and speculative driver used by the model packages.
+### Reusing decoder primitives
+
+Choose the smallest device operation that matches the checkpoint. These CuTeDSL helpers
+run inside the caller's kernel, not as separate launches.
+
+| Operation | Shared primitive | Example |
+| --- | --- | --- |
+| Dense BF16 projection | [`multi_gemv.dense_tile`](src/mega_decode/megakernel/multi_gemv.py) consumes [`ring.load_boxes`](src/mega_decode/megakernel/ring.py) stages, with optional paired gate/up weights | [Glimmer target and DFlash](src/mega_decode/glimmer/layer.py) |
+| Uncapped BF16 SwiGLU | [`regmath.swiglu`](src/mega_decode/megakernel/regmath.py) rounds both inputs, SiLU and the product separately | [Qwen4 experts](src/mega_decode/qwen4/moe_kernel.py) and Glimmer |
+| BF16 dot products with custom layouts | [`multi_gemv.mma_unit`](src/mega_decode/megakernel/multi_gemv.py) takes two rows of packed A words and one of B | [Inkling draft QK](src/mega_decode/inkling/draft_backbone_kernel.py) and [Qwen4 indexed attention](src/mega_decode/qwen4/indexed_half.py) |
+| Split attention | [`attention.split_scales`](src/mega_decode/megakernel/attention.py) merges log2 softmax statistics | [Inkling draft attention](src/mega_decode/inkling/draft_backbone_kernel.py) |
+
+Keep the schedule, masking, cache updates and model-specific math in the family. For example,
+Inkling softcaps its gate and up projections, so it cannot substitute the uncapped SwiGLU.
+See the [shared package notes](src/mega_decode/megakernel/AGENTS.md) for launch epochs, cache
+keys and the speculative driver.
+
+### Validation
 
 Fused Qwen4 kernel tests run on SM100 or GB10; some staged tests require SM100. Tests that compare against Hugging Face also need
 Transformers with `qwen4_moe` (tested with source revision `cff9901b` on `PYTHONPATH` and

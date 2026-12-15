@@ -26,7 +26,7 @@ def test_model_import_boundaries():
     # The developer CLI's model_type dispatch is the one intended dynamic family import.
     for entry_point in FAMILIES.values():
         assert entry_point == "mega_decode.qwen4.chat", entry_point
-    families = {"qwen4", "inkling"}
+    families = {"qwen4", "inkling", "glimmer"}
     for source in PACKAGE.rglob("*.py"):
         owner = source.relative_to(PACKAGE).parts[0]
         for name in imports(source):
