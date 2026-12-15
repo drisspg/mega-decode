@@ -28,8 +28,10 @@ The fold rows (rank 256: one stage per tile) run on CUDA cores, as
 back to back.
 
 Roles as ``visit_kernel``: warp 8 ``load`` streams 32 x 256 weight stages (the GEMVs' as
-swizzled boxes, ``ring.swizzled_atom``; fold rows linear, with an evict-last L2 policy:
-every step rereads them), warps 0-7 ``compute`` (``DraftKernel.gemv``).
+swizzled boxes, ``ring.swizzled_atom``; fold rows linear), warps 0-7 ``compute``
+(``DraftKernel.gemv``). FOLD reuses its rows across drafts. Giving its 102 MB table
+normal rather than last eviction priority costs little in the drafter and speeds up the
+following verifier in GB200 T4/T8 speculative rounds.
 The launch is cooperative and every CTA's table rows are in dependency order.
 """
 
@@ -54,7 +56,7 @@ from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
     COMPUTE_WARPS,
-    EVICT_LAST,
+    EVICT_NORMAL,
     ROWS,
     ROWS_PER_WARP,
     SMEM_BYTES,
@@ -229,11 +231,11 @@ class DraftHeadKernel(DraftKernel):
                 w = load_boxes(w, p.tma[0], p.gmem[0], a, 0, state_tiles, "WS")
             elif op == LMHEAD:
                 w = load_boxes(w, p.tma[1], p.gmem[1], a, 0, h_tiles, "WS")
-                w = load_tiles(w, p.tma[2], p.gmem[2], a, 0, 1, "W", EVICT_LAST)
+                w = load_tiles(w, p.tma[2], p.gmem[2], a, 0, 1, "W", EVICT_NORMAL)
             elif op == FOLD:
                 ctas = cute.arch.grid_dim()[0]
                 for tile in cutlass.range(a, self.row_tiles, ctas, unroll=1):
-                    w = load_tiles(w, p.tma[2], p.gmem[2], tile, 0, 1, "W", EVICT_LAST)
+                    w = load_tiles(w, p.tma[2], p.gmem[2], tile, 0, 1, "W", EVICT_NORMAL)
             work.advance()
         return w, work
 

@@ -16,7 +16,9 @@ RED_VALUES = 16  # values a ``regmath.cta_sum`` slot reduces at once
 # Sleep between failed polls of a wait that spans other CTAs' work (``tagged.fetch``'s backoff).
 BACKOFF_NS = 100
 EVICT_FIRST = 0x12F0000000000000  # TMA L2 cache hint (CUTLASS CacheHintSm90::EVICT_FIRST)
-EVICT_LAST = 0x14F0000000000000  # TMA L2 cache hint (CUTLASS CacheHintSm90::EVICT_LAST)
+# PTX createpolicy.fractional.L2::evict_normal (CCCL __l2_interleave_normal_demote); not
+# CUTLASS CacheHintSm90::EVICT_NORMAL (0x1000000000000000).
+EVICT_NORMAL = 0x16F0000000000000
 LOG2E = 1.4426950408889634
 # Geometry shared by the multi-token GEMVs, TMA boxes and shared-memory plans.
 MMA_N = 8  # tokens per MMA
