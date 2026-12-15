@@ -18,7 +18,6 @@ from mega_decode.inkling.multi_tc_kernel import (
     InklingMultiTcVisitKernel,
 )
 
-from .inkling_tiny import requires_blackwell, requires_sm100_or_sm121  # noqa: F401
 from .test_inkling_megakernel_visit import (
     CONFIG,
     MLP_MAX_CHANGED,

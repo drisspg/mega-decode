@@ -1,0 +1,14 @@
+# mega-decode
+
+Decode megakernels for Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 30B (`src/mega_decode/{inkling,qwen4,glimmer}`), their [shared driver and its contracts](src/mega_decode/megakernel/AGENTS.md), and the `mega-decode` CLI, HTTP server and Pi launcher. To port a model, follow the [adding-megakernel-model skill](.agents/skills/adding-megakernel-model/SKILL.md).
+
+## Verify
+
+There is no hosted CI: these commands are the CI, run locally from the repository root (prefix each with `uv run --locked python -m tools.verify`).
+
+| Command | Checks | Run |
+|---|---|---|
+| `host [--transformers-src DIR]` | lockfile, ruff and every CPU test, GPUs hidden (about a minute; `host --help` lists what it needs); given DIR, the Hugging Face parity tests must run rather than skip | before every commit |
+| `device [TESTS]` | tests on one reserved SM100 GPU, where any skip fails but one for other hardware: GB10, a 148-SM B200 or a second GPU (`device --help` lists what a full run needs) | after changing code that a GPU test reaches |
+
+A change to numerics needs the GB200 fixture replays in `examples/` and a statement of what moved; a performance claim needs the skill's measurement definitions.

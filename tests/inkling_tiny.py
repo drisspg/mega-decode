@@ -1,6 +1,7 @@
 """The random tiny Inkling 2 Mini of the oracle's HF parity tests, saved in the checkpoint
 naming. Building it needs transformers' Inkling2Loop: ``tiny_models`` skips the calling test
 otherwise, so modules that only sometimes need it still collect without it.
+It also writes the tiny target's random DSpark drafter; ``conftest.py`` serves both as fixtures.
 
 The tiny shape keeps every structural feature: sliding and full layers, block boundaries inside
 and outside the loop, three passes with messages, a sliding window and relative extent a
@@ -18,25 +19,6 @@ from mega_decode.inkling.act_quant import DECLARATIONS
 from mega_decode.inkling.quant import random_checkpoint_experts
 from mega_decode.inkling.ref import load_inkling_weights
 from mega_decode.megakernel.formats import MXFP8, NVFP4
-
-
-def native_expert_target() -> bool:
-    from mega_decode.inkling.megakernel import supports_tcgen05
-
-    major, minor = torch.cuda.get_device_capability()
-    return supports_tcgen05(f"sm_{major}{minor}a")
-
-
-@pytest.fixture(scope="session")
-def requires_blackwell(requires_cuda) -> None:
-    if not native_expert_target():
-        pytest.skip("needs an Inkling tcgen05 target")
-
-
-@pytest.fixture(scope="session")
-def requires_sm100_or_sm121(requires_cuda) -> None:
-    if torch.cuda.get_device_capability() != (12, 1) and not native_expert_target():
-        pytest.skip("needs an Inkling tcgen05 target or SM121")
 
 
 def assert_relative_rms_within(
@@ -93,6 +75,71 @@ def tiny_models(path: Path):
         path, dtype=torch.bfloat16, attn_implementation="eager", experts_implementation="eager"
     )
     return hf.cuda().eval(), load_inkling_weights(path)
+
+
+HIDDEN, PADDED_VOCAB, VOCAB = 256, 512, 500  # the tiny target's
+TINY_VISITS = (1, 5, 9, 16)  # of the tiny target's 16 visits; 16 is its final state
+TINY_MTP = {
+    "hidden_size": HIDDEN, "num_hidden_layers": 3, "num_attention_heads": 4,
+    "num_key_value_heads": 2, "head_dim": 64, "intermediate_size": 512, "rms_norm_eps": 1e-6,
+    "rope_theta": 1e6, "local_layer_ids": [0, 2], "sliding_window_size": 4, "block_size": 8,
+    "markov_rank": 32, "markov_head_type": "rnn_hidden", "target_layer_ids": list(TINY_VISITS),
+    "q_bias": False, "o_bias": False,
+}  # fmt: skip
+PROMPT = 24
+
+
+def write_tiny_drafter(path: Path, mtp: dict, padded_vocab: int):
+    """A random drafter in ``mtp.safetensors``' naming, and its ``config.json``; skips the
+    test without safetensors."""
+    save_file = pytest.importorskip("safetensors.torch").save_file
+
+    hidden, rank = mtp["hidden_size"], mtp["markov_rank"]
+    q_dim = mtp["num_attention_heads"] * mtp["head_dim"]
+    kv_dim = mtp["num_key_value_heads"] * mtp["head_dim"]
+    ffn, layers = mtp["intermediate_size"], mtp["num_hidden_layers"]
+    generator = torch.Generator().manual_seed(0)
+
+    def matrix(rows, cols):
+        return torch.randn(rows, cols, generator=generator) * cols**-0.5
+
+    def norm(dim):
+        return 1 + 0.2 * torch.randn(dim, generator=generator)
+
+    tensors = {
+        "fuse_weight": torch.randn(layers + 1, len(mtp["target_layer_ids"]), generator=generator),
+        "mask_embed": torch.randn(hidden, generator=generator),
+        "norm.weight": norm(hidden),
+        "markov_head.dflare_norm.weight": norm(hidden),
+        "markov_head.hidden_out.weight": matrix(hidden, rank),
+        "markov_head.hidden_out.bias": 0.1 * torch.randn(hidden, generator=generator),
+        "markov_head.markov_w1.weight": torch.randn(padded_vocab, rank, generator=generator),
+        "markov_head.rnn_proj.weight": matrix(3 * rank, 2 * rank + 2 * hidden),
+        "markov_head.rnn_proj.bias": 0.1 * torch.randn(3 * rank, generator=generator),
+    }
+    for i in range(layers):
+        p, a = f"layers.{i}.", f"layers.{i}.self_attn."
+        tensors |= {
+            p + "input_layernorm.weight": norm(hidden),
+            p + "post_attention_layernorm.weight": norm(hidden),
+            p + "dflare_norm.weight": norm(hidden),
+            p + "mlp.gate_proj.weight": matrix(ffn, hidden),
+            p + "mlp.up_proj.weight": matrix(ffn, hidden),
+            p + "mlp.down_proj.weight": matrix(hidden, ffn),
+            a + "q_proj.weight": matrix(q_dim, hidden),
+            a + "k_proj.weight": matrix(kv_dim, hidden),
+            a + "v_proj.weight": matrix(kv_dim, hidden),
+            a + "k_proj_ctx.weight": matrix(kv_dim, hidden),
+            a + "v_proj_ctx.weight": matrix(kv_dim, hidden),
+            a + "o_proj.weight": matrix(hidden, q_dim),
+            a + "q_norm.weight": norm(mtp["head_dim"]),
+            a + "k_norm.weight": norm(mtp["head_dim"]),
+            a + "k_norm_ctx.weight": norm(mtp["head_dim"]),
+        }
+    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in tensors.items()},
+              str(path / "mtp.safetensors"))  # fmt: skip
+    config = {"mtp_config": mtp, "text_config": {"final_logit_softcapping": 30.0}}
+    (path / "config.json").write_text(json.dumps(config))
 
 
 def quantized_tiny_checkpoint(source: Path, path: Path, nvfp4_layers: int) -> Path:

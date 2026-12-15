@@ -69,12 +69,12 @@ def oracle(
     return taps, keys.transpose(1, 2), values.transpose(1, 2)
 
 
-@pytest.mark.usefixtures("seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory")
+@pytest.mark.usefixtures(
+    "seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory", "requires_b200"
+)
 @pytest.mark.parametrize("oversized", [False, True])
 @torch.no_grad()
 def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monkeypatch):
-    if torch.cuda.get_device_properties("cuda").multi_processor_count != 148:
-        pytest.skip("requires a 148-SM B200")
     config = MuseGlimmerTextConfig(
         num_hidden_layers=2,
         hidden_size=6656,

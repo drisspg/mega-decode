@@ -26,10 +26,7 @@ from mega_decode.inkling.visit_kernel import compile_visit_kernel
 from mega_decode.megakernel.formats import MXFP8, NVFP4
 from mega_decode.megakernel.launch import Launch
 
-from .inkling_tiny import (
-    assert_relative_rms_within,
-    requires_sm100_or_sm121,  # noqa: F401
-)
+from .inkling_tiny import assert_relative_rms_within
 
 pytestmark = pytest.mark.usefixtures(
     "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"

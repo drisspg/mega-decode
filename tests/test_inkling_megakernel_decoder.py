@@ -13,10 +13,7 @@ from mega_decode.inkling import ref
 from mega_decode.inkling.head_kernel import compile_head_kernel
 from mega_decode.inkling.megakernel import InklingHeadMegakernel
 
-from .inkling_tiny import (
-    assert_relative_rms_within,
-    requires_sm100_or_sm121,  # noqa: F401
-)
+from .inkling_tiny import assert_relative_rms_within
 from .test_inkling_megakernel_visit import CONFIG
 
 pytestmark = pytest.mark.usefixtures(

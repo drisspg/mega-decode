@@ -13,10 +13,12 @@ import torch
 
 from mega_decode.qwen4 import mtp, ref
 
+from .skips import NEEDS_QWEN4_SOURCE
+
 
 def transformers_qwen4() -> ModuleType:
     if find_spec("transformers.models.qwen4_moe") is None:
-        pytest.skip("needs the Qwen4 modeling source from transformers cff9901b on PYTHONPATH")
+        pytest.skip(NEEDS_QWEN4_SOURCE)
     return import_module("transformers.models.qwen4_moe.modeling_qwen4_moe")
 
 
@@ -58,7 +60,6 @@ def tiny_hf_model():
 
 def force_torch_gdn(monkeypatch: pytest.MonkeyPatch) -> None:
     """Bypass HF's dispatch to installed FLA/causal-conv1d for the duration of the test."""
-    monkeypatch.setenv("USE_HUB_KERNELS", "0")
     modeling = transformers_qwen4()
     for name in (
         "torch_chunk_gated_delta_rule",

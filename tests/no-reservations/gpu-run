@@ -1,0 +1,8 @@
+#!/bin/sh
+# The gpu-run tests find: verify's gates put this directory first on PATH before pytest starts,
+# and tests/__init__.py before any other repository code runs. It reserves nothing, fails, and
+# records the call in the file GPU_RUN_CALLS names, where tests/conftest.py fails the test
+# phase that ran it.
+if [ -n "$GPU_RUN_CALLS" ]; then echo "gpu-run $*" >> "$GPU_RUN_CALLS"; fi
+echo 'a test ran gpu-run' >&2
+exit 2

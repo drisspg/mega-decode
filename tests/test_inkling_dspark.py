@@ -2,11 +2,9 @@
 
 The tests run a random tiny drafter, loaded from its checkpoint naming, and the speculative loop
 over the random tiny target of the oracle's HF parity tests (``inkling_tiny``; only those tests
-need transformers' Inkling2Loop). ``test_inkling_spec`` runs the checkpoint.
+need transformers' Inkling2Loop). ``test_inkling_spec`` runs them through ``SpecStep``.
 """
 
-import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,82 +21,11 @@ from mega_decode.inkling.dspark import (
 )
 from mega_decode.inkling.ref import InklingCache, forward_tokens
 
-from .inkling_tiny import tiny_models
+from .inkling_tiny import HIDDEN, PADDED_VOCAB, PROMPT, TINY_MTP, TINY_VISITS, VOCAB
 
 pytestmark = [
     pytest.mark.usefixtures("release_cuda_memory"),
 ]
-
-HIDDEN, PADDED_VOCAB, VOCAB = 256, 512, 500  # the tiny target's
-TINY_VISITS = (1, 5, 9, 16)  # of the tiny target's 16 visits; 16 is its final state
-TINY_MTP = {
-    "hidden_size": HIDDEN, "num_hidden_layers": 3, "num_attention_heads": 4,
-    "num_key_value_heads": 2, "head_dim": 64, "intermediate_size": 512, "rms_norm_eps": 1e-6,
-    "rope_theta": 1e6, "local_layer_ids": [0, 2], "sliding_window_size": 4, "block_size": 8,
-    "markov_rank": 32, "markov_head_type": "rnn_hidden", "target_layer_ids": list(TINY_VISITS),
-    "q_bias": False, "o_bias": False,
-}  # fmt: skip
-PROMPT = 24
-
-
-def write_tiny_drafter(path: Path, mtp: dict, padded_vocab: int):
-    """A random drafter in ``mtp.safetensors``' naming, and its ``config.json``; skips the
-    test without safetensors."""
-    save_file = pytest.importorskip("safetensors.torch").save_file
-
-    hidden, rank = mtp["hidden_size"], mtp["markov_rank"]
-    q_dim = mtp["num_attention_heads"] * mtp["head_dim"]
-    kv_dim = mtp["num_key_value_heads"] * mtp["head_dim"]
-    ffn, layers = mtp["intermediate_size"], mtp["num_hidden_layers"]
-    generator = torch.Generator().manual_seed(0)
-
-    def matrix(rows, cols):
-        return torch.randn(rows, cols, generator=generator) * cols**-0.5
-
-    def norm(dim):
-        return 1 + 0.2 * torch.randn(dim, generator=generator)
-
-    tensors = {
-        "fuse_weight": torch.randn(layers + 1, len(mtp["target_layer_ids"]), generator=generator),
-        "mask_embed": torch.randn(hidden, generator=generator),
-        "norm.weight": norm(hidden),
-        "markov_head.dflare_norm.weight": norm(hidden),
-        "markov_head.hidden_out.weight": matrix(hidden, rank),
-        "markov_head.hidden_out.bias": 0.1 * torch.randn(hidden, generator=generator),
-        "markov_head.markov_w1.weight": torch.randn(padded_vocab, rank, generator=generator),
-        "markov_head.rnn_proj.weight": matrix(3 * rank, 2 * rank + 2 * hidden),
-        "markov_head.rnn_proj.bias": 0.1 * torch.randn(3 * rank, generator=generator),
-    }
-    for i in range(layers):
-        p, a = f"layers.{i}.", f"layers.{i}.self_attn."
-        tensors |= {
-            p + "input_layernorm.weight": norm(hidden),
-            p + "post_attention_layernorm.weight": norm(hidden),
-            p + "dflare_norm.weight": norm(hidden),
-            p + "mlp.gate_proj.weight": matrix(ffn, hidden),
-            p + "mlp.up_proj.weight": matrix(ffn, hidden),
-            p + "mlp.down_proj.weight": matrix(hidden, ffn),
-            a + "q_proj.weight": matrix(q_dim, hidden),
-            a + "k_proj.weight": matrix(kv_dim, hidden),
-            a + "v_proj.weight": matrix(kv_dim, hidden),
-            a + "k_proj_ctx.weight": matrix(kv_dim, hidden),
-            a + "v_proj_ctx.weight": matrix(kv_dim, hidden),
-            a + "o_proj.weight": matrix(hidden, q_dim),
-            a + "q_norm.weight": norm(mtp["head_dim"]),
-            a + "k_norm.weight": norm(mtp["head_dim"]),
-            a + "k_norm_ctx.weight": norm(mtp["head_dim"]),
-        }
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in tensors.items()},
-              str(path / "mtp.safetensors"))  # fmt: skip
-    config = {"mtp_config": mtp, "text_config": {"final_logit_softcapping": 30.0}}
-    (path / "config.json").write_text(json.dumps(config))
-
-
-@pytest.fixture(scope="module")
-def tiny_drafter_dir(tmp_path_factory):
-    path = tmp_path_factory.mktemp("tiny_dspark")
-    write_tiny_drafter(path, TINY_MTP, PADDED_VOCAB)
-    return path
 
 
 @pytest.fixture(scope="module")
@@ -247,14 +174,6 @@ def assert_near_greedy(weights, prompt: torch.Tensor, tokens: list[int], tol: fl
         gap = (logits.max() - logits[token]).item()
         assert gap <= tol, f"token {i}: {gap} below the top logit"
         logits = forward_tokens(weights, prompt.new_tensor([token]), prompt.numel() + i, cache)
-
-
-@pytest.fixture(scope="module")
-def tiny_target(tmp_path_factory):
-    """The tiny target's weights and a random prompt."""
-    _, weights = tiny_models(tmp_path_factory.mktemp("tiny_inkling"))
-    prompt = torch.randint(VOCAB, (PROMPT,), generator=torch.Generator().manual_seed(1))
-    return weights, prompt.cuda()
 
 
 @torch.no_grad()

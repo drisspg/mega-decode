@@ -39,11 +39,11 @@ def oracle(model: MuseGlimmerAssistantModel, x: torch.Tensor, cache: ref.Cache, 
     return out.last_hidden_state[0], k.transpose(1, 2), v.transpose(1, 2)
 
 
-@pytest.mark.usefixtures("seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory")
+@pytest.mark.usefixtures(
+    "seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory", "requires_b200"
+)
 @torch.no_grad()
 def test_draft_replay_after_rejection():
-    if torch.cuda.get_device_properties("cuda").multi_processor_count != 148:
-        pytest.skip("requires a 148-SM B200")
     # Two layers exercise both the next-layer QKV hints and the last-layer guard.
     config = MuseGlimmerAssistantConfig(num_hidden_layers=2, target_layer_ids=[0])
     tokens, window = config.block_size, config.sliding_window

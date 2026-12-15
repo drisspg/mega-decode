@@ -32,8 +32,6 @@ from mega_decode.megakernel.constants import COMPUTE_THREADS
 from mega_decode.megakernel.formats import BLOCK_COLUMNS, MXFP8, NVFP4
 from mega_decode.megakernel.regmath import red_layout
 
-from .inkling_tiny import requires_sm100_or_sm121  # noqa: F401
-
 pytestmark = pytest.mark.usefixtures("requires_sm100_or_sm121", "release_cuda_memory")
 
 THREADS = 128

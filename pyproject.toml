@@ -28,6 +28,7 @@ mega-decode = "mega_decode.cli:app"
 
 [dependency-groups]
 dev = [
+    "perfetto>=0.59.1",
     "pyelftools>=0.33",
     "pytest",
     "pytest-xdist",
@@ -39,6 +40,13 @@ environments = ["sys_platform == 'linux' and (platform_machine == 'aarch64' or p
 
 [tool.hatch.metadata]
 allow-direct-references = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# A hung kernel or socket fails its own test with every thread's stack, even inside a CUDA
+# call; xdist replaces the worker.
+faulthandler_timeout = 900
+faulthandler_exit_on_timeout = true
 
 [tool.ruff]
 line-length = 99

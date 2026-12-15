@@ -334,7 +334,7 @@ def test_glimmer_launch(launch, command):
 
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
-def test_glimmer_pi_named_effort(effort):
+def test_glimmer_pi_named_effort(sm100_host, effort):
     _, level = cli.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
     assert level == effort
 

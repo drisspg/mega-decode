@@ -9,8 +9,6 @@ import torch
 from mega_decode.inkling import ref
 from mega_decode.inkling.megakernel import InklingHeadMegakernel
 
-from .inkling_tiny import requires_sm100_or_sm121  # noqa: F401
-
 
 @pytest.mark.usefixtures("requires_sm100_or_sm121", "fp32_bf16_matmul_reductions")
 @torch.no_grad()

@@ -618,9 +618,7 @@ def test_fast_greedy_decode_matches_oracle_and_graph_replay(requires_cuda):
 
 
 @torch.no_grad()
-def test_spark_grouped_mm_reads_changed_offsets(requires_cuda):
-    if torch.cuda.get_device_capability() != (12, 1):
-        pytest.skip("requires GB10")
+def test_spark_grouped_mm_reads_changed_offsets(requires_gb10):
     # Integer inputs make the BF16 result exact, even with a different reduction tree.
     x = (
         torch.arange(64, device="cuda", dtype=torch.bfloat16)
@@ -639,9 +637,7 @@ def test_spark_grouped_mm_reads_changed_offsets(requires_cuda):
 
 
 @torch.no_grad()
-def test_spark_chunked_prefill_resumes_into_decode(requires_cuda, monkeypatch):
-    if torch.cuda.get_device_capability() != (12, 1):
-        pytest.skip("requires GB10")
+def test_spark_chunked_prefill_resumes_into_decode(requires_gb10, monkeypatch):
     weights = tiny_weights()
     config = weights.config
     monkeypatch.setattr(prefill, "SPARK_CHUNK", 512)
@@ -662,9 +658,7 @@ def test_spark_chunked_prefill_resumes_into_decode(requires_cuda, monkeypatch):
 
 
 @torch.no_grad()
-def test_spark_fp8_matches_expanded_weights_across_replay(requires_cuda):
-    if torch.cuda.get_device_capability() != (12, 1):
-        pytest.skip("requires GB10")
+def test_spark_fp8_matches_expanded_weights_across_replay(requires_gb10):
     cfg = replace(tiny_weights().config, hidden_size=256, moe_intermediate_size=128)
     source = ref.random_weights(cfg)
     fp8, expanded = [], []

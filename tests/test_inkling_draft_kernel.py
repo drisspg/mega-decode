@@ -23,10 +23,7 @@ from mega_decode.inkling.dspark import (
 from mega_decode.inkling.ref import InklingConfig, rms_norm
 from mega_decode.megakernel import sampling
 
-from .inkling_tiny import (
-    assert_relative_rms_within,
-    requires_sm100_or_sm121,  # noqa: F401
-)
+from .inkling_tiny import assert_relative_rms_within
 
 pytestmark = pytest.mark.usefixtures(
     "requires_sm100_or_sm121", "fp32_bf16_matmul_reductions", "release_cuda_memory"

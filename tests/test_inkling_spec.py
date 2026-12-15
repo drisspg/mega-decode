@@ -25,14 +25,7 @@ from mega_decode.inkling.spec import (
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 from mega_decode.megakernel.spec import SpecStep
 
-# The tiny drafter and the tiny target of the oracle's HF parity tests (only tests that take
-# tiny_target need transformers' Inkling2Loop).
-from .test_inkling_dspark import (  # noqa: F401
-    PROMPT,
-    TINY_VISITS,
-    tiny_drafter_dir,
-    tiny_target,
-)
+from .inkling_tiny import PROMPT, TINY_VISITS
 from .test_megakernel_spec import step_runner
 
 pytestmark = [
@@ -82,7 +75,7 @@ def device_decode(
 
 
 @torch.no_grad()
-def test_spec_step_decodes_the_host_loop(tiny_target, tiny_drafter_dir):  # noqa: F811
+def test_spec_step_decodes_the_host_loop(tiny_target, tiny_drafter_dir):
     """On the random tiny target and drafter, the device step at the chat's default ``k``, eager
     and replayed from a CUDA graph, commits the tokens and accepted counts of
     ``speculative_generate``'s host loop with the same verify forward (``TorchTargetBlock``'s:

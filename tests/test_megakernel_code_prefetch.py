@@ -28,9 +28,7 @@ from mega_decode.megakernel.code_prefetch import (
 
 
 @pytest.fixture
-def prefetch_capability() -> tuple[int, int]:
-    if torch.version.cuda is None or not torch.cuda.is_available():
-        pytest.skip("code prefetch requires CUDA")
+def prefetch_capability(requires_cuda) -> tuple[int, int]:
     capability = torch.cuda.get_device_capability()
     if capability < (8, 0):
         pytest.skip("code prefetch requires SM80+")

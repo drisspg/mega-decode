@@ -107,11 +107,10 @@ def test_target_kv_replaces_recursive_draft_kv_on_rewind():
 
 
 @torch.no_grad()
-def test_checkpoint_forward_matches_sglang_fusion_and_hf_eager_decoder(tmp_path, monkeypatch):
+def test_checkpoint_forward_matches_sglang_fusion_and_hf_eager_decoder(tmp_path):
     """SGLang qwen4_exp_mtp.py:78-120's HC fusion feeding actual upstream torch decoder
     modules. Exercise the released mtp.* checkpoint names, without storing/loading a target.
     """
-    monkeypatch.setenv("USE_HUB_KERNELS", "0")
     modeling = transformers_qwen4()
     from safetensors.torch import save_file
     from transformers import AutoModelForCausalLM

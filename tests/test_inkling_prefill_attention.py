@@ -9,8 +9,6 @@ import torch.nn.functional as F
 from mega_decode.inkling import ref
 from mega_decode.inkling.prefill_attention import flex_attend
 
-from .inkling_tiny import requires_sm100_or_sm121  # noqa: F401
-
 
 def _oracle(q, keys, values, rel_logits, sinks, full):
     """FP64 SDPA over the entire prefix, with the sink as an extra zero K/V pair."""

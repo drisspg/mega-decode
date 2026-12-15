@@ -28,7 +28,6 @@ from mega_decode.inkling.multi_tc_kernel import (
 )
 from mega_decode.megakernel.formats import NVFP4
 
-from .inkling_tiny import requires_blackwell, requires_sm100_or_sm121  # noqa: F401
 from .test_inkling_megakernel_visit import (
     CACHE_ULPS,
     CONFIG,

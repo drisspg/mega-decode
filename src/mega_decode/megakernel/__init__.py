@@ -1,3 +1,3 @@
 """The model-agnostic pieces of the warpdrive decode megakernels, which a model's kernels and
-runners compose. ``AGENTS.md`` here lists the modules and states what belongs in the package
-and how to add a model."""
+runners compose. Module docstrings specify each one, ``AGENTS.md`` here the contracts between
+them, and the adding-megakernel-model skill how to add a model."""

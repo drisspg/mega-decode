@@ -61,9 +61,11 @@ def checkpoint(tiny_model, tmp_path):
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @torch.no_grad()
-def test_eager_chunks_and_decode_match_transformers(tiny_model, checkpoint, device, monkeypatch):
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("needs CUDA")
+def test_eager_chunks_and_decode_match_transformers(
+    tiny_model, checkpoint, device, monkeypatch, request
+):
+    if device == "cuda":
+        request.getfixturevalue("requires_cuda")
     tiny_model.to(device)
     # Exercise multi-block pinned transfers, including a partial final block.
     monkeypatch.setattr(ref, "STAGE_ELEMENTS", 1300)

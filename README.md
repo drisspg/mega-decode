@@ -264,18 +264,21 @@ See Warpdrive's [warp roles](https://github.com/meta-pytorch/attention-gym/blob/
 and [compile cache](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/cache.md)
 for how the kernels overlap loads with computation and reuse compiled code.
 
+There is no hosted CI. Run the checks locally from the repository root:
+
 ```bash
-uv run --locked pytest tests/test_app.py -q  # CLI and Pi launcher, no model or GPU needed
-uv run --locked pytest tests -n 6 -q
-uv run --locked ruff check src tests examples
-uv run --locked ruff format --check src tests examples
+uv run --locked python -m tools.verify host    # lockfile, ruff and every CPU test, GPUs hidden
+uv run --locked python -m tools.verify device --transformers-src DIR  # every test on one reserved SM100 GPU; only tests for other hardware may skip
 ```
 
+[AGENTS.md](AGENTS.md) lists the commands.
+
 Fused Qwen4 tests run on SM100 or GB10; some staged tests require SM100.
-The Qwen4 Hugging Face comparisons skip unless Transformers provides `qwen4_moe`.
-For these tests, put the `src` directory of a compatible Transformers checkout on
-`PYTHONPATH` and set `USE_HUB_KERNELS=0`. For a real-checkpoint smoke test, use
-the no-tools Pi commands above.
+The Qwen4 Hugging Face comparisons need the `src` directory of Transformers at revision
+`cff9901b` (`--transformers-src` for `tools.verify host` or `device`), and the tokenizer
+tests need each family's tokenizer and chat template in the Hugging Face cache; the CLI
+tests need neither, nor real weights. For a real-checkpoint smoke test, use the no-tools
+Pi commands above.
 
 <details>
 <summary>Checkpoints, benchmarks and replay checks</summary>
@@ -331,7 +334,7 @@ No checkpoint is needed. Run the [inspector](examples/inspect_glimmer_layer.py)
 from the checkout on an idle GPU. Pick a new directory for each capture:
 
 ```bash
-timeout -k 5s 20m uv run --locked --with perfetto python -m examples.inspect_glimmer_layer glimmer-traces --capture
+timeout -k 5s 20m uv run --locked python -m examples.inspect_glimmer_layer glimmer-traces --capture
 ```
 
 Open **`glimmer-traces/packed/waits.html`** locally. Drag across time to zoom,
@@ -380,7 +383,7 @@ none of the selected CTAs belong to a grid, its detail files are omitted.
 The HTML views keep all CTAs selectable:
 
 ```bash
-uv run --locked --with perfetto python -m examples.inspect_glimmer_layer glimmer-traces --cta 71 --cta 72 --min-wait-ns 256
+uv run --locked python -m examples.inspect_glimmer_layer glimmer-traces --cta 71 --cta 72 --min-wait-ns 256
 ```
 
 Reserve the GPU before capture (for example, prefix the command with `gpu-run --timeout 30 auto --`
@@ -414,5 +417,6 @@ keys and the speculative driver.
 
 ## License
 
-The Pi model template and token-rate extension are adapted from
-[Attention Gym](https://github.com/meta-pytorch/attention-gym/tree/f08d50c05b97aec0e47678ba146f576cbe7d06a4/attn_gym/warpdrive/examples/inkling_megakernel/pi) under the [BSD 3-Clause license](LICENSE).
+The Pi model template and token-rate extension are adapted from Attention Gym's
+`attn_gym/warpdrive/examples/inkling_megakernel/pi` at [f08d50c0](https://github.com/meta-pytorch/attention-gym/commit/f08d50c05b97aec0e47678ba146f576cbe7d06a4) under the
+[BSD 3-Clause license](LICENSE).

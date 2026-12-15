@@ -35,11 +35,9 @@ def test_draft_argmax_ties_nans_and_padding():
     assert heads.draft_argmax(raw).tolist() == [511, 600, 1026, 0]
 
 
-@pytest.mark.usefixtures("seed_torch")
+@pytest.mark.usefixtures("seed_torch", "requires_sm100")
 @torch.no_grad()
 def test_b200_heads_replay_bitwise():
-    if torch.cuda.get_device_properties("cuda").multi_processor_count != 148:
-        pytest.skip("requires a 148-SM B200")
     c = ref.MuseGlimmerTextConfig()
     draft = ref.MuseGlimmerAssistantConfig()
     h = c.hidden_size
@@ -95,7 +93,7 @@ def test_softcap_replay_all_bf16_encodings():
     assert torch.equal(actual, expected)
 
 
-@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires a noncurrent CUDA device")
+@pytest.mark.usefixtures("requires_two_gpus")
 def test_triton_launches_follow_input_device():
     device = torch.device("cuda", 1)
     c = ref.MuseGlimmerTextConfig()

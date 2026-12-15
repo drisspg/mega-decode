@@ -102,8 +102,4 @@ source dependency. For a device-code move, compare the uncached emitted PTX befo
 for a runner change, replay each affected family on supported hardware. Document the family's
 invocation and limits in `README.md` and new shared contracts in the package notes.
 
-```bash
-uv run --locked ruff check src tests examples
-uv run --locked ruff format --check src tests examples
-uv run --locked pytest -n 6 tests/test_megakernel_package.py tests/test_megakernel_cache.py tests/test_app.py
-```
+Run the [verify commands](../../../AGENTS.md#verify) that apply to the change.

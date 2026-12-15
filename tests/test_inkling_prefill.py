@@ -9,7 +9,6 @@ import torch
 from mega_decode.inkling import chat, prefill, quant, ref
 from mega_decode.megakernel.formats import MXFP8, NVFP4
 
-from .inkling_tiny import requires_sm100_or_sm121  # noqa: F401
 from .test_inkling_quant import fp64_experts_out, random_layer
 from .test_megakernel_spec import ScriptedDrafter, ScriptedTarget, target_next
 
