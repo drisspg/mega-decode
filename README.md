@@ -193,7 +193,42 @@ Use `--backend megakernel` for single-token Warpdrive decode or
 On **SM100**, the BF16 checkpoint alone is about 106 GB; leave GPU memory for the caches
 and workspace as well. Use the same `uv sync --locked` setup as above. The first SM100 run
 fetches the [pinned BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb)
-and compiles the kernels. To use a local snapshot, put `--checkpoint DIR` before the command.
+and compiles the kernels. To use the official FP8 snapshot instead, put its local directory
+before `generate`, `chat`, `serve` or `pi`:
+
+```bash
+uv run --locked mega-decode --model qwen4 --checkpoint /path/to/Qwen4-35B-A3B-FP8 generate 'Explain speculative decoding in two sentences.'
+```
+
+**GB200 decode uses W8A8 for the routed experts.** The plain decoder, speculative verifier
+and MTP drafter read packed E4M3 weights with one FP32 scale per 128 × 128 block. Both
+expert inputs (gate/up and down) are rounded to E4M3 per token and 128 columns. The dot
+products use those quantized values with FP32 accumulation and scaling. The single-token
+kernel widens codes exactly to BF16 for CUDA-core FMAs. The verifier issues E4M3-operand
+warp MMA in PTX; on SM100 the assembler widens to FP16 tensor-core MMA. Neither path uses
+native FP8 `tcgen05`. The router, shared expert, attention and output head remain BF16;
+the n-gram embedding scales only the rows it gathers. The MTP expert layer stays packed.
+
+**Batched prefill is weight-only (W8A16) on both architectures.** It reconstructs each
+expert projection for a BF16 grouped matmul without a second resident copy of the model.
+On GB200 a short prompt or resumed suffix can instead replay the decode graph; this uses
+W8A8. The two prefill paths can therefore return different logits by design.
+
+On one GB200, greedy decoding over four fixed prompts took **2.154 ms per committed token
+plain and 1.397 ms speculative**, versus **2.175 and 1.667 ms** with the BF16 checkpoint.
+The plain difference is small; the speculative gain includes both faster steps and more
+accepted tokens. With a 524,288-token cache, W8A16 batched prefill processed 22.2k / 63.5k /
+62.4k input tokens/s at 2K / 8K / 32K, versus 20.9k / 71.8k / 68.1k for BF16. The 2K
+ordering varied across runs. At 32K, peak allocated GPU memory fell from **120.78 to 71.53 GiB**.
+
+On 521 teacher-forced predictions (390 distinct contexts), plain / three-token verification
+matched native HF FP8's top token on **503 / 500** rows (mean KL from HF: 0.0291 / 0.0285
+nats), and their respective BF16 backends on **504 / 495**. Even with the same BF16 weights,
+plain and verify agree on only 375 of the 390 distinct contexts. These figures check for
+regressions, not general model quality or bitwise parity. The [FP8 measurements](examples/qwen4_fp8_gb200.json)
+include raw timing rounds, per-continuation scores and seed margins.
+
+Other examples using the default checkpoint:
 
 ```bash
 uv run --locked mega-decode --model qwen4 generate 'Explain speculative decoding in two sentences.'
@@ -252,7 +287,8 @@ like rejected drafts). Longer suffixes, suffixes too close to the cache end to p
 developer backends (`reference`, `torch`, `spec-torch`, `spark`, `staged`, `visit`) use
 [token-batched prefill](src/mega_decode/qwen4/prefill.py) in chunks of up to 8,192 tokens
 on GB10 or 16,384 on SM100. GB10 chunks of 32 tokens or more use FlexGEMM with
-PyTorch's bundled QuACK backend for both grouped expert projections.
+PyTorch's bundled QuACK backend for both grouped expert projections. For FP8 checkpoints
+these are grouped **BF16** matmuls after block scaling, not native block-scaled FP8 matmuls.
 
 In token-batched prefill, dense projections use BF16 matrix multiplies; routed tokens are
 sorted by expert for two grouped GEMMs, and each token's eight routed contributions are
@@ -558,7 +594,8 @@ Transformers with `qwen4_moe` (tested with source revision `cff9901b` on `PYTHON
 Use the no-tools Pi commands above for a real-checkpoint smoke test. To benchmark one
 fixed-position decode step instead of a generated reply, run
 `uv run --locked python -m mega_decode.qwen4.bench --schedule megakernel --json-out qwen4.json`
-on an SM100 with the checkpoint.
+on an SM100 with the checkpoint. With an FP8 checkpoint, `torch_w8a16` is the captured
+weight-only timing baseline. The W8A8 parity oracle runs separately, outside the timer.
 
 The Pi model template and token-rate extension are adapted from
 [Attention Gym](https://github.com/meta-pytorch/attention-gym/tree/f08d50c05b97aec0e47678ba146f576cbe7d06a4/attn_gym/warpdrive/examples/inkling_megakernel/pi) under the [BSD 3-Clause license](LICENSE).
