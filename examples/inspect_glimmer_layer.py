@@ -21,15 +21,17 @@ from examples.trace_glimmer_layer import CTAS, make_op
 from mega_decode.megakernel.iket import add_phase_tracks, read_grid, recorded_roles, timeline_html
 
 
-def check_channels(ranges: list[Range], op: WarpSpecialized, size: int) -> None:
+def check_channels(ranges: list[Range], op: WarpSpecialized, epochs: list[Counter[str]]) -> None:
     """Missing wait markers can shift all later epoch arrows on that CTA."""
     counts = Counter((r.cta[0], r.warp, r.name) for r in ranges)
     for name, channel in op._ws_chans.items():
         ((producer, _),) = channel.producers
         readers = [w for role, _ in channel.consumers for w in role.warps if w != 0]
-        for c in range(size):
+        for c, expected in enumerate(epochs):
             sent = counts[c, producer.first_warp, name + ".acquire"]
-            if not sent or any(sent != counts[c, w, name + ".wait"] for w in readers):
+            if sent != expected[name] or any(
+                sent != counts[c, w, name + ".wait"] for w in readers
+            ):
                 raise ValueError(f"Missing or unmatched {name} epochs on CTA {c}")
 
 
@@ -102,7 +104,7 @@ def main(
         for mode in ("roles", "waits"):
             (raw,) = (folder / mode).glob("*.trace.json")
             op = make_op(variant, mode)
-            schedule = predict(variant, trace_waits=op.trace_waits)
+            schedule, epochs = predict(variant, trace_waits=op.trace_waits)
             names = {item.kind for item in schedule[0]}
             # Divergent polling can split the IKET range stack on warp zero.
             # Do not reconstruct its child intervals or count them as waits.
@@ -110,7 +112,7 @@ def main(
             phases = [r for r in ranges if r.warp == 1 and r.name in names]
             detail = [r for r in ranges if show_detail(r, names, min_wait_ns)]
             if mode == "waits":
-                check_channels(ranges, op, size)
+                check_channels(ranges, op, epochs)
             page = timeline_html(
                 f"Glimmer · {variant} · {mode} · W1 phases",
                 phases,
@@ -129,7 +131,7 @@ def main(
                     )
             else:
                 representatives = [r for r in ranges if r.warp not in range(2, 8)]
-                print("Marked waits, one warp per role (not additive):")
+                print("One warp per role; 'work' means outside marked waits, not utilization:")
                 print(role_summary(representatives))
             path = folder / f"{mode}.pftrace"
             if not ctas:

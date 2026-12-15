@@ -110,14 +110,20 @@ def detail_tracks(
         if local:
             if [r.name for r in local] != names:
                 raise ValueError(f"Incomplete phase sequence on warp {warp}")
-            owners = {r: row[slot] for slot, r in contained_ranges(local, ranges)}
-            # A zero-duration phase can share its start with the following phase.
-            owners.update(zip(local, row, strict=True))
+            parents, ids = local, row
         else:
             tiles = [r for r in ranges if r.name == shared_tile]
             if tiles and len(tiles) != len(tile_slots):
                 raise ValueError(f"Mismatched shared tile count on warp {warp}")
-            owners = {r: row[tile_slots[j]] for j, r in contained_ranges(tiles, ranges)}
+            parents, ids = tiles, [row[slot] for slot in tile_slots] if tiles else []
+        # At a shared timestamp a point could belong to either adjacent region
+        # or neither. Only the parent markers themselves have unambiguous IDs.
+        owners = {
+            r: ids[j]
+            for j, r in contained_ranges(parents, ranges)
+            if r.duration_ns or parents[j].start_ns < r.start_ns < parents[j].end_ns
+        }
+        owners.update(zip(parents, ids, strict=True))
         lanes = defaultdict(list)
         for r in ranges:
             lane = "phases" if r.name in names else r.name

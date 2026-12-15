@@ -347,7 +347,8 @@ captures, not the file you open. It estimates when inputs become available
 and how long each wave of BF16 tiles takes. It does not simulate individual
 loads or predict uninstrumented latency. **Both** puts the prediction above
 the measurement. Hover for **Typical**, the median duration in this capture
-for CTAs with the same modeled assignment across the layer.
+for CTAs with the same modeled assignment across the layer, including
+which projections they own and which handoffs issue prefetches.
 
 - **`roles.html`** shows the lighter capture without channel wait markers.
   Use this view first. Adding wait markers can move time from gaps into
@@ -374,7 +375,9 @@ for CTAs with the same modeled assignment across the layer.
 
 Rebuild views without a GPU by omitting `--capture`. Select detailed Perfetto
 tracks with repeated `--cta` flags and adjust the minimum displayed wait in
-nanoseconds (default 128). The HTML views keep all CTAs selectable:
+nanoseconds (default 128). CTAs 136–147 only exist in the packed grid. If
+none of the selected CTAs belong to a grid, its detail files are omitted.
+The HTML views keep all CTAs selectable:
 
 ```bash
 uv run --locked --with perfetto python -m examples.inspect_glimmer_layer glimmer-traces --cta 71 --cta 72 --min-wait-ns 256

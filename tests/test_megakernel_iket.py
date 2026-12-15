@@ -9,6 +9,7 @@ from attn_gym.warpdrive.schedule_html import Item
 from attn_gym.warpdrive.trace_session import write_trace
 
 from examples.glimmer_schedule import predict
+from examples.inspect_glimmer_layer import check_channels
 from examples.trace_glimmer_layer import make_op
 from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.megakernel.iket import add_phase_tracks, read_grid, recorded_roles, timeline_html
@@ -76,8 +77,10 @@ def test_timeline_separates_model_from_same_assignment_median():
 
 @pytest.mark.parametrize("trace_waits", [False, True])
 def test_prediction_follows_projection_owners_and_cross_cta_dependencies(trace_waits):
-    row = predict("row", trace_waits=trace_waits)
-    packed = predict("packed", trace_waits=trace_waits)
+    row, _ = predict("row", trace_waits=trace_waits)
+    packed, _ = predict("packed", trace_waits=trace_waits)
+    assert row[4][2].label != row[8][2].label  # Q + V vs Q + gate
+    assert packed[104][5].label != packed[120][5].label  # only 104 prefetches here
     for schedule in (row, packed):
         for track in schedule:
             end = 0
@@ -106,6 +109,20 @@ def test_prediction_follows_projection_owners_and_cross_cta_dependencies(trace_w
     assert down[80].start < down[37].start
 
 
+def test_matched_missing_epochs_are_not_a_complete_trace():
+    op = make_op("row", "waits")
+    op._collect()
+    _, epochs = predict("row", trace_waits=True)
+    cta = (0, 0, 0)
+    # Row CTA 0 loads two QKV, two O, five gate/up pairs and two Down tiles.
+    count = 2 * 26 + 2 * 16 + 10 * 26 + 2 * 78
+    one = [Range("w.acquire", 0, 1, cta, 8)]
+    one.extend(Range("w.wait", 1, 2, cta, w) for w in range(1, 8))
+    check_channels(one * count, op, epochs[:1])
+    with pytest.raises(ValueError, match="epochs"):
+        check_channels(one * (count - 1), op, epochs[:1])
+
+
 def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
     cta = (0, 0, 0)
     phases = [Range("attention", 0, 50, cta, 1), Range("output", 50, 100, cta, 1)]
@@ -113,6 +130,7 @@ def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
         Range("tile", 60, 90, cta, 1),
         Range("tile", 10, 40, cta, 8),
         Range("w.acquire", 12, 24, cta, 8),
+        Range("ready.sync", 40, 40, cta, 8),
         Range("b.tail", 45, 55, cta, 8),
         Range("attention", 5, 45, cta, 2),
         Range("output", 45, 98, cta, 2),
@@ -128,6 +146,7 @@ def test_timeline_follows_tiles_across_warps_not_overlapping_wall_time():
     for name in ("w1 tile", "w8 tile", "w8 w.acquire", "w2 sync.sync"):
         assert lanes[name][0][-1] == 1
     assert lanes["w8 b.tail"][0][-1] == -1
+    assert lanes["w8 ready.sync"][0][-1] == -1
     assert lanes["w3 phases"][0] == ["attention", 0.05, 0.05, 0]
     with pytest.raises(ValueError, match="tile"):
         timeline_html(
