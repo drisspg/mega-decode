@@ -11,7 +11,7 @@ and the developer backends use token-batched prefill. Decode backends:
 - ``spec-torch``: greedy speculative decoding with the checkpoint's MTP head, a captured torch
   verify block (``--verify-tokens``) and device-side acceptance.
   Like ``torch`` it requires SM90–SM110. Near ties may round differently than in one-token decode;
-- ``megakernel-spec`` (default): greedy block verification on SM100 and GB10, one MTP draft/verify/accept step
+- ``megakernel-spec`` (default): sampled or greedy block verification on SM100 and GB10, one MTP draft/verify/accept step
   per graph replay. ``--draft-vocab`` optionally restricts MTP to a JSON array of token IDs;
   verification always uses the full vocabulary. Like ``spec-torch``, its greedy decisions
   are in block-forward rounding;
@@ -331,7 +331,7 @@ def check_options(
             raise typer.BadParameter("--draft-vocab applies only to megakernel-spec")
         draft_ids = read_draft_vocab(draft_vocab, model, revision)
     if backend in SPEC_BACKENDS:
-        if temperature != 0:
+        if backend == "spec-torch" and temperature != 0:
             raise typer.BadParameter(f"{backend} decodes greedily only (--temperature 0)")
         try:
             SPEC_BACKENDS[backend].verify_tokens(verify_tokens)

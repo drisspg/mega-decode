@@ -42,7 +42,7 @@ def configure(
         ),
     ] = None,
     temperature: Annotated[
-        float | None, typer.Option(min=0, help="Inkling defaults to 1.0; Qwen4 to 0 (greedy).")
+        float | None, typer.Option(min=0, help="Sampling temperature (default 1.0; 0 for greedy).")
     ] = None,
     backend: Annotated[
         Backend | None,
@@ -209,7 +209,7 @@ def pi(
     ctx: typer.Context,
     prompt: Annotated[str | None, typer.Argument()] = None,
     no_tools: bool = False,
-    max_len: MaxLen = None,
+    max_len: MaxLen = 131072,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
 ):

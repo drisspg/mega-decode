@@ -120,6 +120,33 @@ def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compil
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("allowed", [None, [51, 17, 43, 9, 35]])
+def test_sample_replays_conditional_full_vocab_probabilities(draft, allowed):
+    ids, features, positions = target_history(draft, 48)
+    decoder = MTPMegakernel(draft, ids, 2, draft_token_ids=allowed)
+    decoder.context.commit(features[:12], positions[:12])
+    anchor, pos = ids[12:13].clone(), positions[12:13].clone()
+    decoder.sample(anchor, pos, 0.7)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        tokens, q = decoder.sample(anchor, pos, 0.7)
+    for start in (12, 11):
+        anchor.copy_(ids[start : start + 1])
+        pos.fill_(start)
+        graph.replay()
+        hidden, token = features[start - 1 : start], anchor
+        for i in range(2):
+            scores, hidden = decoder.draft_step(hidden, token, (pos - 1 + i).int())
+            if allowed is not None:
+                dense = scores.new_full((draft.decoder.config.vocab_size,), -torch.inf)
+                dense[sorted(allowed)] = scores
+                scores = dense
+            torch.testing.assert_close(q[i], (scores / 0.7).softmax(0))
+            token = tokens[i : i + 1]
+            assert q[i, token] > 0
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("tie", [False, True], ids=["recursive", "tied-logits"])
 def test_draft_vocabulary_replays_restricted_full_head_argmax(draft, tie):
     allowed = [51, 17, 43, 9, 35]  # Noncontiguous, unsorted, and a partial 32-row head tile.

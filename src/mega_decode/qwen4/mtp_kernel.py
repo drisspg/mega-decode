@@ -13,6 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
+from mega_decode.megakernel.spec import categorical, probabilities
 from mega_decode.qwen4 import geometry, mtp
 from mega_decode.qwen4.head_kernel import Head
 from mega_decode.qwen4.indexed_half import IndexedHalf
@@ -204,9 +205,8 @@ class MTPMegakernel:
         self.head(self.head_weight, self.mixed, self.logits)
         return self.logits, self.hidden
 
-    @torch.no_grad()
-    def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        """Greedy drafts after the target anchor at ``pos``. The output is a reusable buffer."""
+    def _draft_steps(self, anchor: torch.Tensor, pos: torch.Tensor):
+        """Fill each yielded token slot before the next step consumes it."""
         positions = pos.reshape(1).int() - 1
         ring = self.context.features
         hidden = ring.index_select(0, positions % ring.shape[0])
@@ -214,5 +214,29 @@ class MTPMegakernel:
         for i in range(self.num_drafts):
             logits, hidden = self.draft_step(hidden, token, positions + i)
             token = self.drafts[i : i + 1]
+            yield logits, token
+
+    @torch.no_grad()
+    def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        """Greedy drafts after the target anchor. The output is a reusable buffer."""
+        for logits, token in self._draft_steps(anchor, pos):
             draft_argmax(logits, self.token_ids, self.winners, token)
         return self.drafts
+
+    @torch.no_grad()
+    def sample(
+        self, anchor: torch.Tensor, pos: torch.Tensor, temperature: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        rows = []
+        for logits, token in self._draft_steps(anchor, pos):
+            q = probabilities(logits, temperature)
+            rows.append(q)
+            draw = categorical(q).reshape(1)
+            token.copy_(draw if self.token_ids is None else self.token_ids.index_select(0, draw))
+        proposals = torch.stack(rows)
+        if self.token_ids is not None:
+            # Rejection sampling subtracts q from the full target distribution.
+            vocab = self.context.weights.decoder.config.vocab_size
+            full = proposals.new_zeros((self.num_drafts, vocab))
+            proposals = full.index_copy_(1, self.token_ids, proposals)
+        return self.drafts, proposals

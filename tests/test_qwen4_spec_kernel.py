@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from mega_decode.megakernel.chat import Chat
-from mega_decode.qwen4 import chat, mtp, prefill, ref
+from mega_decode.qwen4 import chat, mtp, mtp_kernel, prefill, ref
 
 from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
 
@@ -35,7 +35,12 @@ def fp8_layer(layer: ref.LayerWeights) -> ref.LayerWeights:
 
 
 def make_backends(
-    verify_tokens: int | None, *, tied_head: bool = False, capacity: int = 64, fp8: bool = False
+    verify_tokens: int | None,
+    *,
+    tied_head: bool = False,
+    capacity: int = 64,
+    fp8: bool = False,
+    draft_token_ids=None,
 ) -> tuple[chat.MegakernelSpec, ...]:
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8)
     weights = ref.random_weights(cfg, seed=17)
@@ -56,7 +61,11 @@ def make_backends(
     )
     return tuple(
         chat.MegakernelSpec(
-            weights, ref.Qwen4Cache.empty(cfg, capacity), draft_weights, verify_tokens
+            weights,
+            ref.Qwen4Cache.empty(cfg, capacity),
+            draft_weights,
+            verify_tokens,
+            draft_token_ids=draft_token_ids,
         )
         for _ in range(2)
     )
@@ -127,6 +136,27 @@ def test_spec_graph_matches_host_acceptance_after_batched_prefill(
         anchor, pos = target[accepted : accepted + 1], pos + count
         assert input_token.item() == anchor.item()
         assert conversation.pos.item() == pos - 1
+
+
+@torch.no_grad()
+def test_sampled_chat_accepts_then_rejects_shortlist_drafts(monkeypatch):
+    # With tied heads, uniform draws from odd IDs have acceptance probability 1/2.
+    vocab = ref.KERNEL_TEST_CONFIG.vocab_size
+    live, _ = make_backends(3, tied_head=True, draft_token_ids=range(vocab - 1, 0, -2))
+    draws = torch.tensor([[0.25], [0.75]], device="cuda")
+    monkeypatch.setattr(torch, "rand_like", lambda _: draws)
+    monkeypatch.setattr(mtp_kernel, "categorical", lambda q: q.new_full((), 2, dtype=torch.long))
+    conversation = Chat(SimpleNamespace(max_len=live.cache.max_len, backend=live))
+    run, anchor, rows = conversation.decoder(1.0)
+    live.prefill([1, 2, 3], 0)
+    conversation.pos.fill_(2)
+    anchor.fill_(4)
+    for pos in (4, 6):
+        run()
+        count, first, replacement, _ = rows[0].tolist()
+        assert count == 2 and first == 5  # compact draw 2 in sorted odd IDs
+        assert replacement % 2 == 0  # residual has no mass on the shortlist
+        assert anchor.item() == replacement and conversation.pos.item() == pos
 
 
 @torch.no_grad()

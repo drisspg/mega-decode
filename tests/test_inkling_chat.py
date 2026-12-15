@@ -170,6 +170,37 @@ def test_checkpoint_download_takes_the_backends_files(monkeypatch, tmp_path, bac
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("size", [0, 1024], ids=["cached", "downloading"])
+def test_adapter_download_progress(monkeypatch, capsys, size):
+    from rich.console import Console
+    from tqdm.std import tqdm
+
+    hub = pytest.importorskip("huggingface_hub")
+    monkeypatch.setattr("huggingface_hub.utils.are_progress_bars_disabled", lambda: False)
+    monkeypatch.setattr(driver, "console", Console(force_terminal=True, width=120))
+
+    def snapshot_download(repo, allow_patterns, tqdm_class=tqdm):
+        assert repo == serve.PI_ADAPTER and allow_patterns == ["adapter_*"]
+        with (
+            tqdm_class(desc="Downloading bytes", unit="B", total=0),
+            tqdm_class(desc="Reconstructing", unit="B", total=0) as disk,
+            tqdm_class(desc="Fetching 2 files", total=2),
+        ):
+            disk.total = size
+            disk.refresh()
+        raise OSError("snapshot unavailable")
+
+    monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
+    with pytest.raises(OSError, match="snapshot unavailable"):
+        chat.merge_lora(None, serve.PI_ADAPTER)
+    out, err = capsys.readouterr()
+    assert not err
+    if size:
+        assert "downloading" in out and serve.PI_ADAPTER in out
+    else:
+        assert not out
+
+
 def test_merge_adapter_onto_resident_projection_weights(tmp_path):
     from safetensors.torch import save_file
 

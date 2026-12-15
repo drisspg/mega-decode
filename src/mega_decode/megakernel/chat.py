@@ -175,8 +175,8 @@ def quiet_libraries():
 
 
 def download(model: str, checkpoint_dir) -> Path:
-    """The local checkpoint directory of ``model`` (resolved by the family's ``checkpoint_dir``),
-    drawing any Hub download as one progress bar of bytes written to disk. huggingface_hub's own
+    """Resolve a checkpoint or adapter directory, drawing one progress bar of bytes written
+    to disk only when the Hub has uncached files to download. huggingface_hub's own
     tqdm bars (files fetched, network bytes and bytes written) would be three interleaved lines,
     and one line per redraw under a rich status. ``HF_HUB_DISABLE_PROGRESS_BARS`` and
     non-terminal output hide the bar. A local checkpoint path skips both."""
@@ -207,14 +207,17 @@ def download(model: str, checkpoint_dir) -> Path:
             self.task = progress.add_task("", total=self.total or None) if shown else None
 
         def display(self, *_, **__):  # tqdm's refresh draws through here
-            if self.task is not None:
+            if self.task is not None and (self.total or self.n):
                 progress.update(self.task, completed=self.n, total=self.total or None)
+                progress.start()
 
         def clear(self, *_, **__):  # tqdm's clear writes to the terminal
             pass
 
-    with progress:
+    try:
         return checkpoint_dir(model, tqdm_class=DiskBytes)
+    finally:
+        progress.stop()
 
 
 def unsupported(reason: str) -> typer.BadParameter:

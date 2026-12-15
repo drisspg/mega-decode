@@ -54,10 +54,13 @@ npm install -g @earendil-works/pi-coding-agent
 uv run --locked mega-decode pi --no-tools 'What is the capital of France?'
 ```
 
-For an interactive session, run this **from the workspace you want Pi to edit**:
+Pi starts the model server and client together. Both Inkling and Qwen4 default to
+131,072 context tokens in Pi. Override this with `pi --max-len N`.
+Run the interactive command **from the workspace you want Pi to edit**:
 
 ```bash
 uv run --project /path/to/mega-decode --locked mega-decode pi
+uv run --project /path/to/mega-decode --locked mega-decode --model qwen4 pi
 ```
 
 Pi can run shell commands and change files with your permissions. Use a disposable
@@ -165,14 +168,15 @@ uv run --locked mega-decode --temperature 0 --no-parallel-prefill serve --verify
 ```
 
 The built-in profile uses 131,072 context tokens. For a local merged Inkling checkpoint,
-`mega-decode --checkpoint DIR pi` defaults to no extra adapter and a 40,960-token cache.
+`mega-decode --checkpoint DIR pi` defaults to no extra adapter. Outside Pi,
+local Inkling checkpoints default to 40,960 tokens.
 Packed weights use the megakernel, speculating when `mtp.safetensors` is present.
 Unpacked weights automatically use the PyTorch reference backend. All profiles require CUDA.
 
 ## Qwen4-35B-A3B
 
 On **DGX Spark (GB10)** the CLI selects the `megakernel-spec` backend
-with a 32,768-token context and the [official FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e)
+with a 32,768-token context outside Pi and the [official FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e)
 (60 GB download). Routed experts and the n-gram embedding table stay in FP8 storage.
 The fused Warpdrive kernels read FP8 weights directly and apply scales for BF16
 computation. Activations stay in BF16 instead of using the checkpoint's dynamic FP8
@@ -193,7 +197,8 @@ uv run --locked mega-decode --model qwen4 pi --no-tools 'What is the capital of 
 uv run --locked mega-decode --model qwen4 serve
 ```
 
-Qwen4 defaults to the base checkpoint, no adapter, and on SM100 a **524,288-token context**. On
+Qwen4 uses the base checkpoint without an adapter. Outside Pi, SM100 defaults to
+a **524,288-token context**. On
 `generate`, `chat`, `serve` and `pi`, use `--max-len` for a smaller cache, `--verify-tokens`
 for the speculative block width (2, 3 or 4 tokens, including the anchor), and `--thinking`
 to enable reasoning. For example: `mega-decode --model qwen4 serve --max-len 8192 --verify-tokens 3 --thinking`.
@@ -254,10 +259,11 @@ block decode, hardware, or toolchains.
 The default, `megakernel-spec`, also runs the checkpoint's [multi-token predictor](src/mega_decode/qwen4/mtp_kernel.py)
 (MTP). Prefill updates its attention cache from the target's final residual streams. Each
 decode graph replay drafts two tokens, verifies the current token and both drafts as a block,
-then commits the matching prefix plus one target token. The target always
-verifies over the full vocabulary. Speculation is **greedy only** (`--temperature 0`).
-Block arithmetic can round close logits differently from single-token decode. To disable
-MTP or to sample, select the plain backend:
+then commits the accepted prefix plus one target token. At positive temperatures
+(default **1.0**), rejection sampling preserves the full target distribution even
+when the drafter uses a shortlist. Use `--temperature 0` for greedy decoding.
+Block arithmetic can round close logits differently from single-token decode.
+To disable MTP, select the plain backend:
 
 ```bash
 uv run --locked mega-decode --model qwen4 --backend megakernel generate 'Explain a CUDA graph.'

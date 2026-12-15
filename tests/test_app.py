@@ -80,9 +80,9 @@ def test_local_profiles(tmp_path, files, backend):
 
 
 @pytest.mark.parametrize(
-    "args, options, model, thinking, wire_effort, context, temperature",
+    "args, options, model, thinking, wire_effort, context",
     [
-        ([], [], "inkling/inkling-2-mini", "high", "high", 131072, 1.0),
+        ([], [], "inkling/inkling-2-mini", "high", "high", 131072),
         (
             ["--reasoning-effort", "0.25"],
             ["--max-len", "4096"],
@@ -90,10 +90,9 @@ def test_local_profiles(tmp_path, files, backend):
             "high",
             "0.25",
             4096,
-            1.0,
         ),
-        (["--model", "qwen4"], [], "qwen4/qwen4-35b-a3b", "off", "off", 524288, 0.0),
-        (["--model", "qwen4"], ["--thinking"], "qwen4/qwen4-35b-a3b", "high", "high", 524288, 0.0),
+        (["--model", "qwen4"], [], "qwen4/qwen4-35b-a3b", "off", "off", 131072),
+        (["--model", "qwen4"], ["--thinking"], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
     ],
 )
 def test_pi_serves_only_its_own_endpoint(
@@ -106,7 +105,6 @@ def test_pi_serves_only_its_own_endpoint(
     thinking,
     wire_effort,
     context,
-    temperature,
 ):
     # Exercise the real client launch, request and teardown without loading weights.
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -118,7 +116,8 @@ def test_pi_serves_only_its_own_endpoint(
             self.wfile.write(b"connected")
 
     def endpoint(selected, port):
-        assert selected.settings.temperature == temperature and port == 0
+        assert selected.settings.temperature == 1.0 and port == 0
+        assert selected.settings.max_len == context
         return HTTPServer(("127.0.0.1", port), Handler)
 
     binary = tmp_path / "pi"
@@ -193,7 +192,7 @@ def launch(monkeypatch, sm100_host):
     return invoke
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"]])
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"], ["pi"]])
 def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch, command):
     family, checkpoint, options = launch(["--temperature", "0.7", *command])
     assert family is chat and checkpoint == serve.MODEL
@@ -381,13 +380,13 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
     if backend is not None:
         args += ["--backend", backend, "--checkpoint", str(tmp_path)]
     if backend == "megakernel-spec":
-        args += ["--draft-vocab", str(vocab)]
+        args += ["--draft-vocab", str(vocab), "--temperature", "0"]
     elif backend == "megakernel":
         args += ["--temperature", "0.7"]
 
     def reply(prompt, max_new_tokens, temperature, on_token):
         assert prompt == "Hi" and max_new_tokens == 1
-        assert temperature == (0.7 if backend == "megakernel" else 0.0)
+        assert temperature == {None: 1.0, "megakernel-spec": 0.0, "megakernel": 0.7}[backend]
         on_token([1], 0.1)
         return driver.Reply([1], 5, 0.1, 0.1, False)
 
@@ -411,7 +410,6 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
 @pytest.mark.parametrize(
     "args, message",
     [
-        (["--model", "qwen4", "--temperature", "0.5"], "greedily only"),
         (["--model", "qwen4", "--backend", "megakernel", "--draft-vocab"], "--draft-vocab"),
         (["--draft-vocab"], "--model qwen4"),
         (["--model", "qwen4"], "SM100"),

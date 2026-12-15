@@ -88,6 +88,8 @@ def profile(
     reasoning_effort: str | None = None,
     show_thinking: bool = False,
 ) -> Profile:
+    if temperature is None:
+        temperature = 1.0
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     if model == "qwen4":
@@ -110,7 +112,7 @@ def profile(
             model_id,
             backend=backend,
             max_len=max_len,
-            temperature=0.0 if temperature is None else temperature,
+            temperature=temperature,
             thinking=bool(thinking),
             verify_tokens=verify_tokens,
             draft_vocab=draft_vocab,
@@ -152,7 +154,7 @@ def profile(
         max_len=max_len,
         adapter=adapter or None,
         reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
-        temperature=1.0 if temperature is None else temperature,
+        temperature=temperature,
         verify_tokens=verify_tokens,
         parallel_prefill=bool(parallel_prefill),
         loops=loops,

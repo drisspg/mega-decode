@@ -78,6 +78,7 @@ from mega_decode.megakernel.chat import (
     EpochLimitedBackend,
     check_room,
     check_temperature,
+    download,
 )
 from mega_decode.megakernel.constants import BLOCK
 from mega_decode.megakernel.spec import SpecStep
@@ -396,18 +397,24 @@ LORA_A = re.compile(
 )
 
 
+def adapter_dir(adapter: str, tqdm_class: type | None = None) -> Path:
+    path = Path(adapter)
+    if path.is_dir():
+        return path
+    from huggingface_hub import snapshot_download
+
+    return Path(snapshot_download(adapter, allow_patterns=["adapter_*"], tqdm_class=tqdm_class))
+
+
 @torch.no_grad()
 def merge_lora(weights, adapter: str | Path):
     """Merge a PEFT LoRA adapter of the attention projections (q, k, v, o: the checkpoint's
     ``wq``, ``wk``, ``wv``, ``wo``, as transformers names them) into ``weights`` in place, in
     fp32 and rounded to the weights' bf16. ``adapter`` is a Hub repo or a directory; an adapter
     with other target modules, rsLoRA, DoRA or a rank pattern is rejected."""
-    from huggingface_hub import snapshot_download
     from safetensors import safe_open
 
-    path = Path(adapter)
-    if not path.is_dir():
-        path = Path(snapshot_download(str(adapter), allow_patterns=["adapter_*"]))
+    path = download(str(adapter), adapter_dir)
     config = json.loads((path / "adapter_config.json").read_text())
     if config.get("use_rslora") or config.get("use_dora") or config.get("rank_pattern"):
         raise ValueError(f"{adapter}: only plain LoRA adapters merge")
