@@ -1,0 +1,842 @@
+{
+  "contract": {
+    "fixed_step": "Production width-3 CUDA graph, BF16 GB200, original/reused KV + MTP cache and static buffers. 41 prompt IDs, prose/off seed token 2. Rewind position/anchor before each replay; prefill, reset, D2H, compilation and graph capture excluded. Seed 1729 per policy per round; CUDA events bracket run (including on-stream epoch reservation), no profiler, factory DVFS, 2 warm rounds then 9 rounds x 40, rotating policy order. All six CUDA allocator counters compared before/after each group.",
+    "application": "Real production Chat.generate decode-loop wall clock including readbacks, excluding prefill/capture; four pretokenized cases with fresh native prefill, 64 visible-token cap; numerator decode time aggregated across cases; denominator all sampled commits including clipped tail but excluding prefill seed. Rotate variants, 1 warm then 5 measured rounds, fixed seed 1729 + case index, not random prompts.",
+    "frequency": "prose/off +17 continuation prefix, anchor 279, 2048 distinct consecutive seeds per route (plain->spec->plain sampler on block), same checkpoint policy. Direct native exactness is not assumed: one-token and block target forwards/prefills differ. Monte Carlo Pearson null per target + two-sample randomization, 9999 null replicates; 8 fresh-prefill checks per native route. First- and conditional second-token counts retained in raw output.",
+    "hardware": "NVIDIA GB200, factory 1200 W power limit, max clock 2062 MHz, no clock lock."
+  },
+  "source": {
+    "base": "396f4dd2ae135d41b8095b6b12f4e69430ae3308",
+    "branch_tip_at_freeze": "d5c0ff7b57e87da79f9e3d9b39adf863ae1e4c25",
+    "runtime_commit": "d5c0ff7b57e87da79f9e3d9b39adf863ae1e4c25",
+    "base_archive_sha256": "1f0fbd8e741aa995768be65ac8bdca1966a6b4dbce45cbc1f9d1108cabb3da0a",
+    "port_tar_sha256": "59b01d8a115955ec3e146f5f90c3c6b61a7595056613a6537015ad749a835d53",
+    "src_python_tree_sha256": "0f0f71884a662fbbc5ac710e07e4ee05c0d4e250c0a13ecb17d33418419f0a98",
+    "benchmark_sha256": "146464d1c5f51983339228fc144055f3d6f43331007dbb3446d385044be288d4",
+    "mtp_drafter_sha256": "49459904682f5db8fa2d85844e12586e6bccb6a12f02d9d3cf72d9b6d696b242",
+    "policy_sha256": "202fac780524dde400734bcb1deb779277d787314db910327e411ac3ccc75915",
+    "spec_driver_sha256": "a300c1074e11a2f5ad410576049dc74f10177e6124fb754db831abf270d77e32"
+  },
+  "artifact_sha256": {
+    "base-trajectories.json": "4726db96ccef9e67bbca79600d81368fefd22a9b8502725ab4eea06315bb6e90",
+    "port-parity.json": "c29306e3021631eae155d4be7d97b665fd3c7930d3c4e39d103c6eda37af1633",
+    "base-step.json": "67f205387051a653b667465202eb00d162eae72378c1b9d3a221d70962b3fdd4",
+    "port-step.json": "7266acee2ad6c226e80805fe2237067200e3a95bcd7ba213c1ebfc37962c0b1e",
+    "port-sampling.json": "ac60fb17d97b77e57bb0a12174aa8b73f930dc6500f39e1aeb8e30e68b11e925",
+    "manifest.json": "192b69d0fcc455a19b999610c3708ed1a3bd76e700ccc05730f756565ec10a3e",
+    "freeze.py": "cbea6cc7f0e7f6edfbc0d82063dfd636ad9bf24b58336b061b9db58fc4518482",
+    "fixed_step.py": "7180a96c6f64f21bd54280a26dd1a438e249bb6058212a613be54a936ab385a5",
+    "production.py": "73daf1b35d676bcebd95fdd43c1901ef246b08965bdc9b81479b6ac7986eea18",
+    "run.zsh": "1cf5c51028dca779a14c7422e735042be4bbdf73890e98e1fd50456db8c881c2",
+    "summarize.py": "24539595f4c1acf144a0edbe9de3a39e4472e16cb02d3d60d4f8e212ba53936f"
+  },
+  "runtime_versions": {
+    "torch": "2.15.0",
+    "triton": "3.9.0",
+    "nvidia-cutlass-dsl": "4.8.1",
+    "numpy": "2.5.5",
+    "torch_cuda": "13.2",
+    "python": "3.12.13"
+  },
+  "driver_version": "580.126.20",
+  "port_application_gpu_uuid": "GPU-a8c7d79e-7e45-2c4c-0ddb-efebb20754a9",
+  "base_application_gpu_uuid": "GPU-66db3ba4-6a42-8484-7ac0-29cf38f1a1fe",
+  "port_application_telemetry": {
+    "scope": "during 5 measured application rounds (includes each native prefill and host work)",
+    "samples": 61,
+    "range": {
+      "sm_mhz": [
+        2062,
+        2062
+      ],
+      "power_W": [
+        651.57,
+        672.15
+      ],
+      "temperature_C": [
+        44,
+        46
+      ],
+      "util_pct": [
+        97,
+        100
+      ]
+    }
+  },
+  "checkpoint_sampling_settings": {
+    "temperature": 1.0,
+    "top_k": 20,
+    "top_p": 0.95
+  },
+  "checkpoint": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+  "fixture_sha256": "40fef6823e5093eb12404330e45aaaccef5d21104f35b8c1a9454c0a243b7126",
+  "strict_greedy": {
+    "code/off": {
+      "plain": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 2,
+        "commit_count": 64,
+        "step_count": 64,
+        "trajectory_sha256": "7907baf18ecb1abaf12123708374d9909110b64f8066fc87d151c7cd857547b0"
+      },
+      "spec": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 2,
+        "commit_count": 64,
+        "step_count": 29,
+        "trajectory_sha256": "c3bdecdabda40361c4799f26d4c5a3a85aaf5cea2764f1c444c2b7315ba31989"
+      }
+    },
+    "code/high": {
+      "plain": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 760,
+        "commit_count": 64,
+        "step_count": 64,
+        "trajectory_sha256": "578d10dfbcee3bb73fd9d08572fa5cb1a9fae34392c424e50b397ea07914f731"
+      },
+      "spec": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 760,
+        "commit_count": 64,
+        "step_count": 25,
+        "trajectory_sha256": "f233e5a2c6b13d76b85395ed9e79e91bbc5be202d9af9f82a282c557905fff92"
+      }
+    },
+    "prose/off": {
+      "plain": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 2,
+        "commit_count": 64,
+        "step_count": 64,
+        "trajectory_sha256": "81e5ce439d5c082fbdb2a62f575e32d0176f2c45993038585d65960812b278c7"
+      },
+      "spec": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 2,
+        "commit_count": 64,
+        "step_count": 31,
+        "trajectory_sha256": "eda40c8f7346c974487db925ad9f7db176b6eb3a53986d386b6bee49b187f4c4"
+      }
+    },
+    "prose/high": {
+      "plain": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 760,
+        "commit_count": 64,
+        "step_count": 64,
+        "trajectory_sha256": "8174d441d726261c4229a4201002f39beca2f7eb9d7cd8820230a5633ef51eb3"
+      },
+      "spec": {
+        "base_matches_fixture": true,
+        "port_matches_base": true,
+        "prefill_seed": 760,
+        "commit_count": 65,
+        "step_count": 33,
+        "trajectory_sha256": "3f2d8fcc804e11cf4a5d56f490dc0a44632fba7a31432dbd14ef4bcae61f1ee0"
+      }
+    }
+  },
+  "fixed_anchor": {
+    "base": {
+      "policy": {
+        "greedy": {
+          "settings_temperature_k_p": [
+            0.0,
+            0,
+            1.0
+          ],
+          "round_medians_ms": [
+            3.6922719478607178,
+            3.6895999908447266,
+            3.692255973815918,
+            3.690239906311035,
+            3.6881918907165527,
+            3.692255973815918,
+            3.6902079582214355,
+            3.6886879205703735,
+            3.6887038946151733
+          ],
+          "cuda_events_per_round": 40,
+          "median_of_round_medians_ms": 3.6902079582214355,
+          "range_round_medians_ms": [
+            3.6881918907165527,
+            3.6922719478607178
+          ],
+          "median_paired_ratio_vs_greedy": 1.0,
+          "range_paired_ratio_vs_greedy": [
+            1.0,
+            1.0
+          ]
+        },
+        "native_unfiltered": {
+          "settings_temperature_k_p": [
+            1.0,
+            0,
+            1.0
+          ],
+          "round_medians_ms": [
+            3.997904062271118,
+            3.9956640005111694,
+            3.997424006462097,
+            3.997968077659607,
+            3.9980159997940063,
+            4.003471851348877,
+            4.000223994255066,
+            4.004063844680786,
+            4.001487970352173
+          ],
+          "cuda_events_per_round": 40,
+          "median_of_round_medians_ms": 3.9980159997940063,
+          "range_round_medians_ms": [
+            3.9956640005111694,
+            4.004063844680786
+          ],
+          "median_paired_ratio_vs_greedy": 1.0840043355274718,
+          "range_paired_ratio_vs_greedy": [
+            1.0826508332061253,
+            1.085498131287194
+          ]
+        }
+      },
+      "all_allocator_deltas_zero": true,
+      "per_policy_replay_groups": 9,
+      "max_abs_delta_across_all_measured_groups": {
+        "num_device_alloc": 0,
+        "num_device_free": 0,
+        "allocation.all.allocated": 0,
+        "allocation.all.freed": 0,
+        "allocated_bytes.all.current": 0,
+        "reserved_bytes.all.current": 0
+      },
+      "post_capture_first_token_support": {
+        "greedy": {
+          "size": 1,
+          "top_ids": [
+            8169
+          ]
+        },
+        "native_unfiltered": {
+          "size": 248320,
+          "top_ids": [
+            8169,
+            10838,
+            561,
+            2500,
+            26659,
+            8406,
+            16820,
+            91786,
+            2274,
+            34267
+          ]
+        }
+      },
+      "gpu_uuid": "GPU-a8c7d79e-7e45-2c4c-0ddb-efebb20754a9",
+      "telemetry_range": {
+        "sm_mhz": [
+          2062,
+          2062
+        ],
+        "power_W": [
+          660.28,
+          674.21
+        ],
+        "temperature_C": [
+          43,
+          45
+        ],
+        "util_pct": [
+          99,
+          100
+        ]
+      },
+      "telemetry_samples": 11,
+      "draws_fresh_and_rewind": {
+        "greedy": [
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ]
+        ],
+        "native_unfiltered": [
+          [
+            8169
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169
+          ],
+          [
+            8169
+          ]
+        ]
+      }
+    },
+    "port": {
+      "policy": {
+        "greedy": {
+          "settings_temperature_k_p": [
+            0.0,
+            0,
+            1.0
+          ],
+          "round_medians_ms": [
+            3.688159942626953,
+            3.6891839504241943,
+            3.688159942626953,
+            3.6902079582214355,
+            3.6912319660186768,
+            3.688159942626953,
+            3.692255973815918,
+            3.6891839504241943,
+            3.692255973815918
+          ],
+          "cuda_events_per_round": 40,
+          "median_of_round_medians_ms": 3.6891839504241943,
+          "range_round_medians_ms": [
+            3.688159942626953,
+            3.692255973815918
+          ],
+          "median_paired_ratio_vs_greedy": 1.0,
+          "range_paired_ratio_vs_greedy": [
+            1.0,
+            1.0
+          ]
+        },
+        "checkpoint": {
+          "settings_temperature_k_p": [
+            1.0,
+            20,
+            0.95
+          ],
+          "round_medians_ms": [
+            3.9130399227142334,
+            3.91375994682312,
+            3.912735939025879,
+            3.9132800102233887,
+            3.9173439741134644,
+            3.912735939025879,
+            3.9152640104293823,
+            3.9147520065307617,
+            3.9132479429244995
+          ],
+          "cuda_events_per_round": 40,
+          "median_of_round_medians_ms": 3.9132800102233887,
+          "range_round_medians_ms": [
+            3.912735939025879,
+            3.9173439741134644
+          ],
+          "median_paired_ratio_vs_greedy": 1.0608910676034748,
+          "range_paired_ratio_vs_greedy": [
+            1.0598528299976417,
+            1.061256515487611
+          ]
+        },
+        "dense_nucleus": {
+          "settings_temperature_k_p": [
+            1.0,
+            0,
+            0.95
+          ],
+          "round_medians_ms": [
+            4.716576099395752,
+            4.717600107192993,
+            4.723407983779907,
+            4.722720146179199,
+            4.720672130584717,
+            4.7242560386657715,
+            4.721328020095825,
+            4.720671892166138,
+            4.718608140945435
+          ],
+          "cuda_events_per_round": 40,
+          "median_of_round_medians_ms": 4.720672130584717,
+          "range_round_medians_ms": [
+            4.716576099395752,
+            4.7242560386657715
+          ],
+          "median_paired_ratio_vs_greedy": 1.2788879631632533,
+          "range_paired_ratio_vs_greedy": [
+            1.2779742722086491,
+            1.280924936053842
+          ]
+        }
+      },
+      "all_allocator_deltas_zero": true,
+      "per_policy_replay_groups": 9,
+      "max_abs_delta_across_all_measured_groups": {
+        "num_device_alloc": 0,
+        "num_device_free": 0,
+        "allocation.all.allocated": 0,
+        "allocation.all.freed": 0,
+        "allocated_bytes.all.current": 0,
+        "reserved_bytes.all.current": 0
+      },
+      "post_capture_first_token_support": {
+        "greedy": {
+          "size": 1,
+          "top_ids": [
+            8169
+          ]
+        },
+        "checkpoint": {
+          "size": 1,
+          "top_ids": [
+            8169
+          ],
+          "fp64_full_law_max_abs_error": 0.0
+        },
+        "dense_nucleus": {
+          "size": 1,
+          "top_ids": [
+            8169
+          ],
+          "fp64_full_law_max_abs_error": 0.0
+        }
+      },
+      "gpu_uuid": "GPU-a8c7d79e-7e45-2c4c-0ddb-efebb20754a9",
+      "telemetry_range": {
+        "sm_mhz": [
+          2062,
+          2062
+        ],
+        "power_W": [
+          629.72,
+          665.39
+        ],
+        "temperature_C": [
+          43,
+          44
+        ],
+        "util_pct": [
+          99,
+          100
+        ]
+      },
+      "telemetry_samples": 18,
+      "draws_fresh_and_rewind": {
+        "greedy": [
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ]
+        ],
+        "checkpoint": [
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169
+          ],
+          [
+            8169,
+            279
+          ]
+        ],
+        "dense_nucleus": [
+          [
+            8169
+          ],
+          [
+            8169,
+            279,
+            16820
+          ],
+          [
+            8169
+          ],
+          [
+            8169
+          ]
+        ]
+      }
+    }
+  },
+  "base_application_greedy_ms_per_commit": {
+    "plain": 2.166937781339584,
+    "spec": 1.6520935213120822
+  },
+  "base_application_greedy_rounds_ms_per_commit": {
+    "plain": [
+      2.169773917785278,
+      2.1693532889912603,
+      2.166937781339584,
+      2.1650340975156723,
+      2.1647154535457958
+    ],
+    "spec": [
+      1.6564406764400028,
+      1.654342369308717,
+      1.6520935213120822,
+      1.6508391126990318,
+      1.650539712422321
+    ]
+  },
+  "port_application": {
+    "plain/greedy": {
+      "round_ms_per_commit": [
+        2.1653579062785866,
+        2.1625035271881643,
+        2.161950308845917,
+        2.169123839621534,
+        2.1608906442907028
+      ],
+      "median_ms_per_commit": 2.1625035271881643,
+      "range_ms_per_commit": [
+        2.1608906442907028,
+        2.169123839621534
+      ],
+      "commits_per_round": 256,
+      "steps_per_round": 256,
+      "accepted_drafts_per_step": 0.0
+    },
+    "spec/sampled": {
+      "round_ms_per_commit": [
+        1.7700820348160808,
+        1.763906644730969,
+        1.7616960620525577,
+        1.7598718065412493,
+        1.7599068226069787
+      ],
+      "median_ms_per_commit": 1.7616960620525577,
+      "range_ms_per_commit": [
+        1.7598718065412493,
+        1.7700820348160808
+      ],
+      "commits_per_round": 259,
+      "steps_per_round": 117,
+      "accepted_drafts_per_step": 1.2136752136752136
+    },
+    "spec/greedy": {
+      "round_ms_per_commit": [
+        1.6834410158862951,
+        1.6758791714587795,
+        1.6770217275964494,
+        1.6744546112078984,
+        1.6735863035222234
+      ],
+      "median_ms_per_commit": 1.6758791714587795,
+      "range_ms_per_commit": [
+        1.6735863035222234,
+        1.6834410158862951
+      ],
+      "commits_per_round": 257,
+      "steps_per_round": 118,
+      "accepted_drafts_per_step": 1.1779661016949152
+    },
+    "plain/sampled": {
+      "round_ms_per_commit": [
+        2.2319164140753855,
+        2.2277060431861173,
+        2.2258419492118264,
+        2.2236180939216865,
+        2.2241049998683593
+      ],
+      "median_ms_per_commit": 2.2258419492118264,
+      "range_ms_per_commit": [
+        2.2236180939216865,
+        2.2319164140753855
+      ],
+      "commits_per_round": 256,
+      "steps_per_round": 256,
+      "accepted_drafts_per_step": 0.0
+    }
+  },
+  "seed_reproducibility": {
+    "assertion": "Within each backend and policy, the prefill seed, every committed ID, and every step width exactly matched the same-seed warm trajectory in all five measured rounds.",
+    "per_case": {
+      "plain/greedy": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "7907baf18ecb1abaf12123708374d9909110b64f8066fc87d151c7cd857547b0",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "578d10dfbcee3bb73fd9d08572fa5cb1a9fae34392c424e50b397ea07914f731",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "81e5ce439d5c082fbdb2a62f575e32d0176f2c45993038585d65960812b278c7",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "8174d441d726261c4229a4201002f39beca2f7eb9d7cd8820230a5633ef51eb3",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      },
+      "plain/sampled": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "04a6b37c63dc3b572a97e74d6c11932adf678e3f1a141a163708c8bb9180b465",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "d29847bbe17628aa1aedfbeb9588966f70065ee45f94bd1052cd7e19cbcd59de",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "d90b0f1296525c2e655ad8a67c591d8677af46d514f9422473d50052cbed3cb5",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "e4773a7698a7f2dca6461d52d10518b649bf1ee9ec4835b64b497e54a5d50c27",
+          "commits": 64,
+          "steps": 64,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      },
+      "spec/greedy": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "c3bdecdabda40361c4799f26d4c5a3a85aaf5cea2764f1c444c2b7315ba31989",
+          "commits": 64,
+          "steps": 29,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "f233e5a2c6b13d76b85395ed9e79e91bbc5be202d9af9f82a282c557905fff92",
+          "commits": 64,
+          "steps": 25,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "eda40c8f7346c974487db925ad9f7db176b6eb3a53986d386b6bee49b187f4c4",
+          "commits": 64,
+          "steps": 31,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "3f2d8fcc804e11cf4a5d56f490dc0a44632fba7a31432dbd14ef4bcae61f1ee0",
+          "commits": 65,
+          "steps": 33,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      },
+      "spec/sampled": {
+        "code/off": {
+          "seed": 1729,
+          "trajectory_sha256": "dfe10be268970789cc75af5076a24202c27c064b0dc737b141d5835b9b1be632",
+          "commits": 65,
+          "steps": 26,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "code/high": {
+          "seed": 1730,
+          "trajectory_sha256": "7da713627be2192d4f66c25b086213c3f80641949260e9afa886faa61fb99745",
+          "commits": 65,
+          "steps": 30,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/off": {
+          "seed": 1731,
+          "trajectory_sha256": "be4d024751305a68deba22a83cc04fe154d84ae9754724dbc28eab6b021dcb5c",
+          "commits": 64,
+          "steps": 29,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        },
+        "prose/high": {
+          "seed": 1732,
+          "trajectory_sha256": "c38603b8eafc89fd511bb373c4667175381e64fefa7c895ffec030e76831469d",
+          "commits": 65,
+          "steps": 32,
+          "visible_ids_including_seed": 64,
+          "stopped": false
+        }
+      }
+    }
+  },
+  "frequency": {
+    "draws_per_route": 2048,
+    "mc_replicates": 9999,
+    "native_first_step_width_counts": {
+      "plain": {
+        "1": 2048
+      },
+      "spec": {
+        "1": 565,
+        "3": 689,
+        "2": 794
+      }
+    },
+    "fresh_prefill_parity_per_native_route": 8,
+    "same_prefix_block_vs_single_target_tv": 0.012987908941653956,
+    "native_prefill_single_target_tv": 0.15649336042835524,
+    "first_token_ids": [
+      1328,
+      2716,
+      3065,
+      3372,
+      6038,
+      6792,
+      54513
+    ],
+    "first_token_counts": {
+      "plain": [
+        72,
+        480,
+        540,
+        768,
+        0,
+        21,
+        167
+      ],
+      "spec": [
+        60,
+        749,
+        549,
+        425,
+        29,
+        37,
+        199
+      ]
+    },
+    "target_probabilities": {
+      "plain": [
+        0.03407751504260254,
+        0.2518006703619433,
+        0.2518006703619433,
+        0.36636781357173526,
+        0.0,
+        0.014205621746284045,
+        0.08174770891549137
+      ],
+      "spec": [
+        0.032849451241888095,
+        0.35316488345691116,
+        0.2750450877895639,
+        0.21420532975045564,
+        0.015516982042564725,
+        0.01992419933294037,
+        0.08929406638567582
+      ]
+    },
+    "first_gof_p": {
+      "plain": 0.2737,
+      "spec": 0.6079
+    },
+    "native_empirical_tv": 0.17333984375,
+    "native_target_tv": 0.153390547621994,
+    "native_equal_p": 0.0001,
+    "plain_on_block_vs_spec": {
+      "counts_plain_sampler": [
+        79,
+        702,
+        586,
+        438,
+        27,
+        47,
+        169
+      ],
+      "plain_sampler_goodness_of_fit_p": 0.3884,
+      "equal_distributions_p": 0.166,
+      "empirical_total_variation": 0.03857421875
+    },
+    "second_conditional_gof_p": {
+      "plain": 0.2234,
+      "spec": 0.7297
+    },
+    "native_token_pair_equal_p": 0.0001,
+    "native_token_pair_empirical_tv": 0.22412109375,
+    "matched_target_gate_ge_0.001": true
+  },
+  "commands": [
+    "mkdir -p agent_space/final-port/base",
+    "git archive 396f4dd > agent_space/final-port/base.tar",
+    "tar -xf agent_space/final-port/base.tar -C agent_space/final-port/base",
+    "python3 agent_space/final-port/freeze.py d5c0ff7b57e87da79f9e3d9b39adf863ae1e4c25  # on the final port checkout in a fresh artifact directory",
+    "gpu-run --timeout 180 auto -- timeout --signal=TERM --kill-after=5s 480s zsh agent_space/final-port/run.zsh base trajectories",
+    "gpu-run --timeout 180 auto -- timeout --signal=TERM --kill-after=5s 480s zsh agent_space/final-port/run.zsh base step",
+    "gpu-run --timeout 180 auto -- timeout --signal=TERM --kill-after=5s 480s zsh agent_space/final-port/run.zsh port step",
+    "gpu-run --timeout 180 auto -- timeout --signal=TERM --kill-after=5s 480s zsh agent_space/final-port/run.zsh port sampling",
+    "python3 agent_space/final-port/summarize.py"
+  ]
+}

@@ -1,0 +1,326 @@
+{
+  "workload": "One complete production Qwen4 MegakernelSpec CUDA-graph replay (two MTP proposals, width-three target verify, acceptance, cache repair). Not end-to-end generation or time per token.",
+  "checkpoint": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "c06f0c19d9411aba77f8d5948f69ae825c7161cb",
+    "weights": "BF16",
+    "vocab": 248320
+  },
+  "fixture": {
+    "path": "examples/qwen4_trajectories.json",
+    "sha256": "40fef6823e5093eb12404330e45aaaccef5d21104f35b8c1a9454c0a243b7126",
+    "case": "prose/off",
+    "prompt_tokens": 41,
+    "anchor": 2,
+    "position_before_replay": 40,
+    "cache_capacity_tokens": 512,
+    "graph_output_shape": [
+      1,
+      4
+    ]
+  },
+  "sampling": {
+    "greedy_temperature": 0,
+    "sampled_temperature": 1,
+    "top_k": 20,
+    "top_p": 0.95,
+    "draft_shortlist": null,
+    "seed": 1729
+  },
+  "device": {
+    "model": "NVIDIA GB200",
+    "uuid": "GPU-66db3ba4-6a42-8484-7ac0-29cf38f1a1fe",
+    "driver": "580.126.20",
+    "power_limit_W": 1200,
+    "clock_policy": "Factory DVFS, no clock locks; 2062 MHz SM in every 300 ms telemetry sample during both timing windows."
+  },
+  "versions": {
+    "torch": "2.15.0+cu132",
+    "torch_cuda": "13.2",
+    "triton": "3.9.0",
+    "nvidia-cutlass-dsl": "4.8.1",
+    "uv_lock_sha256": "b3ab9e74dbf929e1d9c435cae2d49e0304660bcee024ffaf728c75930b7de92d"
+  },
+  "timing_method": {
+    "reservation": "One exclusive GPU reservation; baseline then selected in separate processes with asserted imports and isolated Triton/Inductor caches.",
+    "state": "Reuse model, weights, buffers, cache and captured production Chat.decoder(T). Production prefill of the same prompt first. Restore fixed anchor and position before each replay, outside timing. Fixed seed at start of each temperature batch (varying draws within batch).",
+    "measurement": "CUDA-event pair immediately around each run() on its stream. Queue 40 rewound replays per temperature, synchronize after the batch; no profiler, reset, readback, weight loading, prefill or compilation in the event interval.",
+    "warmup": "Capture and verify both temperatures, then discard two rounds of 40 replays per temperature.",
+    "rounds": 9,
+    "replays_per_temperature_per_round": 40,
+    "order": "Alternate greedy-first and sampled-first each round, starting greedy-first. Report within-round medians; overall median of those medians; overhead computed by median of paired sampled/greedy ratios."
+  },
+  "profile_method": "After timing, torch.profiler captures one seed-1729 production replay per mode. Times below sum traced GPU kernel / memset durations, not CPU wrapper time. Match graph kernel names in launch order to an independently traced uncaptured step with labeled Python stages; do not use eager times. Unmatched graph activities (mostly driver copies/fills) left unassigned. Fusion may combine several operations; wall latency comes from the separate unprofiled CUDA events.",
+  "validation": "Greedy output [8169,279,16820] exactly matches the fixture. For 4 seeds per package, rewound sampled replay matched a fresh prefill and first token was in independent fp64 filtered target support ([8169] at this anchor). CPU filtering matched independent fp64 probabilities on the real two greedy draft and three target logit rows (exact support, max absolute error <2e-8). These checks are not a distribution test; the new RNG schedule need not reproduce baseline tokens.",
+  "results": {
+    "baseline": {
+      "source": "Uncommitted dense-sort sampled-spec snapshot based on 4b8f9f96af10b0844c6915e7b0936d6bd3c48234",
+      "source_sha256": {
+        "src/mega_decode/megakernel/chat.py": "131c58816cb709e30b9dd50d058d685a0a1dd31a8db85720d376f72b331f8c90",
+        "src/mega_decode/megakernel/spec.py": "40da6ac3c6a5882bb43469f870fb99dde9350145a97364f326e751bffbe45463",
+        "src/mega_decode/qwen4/chat.py": "5413dd79e44ec3e81b6f190e443032148e4c20920846610549040b3f301fe962",
+        "src/mega_decode/qwen4/mtp.py": "351fb5d0ecbe945ee9203e5fa49b7d2791ce61d3d462dca128577bcc47963acc",
+        "src/mega_decode/qwen4/ref.py": "16ce0d9ca50840f7e02a0a5353f8e478ae5bdd84229a374bb8287591a9c75e2f",
+        "src/mega_decode/qwen4/spec.py": "ac193d6b73c4d60cffab17350f49a31af6d00a01d8355fd156b9c829b32b54f1"
+      },
+      "replay_ms": {
+        "greedy": 3.640832,
+        "sampled": 4.792096
+      },
+      "round_median_ms": {
+        "greedy": [
+          3.640832,
+          3.638784,
+          3.646464,
+          3.640832,
+          3.639808,
+          3.640832,
+          3.638784,
+          3.641904,
+          3.64288
+        ],
+        "sampled": [
+          4.792096,
+          4.79208,
+          4.792096,
+          4.792592,
+          4.79312,
+          4.788,
+          4.793328,
+          4.79312,
+          4.792096
+        ]
+      },
+      "sampled_over_greedy_ratio": 1.316209,
+      "round_ratio_range": [
+        1.314176,
+        1.317288
+      ],
+      "sampled_overhead_percent": 31.621,
+      "timed_window_telemetry_range": {
+        "sm_mhz": [
+          2062,
+          2062
+        ],
+        "power_W": [
+          592.01,
+          620.62
+        ],
+        "temp_C": [
+          42,
+          44
+        ],
+        "gpu_util_pct": [
+          99,
+          100
+        ]
+      },
+      "trace": {
+        "greedy": {
+          "device_activities": 169,
+          "matched_activity_count": 169,
+          "profiled_device_span_ms": 3.73029,
+          "node_duration_sum_ms": 3.726068,
+          "device_alloc_free_api_calls": 0,
+          "exclusive_stage_ms": {
+            "target_model": 3.146853,
+            "draft_model": 0.507314,
+            "repair_model": 0.042335,
+            "draft_proposal": 0.016543,
+            "greedy_accept": 0.007711,
+            "step bookkeeping": 0.005312
+          }
+        },
+        "sampled": {
+          "device_activities": 305,
+          "matched_activity_count": 258,
+          "profiled_device_span_ms": 5.06345,
+          "node_duration_sum_ms": 4.828759,
+          "device_alloc_free_api_calls": 0,
+          "exclusive_stage_ms": {
+            "target_model": 3.143279,
+            "filter": 0.810084,
+            "draft_model": 0.492771,
+            "full sort": 0.170593,
+            "graph only/unmatched": 0.058144,
+            "categorical": 0.04432,
+            "repair_model": 0.04272,
+            "rejection": 0.032384,
+            "categorical RNG": 0.01424,
+            "draft_proposal": 0.011136,
+            "step bookkeeping": 0.009088
+          },
+          "exclusive_kernel_breakdown_ms": {
+            "graph only/unmatched": 0.058144,
+            "step bookkeeping": 0.009088,
+            "draft_proposal": 0.011136,
+            "draft_model": 0.492771,
+            "full sort": 0.170593,
+            "other nucleus/filter": 0.097345,
+            "fp32 softmax": 0.312193,
+            "fp64 prefix": 0.400546,
+            "RNG": 0.016224,
+            "categorical": 0.04432,
+            "target_model": 3.143279,
+            "rejection": 0.0304,
+            "repair_model": 0.04272
+          }
+        }
+      },
+      "allocator_delta_over_all_360_replays_per_temperature": {
+        "greedy": {
+          "num_device_alloc": 0,
+          "num_device_free": 0,
+          "allocation.all.allocated": 0,
+          "allocation.all.freed": 0,
+          "allocated_bytes.all.current": 0,
+          "reserved_bytes.all.current": 0
+        },
+        "sampled": {
+          "num_device_alloc": 0,
+          "num_device_free": 0,
+          "allocation.all.allocated": 0,
+          "allocation.all.freed": 0,
+          "allocated_bytes.all.current": 0,
+          "reserved_bytes.all.current": 0
+        }
+      }
+    },
+    "selected": {
+      "source": "Frozen sources matching 1f5fb45843162f51ce0f03320973438e803b3838 (verified module hashes)",
+      "source_sha256": {
+        "src/mega_decode/megakernel/chat.py": "d57daa1da4459e23f3c436096e5025908e7e4766e90fe20cb2813108b69f1201",
+        "src/mega_decode/megakernel/spec.py": "6869008ce883fdb1348bc63b5e263dc87f559c4a2aa4a10366d39761cdcb0606",
+        "src/mega_decode/qwen4/chat.py": "5413dd79e44ec3e81b6f190e443032148e4c20920846610549040b3f301fe962",
+        "src/mega_decode/qwen4/mtp.py": "351fb5d0ecbe945ee9203e5fa49b7d2791ce61d3d462dca128577bcc47963acc",
+        "src/mega_decode/qwen4/ref.py": "16ce0d9ca50840f7e02a0a5353f8e478ae5bdd84229a374bb8287591a9c75e2f",
+        "src/mega_decode/qwen4/spec.py": "02a2e3c32662bc694ae2567e9248446d75cd787b7ba8c212a7e13940b2aaaeef",
+        "src/mega_decode/megakernel/sampling.py": "f59693a5da317d8dc403f2567faad7a9ace6f6d8ebbb9a2655dfd20fa4fa86ab"
+      },
+      "replay_ms": {
+        "greedy": 3.64256,
+        "sampled": 3.857952
+      },
+      "round_median_ms": {
+        "greedy": [
+          3.64152,
+          3.642624,
+          3.643072,
+          3.6416,
+          3.64312,
+          3.639024,
+          3.64256,
+          3.641056,
+          3.642624
+        ],
+        "sampled": [
+          3.854336,
+          3.851792,
+          3.860496,
+          3.858448,
+          3.857952,
+          3.855184,
+          3.858416,
+          3.854848,
+          3.858432
+        ]
+      },
+      "sampled_over_greedy_ratio": 1.059245,
+      "round_ratio_range": [
+        1.057422,
+        1.059682
+      ],
+      "sampled_overhead_percent": 5.925,
+      "timed_window_telemetry_range": {
+        "sm_mhz": [
+          2062,
+          2062
+        ],
+        "power_W": [
+          637.99,
+          651.1
+        ],
+        "temp_C": [
+          43,
+          44
+        ],
+        "gpu_util_pct": [
+          99,
+          100
+        ]
+      },
+      "trace": {
+        "greedy": {
+          "device_activities": 169,
+          "matched_activity_count": 169,
+          "profiled_device_span_ms": 3.721995,
+          "node_duration_sum_ms": 3.716203,
+          "device_alloc_free_api_calls": 0,
+          "exclusive_stage_ms": {
+            "target_model": 3.142788,
+            "draft_model": 0.502725,
+            "repair_model": 0.041473,
+            "draft_proposal": 0.017377,
+            "greedy_accept": 0.007616,
+            "step bookkeeping": 0.004224
+          }
+        },
+        "sampled": {
+          "device_activities": 238,
+          "matched_activity_count": 230,
+          "profiled_device_span_ms": 4.288432,
+          "node_duration_sum_ms": 3.880465,
+          "device_alloc_free_api_calls": 0,
+          "exclusive_stage_ms": {
+            "target_model": 3.09794,
+            "draft_model": 0.490782,
+            "draft_filter_draw": 0.127488,
+            "target_filter_accept_draw": 0.098815,
+            "repair_model": 0.04032,
+            "draft_proposal": 0.012288,
+            "graph only/unmatched": 0.008832,
+            "step bookkeeping": 0.004
+          },
+          "exclusive_kernel_breakdown_ms": {
+            "graph only/unmatched": 0.008832,
+            "step bookkeeping": 0.004,
+            "draft_proposal": 0.012288,
+            "draft_model": 0.490782,
+            "other draft_filter_draw": 0.050144,
+            "top-k gather": 0.096512,
+            "top-k candidate ordering": 0.024832,
+            "RNG": 0.013312,
+            "target_model": 3.09794,
+            "other target_filter_accept_draw": 0.041503,
+            "repair_model": 0.04032
+          }
+        }
+      },
+      "allocator_delta_over_all_360_replays_per_temperature": {
+        "greedy": {
+          "num_device_alloc": 0,
+          "num_device_free": 0,
+          "allocation.all.allocated": 0,
+          "allocation.all.freed": 0,
+          "allocated_bytes.all.current": 0,
+          "reserved_bytes.all.current": 0
+        },
+        "sampled": {
+          "num_device_alloc": 0,
+          "num_device_free": 0,
+          "allocation.all.allocated": 0,
+          "allocation.all.freed": 0,
+          "allocated_bytes.all.current": 0,
+          "reserved_bytes.all.current": 0
+        }
+      }
+    }
+  },
+  "interpretation": {
+    "sampled_latency_reduction_percent": 19.493,
+    "goal": "Approximately 5% overhead per verify step; observed 5.925%, not <=5%.",
+    "baseline": "Dense fp64 prefix work (including tensor_kernel_scan_innermost_dim) and fp32 cunn_SoftMaxForward dominate, not radix sort or exponential RNG alone.",
+    "selected": "No full-vocabulary sort on this route. Six sbtopk::gatherTopK launches plus six small bitonicSortKVInPlace launches cost 0.121 ms total. The two compiled draft filter+draw regions and target filter+accept+draw region total 0.226 ms, inclusive of RNG. Do not add these overlapping descriptions.",
+    "limits": "One prompt/anchor, width and device, warm reused state. Captured draft draws vary and can select different experts. One profiled replay per case is for attribution, not a latency estimate. No per-replay allocations were observed; graph setup and static graph pool storage are not allocation-free."
+  }
+}

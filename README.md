@@ -85,9 +85,11 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 ```
 
 This endpoint serves one conversation at a time and always streams SSE. It has no
-authentication. Don't expose it to the network. Temperature is fixed at startup, not
-per request. Use `mega-decode --temperature 0 serve` for greedy decoding. Requests can
-override the launch-time reasoning effort with `reasoning_effort`.
+authentication. Don't expose it to the network. Both models fix sampling at startup:
+put `--temperature`, `--top-k` and `--top-p` **before** `generate`, `chat`, `serve` or
+`pi`. HTTP request fields `temperature`, `top_k` and `top_p` are ignored, including
+requests from Pi. Use `mega-decode --temperature 0 serve` for greedy decoding. Requests
+can override the launch-time reasoning effort with `reasoning_effort`.
 
 ## How Inkling uses Warpdrive
 
@@ -102,6 +104,8 @@ for the shell, HTTP and Pi.
    proposes three tokens. The [Inkling megakernel](src/mega_decode/inkling/megakernel.py)
    verifies the current token and all three proposals together. The default is temperature
    1.0 with [rejection sampling](src/mega_decode/megakernel/spec.py), inside a CUDA graph.
+   Inkling does not filter by default. Set `--top-k` or `--top-p` to filter both the draft
+   and target distributions.
 3. **Stream.** The [single-conversation server](src/mega_decode/inkling/serve.py) emits text,
    tool calls and token counts. If the client disconnects, it restores the prompt's convolution
    rings so a retry can reuse the prefill. Pi shows decode speed in the footer.
@@ -193,9 +197,30 @@ and compiles the kernels. To use a local snapshot, put `--checkpoint DIR` before
 
 ```bash
 uv run --locked mega-decode --model qwen4 generate 'Explain speculative decoding in two sentences.'
+uv run --locked mega-decode --model qwen4 --temperature 0 chat  # greedy, still speculative
 uv run --locked mega-decode --model qwen4 pi --no-tools 'What is the capital of France?'
 uv run --locked mega-decode --model qwen4 serve
 ```
+
+**Qwen4 samples by default**, using the selected checkpoint's `generation_config.json`.
+Both pinned checkpoints (BF16 on GB200 and FP8 on GB10) enable sampling at temperature
+**1.0**, **top-k 20**, **top-p 0.95**. `--temperature 0`
+selects greedy decoding on either backend. With a positive temperature, top-k keeps tokens at
+or above the kth logit; top-p then keeps the smallest highest-probability prefix reaching the
+requested mass, taking the lowest token IDs first if the cutoff splits a tie. Override either
+filter independently; `--top-k 0 --top-p 1` disables both.
+If the checkpoint has no generation config or does not enable `do_sample`, the default is greedy.
+When `do_sample` is enabled, omitted or null fields take the Transformers defaults of temperature
+1.0, top-k 50 and top-p 1.0. The launcher prints the resolved policy. When checkpoint
+defaults are needed, an unreadable or malformed config is an error rather than a silent
+switch to greedy. Sampling can break a greedy repetition loop; it does not
+prevent every loop. For example, asked for prime-number programs in Python, C, Haskell,
+Brainfuck and Malbolge, the greedy verifier produced 102 consecutive `8` tokens (ID 23).
+Teacher-forcing the same generated prefix into the independent eager PyTorch target put
+ID 23 first at all 16 positions checked: the margin over the runner-up was 3.125–4.625
+logits (median 4.0625). This reproduced a model preference, not a verifier disagreement.
+See the [recorded tokens and margins](examples/qwen4_greedy_loop.json) and the
+[reproduction command](examples/reproduce_qwen4_greedy_loop.py).
 
 Qwen4 uses the base checkpoint without an adapter. Outside Pi, SM100 defaults to
 a **524,288-token context**. On
@@ -259,11 +284,12 @@ block decode, hardware, or toolchains.
 The default, `megakernel-spec`, also runs the checkpoint's [multi-token predictor](src/mega_decode/qwen4/mtp_kernel.py)
 (MTP). Prefill updates its attention cache from the target's final residual streams. Each
 decode graph replay drafts two tokens, verifies the current token and both drafts as a block,
-then commits the accepted prefix plus one target token. At positive temperatures
-(default **1.0**), rejection sampling preserves the full target distribution even
-when the drafter uses a shortlist. Use `--temperature 0` for greedy decoding.
-Block arithmetic can round close logits differently from single-token decode.
-To disable MTP, select the plain backend:
+then commits consecutive accepted drafts plus one target token. Sampled verification uses
+[rejection sampling](src/mega_decode/megakernel/spec.py) against the **filtered target
+distribution**. Even with `--draft-vocab`, only the draft is restricted: the target scores the
+full vocabulary before applying top-k and top-p. With `--temperature 0`, the verifier simply
+checks greedy token matches. Block arithmetic can round close logits differently from
+single-token decode. To disable MTP without changing the sampling settings, select the plain backend:
 
 ```bash
 uv run --locked mega-decode --model qwen4 --backend megakernel generate 'Explain a CUDA graph.'
@@ -403,7 +429,7 @@ uv run --locked python examples/bench_qwen4_prefill.py /path/to/snapshot 2701-0.
 uv run --locked python examples/bench_qwen4_resume.py /path/to/snapshot 2701-0.txt qwen4-resume.json --backend megakernel-spec
 ```
 
-**Measured decode speed on GB200.** One resident checkpoint, four non-stopping 64-token
+**Measured greedy decode speed on GB200.** One resident checkpoint, four non-stopping 64-token
 replies (English code and prose, each with thinking off/high), a 512-token cache. Times
 are median warm **ms per committed decode token**; speedup is plain time / speculative time.
 
@@ -429,6 +455,65 @@ prefill or 524K-context latencies. To reproduce the
 ```bash
 uv run --locked python examples/bench_qwen4_decode.py /path/to/snapshot/c06f0c19d9411aba77f8d5948f69ae825c7161cb --json-out qwen4-decode.json
 ```
+
+**Sampled decode on GB200.** On the same four prompts, five interleaved warm rounds gave
+these median times per committed decode token. Counts include the final replay, not the
+prefill seed. All eight greedy trajectories and their commit counts matched both a clean
+`396f4dd` run and the published fixtures.
+
+| Policy | Plain ms/commit | Speculative ms/commit | Accepted drafts per verify step |
+|---|---:|---:|---:|
+| Greedy (`--temperature 0`) | 2.163 | 1.676 | 139 / 118 = 1.178 |
+| Checkpoint sampling (1.0 / 20 / 0.95) | 2.226 | 1.762 | 142 / 117 = 1.214 |
+
+Sampling cost about 3% on plain and 5% on speculative decode; sampled speculation was
+1.26× as fast as sampled plain decode. Acceptance did not drop on these particular seeded
+continuations. The [rounds and frequency tests](examples/qwen4_sampling_port_gb200.json)
+use runtime `d5c0ff7` and pinned BF16 weights. To repeat them:
+
+```bash
+uv run --locked python examples/bench_qwen4_sampling.py /path/to/snapshot --rounds 5 --draws 2048 --json-out qwen4-sampling.json
+```
+
+**Which distribution does speculation reproduce?** It targets the filtered block-forward
+logits, not a differently rounded one-token forward. At one fixed 58-token prefix and anchor,
+2,048 seeds per sampler gave a permutation p-value of 0.166 for the first speculative commit
+versus an ordinary draw **from the same block logits**. The speculative first- and conditional
+second-token goodness-of-fit p-values were 0.608 and 0.730. Native plain versus speculative
+decoding instead rejected equality (p = 0.0001): their theoretical first-token laws were
+already 0.153 apart in total variation. Holding the prefill fixed reduced that difference to 0.013.
+
+An [earlier 4,096-seed test](examples/qwen4_sampling_gb200.json) at this prefix found low
+speculative first- and conditional second-token goodness-of-fit p-values (0.0056 and 0.0079). On [16,384 independent new seeds](examples/qwen4_sampling_confirmation.json)
+they were 0.794 and 0.773; the same-logit comparison gave p = 0.221. We also
+[copied the target logits inside the replay](examples/qwen4_sampling_replay_gb200.json),
+before acceptance: all 24,576 full-vocabulary rows matched the independently computed
+reference bit for bit across forward rewind, reverse rewind and fresh prefill. The two low
+p-values did not recur in [two adjacent seed blocks or a random block](examples/qwen4_sampling_seed_cohorts_gb200.json).
+This rules out a different replay logit for the tested seeds, not every possible source of
+variation. The cohort check reports ten unadjusted omnibus tests and ten descriptive contrasts;
+its last cohort is a subset of the 16,384-seed run. To reproduce the checks:
+
+```bash
+uv run --locked python examples/check_qwen4_sampling.py confirm /path/to/snapshot --json-out confirmation.json
+uv run --locked python examples/check_qwen4_sampling.py replay /path/to/snapshot --json-out replay.json
+uv run --locked python examples/check_qwen4_sampling.py seeds /path/to/snapshot --json-out seed-cohorts.json
+```
+
+**Cost per verify step, independent of acceptance.** At width 3 and a fixed prefix,
+greedy took 3.689 ms per step and default sampling took 3.913 ms (+6.1%). Disabling top-k
+while retaining nucleus sampling (`--top-k 0 --top-p 0.95`) requires a full-vocabulary sort:
+4.721 ms/step (+27.9%). No allocator requests or device allocations/frees were observed
+in 360 warmed replays per policy. The [compiler-output comparison](examples/qwen4_sampling_ptx.json)
+also found byte-identical PTX for the production CuTeDSL kernels and both handwritten
+MTP Triton kernels. GB10 was cross-compiled, not timed or run here.
+
+An [earlier CUDA graph profile](examples/qwen4_sampling_step_gb200.json) explains the
+optimization. Sorting even with top-k 20 took 4.792 ms against a 3.641 ms greedy control;
+FP64 prefix sums, softmaxes and sorts accounted for 0.401, 0.312 and 0.171 ms. Selecting
+candidate tiles by their maxima, counting all cutoff ties, then drawing a tile and a token
+reduced that step to 3.858 ms against 3.643 ms greedy. Both draft filters and draws together
+took 0.127 ms; target filtering, acceptance and replacement/bonus draw took 0.099 ms.
 
 **Optional English/code draft vocabulary.** By default the drafter scores all 248,320
 rows. In **Attention Gym**, the [96K shortlist](examples/draft_vocab/ids_comb-96.json)
