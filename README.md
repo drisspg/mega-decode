@@ -180,8 +180,10 @@ During decode, each [target](src/mega_decode/glimmer/target_sm100.py) and
 [assistant](src/mega_decode/glimmer/draft_sm100.py) layer runs in a single GPU
 launch, overlapping weight reads with computation. For 16-token verification
 on a 148-SM B200, the loader [packs the target weights](src/mega_decode/glimmer/packing.py)
-in the order the decoder reads them. This speeds up decode but slows down prefill,
-which unpacks one matrix at a time to avoid keeping two copies of the model.
+in the order the decoder reads them. The decode kernel loads those tiles directly.
+Prefill uses PyTorch's dense linear layers, so each prompt chunk needs an extra
+read and write to unpack each matrix. Unpacking one at a time avoids keeping
+another 50 GB of weights on the GPU.
 Other target widths and GPUs use the [row-major kernel](src/mega_decode/glimmer/layer.py).
 Both use BF16 weights, but the order of additions can change the logits and replies.
 
@@ -319,6 +321,49 @@ uv run --locked python examples/check_qwen4_sampling.py seeds /path/to/snapshot 
 ```
 
 </details>
+
+### Inside a Glimmer layer
+
+Compare the row-major and packed target schedules on a 148-SM B200. The
+[capture example](examples/trace_glimmer_layer.py) uses the same synthetic BF16
+inputs for both schedules: one sliding layer, 16 tokens and 63 cached positions.
+No checkpoint is needed. Run on an idle GPU with a fresh output directory:
+
+```bash
+export CUTE_DSL_ARCH=sm_100a CUTE_DSL_NO_CACHE=1
+out=$(mktemp -d)
+export WARPDRIVE_CACHE_DIR="$out/cache"
+for variant in row packed; do
+  dir="$out/$variant"
+  uv run --locked python examples/trace_glimmer_layer.py --variant "$variant" --mode bench --output-dir "$dir"
+  for mode in roles waits; do
+    uv run --locked run-iket --output-dir "$dir/$mode" profile --postprocess all -- \
+      python examples/trace_glimmer_layer.py --variant "$variant" --mode "$mode" --output-dir "$dir"
+  done
+done
+uv run --locked --with perfetto python -m examples.inspect_glimmer_layer "$out"
+```
+
+Use the unmarked graph timings (input restore plus layer) for speed. Each IKET
+capture checks the layer output, cache and scratch against its own unmarked run.
+The [inspector](examples/inspect_glimmer_layer.py) writes three Perfetto views:
+
+- **`phases.pftrace`** aligns the two launches at the first phase on warp 1.
+  The counters count CTAs inside a phase, including those skipping a tile.
+  Look at `mlp.down`: the row-major grid divides 208 tiles among 136 CTAs, so
+  72 CTAs do twice the work. The packed kernel assigns one wider tile to each
+  of 104 CTAs. The other 32 can finish without waiting for the last tile.
+- **`{row,packed}/roles.pftrace`** shows nested phases and tiles. Row-major uses
+  one weight loader and eight compute warps. Packed separates weight loads,
+  activation loads and tensor-core issue. Pairs of CTAs share activations and
+  reuse each load across three gate/up pairs. Selective handoffs replace the
+  full-grid barriers; a handoff can include prefetch work.
+- **`{row,packed}/waits.pftrace`** uses Attention Gym's Warpdrive postprocessor
+  for faded waits, channel counters and inferred blocking arrows where available.
+  Repeat `--cta` to choose detail tracks and use `--min-wait-ns` to set the folding
+  threshold (default 128). Warp 0 is omitted because divergent polling can split
+  its IKET records. Unmarked gaps are not necessarily idle time. Waits overlap
+  across warps and instrumentation changes timing; don't add them as savings.
 
 ### Reusing decoder primitives
 

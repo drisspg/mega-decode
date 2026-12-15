@@ -120,9 +120,10 @@ class LayerKernel(WarpSpecialized):
                     cute.arch.grid_dim()[0],
                     unroll=1,
                 ):
-                    for k in cutlass.range(cols // TILE_K, unroll=1):
-                        for j in cutlass.range_constexpr(count):
-                            w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
+                    with self.trace_region("tile"):
+                        for k in cutlass.range(cols // TILE_K, unroll=1):
+                            for j in cutlass.range_constexpr(count):
+                                w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
         return w
 
     @cute.jit
@@ -132,18 +133,19 @@ class LayerKernel(WarpSpecialized):
         for tile in cutlass.range(
             self.first_tile(offset), out.shape[1] // ROWS, cute.arch.grid_dim()[0], unroll=1
         ):
-            w = dense_tile(
-                w,
-                x,
-                out,
-                tile,
-                self.groups,
-                gate_up,
-                self.buffer("DB"),
-                self.sync,
-                me,
-                self.k_unroll,
-            )
+            with self.trace_region("tile"):
+                w = dense_tile(
+                    w,
+                    x,
+                    out,
+                    tile,
+                    self.groups,
+                    gate_up,
+                    self.buffer("DB"),
+                    self.sync,
+                    me,
+                    self.k_unroll,
+                )
         return w
 
     @role(warps=range(COMPUTE_WARPS))
@@ -164,69 +166,88 @@ class LayerKernel(WarpSpecialized):
             q_norm, k_norm = None, None
         tid = me.tid
         t = cute.arch.block_idx()[0]
-        if t < tokens:
-            layer_norm.normalize(x, norm, before, self.eps, not self.draft, t, db, self.sync, me)
-        grid_sync(p.state, self.sync, tid)
-        for i in cutlass.range_constexpr(len(self.outputs)):
-            w = self.project(w, me, norm, p.scratch[2 + i], offset=self.offsets[i])
-        grid_sync(p.state, self.sync, tid)
-        layer_attention.prepare(
-            me,
-            q,
-            k,
-            v,
-            p.keys,
-            p.values,
-            p.pos,
-            p.freq,
-            q_norm,
-            k_norm,
-            self.nq,
-            self.nkv,
-            tokens,
-            self.eps,
-            self.scale,
-            p.rope,
-        )
-        grid_sync(p.state, self.sync, tid)
-        layer_attention.attend(
-            me,
-            q,
-            p.keys,
-            p.values,
-            p.pos,
-            gate,
-            attn,
-            self.nq,
-            self.nkv,
-            tokens,
-            p.window,
-            self.draft,
-            db if cutlass.const_expr(self.split_kv) else None,
-            self.sync.sync if cutlass.const_expr(self.split_kv) else None,
-        )
-        grid_sync(p.state, self.sync, tid)
-        w = self.project(w, me, attn, proj)
-        grid_sync(p.state, self.sync, tid)
-        if t < tokens:
-            layer_norm.residual(
-                x, proj, after, self.post_eps, not self.draft, t, db, self.sync, me
+        with self.trace_region("input.norm"):
+            if t < tokens:
+                layer_norm.normalize(
+                    x, norm, before, self.eps, not self.draft, t, db, self.sync, me
+                )
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("qkv.gate"):
+            for i in cutlass.range_constexpr(len(self.outputs)):
+                w = self.project(w, me, norm, p.scratch[2 + i], offset=self.offsets[i])
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("qkv.prepare"):
+            layer_attention.prepare(
+                me,
+                q,
+                k,
+                v,
+                p.keys,
+                p.values,
+                p.pos,
+                p.freq,
+                q_norm,
+                k_norm,
+                self.nq,
+                self.nkv,
+                tokens,
+                self.eps,
+                self.scale,
+                p.rope,
             )
-            layer_norm.normalize(x, norm, ffn, self.eps, not self.draft, t, db, self.sync, me)
-        grid_sync(p.state, self.sync, tid)
-        w = self.project(w, me, norm, act, gate_up=True)
-        grid_sync(p.state, self.sync, tid)
-        w = self.project(w, me, act, proj)
-        grid_sync(p.state, self.sync, tid)
-        if t < tokens:
-            layer_norm.residual(
-                x, proj, final, self.post_eps, not self.draft, t, db, self.sync, me
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("attention"):
+            layer_attention.attend(
+                me,
+                q,
+                p.keys,
+                p.values,
+                p.pos,
+                gate,
+                attn,
+                self.nq,
+                self.nkv,
+                tokens,
+                p.window,
+                self.draft,
+                db if cutlass.const_expr(self.split_kv) else None,
+                self.sync.sync if cutlass.const_expr(self.split_kv) else None,
             )
-            if p.tap >= 0:
-                self.sync.sync()
-                for j in cutlass.range_constexpr(self.h // COMPUTE_THREADS):
-                    col = j * COMPUTE_THREADS + tid
-                    p.taps[t, p.tap, col] = x[t, col]
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("out.proj"):
+            w = self.project(w, me, attn, proj)
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("residual.norm"):
+            if t < tokens:
+                layer_norm.residual(
+                    x, proj, after, self.post_eps, not self.draft, t, db, self.sync, me
+                )
+                layer_norm.normalize(x, norm, ffn, self.eps, not self.draft, t, db, self.sync, me)
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("mlp.gate_up"):
+            w = self.project(w, me, norm, act, gate_up=True)
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("mlp.down"):
+            w = self.project(w, me, act, proj)
+        with self.trace_region("grid.sync"):
+            grid_sync(p.state, self.sync, tid)
+        with self.trace_region("residual.out"):
+            if t < tokens:
+                layer_norm.residual(
+                    x, proj, final, self.post_eps, not self.draft, t, db, self.sync, me
+                )
+                if p.tap >= 0:
+                    self.sync.sync()
+                    for j in cutlass.range_constexpr(self.h // COMPUTE_THREADS):
+                        col = j * COMPUTE_THREADS + tid
+                        p.taps[t, p.tap, col] = x[t, col]
         return w
 
     @cute.kernel

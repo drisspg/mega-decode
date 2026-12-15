@@ -160,16 +160,17 @@ class TargetKernel(WarpSpecialized):
             _, cols = SHAPES[i]
             tile = self.first_tile(i)
             if tile < OWNERS[i]:
-                for k in cutlass.range(cols // K, unroll=1):
-                    for j in cutlass.range_constexpr(len(ACC_NAMES) if i == 5 else 1):
-                        with w.produce() as s:
-                            cute.copy(
-                                p.a.atoms[i + j % 2],
-                                p.a.tiles[i + j % 2][None, tile + j // 2 * MLP_CTAS, k],
-                                s.view("A"),
-                                tma_bar_ptr=s.barrier,
-                                cache_policy=Int64(EVICT_FIRST),
-                            )
+                with self.trace_region("tile"):
+                    for k in cutlass.range(cols // K, unroll=1):
+                        for j in cutlass.range_constexpr(len(ACC_NAMES) if i == 5 else 1):
+                            with w.produce() as s:
+                                cute.copy(
+                                    p.a.atoms[i + j % 2],
+                                    p.a.tiles[i + j % 2][None, tile + j // 2 * MLP_CTAS, k],
+                                    s.view("A"),
+                                    tma_bar_ptr=s.barrier,
+                                    cache_policy=Int64(EVICT_FIRST),
+                                )
         return w
 
     @role(warps=9)
@@ -184,15 +185,16 @@ class TargetKernel(WarpSpecialized):
             operand = 2 if i == 7 else int(i == 4)
             tile = self.first_tile(i)
             if tile < OWNERS[i]:
-                for k in cutlass.range(cols // K, unroll=1):
-                    with b.produce() as s:
-                        cute.copy(
-                            p.b.atoms[operand],
-                            p.b.tiles[operand][None, 0, k],
-                            s.view("B"),
-                            tma_bar_ptr=s.barrier,
-                            mcast_mask=mask,
-                        )
+                with self.trace_region("tile"):
+                    for k in cutlass.range(cols // K, unroll=1):
+                        with b.produce() as s:
+                            cute.copy(
+                                p.b.atoms[operand],
+                                p.b.tiles[operand][None, 0, k],
+                                s.view("B"),
+                                tma_bar_ptr=s.barrier,
+                                mcast_mask=mask,
+                            )
         return b
 
     @role(warps=10)
@@ -205,7 +207,7 @@ class TargetKernel(WarpSpecialized):
             _, cols = SHAPES[i]
             tile = self.first_tile(i)
             if tile < OWNERS[i]:
-                with acc.produce() as h:
+                with self.trace_region("tile"), acc.produce() as h:
                     for k in cutlass.range(cols // K, unroll=1):
                         with b.consume() as x:
                             for j in cutlass.range_constexpr(len(ACC_NAMES) if i == 5 else 1):
@@ -239,11 +241,12 @@ class TargetKernel(WarpSpecialized):
             tile = m + (MLP_CTAS // 2) * warp
             gate = (tile + warp * 3 + bias) % 8
             up = (gate + 1) % 8
-            for j in cutlass.range(count, unroll=1):
-                k = start + j * 8
-                with cute.arch.elect_one():
-                    cute.prefetch(p.a.atoms[5], p.a.tiles[5][None, tile, k + gate])
-                    cute.prefetch(p.a.atoms[6], p.a.tiles[6][None, tile, k + up])
+            with self.trace_region("prefetch.gu"):
+                for j in cutlass.range(count, unroll=1):
+                    k = start + j * 8
+                    with cute.arch.elect_one():
+                        cute.prefetch(p.a.atoms[5], p.a.tiles[5][None, tile, k + gate])
+                        cute.prefetch(p.a.atoms[6], p.a.tiles[6][None, tile, k + up])
 
     @cute.jit
     def prefetch_next(self, p: Params, warp, tile):
@@ -254,17 +257,18 @@ class TargetKernel(WarpSpecialized):
             # Two passes by warps 1..7, spread across the 52 K tiles.
             count = 2 * (COMPUTE_WARPS - 1)
             phase = (tile * 31) % (H // K)
-            for j in cutlass.range(warp, count, COMPUTE_WARPS - 1, unroll=1):
-                k = (j * (H // K) + phase) // count
-                if tile < Q // M:
-                    with cute.arch.elect_one():
-                        cute.prefetch(p.a.atoms[8], p.a.tiles[8][None, tile, k])
-                        cute.prefetch(p.a.atoms[11], p.a.tiles[11][None, tile, k])
-                else:
-                    kv = tile - Q // M
-                    with cute.arch.elect_one():
-                        cute.prefetch(p.a.atoms[9], p.a.tiles[9][None, kv, k])
-                        cute.prefetch(p.a.atoms[10], p.a.tiles[10][None, kv, k])
+            with self.trace_region("prefetch.next"):
+                for j in cutlass.range(warp, count, COMPUTE_WARPS - 1, unroll=1):
+                    k = (j * (H // K) + phase) // count
+                    if tile < Q // M:
+                        with cute.arch.elect_one():
+                            cute.prefetch(p.a.atoms[8], p.a.tiles[8][None, tile, k])
+                            cute.prefetch(p.a.atoms[11], p.a.tiles[11][None, tile, k])
+                    else:
+                        kv = tile - Q // M
+                        with cute.arch.elect_one():
+                            cute.prefetch(p.a.atoms[9], p.a.tiles[9][None, kv, k])
+                            cute.prefetch(p.a.atoms[10], p.a.tiles[10][None, kv, k])
 
     @cute.jit
     def handoff(self, p: Params, me: Local, stage: cutlass.Constexpr):
@@ -296,11 +300,12 @@ class TargetKernel(WarpSpecialized):
                 self.prefetch_gate_up(p, warp, t - T, 3, 2, 4)
             if cutlass.const_expr(stage == ACTIVATION):  # noqa: SIM102 (static phase)
                 if t < MLP_CTAS:
-                    for j in cutlass.range(warp, 18, COMPUTE_WARPS - 1, unroll=1):
-                        # Stagger 18 reads over the 144 tiles beyond the ring.
-                        k = self.w.n + (j * 144 + (13 * t) % 144) // 18
-                        with cute.arch.elect_one():
-                            cute.prefetch(p.a.atoms[7], p.a.tiles[7][None, t, k])
+                    with self.trace_region("prefetch.down"):
+                        for j in cutlass.range(warp, 18, COMPUTE_WARPS - 1, unroll=1):
+                            # Stagger 18 reads over the 144 tiles beyond the ring.
+                            k = self.w.n + (j * 144 + (13 * t) % 144) // 18
+                            with cute.arch.elect_one():
+                                cute.prefetch(p.a.atoms[7], p.a.tiles[7][None, t, k])
             if cutlass.const_expr(stage == DOWN):
                 self.prefetch_next(p, warp, t - T)
         if cutlass.const_expr(not publish):
@@ -317,7 +322,7 @@ class TargetKernel(WarpSpecialized):
         thr = p.mma.get_slice(0)
         tile = self.first_tile(i)
         if tile < OWNERS[i]:
-            with acc.consume() as h:
+            with self.trace_region("tile"), acc.consume() as h:
                 if me.warp < 4:
                     for n in cutlass.range_constexpr(I // H if i == 5 else 1):
                         c = cute.local_tile(transposed, self.tile[:2], (tile + n * MLP_CTAS, 0))
@@ -433,68 +438,85 @@ class TargetKernel(WarpSpecialized):
         residual = cute.make_rmem_tensor(shape, BFloat16)
         post = cute.make_rmem_tensor(shape, BFloat16)
         pre = cute.make_rmem_tensor(shape, BFloat16)
-        if t < T:
-            residual.store(layer_norm.stripe(p.x[t, None], me).load())
-            pre.store(layer_norm.stripe(before, me).load())
-            self.normalize(residual, pre, norm, t, db, me)
-        self.handoff(p, me, INPUT)
-        # Compute the rotation while MMA is still producing QKV. The 64 Q
-        # owners prepare one head per warp; the next four append K and V.
-        token = cutlass.select_(t < 64, t // 4, (t % 2) * 8 + me.warp)
-        start = Int32(p.pos[0])
-        # Warm the first 16-row stripe of each split while QKV is in flight.
-        # Two tasks share a KV head; each pair of lanes covers one cache row.
-        first = cutlass.max(Int32(0), start + token + 1 - p.window) + me.warp * 16
-        row = first + me.lane // 2
-        if (t < 64) & (row < start):  # Only committed history, never the pending append.
-            col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
-            for cache in (p.keys, p.values):
-                cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L1")
-        rotation = cute.make_rmem_tensor((2, 2), Float32)
-        if (p.rope != 0) & (t < 68):
-            for j in cutlass.range_constexpr(2):
-                c, s = layer_attention.rope_pair(start + token, p.freq, me.lane, j)
-                rotation[j, 0], rotation[j, 1] = c, s
-        for i in cutlass.range_constexpr(4):
-            acc = self.store(p, me, acc, accs, p.scratch[i + 2], i)
-        self.prepare(p, me, token, start, rotation)
-        layer_attention.attend(
-            me,
-            q,
-            p.keys,
-            p.values,
-            p.pos,
-            gate,
-            attn,
-            32,
-            2,
-            T,
-            p.window,
-            False,
-            db,
-            self.sync.sync,
-        )
-        self.handoff(p, me, ATTENTION)
-        if t < T:
-            post.store(layer_norm.stripe(after, me).load())
-        acc = self.store(p, me, acc, accs, proj, 4)
-        self.handoff(p, me, OUTPUT)
-        if t < T:
-            pre.store(layer_norm.stripe(ffn, me).load())
-            self.add(residual, post, proj, t, db, me)
-            self.normalize(residual, pre, norm, t, db, me)
-        self.handoff(p, me, FFN_INPUT)
-        acc = self.store(p, me, acc, accs, act, 5)
-        self.handoff(p, me, ACTIVATION)
-        if t < T:
-            post.store(layer_norm.stripe(final, me).load())
-        acc = self.store(p, me, acc, accs, proj, 7)
-        self.handoff(p, me, DOWN)
-        if t < T:
-            self.add(residual, post, proj, t, db, me)
-            layer_norm.stripe(p.x[t, None], me).store(residual.load())
-            if p.tap >= 0:
-                layer_norm.stripe(p.taps[t, p.tap, None], me).store(residual.load())
+        with self.trace_region("input.norm"):
+            if t < T:
+                residual.store(layer_norm.stripe(p.x[t, None], me).load())
+                pre.store(layer_norm.stripe(before, me).load())
+                self.normalize(residual, pre, norm, t, db, me)
+        with self.trace_region("handoff"):
+            self.handoff(p, me, INPUT)
+        with self.trace_region("qkv.gate"):
+            # Compute the rotation while MMA is still producing QKV. The 64 Q
+            # owners prepare one head per warp; the next four append K and V.
+            token = cutlass.select_(t < 64, t // 4, (t % 2) * 8 + me.warp)
+            start = Int32(p.pos[0])
+            # Warm the first 16-row stripe of each split while QKV is in flight.
+            # Two tasks share a KV head; each pair of lanes covers one cache row.
+            first = cutlass.max(Int32(0), start + token + 1 - p.window) + me.warp * 16
+            row = first + me.lane // 2
+            if (t < 64) & (row < start):  # Only committed history, never the pending append.
+                col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
+                for cache in (p.keys, p.values):
+                    cute.arch.prefetch(
+                        (cache[row, None].iterator + col).llvm_ptr, cache_level="L1"
+                    )
+            rotation = cute.make_rmem_tensor((2, 2), Float32)
+            if (p.rope != 0) & (t < 68):
+                for j in cutlass.range_constexpr(2):
+                    c, s = layer_attention.rope_pair(start + token, p.freq, me.lane, j)
+                    rotation[j, 0], rotation[j, 1] = c, s
+            for i in cutlass.range_constexpr(4):
+                acc = self.store(p, me, acc, accs, p.scratch[i + 2], i)
+        with self.trace_region("qkv.prepare"):
+            self.prepare(p, me, token, start, rotation)
+        with self.trace_region("attention"):
+            layer_attention.attend(
+                me,
+                q,
+                p.keys,
+                p.values,
+                p.pos,
+                gate,
+                attn,
+                32,
+                2,
+                T,
+                p.window,
+                False,
+                db,
+                self.sync.sync,
+            )
+        with self.trace_region("handoff"):
+            self.handoff(p, me, ATTENTION)
+        with self.trace_region("out.proj"):
+            if t < T:
+                post.store(layer_norm.stripe(after, me).load())
+            acc = self.store(p, me, acc, accs, proj, 4)
+        with self.trace_region("handoff"):
+            self.handoff(p, me, OUTPUT)
+        with self.trace_region("residual.norm"):
+            if t < T:
+                pre.store(layer_norm.stripe(ffn, me).load())
+                self.add(residual, post, proj, t, db, me)
+                self.normalize(residual, pre, norm, t, db, me)
+        with self.trace_region("handoff"):
+            self.handoff(p, me, FFN_INPUT)
+        with self.trace_region("mlp.gate_up"):
+            acc = self.store(p, me, acc, accs, act, 5)
+        with self.trace_region("handoff"):
+            self.handoff(p, me, ACTIVATION)
+        with self.trace_region("mlp.down"):
+            if t < T:
+                post.store(layer_norm.stripe(final, me).load())
+            acc = self.store(p, me, acc, accs, proj, 7)
+        with self.trace_region("handoff"):
+            self.handoff(p, me, DOWN)
+        with self.trace_region("residual.out"):
+            if t < T:
+                self.add(residual, post, proj, t, db, me)
+                layer_norm.stripe(p.x[t, None], me).store(residual.load())
+                if p.tap >= 0:
+                    layer_norm.stripe(p.taps[t, p.tap, None], me).store(residual.load())
         return acc
 
     def weight_tiles(self, src: cute.Tensor, rows: int, cols: int) -> cute.Tensor:
