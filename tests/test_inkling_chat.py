@@ -2,6 +2,7 @@
 takes, and a parsed reply re-rendering to the tokens the model generated."""
 
 import json
+import re
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -13,6 +14,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 import typer
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from transformers import TokenizersBackend
 
 from mega_decode import runtime
 from mega_decode.inkling import chat, serve
@@ -21,6 +24,7 @@ from mega_decode.inkling.chat import (
     assistant_message,
     check_options,
     checkpoint_dir,
+    parse_effort,
     reasoning_effort,
     reply_parts,
     verify_tokens,
@@ -30,7 +34,7 @@ from mega_decode.megakernel import serve as http
 from mega_decode.megakernel.chat import ChatOptions
 
 from .test_megakernel_chat import epoch_buffers
-from .test_megakernel_serve import listening, post, request
+from .test_megakernel_serve import ScriptedChat, listening, post, request, stream
 
 MODEL = "thinkingmachines/Inkling-2-Mini"
 
@@ -42,6 +46,27 @@ def tokenizer():
         return transformers.AutoTokenizer.from_pretrained(MODEL, local_files_only=True)
     except OSError:
         pytest.skip(f"{MODEL} tokenizer is not in the local Hugging Face cache")
+
+
+def resident_model(monkeypatch, tmp_path, options, tokenizer=None, layers=()):
+    """The chat model ``options`` load, on Inkling 2's configuration but no checkpoint: its
+    caches on the meta device and its weights ``layers`` (none by default)."""
+    transformers = pytest.importorskip("transformers")
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", Mock(return_value=tokenizer or Mock())
+    )
+
+    @dataclass(frozen=True)
+    class Weights:
+        config: chat.ref.InklingConfig
+        embed: torch.Tensor
+        layers: tuple
+
+    weights = Weights(chat.ref.InklingConfig(), torch.empty(0), tuple(layers))
+    monkeypatch.setattr(chat, "load_inkling_weights", lambda _: weights)
+    allocate = chat.InklingCache.empty
+    monkeypatch.setattr(chat.InklingCache, "empty", lambda c, n: allocate(c, n, device="meta"))
+    return chat.InklingChatModel(tmp_path, options)
 
 
 def test_reply_parts_stream():
@@ -57,10 +82,11 @@ def test_reply_parts_stream():
     ],
     ids=["hidden", "shown"],
 )
-def test_terminal_stream_preserves_unmarked_text_and_private_history(options, reasoning):
-    model = chat.InklingChatModel.__new__(chat.InklingChatModel)
-    model.show_thinking = options.show_thinking
-    model.tokenizer = SimpleNamespace(decode=lambda ids, **_: bytes(ids).decode(errors="replace"))
+def test_terminal_stream_preserves_unmarked_text_and_private_history(
+    monkeypatch, tmp_path, options, reasoning
+):
+    tokenizer = Mock(decode=lambda ids, **_: bytes(ids).decode(errors="replace"))
+    model = resident_model(monkeypatch, tmp_path, options, tokenizer)
     decode = model.reply_decoder()
     tokens, shown = [], ""
     for raw, expected in [
@@ -92,19 +118,109 @@ def test_terminal_stream_preserves_unmarked_text_and_private_history(options, re
     }
 
 
-def test_http_keeps_reasoning_and_structured_tool_calls(tokenizer):
-    parser = serve.ReplyParser(tokenizer)
+def test_http_keeps_reasoning_and_structured_tool_calls():
+    """The template's call streams its arguments as written, before its part closes; a call in
+    another form is sent whole once closed, unparsed if it isn't JSON."""
     reply = (
-        "<|content_thinking|>why<|end_message|><|content_text|>answer<|end_message|>"
-        '<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"x":1}}<|end_message|>'
+        "<|content_thinking|>why\nnot<|end_message|><|content_text|>answer<|end_message|>"
+        '<|message_model|>lookup<|content_invoke_tool_json|>{"name":"lookup","args":{"x":1,"q":"a b c"}}<|end_message|>'
+        '<|message_model|>open<|content_invoke_tool_json|>{"args":{"path":"a"},"name":"read"}<|end_message|>'
+        '<|message_model|>grep<|content_invoke_tool_json|>{"name": oops<|end_message|>'
     )
-    tokens = tokenizer.encode(reply, add_special_tokens=False)
-    deltas = [delta for end in range(1, len(tokens) + 1) for delta in parser.deltas(tokens[:end])]
-    assert "".join(d.get("reasoning_content", "") for d in deltas) == "why"
+    # Like the checkpoint's tokenizer, keep each marker one special token; split the rest finer.
+    pieces = re.findall(r"<\|\w+\|>|.", reply, flags=re.DOTALL)
+
+    def decode(ids: list[int], skip_special_tokens: bool) -> str:
+        shown = (pieces[i] for i in ids)
+        return "".join(p for p in shown if not (skip_special_tokens and p.startswith("<|")))
+
+    parser = serve.ReplyParser(SimpleNamespace(decode=decode))
+    deltas = [delta for end in range(1, len(pieces) + 1) for delta in parser.deltas([*range(end)])]
+    first_close = pieces.index("<|end_message|>", pieces.index("<|content_invoke_tool_json|>"))
+    early = serve.ReplyParser(SimpleNamespace(decode=decode))
+    opening = [
+        call
+        for end in range(first_close)
+        for d in early.deltas([*range(end)])
+        for call in d.get("tool_calls", [])
+    ]
+    assert opening[0]["function"]["name"] == "lookup"
+    assert "".join(c["function"]["arguments"] for c in opening), "streams before the part closes"
+    assert "".join(d.get("reasoning_content", "") for d in deltas) == "why\nnot"
     assert "".join(d.get("content", "") for d in deltas) == "answer"
-    calls = [call for d in deltas for call in d.get("tool_calls", [])]
-    assert calls[0]["function"]["name"] == "lookup"
-    assert json.loads("".join(c["function"]["arguments"] for c in calls)) == {"x": 1}
+    assert parser.message["reasoning_content"] == "why\nnot"
+    assert parser.message["content"] == "answer"
+    calls: dict[int, list[dict]] = {}  # a client assembles each call from its index's deltas
+    for d in deltas:
+        for call in d.get("tool_calls", []):
+            calls.setdefault(call["index"], []).append(call)
+    assert [parts[0]["function"]["name"] for parts in calls.values()] == ["lookup", "read", "grep"]
+    assert {parts[0]["type"] for parts in calls.values()} == {"function"}
+    assert len({parts[0]["id"] for parts in calls.values()}) == 3
+    arguments = ["".join(c["function"]["arguments"] for c in parts) for parts in calls.values()]
+    assert [json.loads(a) for a in arguments] == [
+        {"x": 1, "q": "a b c"},
+        {"path": "a"},
+        {"_unparsed": '{"name": oops'},
+    ]
+    assert [c["function"]["arguments"] for c in parser.message["tool_calls"]] == arguments
+
+
+def test_server_prompts_with_the_requests_tools_and_streams_the_reply_as_written():
+    """Over HTTP: the prompt has the developer turn as the system's and lists the request's
+    tools, and each request streams its whole reply: the reasoning, the text (a split character
+    only once whole, a trailing U+FFFD once its part closes) and the call, named by its body
+    over its header."""
+    byte = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    alphabet = {c: i for i, c in enumerate(sorted(byte.alphabet()))}
+    bpe = Tokenizer(models.BPE(alphabet, []))
+    bpe.pre_tokenizer, bpe.decoder = byte, decoders.ByteLevel()
+    stop = "<|content_model_end_sampling|>"
+    markers = ["thinking", "text", "invoke_tool_json"]
+    bpe.add_special_tokens(
+        ["<|message_model|>", "<|end_message|>", stop, *(f"<|content_{m}|>" for m in markers)]
+    )
+    # A byte at a time, but each marker one special token, as in the checkpoint's tokenizer.
+    tiny = TokenizersBackend(
+        tokenizer_object=bpe,
+        chat_template=(
+            "{{ messages[0].role }};{% for m in messages %}{{ m.reasoning_content or '' }}{% endfor %};"
+            "{% for tool in tools or [] %}{{ tool.function.name }};{% endfor %}go"
+        ),
+    )
+    reply = (
+        "<|message_model|><|content_thinking|>why<|end_message|>"
+        "<|message_model|><|content_text|>café\ufffd<|end_message|>"
+        '<|message_model|>read<|content_invoke_tool_json|>{"name":"lookup","args":{"x":1}}'
+        "<|end_message|>"
+    )
+    scripted = ScriptedChat(tiny.encode(reply, add_special_tokens=False))
+    model = scripted.model
+    model.tokenizer, model.cache, model.effort = tiny, Mock(), "high"
+    model.stops = {tiny.convert_tokens_to_ids(stop)}
+    tools = [{"type": "function", "function": {"name": name}} for name in ("lookup", "read")]
+    messages = [
+        {"role": "developer", "content": "Be brief"},
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello", "reasoning_content": "mull"},
+        {"role": "user", "content": "Go"},
+    ]
+    replies = []
+    with listening(serve.Server(scripted, driver.Sampling())) as port:
+        for step in (1, len(scripted.tokens)):  # a token a callback, then all in one
+            scripted.step = step
+            replies.append(stream(port, messages, tools=tools))
+    (start, prompt), *_ = model.prefills
+    assert start == 0 and tiny.decode(prompt) == "system;mull;lookup;read;go"
+    for chunks in replies:
+        deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == "why"
+        assert "".join(d.get("content", "") for d in deltas) == "café\ufffd"
+        parts = [call for d in deltas for call in d.get("tool_calls", [])]  # streamed arguments
+        assert {part["index"] for part in parts} == {0}
+        assert parts[0]["function"]["name"] == "lookup"
+        assert json.loads("".join(part["function"]["arguments"] for part in parts)) == {"x": 1}
+        assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
 
 
 def test_parsed_reply_rerenders_to_its_tokens(tokenizer):
@@ -139,6 +255,12 @@ def test_reasoning_effort_accepts_levels_and_numbers(given, effort):
 def test_reasoning_effort_rejects_other_values(given):
     with pytest.raises(typer.BadParameter):
         reasoning_effort(ChatOptions("reference", reasoning_effort=given))
+
+
+@pytest.mark.parametrize("given", [True, False, 1.0, -0.1, "medium-ish"])
+def test_request_reasoning_effort_rejects_other_values(given):
+    with pytest.raises(ValueError, match="reasoning effort"):
+        parse_effort(given)
 
 
 def test_megakernel_backends_take_kv_block_capacities():
@@ -201,7 +323,7 @@ def test_adapter_download_progress(monkeypatch, capsys, size):
         assert not out
 
 
-def test_merge_adapter_onto_resident_projection_weights(tmp_path):
+def test_merge_adapter_onto_resident_projection_weights(monkeypatch, tmp_path):
     from safetensors.torch import save_file
 
     (tmp_path / "adapter_config.json").write_text('{"r": 1, "lora_alpha": 2}')
@@ -214,14 +336,68 @@ def test_merge_adapter_onto_resident_projection_weights(tmp_path):
         tensors[f"{prefix}.lora_B.weight"] = b.clone()
         setattr(layer, f"w{name}", torch.ones(2, 2, dtype=torch.bfloat16))
     save_file(tensors, tmp_path / "adapter_model.safetensors")
-    chat.merge_lora(SimpleNamespace(embed=torch.empty(0), layers=[layer]), tmp_path)
-    for weights in vars(layer).values():
+    options = ChatOptions("reference", adapter=str(tmp_path))
+    model = resident_model(monkeypatch, tmp_path, options, layers=[layer])
+    (resident,) = model.backend.weights.layers
+    for weights in vars(resident).values():
         torch.testing.assert_close(weights, torch.tensor([[7, 13], [9, 17]], dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize(
+    ("backend", "stored"),
+    [("megakernel", True), ("megakernel-spec", True), ("megakernel-spec-bf16", False)],
+)
+def test_backends_load_the_experts_they_decode(monkeypatch, tmp_path, backend, stored):
+    class Loaded(Exception):
+        pass
+
+    def loader(quantized):
+        def load(checkpoint):
+            raise Loaded(quantized)
+
+        return load
+
+    transformers = pytest.importorskip("transformers")
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", Mock())
+    monkeypatch.setattr(chat.quant, "load_quantized_inkling_weights", loader(True))
+    monkeypatch.setattr(chat, "load_inkling_weights", loader(False))
+    with pytest.raises(Loaded) as loaded:
+        chat.InklingChatModel(tmp_path, ChatOptions(backend))
+    assert loaded.value.args == (stored,)
+
+
+def test_prompt_renders_every_turn(monkeypatch, tmp_path):
+    tokenizer = Mock(
+        apply_chat_template=lambda messages, **_: "".join(m["content"] for m in messages),
+        side_effect=lambda text, **_: SimpleNamespace(input_ids=list(text)),
+    )
+    model = resident_model(monkeypatch, tmp_path, ChatOptions("reference"), tokenizer)
+    turns = [
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "b"},
+        {"role": "user", "content": "c"},
+    ]
+    assert model.prompt_ids(turns) == ["a", "b", "c"]
 
 
 @pytest.mark.parametrize("backend", ["megakernel-spec", "spec-torch"])
 def test_speculative_backends_allow_sampling(backend):
     check_options(ChatOptions(backend, sampling=driver.Sampling(1.0)))
+
+
+def test_speculative_decode_hands_the_policy_to_its_step(monkeypatch, tmp_path):
+    # Checks only that decode forwards the policy: the drafter, target and step are stand-ins.
+    draft = SimpleNamespace(config=SimpleNamespace(target_visits=(), block_size=16))
+    monkeypatch.setattr(chat, "load_dspark_weights", lambda *_: draft)
+    monkeypatch.setattr(chat, "DSparkDrafter", Mock())
+    monkeypatch.setattr(chat, "TorchTargetBlock", Mock())
+    step = Mock()
+    monkeypatch.setattr(chat, "SpecStep", lambda *_: step)
+    options = ChatOptions("spec-torch", sampling=driver.Sampling(0.7, 5, 0.9))
+    model = resident_model(monkeypatch, tmp_path, options)
+    token, pos, out = torch.zeros(1), torch.zeros(1), torch.zeros(1 + SPEC_TOKENS)
+    model.backend.decode(token, pos, out, options.sampling)
+    step.assert_called_once_with(token, pos, out, options.sampling)
 
 
 @pytest.mark.parametrize(
@@ -314,9 +490,9 @@ def test_prompt_retires_launch_epochs_before_wrapping():
     assert model.prefill([4, 5], 3) == 5
 
 
-@pytest.mark.parametrize("temperature", [0.0, 1.0], ids=["greedy", "sampled"])
+@pytest.mark.parametrize("temperature", [0.0, 0.7], ids=["greedy", "sampled"])
 def test_server_uses_profile_sampling_for_requests(monkeypatch, temperature):
-    profile = runtime.profile("inkling", temperature=temperature, top_k=7, top_p=0.8)
+    profile = runtime.profile("inkling", temperature=temperature, top_k=70, top_p=0.97)
     rings = [torch.zeros(chat.CONV_RING) for _ in range(4)]
     session = cpu_session(
         monkeypatch, [1], rings, lambda *_: torch.ones(3), sampling=profile.settings.sampling
@@ -468,15 +644,15 @@ def test_target_core_loop_override():
 
 @pytest.mark.parametrize(("loops", "visits"), [(None, 48), (2, 36), (50, 612)])
 def test_target_cache_and_backend_share_loop_schedule(tmp_path, monkeypatch, loops, visits):
-    transformers = pytest.importorskip("transformers")
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", Mock(return_value=Mock()))
-
-    @dataclass(frozen=True)
-    class Weights:
-        config: chat.ref.InklingConfig
-
-    monkeypatch.setattr(chat, "load_inkling_weights", lambda _: Weights(chat.ref.InklingConfig()))
-    allocate = chat.InklingCache.empty
-    monkeypatch.setattr(chat.InklingCache, "empty", lambda c, n: allocate(c, n, device="meta"))
-    model = chat.InklingChatModel(tmp_path, ChatOptions("reference", loops=loops))
+    model = resident_model(monkeypatch, tmp_path, ChatOptions("reference", loops=loops))
     assert model.backend.weights.config.num_visits == model.backend.cache.k.shape[0] == visits
+
+
+@pytest.mark.parametrize(("effort", "rendered"), [("none", "none"), ("0.25", 0.25)])
+def test_launch_effort_reaches_the_chat_models_prompts(tmp_path, monkeypatch, effort, rendered):
+    efforts = []
+    monkeypatch.setattr(chat.ref, "chat_prompt_ids", lambda *args: efforts.append(args[2]))
+    options = ChatOptions("reference", reasoning_effort=effort)
+    model = resident_model(monkeypatch, tmp_path, options)
+    model.prompt_ids([{"role": "user", "content": "Hi"}])
+    assert efforts == [rendered]

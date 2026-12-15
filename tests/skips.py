@@ -13,9 +13,11 @@ NEEDS_QWEN4_SOURCE = (
 )
 # device runs on one reserved SM100 GPU, where only tests for other hardware skip: GB10, a 148-SM
 # B200 (on a GB200) or a second GPU. host hides GPUs: the GPU tests skip, and so do the Hugging
-# Face parity tests unless --transformers-src provides their source (host-parity).
+# Face parity tests unless --transformers-src provides their source (host-parity). feature
+# expects no skip.
 EXPECTED_SKIPS = {
     "device": {GB10_ONLY, B200_ONLY, TWO_GPUS},
     "host": {NEEDS_CUDA, NEEDS_QWEN4_SOURCE},
     "host-parity": {NEEDS_CUDA},
+    "feature": set(),
 }

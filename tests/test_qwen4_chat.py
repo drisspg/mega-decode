@@ -3,9 +3,11 @@
 import json
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.nn.functional as F
 import typer
 from huggingface_hub.errors import (
     GatedRepoError,
@@ -17,15 +19,17 @@ from huggingface_hub.errors import (
 from torch._inductor.utils import fresh_cache
 from typer.testing import CliRunner
 
+from mega_decode.megakernel import sampling
 from mega_decode.megakernel.chat import (
     SYNC_EVERY,
     Chat,
     ChatOptions,
+    Sampling,
     family_module,
     prepare,
     run_turn,
 )
-from mega_decode.qwen4 import chat, fast, mtp, prefill, ref
+from mega_decode.qwen4 import chat, fast, geometry, mtp, mtp_kernel, prefill, ref
 
 from .qwen4_tiny import (
     assert_mtp_prefix_close,
@@ -74,10 +78,129 @@ def test_chat_defaults_to_speculation_and_forwards_the_draft_vocab(
     assert loaded == [(checkpoint, expected)]
 
 
+class GpuStage:
+    """A decode stage that needs the GPU, here leaving its output buffer as it was."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __call__(self, *args):
+        return args[0]  # input fusion returns its row, which the next stages only reshape
+
+    pre = __call__
+
+
+class Head(GpuStage):
+    def __call__(self, weight, x, out):
+        out.copy_(F.linear(x, weight).float())
+
+
+def first_argmax(logits, ids, winners, out):
+    """draft_argmax's result on the CPU: torch.argmax's choice, as its original token ID."""
+    best = logits.argmax()
+    out.copy_(best if ids is None else ids[best])
+
+
+@torch.no_grad()
+def test_mtp_drafter_scores_and_samples_only_its_draft_vocabulary(monkeypatch):
+    """The drafter applies the shortlist around its GPU stages, so with those stubbed the host
+    shows it: the head scores the shortlisted rows in ascending ID order, each draft step reads
+    the previous draft's original token ID at the next position, greedy and top-1 sampled drafts
+    are the best shortlisted IDs, a tempered draw off the greedy chain is the draft, sampled
+    proposals are the tempered shortlist distributions in full-vocabulary coordinates, and an
+    invalid shortlist is rejected."""
+    vocab = 64
+    config = replace(
+        ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), vocab_size=vocab
+    )
+    target = ref.random_weights(config, seed=51, device="cpu")
+    steps = []  # [token ID, position] that each draft step's input fusion and attention read
+
+    class Inputs(GpuStage):
+        def __call__(self, hidden, token):
+            steps.append([token.item()])
+            return hidden
+
+    class Attention(GpuStage):
+        def __call__(self, *args):
+            *_, pos, _out = args
+            steps[-1].append(pos.item())
+
+    class Mixer(GpuStage):
+        def pre(self, mixer, hidden, out, inject):
+            out.copy_(target.embed[steps[-1][0]])  # so each step's scores follow its token
+
+    for stage in ("MTPRepair", "MlpHalf"):
+        monkeypatch.setattr(mtp_kernel, stage, GpuStage)
+    stubs = {"MTPInputs": Inputs, "IndexedHalf": Attention, "Mixer": Mixer, "Head": Head}
+    for stage, stub in stubs.items():
+        monkeypatch.setattr(mtp_kernel, stage, stub)
+    monkeypatch.setattr(mtp_kernel, "draft_argmax", first_argmax)
+    monkeypatch.setattr(geometry, "runs_on", lambda device: True)
+    weights = mtp.MTPWeights(target, *(None,) * 4)  # only the stubbed input fusion reads these
+    tokens = torch.zeros(48, dtype=torch.long)
+    for invalid in ([], [9, 64], [9, 9]):
+        with pytest.raises(ValueError, match="draft"):
+            mtp_kernel.MTPMegakernel(weights, tokens, 2, draft_token_ids=invalid)
+    allowed = [51, 17, 43, 9, 35]
+    shortlist = sorted(allowed)
+    drafter = mtp_kernel.MTPMegakernel(weights, tokens, 2, draft_token_ids=allowed)
+
+    def scores(token):
+        return F.linear(target.embed[token], target.lm_head).float()[shortlist]
+
+    def best(token):
+        return shortlist[scores(token).argmax()]
+
+    anchor, pos = torch.tensor([5]), torch.tensor([12], dtype=torch.int32)
+    logits, _ = drafter.draft_step(drafter.context.features[:1], anchor, pos)
+    assert torch.equal(logits, scores(5))
+    first = best(5)
+    chain = [first, best(first)]
+    # Distinct, so a step reading the wrong token or a lookup ignoring the draw changes a draft.
+    assert len({*chain, shortlist[0]}) == 3
+    steps.clear()
+    assert drafter.propose(anchor, pos).tolist() == chain
+    assert steps == [[5, 11], [first, 12]]
+    steps.clear()
+    with torch.random.fork_rng(devices=[]):  # the top-1 draw still consumes noise
+        drafts, proposals = drafter.sample(anchor, pos, Sampling(0.5, top_k=1))
+    assert drafts.tolist() == chain
+    assert steps == [[5, 11], [first, 12]]
+    expected = torch.zeros(2, vocab)
+    expected[[0, 1], chain] = 1
+    assert torch.equal(proposals, expected)
+    # Two distinct draws off the greedy chain, so a draft ignoring its draw or a step reading
+    # the wrong token shows.
+    draws = [0, 2]
+    sampled = [shortlist[i] for i in draws]
+    assert sampled[0] != first and sampled[1] != best(sampled[0])
+    weights = []
+
+    def draw(row):
+        weights.append(row)
+        return torch.tensor(draws[len(weights) - 1])
+
+    monkeypatch.setattr(sampling, "categorical", draw)
+    steps.clear()
+    policy = Sampling(0.5, 4, 0.9)
+    drafts, proposals = drafter.sample(anchor, pos, policy)
+    assert drafts.tolist() == sampled and steps == [[5, 11], [sampled[0], 12]]
+    expected = torch.zeros(2, vocab)
+    for row, token in enumerate((5, sampled[0])):
+        expected[row, shortlist] = sampling.probabilities(scores(token), *policy)
+    assert (expected.count_nonzero(-1) < policy.top_k).all()  # top-p cuts inside the top k
+    torch.testing.assert_close(proposals, expected)
+    assert torch.equal(proposals[:, shortlist], torch.stack(weights))
+    assert anchor.tolist() == [5]
+
+
 @pytest.mark.parametrize(
     ("args", "capability", "error"),
     [
         (["--backend", "unknown"], (10, 0), "Qwen4 backends"),
+        (["--temperature", "-1"], (10, 0), "--temperature"),
+        (["--temperature", "inf"], (10, 0), "--temperature"),
         (["--max-len", "33"], (10, 0), "multiple of 4"),
         (["--max-len", "1048580"], (10, 0), "1048576"),
         (["--backend", "visit"], (9, 0), "SM100"),
@@ -107,7 +230,7 @@ def test_cli_rejects_qwen4_options_before_loading(
     "backend, args, expected",
     [
         ("megakernel-spec", [], (0.6, 7, 0.85)),
-        ("spec-torch", ["--prompt", "Hi", "--top-k", "0"], (0.6, 0, 0.85)),
+        ("spec-torch", ["--prompt", "Hi", "--top-k", "3"], (0.6, 3, 0.85)),
         ("reference", ["--temperature", "0.4", "--top-p", "1"], (0.4, 7, 1.0)),
     ],
 )
@@ -127,17 +250,20 @@ def test_dev_cli_uses_resolved_sampling_for_each_turn(
     monkeypatch.setattr(
         chat.driver, "prepare", lambda session, sampling: prepared.append(sampling)
     )
-    turns = []
+    turns, limits = [], []
 
     def run(session, model_or_prompt, max_tokens, sampling):
         turns.append(sampling)
+        limits.append(max_tokens)
 
     monkeypatch.setattr(chat.driver, "run_turn" if "--prompt" in args else "run_chat", run)
     result = CliRunner().invoke(
-        chat.app, ["--model", str(checkpoint), "--backend", backend, *args]
+        chat.app,
+        ["--model", str(checkpoint), "--backend", backend, "--max-new-tokens", "9", *args],
     )
     assert result.exit_code == 0, (result.output, result.exception)
     assert prepared == turns == [chat.driver.Sampling(*expected)]
+    assert limits == [9]
     temperature, top_k, top_p = expected
     assert result.output.count(f"Sampling: T={temperature:g}, top-k={top_k}, top-p={top_p:g}") == 1
 
@@ -170,11 +296,13 @@ def test_malformed_generation_config_is_not_a_greedy_fallback(checkpoint, docume
         ({"do_sample": True, "top_k": 0}, (1.0, 0, 1.0)),
         ({}, (0.0, 50, 1.0)),
         ({"do_sample": None, "temperature": 0.4}, (0.0, 50, 1.0)),
+        (None, (0.0, 0, 1.0)),
     ],
-    ids=["unset", "null", "explicit-no-top-k", "default-greedy", "null-do-sample"],
+    ids=["unset", "null", "explicit-no-top-k", "default-greedy", "null-do-sample", "no-file"],
 )
 def test_hf_generation_defaults_for_local_checkpoint_file(checkpoint, data, expected):
-    (checkpoint / "generation_config.json").write_text(json.dumps(data))
+    if data is not None:
+        (checkpoint / "generation_config.json").write_text(json.dumps(data))
     assert chat.checkpoint_sampling(str(checkpoint / "config.json"), "local") == expected
 
 
@@ -309,9 +437,21 @@ def test_dev_cli_uses_the_requested_revision_for_config_and_weights(
     assert set(files) == {"config.json", "generation_config.json"}
 
 
-def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(capsys):
-    model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
-    model.thinking = True
+def resident_model(monkeypatch, tmp_path, options, tokenizer):
+    """The chat model ``options`` load, on Qwen4's configuration but no checkpoint: its caches
+    on the meta device."""
+    (tmp_path / "config.json").write_text("{}")
+    weights = SimpleNamespace(config=ref.Qwen4Config(), embed=torch.zeros(1))
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda _: tokenizer)
+    monkeypatch.setattr(ref, "load_qwen4_weights", lambda _: weights)
+    empty = ref.Qwen4Cache.empty
+    monkeypatch.setattr(ref.Qwen4Cache, "empty", lambda *args: empty(*args, device="meta"))
+    return chat.Qwen4ChatModel(tmp_path, options)
+
+
+def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(
+    monkeypatch, tmp_path, capsys
+):
     decoded = 0
 
     def decode(ids, *, skip_special_tokens):
@@ -319,7 +459,8 @@ def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(c
         decoded += len(ids)
         return bytes(ids).decode(errors="replace")
 
-    model.tokenizer = SimpleNamespace(decode=decode)
+    options = ChatOptions("reference", 128, thinking=True)
+    model = resident_model(monkeypatch, tmp_path, options, Mock(decode=decode))
     raw = b"x" * 128 + "✨</think>answer".encode() + b"\xff"
 
     def reply(prompt, cap, sampling, on_token):
@@ -332,6 +473,17 @@ def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(c
     run_turn(SimpleNamespace(model=model, reply=reply), "Hi", None, chat.driver.Sampling())
     assert capsys.readouterr().out.splitlines()[0] == "<think>" + raw.decode(errors="replace")
     assert decoded < 2 * len(raw), "stream work should scale with new tokens, not reply length"
+
+
+def test_prompt_renders_every_turn(monkeypatch, tmp_path):
+    tokenizer = Mock(apply_chat_template=lambda messages, **_: [m["content"] for m in messages])
+    model = resident_model(monkeypatch, tmp_path, ChatOptions("reference"), tokenizer)
+    turns = [
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "b"},
+        {"role": "user", "content": "c"},
+    ]
+    assert model.prompt_ids(turns) == ["a", "b", "c"]
 
 
 @pytest.mark.parametrize(

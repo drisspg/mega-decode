@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from mega_decode.megakernel.sampling import Sampling
+from mega_decode.megakernel.sampling import Sampling, probabilities
 from mega_decode.qwen4 import mtp, ref, spec
 
 from .qwen4_spec_oracle import spec_max_len, speculative_generate
@@ -100,21 +100,22 @@ def test_torch_mtp_conditionals_follow_the_sampled_tokens(model):
     hidden = torch.randn(1, config.hc_size).bfloat16()
     drafter.commit(hidden, torch.tensor([0]))
     token = tokens[1:2]
-    sampling = Sampling(1.0, top_k=8)
+    sampling = Sampling(0.7, 8, 0.9)
     torch.random.default_generator.manual_seed(17)
     drafts, q = drafter.sample(token, torch.tensor([1]), sampling)
     assert (drafts[:-1] != q[:-1].argmax(-1)).any()  # Exercise a non-greedy continuation.
 
     # Teacher-force the actual draws in a fresh MTP cache; compare each filtered row.
     cache = ref.Qwen4Cache.empty(config, len(tokens), device="cpu")
+    supports = []
     for i in range(drafter.num_drafts):
         logits, hidden = mtp.forward_tokens(weights, hidden, token, i, cache)
-        scores = logits[0]
-        kth = scores.topk(sampling.top_k).values[-1]
-        expected = scores.masked_fill(scores < kth, -torch.inf).softmax(0)
+        expected = probabilities(logits[0], *sampling)
+        supports.append(expected.count_nonzero())
         torch.testing.assert_close(q[i], expected)
         token = drafts[i : i + 1]
         assert q[i, token] > 0
+    assert min(supports) < sampling.top_k  # top-p cuts inside the top k
 
 
 @pytest.mark.parametrize("chunk", [1, None], ids=["one-token", "whole-block"])

@@ -15,6 +15,7 @@ import torch
 
 import examples
 import mega_decode
+from tools.verify.features import FEATURES, listed, names
 
 from .skips import B200_ONLY, EXPECTED_SKIPS, GB10_ONLY, NEEDS_CUDA, TWO_GPUS
 
@@ -39,6 +40,8 @@ os.environ["USE_HUB_KERNELS"] = "0"
 # the one the process named before this pytest run.
 CALLS = pytest.StashKey[Path]()
 ENCLOSING_CALLS = pytest.StashKey[str | None]()
+# The node IDs collected, before any hook selected among them.
+COLLECTED = pytest.StashKey[list[str]]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -48,7 +51,14 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Report every skip as a failure except those this verify command expects: on "
         "SM100 (device), requires_gb10's, requires_b200's and requires_two_gpus'; with GPUs "
         "hidden (host), requires_cuda's and the Hugging Face parity tests', or only "
-        "requires_cuda's given the parity tests' source (host-parity).",
+        "requires_cuda's given the parity tests' source (host-parity); none (feature), nor of "
+        "a test a feature row lists, which also fails if it xfails, run or not.",
+    )
+    parser.addoption(
+        "--check-rows",
+        action="store_true",
+        help="Fail unless the run runs every test a feature row lists, each of its parameters: "
+        "verify's gates that run every test pass it (host, and device without TESTS).",
     )
 
 
@@ -65,10 +75,16 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def fail_skip(report: pytest.TestReport | pytest.CollectReport, config: pytest.Config):
     command = config.getoption("--fail-on-skip")
-    if command and report.skipped and not hasattr(report, "wasxfail"):
+    if not (command and report.skipped):
+        return report
+    if hasattr(report, "wasxfail"):  # an expected failure, whether or not the test ran
+        if listed(report.nodeid):
+            report.outcome, report.longrepr = "failed", f"a listed test xfails: {report.wasxfail}"
+            del report.wasxfail  # pytest's exit status counts no expected failure
+    else:
         path, line, reason = report.longrepr
         expected = reason.removeprefix("Skipped: ") in EXPECTED_SKIPS[command]
-        if not expected:
+        if not expected or listed(report.nodeid):
             report.outcome, report.longrepr = "failed", f"{path}:{line}: {reason}"
     return report
 
@@ -90,6 +106,30 @@ def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo):
 @pytest.hookimpl(wrapper=True)
 def pytest_make_collect_report(collector: pytest.Collector):
     return fail_skip((yield), collector.config)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]):
+    config.stash[COLLECTED] = [item.nodeid for item in items]
+    return (yield)
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Under --check-rows, which a gate that runs every test passes, fail a run that would not
+    run all of a test a feature row lists: one it does not collect, or any parameter of one that
+    a selection or collection hook holds out, even only in xdist's workers, each of which checks
+    the tests it holds."""
+    config = session.config
+    if not config.getoption("--check-rows"):
+        return
+    collected, run = config.stash[COLLECTED], {item.nodeid for item in session.items}
+    listed_tests = {test for tests in FEATURES.values() for test in tests}
+    uncollected = [t for t in listed_tests if not any(names(t, nodeid) for nodeid in collected)]
+    held_out = [nodeid for nodeid in collected if listed(nodeid) and nodeid not in run]
+    if uncollected or held_out:
+        raise pytest.UsageError(
+            f"this run would not run the listed tests {sorted(uncollected + held_out)}"
+        )
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:

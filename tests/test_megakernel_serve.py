@@ -2,6 +2,7 @@
 
 import io
 import json
+import time
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import HTTPServer
@@ -12,7 +13,7 @@ from unittest.mock import Mock
 import pytest
 
 from mega_decode.megakernel.chat import Chat, Reply, Sampling
-from mega_decode.megakernel.serve import EchoedReply, make_handler
+from mega_decode.megakernel.serve import EchoedReply, make_handler, template_messages
 from mega_decode.qwen4.serve import Qwen4Server
 
 
@@ -23,7 +24,10 @@ class TinyTokenizer:
         "checking",
         "</think>",
         "<tool_call>",
-        "<function=lookup>\n<parameter=city>\nParis\n</parameter>\n</function>",
+        (
+            "<function=lookup>\n<parameter=city>\nParis\n</parameter>\n"
+            "<parameter=days>\n3\n</parameter>\n</function>"
+        ),
         "</tool_call>",
         "<think>",
     )
@@ -60,11 +64,13 @@ class FakeModel:
 
 
 class ScriptedChat(Chat):
-    """Real prompt capacity and prefix prefill; scripted tokens instead of GPU steps."""
+    """Real prompt capacity and prefix prefill; scripted tokens instead of GPU steps, ``step`` of
+    them a decode callback."""
 
     def __init__(self, reply=(256, 257, 258)):
         self.model, self.cached = FakeModel(), []
         self.tokens = list(reply)
+        self.step = 1
 
     def generate(self, ids, cap, sampling, on_token, *, on_prefill=None):
         self.model.policies.append(sampling)
@@ -72,7 +78,7 @@ class ScriptedChat(Chat):
         if on_prefill is not None and on_prefill() is False:
             return Reply([], prefilled, 0.1, 0.0, False)
         tokens = self.tokens[:cap]
-        for i in range(1, len(tokens) + 1):
+        for i in [*range(self.step, len(tokens), self.step), len(tokens)] if tokens else []:
             assert on_token(tokens[:i], 0.01 * i) is not False
         self.cached += tokens
         return Reply(tokens, prefilled, 0.1, 0.01 * len(tokens), len(tokens) == len(self.tokens))
@@ -123,6 +129,35 @@ def test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo():
     assert chat.model.prefills[-1] == (0, ids + [42])
 
 
+@pytest.mark.parametrize("call", [False, True], ids=["text", "buffered-call"])
+def test_disconnect_mid_reply_stops_decoding(call):
+    class UntilRefused(ScriptedChat):
+        refused = False
+
+        def generate(self, ids, cap, sampling, on_token, *, on_prefill=None):
+            self.prefill(ids)
+            deadline = time.monotonic() + 2
+            for i in range(1, len(self.tokens) + 1):
+                if on_token(self.tokens[:i], 0.0) is False:
+                    self.refused = True
+                    return Reply(self.tokens[: i - 1], len(ids), 0.1, 0.0, False)
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.001)  # let the writer see the closed socket
+            return Reply(self.tokens, len(ids), 0.1, 0.0, True)
+
+    # An open call streams no deltas until it closes; the socket must still be written.
+    opening = TinyTokenizer().convert_tokens_to_ids("<tool_call>")
+    chat = UntilRefused([opening] * call + list(b"x" * 4096))
+
+    def close_on_first_write(chunk):
+        raise BrokenPipeError
+
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    post(make_handler(Qwen4Server(chat)), close_on_first_write, tools=tools)
+    assert chat.refused  # the GPU stops decoding for a client that is gone
+
+
 @pytest.fixture
 def endpoint():
     chat = ScriptedChat(range(256, 261))
@@ -131,13 +166,26 @@ def endpoint():
         yield port, chat.model
 
 
+# Only the tool's schema tells the parser that the model's 3 is a number, not text.
+LOOKUP = {
+    "type": "function",
+    "function": {
+        "name": "lookup",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        },
+    },
+}
+
+
 @contextmanager
 def request(port, messages, **options):
+    # No "stream": the endpoint always streams.
     body = {
         "model": "fake",
-        "stream": True,
         "messages": messages,
-        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+        "tools": [LOOKUP],
         **options,
     }
     with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
@@ -146,15 +194,27 @@ def request(port, messages, **options):
 
 
 def stream(port, messages, **options):
+    """The chunks of a streamed reply, checked as OpenAI clients read them: each event one data
+    line ended by a blank line, each chunk a ``chat.completion.chunk`` whose one choice has index
+    0, the running usage counting the whole prompt and every token so far, and a closing
+    choiceless usage chunk before ``[DONE]``."""
     with request(port, messages, **options) as response:
         assert response.status == 200 and response.headers["Content-Type"] == "text/event-stream"
-        data = [
-            line.removeprefix("data: ")
-            for line in response.read().decode().splitlines()
-            if line.startswith("data: ")
-        ]
-        assert data.pop() == "[DONE]"
-        return [json.loads(chunk) for chunk in data]
+        *events, end = response.read().decode().split("\n\n")
+    assert end == ""
+    data = [event.removeprefix("data: ") for event in events if not event.startswith(":")]
+    assert data.pop() == "[DONE]" and not any("\n" in d for d in data)
+    chunks = [json.loads(d) for d in data]
+    assert {c["object"] for c in chunks} == {"chat.completion.chunk"}
+    *deltas, usage = chunks
+    assert usage["choices"] == [] and all(
+        [choice["index"] for choice in c["choices"]] == [0] for c in deltas
+    )
+    counts = [c["usage"] for c in deltas if "usage" in c] + [usage["usage"]]
+    assert {count["prompt_tokens"] for count in counts} == {usage["usage"]["prompt_tokens"]}
+    completions = [count["completion_tokens"] for count in counts]
+    assert completions == sorted(completions)
+    return chunks
 
 
 @pytest.mark.parametrize("edited", [False, True], ids=["echo", "edited-history"])
@@ -169,7 +229,7 @@ def test_streamed_tool_call_and_next_prefill(endpoint, edited):
     assert call["index"] == 0
     assert call["type"] == "function" and call["id"] and call["function"]["name"] == "lookup"
     args = call["function"]["arguments"]
-    assert json.loads(args) == {"city": "Paris"}
+    assert json.loads(args) == {"city": "Paris", "days": 3}
     assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
     assert [c["usage"]["completion_tokens"] for c in chunks[:-2]] == [1, 5]
     prompt = b"lookup:high\nsystem:Guide!\nuser:Where?!\n"
@@ -190,7 +250,7 @@ def test_streamed_tool_call_and_next_prefill(endpoint, edited):
                     "type": "function",
                     "function": {
                         "name": "lookup",
-                        "arguments": '{"city":"Lyon"}' if edited else args,
+                        "arguments": '{"city":"Lille"}' if edited else args,
                     },
                 }
             ],
@@ -202,7 +262,7 @@ def test_streamed_tool_call_and_next_prefill(endpoint, edited):
     start, prefilled = model.prefills[-1]
     if edited:  # Never replace a client's edit by the previous, actually generated reply.
         assert (
-            start == 0 and bytes(prefilled) == prompt + b"assistant:lookup(Lyon)!\ntool:France!\n"
+            start == 0 and bytes(prefilled) == prompt + b"assistant:lookup(Lille)!\ntool:France!\n"
         )
     else:  # Keep the generated (not re-rendered) tokens, then prefill the entire turn ending.
         assert start == len(prompt) + 5 and bytes(prefilled) == b"!\ntool:France!\n"
@@ -220,6 +280,90 @@ def test_rendered_reply_without_stop_finishes_and_rerenders_the_next_turn(stop):
         messages += [{"role": "assistant", "content": "Hi"}, {"role": "user", "content": "Go"}]
         chunks = stream(port, messages)
     assert chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("limits", "room"),
+    [
+        ({"max_tokens": 2}, None),
+        ({"max_completion_tokens": 2}, None),
+        ({"max_completion_tokens": 2, "max_tokens": 4}, None),
+        ({"max_tokens": 4}, 2),
+    ],
+    ids=["max_tokens", "max_completion_tokens", "both", "past-the-context"],
+)
+def test_a_requested_token_limit_cuts_the_reply(limits, room):
+    """The cut is the request's limit, max_completion_tokens first, or the context's room."""
+    chat = ScriptedChat(list(b"Hello"))
+    server = Qwen4Server(chat)
+    messages = [{"role": "user", "content": "Hi"}]
+    if room is not None:
+        chat.model.max_len -= chat.room(
+            server.prompt_ids({"messages": messages, "tools": [LOOKUP]})
+        )
+        chat.model.max_len += room
+    with listening(server) as port:
+        chunks = stream(port, messages, **limits)
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks[:-2]) == "He"
+    assert chunks[-2]["choices"][0]["finish_reason"] == "length"
+    assert chunks[-1]["usage"]["completion_tokens"] == 2
+
+
+class ReasoningTokenizer(TinyTokenizer):
+    """Renders an assistant message's reasoning_content back before its content."""
+
+    def apply_chat_template(self, messages, **options):
+        messages = [
+            {**m, "content": f"{m['reasoning_content']}</think>{m['content']}"}
+            if m.get("reasoning_content")
+            else m
+            for m in messages
+        ]
+        return super().apply_chat_template(messages, **options)
+
+
+def test_echoed_reasoning_content_reuses_the_generated_reply():
+    reply = [256, 257, *b"Paris"]  # checking</think>Paris
+    chat = ScriptedChat(reply)
+    chat.model.tokenizer, chat.model.thinking = ReasoningTokenizer(), True
+    messages = [{"role": "user", "content": "Where?"}]
+    with listening(Qwen4Server(chat)) as port:
+        chunks = stream(port, messages)
+        deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == "checking"
+        assert "".join(d.get("content", "") for d in deltas) == "Paris"
+        prompt = chunks[-1]["usage"]["prompt_tokens"]
+        messages += [
+            {"role": "assistant", "content": "Paris", "reasoning_content": "checking"},
+            {"role": "user", "content": "Sure?"},
+        ]
+        chunks = stream(port, messages)
+    cached = chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"]
+    assert cached == prompt + len(reply)
+
+
+def test_echoed_reasoning_and_call_arguments_reach_the_template():
+    """An echoed reply's reasoning reaches the model, and its calls' arguments as objects: any
+    that aren't a JSON object as written."""
+    written = ['{"a": 1}', ' {"a": 1}', "{}", "oops", "[1]"]
+    calls = [
+        {"id": "c", "type": "function", "function": {"name": "f", "arguments": a}} for a in written
+    ]
+    echoed = {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "why",
+        "tool_calls": calls,
+    }
+    (message,) = template_messages([echoed])
+    assert message["reasoning_content"] == "why"
+    assert [c["function"]["arguments"] for c in message["tool_calls"]] == [
+        {"a": 1},
+        {"a": 1},
+        {},
+        {"_unparsed": "oops"},
+        {"_unparsed": "[1]"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -253,11 +397,25 @@ def test_full_context_is_rejected_before_streaming(endpoint):
         assert not model.prefills
 
 
+def test_a_context_without_room_for_a_token_is_rejected_before_streaming():
+    chat = ScriptedChat()
+    server = Qwen4Server(chat)
+    messages = [{"role": "user", "content": "Hi"}]
+    chat.model.max_len -= chat.room(server.prompt_ids({"messages": messages, "tools": [LOOKUP]}))
+    with listening(server) as port, request(port, messages) as response:
+        assert response.status == 400 and "max_len" in response.reason
+    assert not chat.model.prefills
+
+
 def test_qwen_literal_tag_prefix_at_end_of_stream():
     chat = ScriptedChat()
     tags = ("<think>", "</think>", "<tool_call>", "</tool_call>")  # Qwen4's control tokens
     chat.model.tokenizer.pieces = ("The sign", " is ", "<", *tags)
-    with listening(Qwen4Server(chat)) as port:
-        chunks = stream(port, [{"role": "user", "content": "Which sign?"}])
-    assert "".join(c["choices"][0]["delta"]["content"] for c in chunks[:-2]) == "The sign is <"
-    assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+    replies = []
+    with listening(Qwen4Server(chat)) as port:  # each request streams its whole reply
+        for step in (1, len(chat.tokens)):  # a token a callback, then all in one
+            chat.step = step
+            replies.append(stream(port, [{"role": "user", "content": "Which sign?"}]))
+    for chunks in replies:
+        assert "".join(c["choices"][0]["delta"]["content"] for c in chunks[:-2]) == "The sign is <"
+        assert chunks[-2]["choices"][0]["finish_reason"] == "stop"

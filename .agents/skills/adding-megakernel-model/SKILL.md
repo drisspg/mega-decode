@@ -104,3 +104,7 @@ for a runner change, replay each affected family on supported hardware. Document
 invocation and limits in `README.md` and new shared contracts in the package notes.
 
 Run the [verify commands](../../../AGENTS.md#verify) that apply to the change.
+
+A row of [the feature map](../../../tools/verify/features.py) that names no family lists tests of
+every family's code: add one that exercises the new family's own code for its feature and fails
+when it breaks, or a comment over the row naming the gap.

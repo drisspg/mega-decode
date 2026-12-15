@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import typer
 
 from mega_decode.megakernel import chat as chat_module
+from mega_decode.megakernel import sampling as sampling_module
 from mega_decode.megakernel.chat import SYNC_EVERY, Chat, Sampling
 
 needs_cuda = pytest.mark.usefixtures("requires_cuda")
@@ -106,13 +107,21 @@ def test_failed_incremental_prefill_invalidates_prefix():
         Sampling(temperature=float("inf")),
     ],
 )
-@pytest.mark.parametrize("entry", ["generate", "prepare"])
+@pytest.mark.parametrize("entry", ["generate", "decoder", "prepare"])
 def test_invalid_sampling_fails_before_work(sampling, entry):
+    class NoWork:
+        """A model that fails the test on any use: validation must come first."""
+
+        def __getattr__(self, name):
+            pytest.fail(f"used the model's {name} before rejecting {sampling}")
+
     chat = Chat.__new__(Chat)
-    chat.model = SimpleNamespace(max_len=128)
+    chat.model, chat.graphs = NoWork(), {}
     with pytest.raises(typer.BadParameter, match="--(temperature|top-)"):
         if entry == "generate":
             chat.generate([1], 1, sampling, lambda *_: None)
+        elif entry == "decoder":
+            chat.decoder(sampling)
         else:
             chat_module.prepare(chat, sampling)
 
@@ -128,6 +137,21 @@ def test_sampling_is_immutable_and_accepts_numpy_float64():
 
 def test_low_temperature_samples_only_maxima():
     assert chat_module.sample(torch.tensor([1.0, 2.0]), Sampling(1e-39)).item() == 1
+
+
+def test_positive_temperature_draws_from_the_policys_distribution(monkeypatch):
+    """The sampled token is the draw, made from the tempered, filtered distribution: not the
+    argmax."""
+    logits = torch.tensor([0.0, 1.0, 2.0, 3.0])
+    weights = []
+
+    def draw(row):
+        weights.append(row)
+        return torch.tensor(1)
+
+    monkeypatch.setattr(sampling_module, "categorical", draw)
+    assert chat_module.sample(logits, Sampling(0.5, 3, 0.9)).tolist() == [1]
+    torch.testing.assert_close(weights, [sampling_module.probabilities(logits, 0.5, 3, 0.9)])
 
 
 @needs_cuda
@@ -275,9 +299,12 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
     def run():
         current.append(lambda: rows[0, 1].add_(1))
 
-    def on_token(*_):
+    lengths = []
+
+    def on_token(out, _elapsed):
         nonlocal current
         current = other
+        lengths.append(len(out))
 
     cuda = SimpleNamespace(current_stream=lambda *_: current, stream=use)
     runtime = SimpleNamespace(cuda=cuda, empty_like=lambda *args, **kwargs: Readback())
@@ -289,17 +316,27 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
     chat.pos, chat.cached = torch.zeros(1), [0]
     chat.decoder = lambda _: (run, torch.zeros(1, dtype=torch.long), rows)
     chat.prefill = lambda _: (torch.tensor([1.0]), 1)
-    assert chat.generate([0], 4, Sampling(), on_token).tokens == [0, 1, 2, 3]
+    reply = chat.generate([0], 4, Sampling(), on_token)
+    assert reply.tokens == [0, 1, 2, 3] and not reply.stopped  # the cap cut it
+    assert lengths == sorted(lengths) and lengths[0] < 4, "the reply streams before its end"
     assert current is other
+
+    cancels = []
 
     def cancel(*args):
         on_token(*args)
+        cancels.append(args)
         return False
 
     current = saved
     chat.generate([0], 4, Sampling(), cancel)
+    assert len(cancels) == 1, "a cancelled reply streams no more"
     assert current is other
     assert not saved, "the next turn may reuse the buffers on the callback's stream"
+
+    current = saved
+    reply = chat.generate([0], 4, Sampling(), on_token, on_prefill=lambda: False)
+    assert reply.tokens == [], "a reply cancelled during its prefill decodes nothing"
 
     def abort(*args):
         on_token(*args)

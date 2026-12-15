@@ -1,6 +1,7 @@
 """Qwen4's served replies on streamed chunk boundaries, and its prompts through the checkpoint's
 chat template (skipped without the tokenizer in the Hub cache)."""
 
+import copy
 import json
 import re
 from pathlib import Path
@@ -91,6 +92,7 @@ REPLIES = {
         {"reasoning_content": "\nwhy\n", "content": "\n\nanswer\n"},
     ),
     "still-thinking": (True, "so far", {"reasoning_content": "so far"}),
+    "blank-thinking": (True, " \n</think>answer", {"content": "answer"}),
     # The model's own <think>, whether or not the prompt opened one.
     "own-think-tag": (False, "<think>why</think>answer", WHY_ANSWER),
     "repeated-think-tag": (True, "<think>why</think>answer", WHY_ANSWER),
@@ -208,14 +210,20 @@ def test_long_control_free_reply_decodes_linear_token_volume():
     assert tokenizer.decoded < 10 * len(tokens)
 
 
-def test_call_arrives_once_whole():
+@pytest.mark.parametrize("bare", [False, True], ids=["wrapped", "bare"])
+def test_call_arrives_once_whole(bare):
+    """A declaration may be bare or wrapped as OpenAI's; a parameter it gives no type is text."""
+    (read,) = TOOLS[:1]
+    read = {**read, "function": copy.deepcopy(read["function"])}
+    read["function"]["parameters"]["properties"]["note"] = {"description": "free text"}
     tokenizer = CharacterTokenizer()
-    parser = ReplyParser(tokenizer, False, TOOLS)
-    tokens = tokenizer.encode(call_text("read", path="a.py", limit="10"))
+    parser = ReplyParser(tokenizer, False, [read["function"] if bare else read])
+    tokens = tokenizer.encode(call_text("read", path="a.py", limit="10", note="10"))
     assert parser.deltas(tokens[:-1]) == []
     [delta] = parser.deltas(tokens)
     [call] = delta["tool_calls"]
-    assert call["function"] == {"name": "read", "arguments": '{"path": "a.py", "limit": 10}'}
+    arguments = '{"path": "a.py", "limit": 10, "note": "10"}'
+    assert call["function"] == {"name": "read", "arguments": arguments}
     assert parser.deltas(tokens + tokenizer.encode("\n")) == [] and parser.finish() == []
     assert parser.message == {
         "role": "assistant",
@@ -416,8 +424,9 @@ def test_tool_loop_turn_keeps_generated_tokens_and_round_trips(tokenizer, effort
     rendered = qwen4.render(body, template_messages(body["messages"]), generation_prompt=True)
     assert rendered != prompt and rendered[: len(ids)] == ids
     written = rendered[len(ids) : -len(suffix)]
-    parser = qwen4.parser(body)
-    parser.deltas(written)
+    parser = qwen4.parser(body)  # each request reads its reply afresh
+    calls = [c for d in parser.deltas(written) for c in d.get("tool_calls", [])]
+    assert [c["index"] for c in calls] == [0, 1]
     assert parser.finish() == []
     reread = parser.message
     for key in ("content", "reasoning_content"):

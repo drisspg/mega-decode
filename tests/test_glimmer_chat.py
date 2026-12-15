@@ -1,5 +1,6 @@
 """Glimmer's native target and DFlash through the shared chat driver."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,9 +14,76 @@ from transformers import (
     MuseGlimmerTextConfig,
     MuseGlimmerVisionConfig,
 )
+from typer.testing import CliRunner
 
-from mega_decode.glimmer import chat, ref
+from mega_decode import cli
+from mega_decode.glimmer import chat, dflash, ref, runner, serve
 from mega_decode.megakernel import chat as driver
+
+
+class Loaded(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("backend", "drafted"),
+    [(["--backend", "megakernel"], False), ([], True)],
+    ids=["target-only", "speculative"],
+)
+def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, backend, drafted):
+    """From the CLI to Glimmer's chat model: --max-len sizes the target's cache and the
+    drafter's, only the speculative backend loads a DFlash drafter, which shares its verify width
+    and taps with the target, --reasoning-effort reaches the prompts and the sampling options the
+    chat's policy. Stand-ins replace what
+    needs the GPU or the checkpoint's weights."""
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "assistant").mkdir()
+    config = SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=1)
+    weights = SimpleNamespace(config=config, embed=torch.zeros(1))
+    tokenizer = SimpleNamespace(eos_token_id=1, convert_tokens_to_ids=lambda _: 2)
+    drafters, efforts = [], []
+
+    class Drafter:
+        taps = (0, 2)
+
+        def __init__(self, checkpoint, weights, max_len, tokens):
+            drafters.append((max_len, tokens))
+
+    def target(weights, cache, tokens=1, taps=()):
+        return ("target", cache.max_len, tokens, taps)
+
+    def load(family, model, options, **_):
+        assert options.sampling == driver.Sampling(0.7, 5, 0.9)
+        raise Loaded(family.load_chat_model(Path(model), options))
+
+    def prompt_ids(tokenizer, messages, effort):
+        efforts.append(effort)
+        return [0]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_: (10, 0))
+    monkeypatch.setattr(driver, "load_chat", load)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
+    monkeypatch.setattr(ref, "load_weights", lambda *_, **__: weights)
+    monkeypatch.setattr(dflash, "DFlash", Drafter)
+    monkeypatch.setattr(runner, "Target", target)
+    monkeypatch.setattr(chat, "Speculative", lambda target, drafter: (target, drafter))
+    monkeypatch.setattr(serve, "prompt_ids", prompt_ids)
+    args = ["--model", "glimmer", "--checkpoint", str(tmp_path), *backend]
+    args += ["--temperature", "0.7", "--top-k", "5", "--top-p", "0.9"]
+    args += ["--reasoning-effort", "medium", "serve", "--max-len", "1024"]
+    result = CliRunner().invoke(cli.app, args)
+    assert isinstance(result.exception, Loaded), (result.output, result.exception)
+    [model] = result.exception.args
+    assert model.cache.max_len == 1024
+    if drafted:
+        target_args, drafter = model.backend
+        assert target_args == ("target", 1024, 16, Drafter.taps) and drafter is model.drafter
+    else:
+        assert model.backend == ("target", 1024, 1, ())
+    assert drafters == ([(1024, 16)] if drafted else [])
+    model.prompt_ids([{"role": "user", "content": "Hi"}])
+    assert efforts == ["medium"]
 
 
 @pytest.fixture

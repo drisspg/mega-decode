@@ -8,11 +8,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from huggingface_hub.errors import RemoteEntryNotFoundError
+from transformers import AutoTokenizer
 from typer.testing import CliRunner
 
 from mega_decode import cli
 from mega_decode.inkling import chat, serve
 from mega_decode.megakernel import chat as driver
+from mega_decode.qwen4 import block, mtp, mtp_kernel
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import EFFORTS
@@ -32,7 +34,8 @@ def pinned_generation_config(tmp_path, monkeypatch):
 
     def download(repo, filename, *, revision):
         assert filename == "generation_config.json"
-        policy = policies[repo, revision]
+        # Another pin gets a valid policy of its own, so the test fails on the policy chosen.
+        policy = policies.get((repo, revision), driver.Sampling(0.37, 3, 0.7))
         config.write_text(json.dumps({"do_sample": True, **policy._asdict()}))
         return str(config)
 
@@ -113,11 +116,17 @@ def test_qwen4_precision_selects_pinned_checkpoint(
     assert selected.settings.sampling == sampling
     assert selected.settings.max_len == 524288
 
-    def load(family, checkpoint, settings, *, revision):
-        return checkpoint, revision
+    class Downloading(Exception):
+        pass
 
-    monkeypatch.setattr(driver, "load_chat", load)
-    assert selected.load() == (model, revision)
+    def snapshot_download(repo, *, revision, **_):
+        raise Downloading(repo, revision)
+
+    # Follow the load to the Hub: the chat must fetch the pinned revision's weights.
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    with pytest.raises(Downloading) as downloading:
+        selected.load()
+    assert downloading.value.args == (model, revision)
 
 
 def test_default_profile():
@@ -156,19 +165,33 @@ def test_local_profiles(tmp_path, files, backend):
 @pytest.mark.parametrize(
     "args, options, model, thinking, wire_effort, context",
     [
-        ([], [], "inkling/inkling-2-mini", "high", "high", 131072),
+        ([], ["--no-tools"], "inkling/inkling-2-mini", "high", "high", 131072),
         (["--model", "glimmer"], [], "glimmer/muse-glimmer-30b", "high", "high", 131072),
         (
             ["--reasoning-effort", "0.25"],
-            ["--max-len", "4096"],
+            ["--max-len", "4096", "--no-tools"],
             "inkling/inkling-2-mini",
             "high",
             "0.25",
             4096,
         ),
-        (["--model", "qwen4"], [], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
-        (["--model", "qwen4"], ["--no-thinking"], "qwen4/qwen4-35b-a3b", "off", "off", 131072),
-        (["--model", "qwen4"], ["--thinking"], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
+        (["--model", "qwen4"], ["--no-tools"], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
+        (
+            ["--model", "qwen4"],
+            ["--no-thinking", "--no-tools"],
+            "qwen4/qwen4-35b-a3b",
+            "off",
+            "off",
+            131072,
+        ),
+        (
+            ["--model", "qwen4"],
+            ["--thinking", "--no-tools"],
+            "qwen4/qwen4-35b-a3b",
+            "high",
+            "high",
+            131072,
+        ),
     ],
 )
 def test_pi_serves_only_its_own_endpoint(
@@ -221,13 +244,14 @@ cfg = Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json"
 providers = json.loads(cfg.read_text())["providers"]
 provider, = providers.values()
 url = provider["baseUrl"]
-assert "--no-tools" in args and "--no-session" in args and args[-1] == "Hi"
+# Print mode answers once; "--" keeps a prompt that starts with "-" from parsing as a flag.
+assert args[-4:] == ["--no-session", "--print", "--", "Hi"]
 assert Path(args[args.index("-e") + 1]).is_file()
 with urlopen(url, timeout=5) as response:
     assert response.read() == b"connected"
 Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     "model": args[args.index("--model")+1], "thinking": args[args.index("--thinking")+1],
-    "providers": providers}))
+    "providers": providers, "no_tools": "--no-tools" in args}))
 """
     )
     binary.chmod(0o755)
@@ -235,9 +259,10 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(cli, "endpoint", endpoint)
-    result = CliRunner().invoke(cli.app, [*args, "pi", *options, "--no-tools", "Hi"])
+    result = CliRunner().invoke(cli.app, [*args, "pi", *options, "Hi"])
     assert result.exit_code == 0, result.output
     client = json.loads(Path("client.json").read_text())
+    assert client["no_tools"] == ("--no-tools" in options)
     assert client["model"] == model and client["thinking"] == thinking
     provider, model_id = model.split("/")
     (entry,) = client["providers"][provider]["models"]
@@ -275,6 +300,31 @@ def test_serve_listens_on_the_port_it_reports(monkeypatch, pick):
     reported = real.LISTENING.search(result.output.encode())
     assert reported is not None, result.output
     assert port in (0, listening) and int(reported[1]) == listening
+
+
+@pytest.mark.parametrize(
+    "args, called",
+    [
+        (["generate", "Hi"], ("generate", "Hi", 512)),
+        (["chat"], ("chat", None)),
+        (["serve"], ("serve", 8765)),
+        (["generate", "Hi", "--max-tokens", "0"], "--max-tokens"),
+        (["chat", "--max-tokens", "0"], "--max-tokens"),
+        (["serve", "--port", "65536"], "--port"),
+    ],
+)
+def test_command_defaults_and_bounds(monkeypatch, args, called):
+    from mega_decode.runtime import Profile
+
+    calls = []
+    monkeypatch.setattr(Profile, "generate", lambda self, *args: calls.append(("generate", *args)))
+    monkeypatch.setattr(Profile, "chat", lambda self, *args: calls.append(("chat", *args)))
+    monkeypatch.setattr(cli, "endpoint", lambda selected, port: calls.append(("serve", port)))
+    result = CliRunner().invoke(cli.app, args)
+    if isinstance(called, str):
+        assert result.exit_code == 2 and called in result.output and not calls, result.output
+    else:
+        assert calls == [called], (result.output, result.exception)
 
 
 @pytest.fixture
@@ -445,6 +495,7 @@ def test_qwen4_launch_overrides_reach_resident_chat(launch, command):
         (["pi", "--thinking"], "--model qwen4"),
         (["--model", "glimmer", "pi", "--verify-tokens", "17"], "2 .. 16"),
         (["--model", "glimmer", "pi", "--max-len", "16"], "block width"),
+        (["--model", "glimmer", "serve", "--max-len", "131136"], "up to 131072"),
         (["--model", "glimmer", "--backend", "spark", "chat"], "qwen4"),
         (["--model", "glimmer", "--loops", "2", "chat"], "--model inkling"),
         (["--model", "glimmer", "--reasoning-effort", "max", "chat"], "xhigh"),
@@ -552,7 +603,8 @@ def test_shortlist_must_fit_local_checkpoint_vocab(tmp_path, monkeypatch):
         cli.app,
         ["--model", "qwen4", "--checkpoint", str(tmp_path), "--draft-vocab", str(vocab), "serve"],
     )
-    assert result.exit_code == 2 and "12" in result.output, (result.output, result.exception)
+    assert result.exit_code == 2, (result.output, result.exception)
+    assert "--draft-vocab" in result.output and "[0, 12)" in result.output
 
 
 @pytest.mark.parametrize("backend", [None, "megakernel-spec", "megakernel"])
@@ -597,6 +649,33 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
     result = CliRunner().invoke(cli.app, [*args, "generate", "Hi", "--max-tokens", "1"])
     assert result.exit_code == 0, (result.output, result.exception)
     assert "Hello" in result.output and "prefill 5 tokens" in result.output
+
+
+def test_qwen4_draft_vocab_reaches_the_mtp_drafter(tmp_path, monkeypatch, sm100_host):
+    # Run the real load from the CLI to the drafter's construction, which needs the GPU.
+    (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 10}))
+    vocab = tmp_path / "ids.json"
+    vocab.write_text("[1, 9, 4]")
+    empty = qwen4_ref.Qwen4Cache.empty
+    weights = SimpleNamespace(config=qwen4_ref.Qwen4Config(), embed=torch.zeros(1))
+
+    class ReachedDrafter(Exception):
+        pass
+
+    def drafter(weights, target_tokens, num_drafts, *, draft_token_ids=None):
+        raise ReachedDrafter(draft_token_ids)
+
+    monkeypatch.setattr(driver, "download", lambda *_: tmp_path)
+    monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: None)
+    monkeypatch.setattr(qwen4_ref, "load_qwen4_weights", lambda *_: weights)
+    monkeypatch.setattr(qwen4_ref.Qwen4Cache, "empty", lambda *a: empty(*a, device="cpu"))
+    monkeypatch.setattr(mtp, "load_mtp_weights", lambda *_: None)
+    monkeypatch.setattr(block, "BlockTarget", lambda *_: None)
+    monkeypatch.setattr(mtp_kernel, "MTPMegakernel", drafter)
+    args = ["--model", "qwen4", "--checkpoint", str(tmp_path), "--draft-vocab", str(vocab)]
+    result = CliRunner().invoke(cli.app, [*args, "--temperature", "0", "chat", "--max-len", "128"])
+    assert isinstance(result.exception, ReachedDrafter), (result.output, result.exception)
+    assert result.exception.args == ((1, 9, 4),)
 
 
 @pytest.mark.parametrize("command", ["generate", "chat", "serve", "pi"])
@@ -677,6 +756,8 @@ def test_public_commands_use_and_display_loaded_sampling(
     [
         (["--top-k", "-1"], "--top-k"),
         (["--top-p", "0"], "--top-p"),
+        (["--temperature", "-1"], "--temperature"),
+        (["--temperature", "inf"], "--temperature"),
         (["--model", "qwen4", "--backend", "megakernel", "--draft-vocab"], "--draft-vocab"),
         (["--draft-vocab"], "--model qwen4"),
         (["--model", "qwen4"], "SM100"),

@@ -14,6 +14,7 @@ from typing import Annotated
 
 import typer
 
+from .features import FEATURES
 from .gpu import (
     ROOT,
     Reserve,
@@ -122,7 +123,7 @@ def host(workers: Workers = 6, transformers_src: TransformersSrc = None) -> None
             ("lockfile", ["/bin/bash", "-p", "-c", LOCKFILE, "lockfile", str(ROOT)]),
             ("ruff check", [python, "-m", "ruff", "check", "--no-cache"]),
             ("ruff format", [python, "-m", "ruff", "format", "--check", "--no-cache"]),
-            ("cpu tests", pytest_command(*options, f"--fail-on-skip={policy}")),
+            ("cpu tests", pytest_command(*options, f"--fail-on-skip={policy}", "--check-rows")),
         ],
         env,
     )
@@ -148,7 +149,8 @@ def device(
     """Run tests on one reserved SM100 GPU. A skip fails unless `pytest --help` lists it under
     --fail-on-skip for device. A full run needs --transformers-src and each family's tokenizer
     files in the Hugging Face cache."""
-    pytest = pytest_command("-n", str(workers), "-q", "--fail-on-skip=device", tests=tests or ())
+    options = ("-n", str(workers), "-q", "--fail-on-skip=device")
+    pytest = pytest_command(*options, *([] if tests else ["--check-rows"]), tests=tests or ())
     command = on_one_gpu(pytest, minutes, reserve)
     env = gate_environment(ROOT, **parity_path(transformers_src))
     if dry_run:
@@ -166,6 +168,28 @@ def device(
     elif code == 124:
         typer.echo(f"The test run passed {minutes} minutes and was killed.", err=True)
     raise typer.Exit(code)
+
+
+@app.command()
+def feature(
+    query: Annotated[
+        str | None, typer.Argument(help="Part of a feature's name (default: list them all).")
+    ] = None,
+) -> None:
+    """Run the tests that exercise a user-visible feature, with GPUs hidden: a quick check, not
+    proof."""
+    matches = {name: tests for name, tests in FEATURES.items() if (query or "") in name}
+    if not matches:
+        raise typer.BadParameter(f"no feature matches {query!r}", param_hint="QUERY")
+    if query is None:
+        typer.echo("\n".join(f"{name}: {' '.join(tests)}" for name, tests in matches.items()))
+        return
+    typer.echo("\n".join(matches), err=True)
+    tests = sorted({test for tests in matches.values() for test in tests})
+    pytest = pytest_command("-q", "--fail-on-skip=feature", tests=tests)
+    env = gate_environment(ROOT, CUDA_VISIBLE_DEVICES="")
+    remove_bytecode(ROOT)
+    raise typer.Exit(subprocess.run(pytest, check=False, cwd=ROOT, env=env).returncode)
 
 
 app.command()(real)

@@ -5,7 +5,7 @@ import math
 import pytest
 import torch
 
-from mega_decode.megakernel.sampling import probabilities, tiled_categorical
+from mega_decode.megakernel.sampling import Sampling, probabilities, sample_logits
 
 
 def sorted_reference(logits, temperature, k, p):
@@ -42,6 +42,29 @@ def test_nucleus_crosses_exact_mass_inside_a_tie_flood(p, count):
     torch.testing.assert_close(probabilities(logits, 1.0, 20, p), expected, atol=0, rtol=1e-7)
 
 
+def test_nucleus_stops_at_the_token_whose_mass_reaches_p_exactly():
+    # Weights 1, e^-1, e^-2: find the p whose share of the total is exactly the top weight.
+    total = torch.tensor([0.0, -1.0, -2.0]).double().exp().sum().item()
+    p = 1 / total
+    while total * p != 1.0:
+        p = math.nextafter(p, 1.0 if total * p < 1.0 else 0.0)
+    logits = torch.tensor([0.0, -1.0, -2.0, -torch.inf])
+    expected = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    torch.testing.assert_close(probabilities(logits, 1.0, 3, p), expected)
+
+
+@pytest.mark.parametrize("k,p", [(0, 1.0), (0, 0.9), (3, 1.0), (3, 0.9)])
+@pytest.mark.parametrize("temperature", [1e-20, 1e-35, 1e-305])
+@pytest.mark.parametrize(
+    "logits",
+    [[0.0, -1e-7, -2.0, -math.inf], [1e4, 9999.0, -2.0, -math.inf]],
+    ids=["close", "large"],
+)
+def test_tiny_temperature_keeps_only_the_best_token(logits, temperature, k, p):
+    actual = probabilities(torch.tensor(logits), temperature, k, p)
+    torch.testing.assert_close(actual, torch.tensor([1.0, 0.0, 0.0, 0.0]))
+
+
 @pytest.mark.parametrize("width", [32, 4096])
 def test_top_k_cannot_turn_an_invalid_logit_row_into_zero_mass(width):
     logits = torch.zeros((2, width))
@@ -59,14 +82,20 @@ def test_extreme_temperature_keeps_impossible_tokens_impossible(k, p):
     assert probabilities(logits, 1.0, k, p).dtype == torch.float32
 
 
+def test_probabilities_filter_only_when_asked():
+    logits = torch.randn(64, generator=torch.Generator().manual_seed(5))
+    torch.testing.assert_close(probabilities(logits, 0.5), sorted_reference(logits, 0.5, 0, 1.0))
+
+
 def test_tiled_draw_weights_tiles_by_mass_not_population():
-    # One token in the first tile, two in the last (partial) tile; the middle is empty.
+    # A top-k draw from a vocabulary of several tiles: one token in the first tile, two in the
+    # last (partial) tile; the middle is empty.
     weights = torch.zeros(1031)
     indices = [0, 1024, 1030]
     weights[indices] = torch.tensor([2, 7, 1]).float()
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(931)
-        draws = tiled_categorical(weights.expand(8192, -1))
+        draws, _ = sample_logits(weights.log().expand(8192, -1), Sampling(1.0, 3))
     counts = draws.bincount(minlength=weights.numel())
     assert counts[indices].sum() == draws.numel()
     torch.testing.assert_close(

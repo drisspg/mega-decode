@@ -60,9 +60,11 @@ def tokenizer():
 
 def test_streamed_recipients_and_calls_at_different_chunk_boundaries(tiny):
     quoted = "Think 𓂀 about " + READ
+    multiline = READ.replace(">123<", ">a\nb<")
     done = '<atem:function_calls><atem:invoke name="done"></atem:invoke></atem:function_calls>'
     tokens = tiny.encode(
-        f" to=self<|message|>{quoted}{NEXT} to=read<|message|>{READ}{NEXT} to=done<|message|>{done}"
+        f" to=self<|message|>{quoted}{NEXT} to=read<|message|>{multiline}{NEXT}"
+        f" to=done<|message|>{done}{NEXT} to=user<|message|>ok"
     )
     for stride in (1, 7, len(tokens)):
         parser = serve.ReplyParser(tiny, TOOLS)
@@ -72,12 +74,13 @@ def test_streamed_recipients_and_calls_at_different_chunk_boundaries(tiny):
             deltas.extend(parser.deltas(prefix))
         deltas.extend(parser.finish())
         assert "".join(d.get("reasoning_content", "") for d in deltas) == quoted
-        assert all("content" not in d for d in deltas)
+        assert parser.message["reasoning_content"] == quoted
+        assert "".join(d.get("content", "") for d in deltas) == "ok"
         calls = [c for d in deltas for c in d.get("tool_calls", [])]
         assert [c["index"] for c in calls] == [0, 1]
         assert len({c["id"] for c in calls}) == 2
         assert [c["function"] for c in calls] == [
-            {"name": "read", "arguments": '{"path": "123", "limit": 10}'},
+            {"name": "read", "arguments": '{"path": "a\\nb", "limit": 10}'},
             {"name": "done", "arguments": "{}"},
         ]
         assert calls == [{"index": i, **c} for i, c in enumerate(parser.message["tool_calls"])]
@@ -87,6 +90,8 @@ def test_text_streams_immediately_and_only_control_ids_switch_recipients(tiny):
     parser = serve.ReplyParser(tiny)
     tokens = tiny.encode(" to=self<|message|>checking")
     assert parser.deltas(tokens) == [{"reasoning_content": "checking"}]
+    tokens.extend(tiny.encode("<|start|>x<|message|>"))  # control IDs inside a message
+    assert parser.deltas(tokens) == [{"reasoning_content": "<|start|>x<|message|>"}]
     literal = f"{NEXT} to=read<|message|>{READ}"
     tokens.extend(token for c in literal for token in tiny.encode(c))
     assert parser.deltas(tokens) == [{"reasoning_content": literal}]
@@ -120,6 +125,67 @@ def endpoint(tokenizer, reply: str) -> serve.GlimmerServer:
     scripted.model.stops = {tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|eot|>")}
     scripted.model.effort = "high"
     return serve.GlimmerServer(scripted)
+
+
+def test_server_prompts_with_and_streams_calls_to_the_requests_tools(tiny, monkeypatch):
+    """The prompt gets the developer turn as the system's and the request's tools; each request
+    streams its whole reply: reasoning, unaddressed text as content, and the call."""
+    template = (
+        "{{ messages[0].role }};{% for tool in tools or [] %}to={{ tool.name }}\n{% endfor %}"
+        "to=user"
+    )
+    monkeypatch.setattr(tiny, "chat_template", template)
+    reply = f" to=self<|message|>Check.{NEXT}<|message|>Reading.{NEXT} to=read<|message|>"
+    server = endpoint(tiny, reply + READ)
+    replies = []
+    with listening(server) as port:
+        for step in (1, len(server.chat.tokens)):  # a token a callback, then all in one
+            server.chat.step = step
+            replies.append(stream(port, MESSAGES, tools=TOOLS))
+    (start, prompt), _ = server.chat.model.prefills
+    assert start == 0 and tiny.decode(prompt) == "system;to=read\nto=done\nto=user"
+    for chunks in replies:
+        deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == "Check."
+        assert "".join(d.get("content", "") for d in deltas) == "Reading."
+        [call] = deltas[-1]["tool_calls"]
+        assert call["index"] == 0
+        assert call["function"] == {"name": "read", "arguments": '{"path": "123", "limit": 10}'}
+        assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.parametrize(
+    ("requested", "effort"),
+    [(None, "medium"), ("xhigh", "xhigh"), ("off", "low"), ("minimal", "low")],
+)
+def test_request_effort_or_launch_default_reaches_the_prompt(tiny, monkeypatch, requested, effort):
+    monkeypatch.setattr(tiny, "chat_template", "{{ reasoning_strength }}")
+    server = endpoint(tiny, "")
+    server.chat.model.effort = "medium"  # the launch default, unlike endpoint's
+    body = {"messages": MESSAGES, "reasoning_effort": requested}
+    assert tiny.decode(server.prompt_ids(body)) == effort
+
+
+def test_request_tools_and_echoed_reasoning_reach_the_prompt(tiny, monkeypatch):
+    template = (
+        "{% for m in messages %}{{ m.reasoning_content or '' }}{% endfor %}|"
+        "{% for t in tools %}{{ t.name }}:{{ t.description }}:{{ t.parameters.type }};{% endfor %}"
+    )
+    monkeypatch.setattr(tiny, "chat_template", template)
+    read = {**TOOLS[0], "function": {**TOOLS[0]["function"], "description": "Reads a file"}}
+    echoed = {"role": "assistant", "content": "ok", "reasoning_content": "mull"}
+    messages = [*MESSAGES, echoed, {"role": "user", "content": "more"}]
+    body = {"messages": messages, "tools": [read, TOOLS[1]["function"]]}  # wrapped or bare
+    prompt = tiny.decode(endpoint(tiny, "").prompt_ids(body))
+    assert prompt == "mull|read:Reads a file:object;done::object;"
+
+
+def test_a_complete_call_keeps_an_invalid_typed_value_as_written():
+    call = serve.tool_call(
+        "read", READ.replace(">10<", ">ten<"), TOOLS[0]["function"]["parameters"]["properties"]
+    )
+    assert call["type"] == "function"
+    assert json.loads(call["function"]["arguments"]) == {"path": "123", "limit": "ten"}
 
 
 @pytest.mark.parametrize(
@@ -243,4 +309,19 @@ def test_invalid_request_rejected_before_prefill(tokenizer):
         image = {"role": "user", "content": [{"type": "image_url", "image_url": {}}]}
         with request(port, [image]) as response:
             assert response.status == 400 and b"text messages only" in response.read()
+        with request(port, []) as response:
+            assert response.status == 400 and b"at least one message" in response.read()
+        for tools, error in [
+            (
+                [{"type": "function", "function": {"name": "read", "parameters": "path"}}],
+                b"JSON schema object",
+            ),
+            (["read"], b"function definition"),
+            (
+                [{"name": "read", "parameters": {"properties": "path"}}],
+                b"properties must be an object",
+            ),
+        ]:
+            with request(port, MESSAGES, tools=tools) as response:
+                assert response.status == 400 and error in response.read()
     assert not server.chat.model.prefills

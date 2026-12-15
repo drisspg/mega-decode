@@ -12,7 +12,7 @@ from transformers.generation.candidate_generator import DFlashTokenCandidateGene
 
 from mega_decode.glimmer import ref
 from mega_decode.glimmer.dflash import ReferenceDFlash as DFlash
-from mega_decode.megakernel.sampling import Sampling, categorical
+from mega_decode.megakernel.sampling import Sampling, categorical, probabilities
 from mega_decode.megakernel.spec import SamplingDrafter
 
 from .test_glimmer_ref import assert_bf16_accuracy, tiny_model  # noqa: F401
@@ -68,9 +68,11 @@ def test_chunked_prefill_and_proposals_match_hf_generator(tmp_path, models, toke
     torch.testing.assert_close(draft.logits(anchor, pos), expected, rtol=0, atol=0)
     assert torch.equal(draft.propose(anchor, pos), candidates[0, 26 : 26 + tokens - 1])
     assert isinstance(draft, SamplingDrafter)
-    q = (expected / 0.7).softmax(-1)
+    policy = Sampling(0.7, 8, 0.5)
+    q = probabilities(expected, *policy)
+    assert ((q > 0).sum(-1) < 8).any()  # top-p cuts inside the top 8
     state = torch.get_rng_state()
-    draws, probs = draft.sample(anchor, pos, Sampling(0.7))
+    draws, probs = draft.sample(anchor, pos, policy)
     assert torch.equal(probs, q)
     torch.set_rng_state(state)
     assert torch.equal(draws, categorical(q))

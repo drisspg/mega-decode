@@ -191,7 +191,9 @@ def can_make(directory: str, cwd: Path) -> bool:
     return True
 
 
-@pytest.mark.parametrize("args", [["host"], ["device"]], ids=["host", "device"])
+@pytest.mark.parametrize(
+    "args", [["host"], ["feature", "serve --port"], ["device"]], ids=["host", "feature", "device"]
+)
 def test_a_gates_tests_start_with_the_failing_gpu_run_first_on_path(args, tmp_path, monkeypatch):
     """A plugin, or any module imported before tests/__init__.py, could keep the gpu-run it finds
     and reserve a GPU from a gate that hides GPUs or already holds one, and a test could still
@@ -314,15 +316,16 @@ def pytest_outcomes(tmp_path: Path, files: dict[str, str], *flags: str) -> dict[
         (("--fail-on-skip=host",), {"failed": 5, "skipped": 2, "xfailed": 1}),
         (("--fail-on-skip=host", "-n", "2"), {"failed": 5, "skipped": 2, "xfailed": 1}),
         (("--fail-on-skip=host-parity",), {"failed": 6, "skipped": 1, "xfailed": 1}),
+        (("--fail-on-skip=feature",), {"failed": 6, "error": 1, "xfailed": 1}),
     ],
-    ids=["no-flag", "device", "host", "host-xdist", "host-parity"],
+    ids=["no-flag", "device", "host", "host-xdist", "host-parity", "feature"],
 )
 def test_fail_on_skip_fails_all_but_the_commands_expected_skips(tmp_path, flags, outcomes):
     """A run must not pass by skipping, whether a gate fixture or a test body skips, and the
     gates run tests under xdist. device expects only the exact reasons of requires_gb10,
     requires_b200 and requires_two_gpus; host, which hides GPUs, only requires_cuda's and the
     parity tests', and only requires_cuda's once given the parity source, so a missing tokenizer
-    fails."""
+    fails; feature expects none."""
     assert pytest_outcomes(tmp_path, {"test_skips.py": SKIPS}, *flags) == outcomes
 
 
@@ -587,8 +590,8 @@ SELECTING = {
 
 @pytest.mark.parametrize(
     ("args", "children"),
-    [(["host"], 4), (["device", "--no-reserve"], 1)],
-    ids=["host", "device"],
+    [(["host"], 4), (["device", "--no-reserve"], 1), (["feature", "serve --port"], 1)],
+    ids=["host", "device", "feature"],
 )
 def test_every_child_a_gate_starts_inherits_what_it_needs_and_no_other_code(
     args, children, tmp_path, monkeypatch
@@ -962,6 +965,9 @@ def test_a_transformers_source_without_its_package_is_refused(tmp_path, monkeypa
         pytest.param(["host"], {"CUDA_VISIBLE_DEVICES": ""}, True, id="host-parity"),
         pytest.param(["device", "--no-reserve"], {}, False, id="device"),
         pytest.param(["device", "--no-reserve"], {}, True, id="device-parity"),
+        pytest.param(
+            ["feature", "serve --port"], {"CUDA_VISIBLE_DEVICES": ""}, False, id="feature"
+        ),
     ],
 )
 def test_a_gate_runs_its_tests_from_the_sources_under_its_skip_policy(

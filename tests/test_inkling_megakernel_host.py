@@ -16,6 +16,8 @@ from attn_gym.warpdrive.cache._key import module_closure
 from mega_decode.inkling import ref
 from mega_decode.megakernel.chat import Sampling
 
+from .test_megakernel_spec import HostDevice
+
 CONFIG = ref.InklingConfig()
 
 
@@ -340,7 +342,6 @@ def host_inkling_weights(monkeypatch):
     """Small verifier and drafter weights and CPU-backed storage for the serving runners."""
     import torch
     from attn_gym.warpdrive.scheduling import WorkStream
-    from torch.overrides import TorchFunctionMode
 
     from mega_decode.inkling import chat, dspark
 
@@ -367,25 +368,8 @@ def host_inkling_weights(monkeypatch):
     )  # fmt: skip
     cache = ref.InklingCache.empty(config, 64, device="cpu")
 
-    class HostStorage(TorchFunctionMode):
-        """Exercise the serving backend's default device='cuda' with real, CPU-backed buffers."""
-
-        def __torch_function__(self, func, types, args=(), kwargs=None):
-            kwargs = kwargs or {}
-            if str(kwargs.get("device")).startswith("cuda"):
-                kwargs = {**kwargs, "device": "cpu"}
-            if func is torch.Tensor.cuda:
-                return args[0]
-            if (
-                func is torch.Tensor.to
-                and len(args) > 1
-                and isinstance(args[1], torch.device)
-                and args[1].type == "cuda"
-            ):
-                args = (args[0], torch.device("cpu"), *args[2:])
-            return func(*args, **kwargs)
-
-    with HostStorage():
+    # Exercise the serving backend's default device='cuda' with real, CPU-backed buffers.
+    with HostDevice():
         draft_weights = dspark.random_weights(
             dspark.DSparkConfig(
                 hidden_size=h,
@@ -412,8 +396,47 @@ def host_inkling_weights(monkeypatch):
         "launch_args",
         lambda self, device: (torch.zeros(4, dtype=torch.int32), 24),
     )
-    with HostStorage():
+    with HostDevice():
         yield weights, cache, draft_weights
+
+
+def test_drafter_conditionals_follow_the_sampled_tokens(monkeypatch):
+    """The torch drafter's ``sample`` (the megakernel drafter's shares its Markov head): each
+    draw comes from the conditional it reports, the policy applied to the head's logits after the
+    draws before it."""
+    import torch
+
+    from mega_decode.inkling import dspark
+    from mega_decode.megakernel import sampling
+
+    config = dspark.DSparkConfig(
+        hidden_size=64, num_layers=1, num_q_heads=2, num_kv_heads=1, intermediate_size=128
+    )
+    generator = torch.Generator().manual_seed(3)
+    features = torch.randn(4, len(config.target_visits), config.hidden_size, generator=generator)
+    with HostDevice():
+        weights = dspark.random_weights(config, vocab=40, padded_vocab=48)
+        drafter = dspark.DSparkDrafter(weights, max_len=32, num_drafts=3, static=True)
+        drafter.commit(features.bfloat16(), torch.arange(4))
+
+    def proposal(draws: list[int], policy: Sampling) -> torch.Tensor:
+        """The conditionals of ``policy``'s drafts after the context, scripting each draw."""
+        scripted = iter(draws)
+        monkeypatch.setattr(sampling, "categorical", lambda weights: torch.tensor(next(scripted)))
+        with HostDevice():
+            drafts, conditionals = drafter.sample(torch.tensor([7]), torch.tensor([4]), policy)
+        assert drafts.tolist() == draws
+        return conditionals
+
+    draws = [5, 9, 2]
+    plain = proposal(draws, Sampling(1.0))
+    assert (plain > 0).all(), "the softcapped logits' softmax, not a point mass"
+    torch.testing.assert_close(plain.sum(-1), torch.ones(len(draws)))
+    filtered = proposal(draws, Sampling(0.7, 16, 0.7))
+    torch.testing.assert_close(filtered, sampling.probabilities(plain.log(), 0.7, 16, 0.7))
+    # Row 0 follows the anchor; row 1 changes with the first draw.
+    other = proposal([6, *draws[1:]], Sampling(1.0))
+    assert torch.equal(other[0], plain[0]) and not torch.equal(other[1], plain[1])
 
 
 @pytest.mark.parametrize("speculative", [False, True], ids=["one-token", "speculative"])
