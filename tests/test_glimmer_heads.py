@@ -7,7 +7,7 @@ from transformers.models.muse_glimmer_assistant.modeling_muse_glimmer_assistant 
     MuseGlimmerAssistantRMSNorm,
 )
 
-from mega_decode.glimmer import heads, packing, ref
+from mega_decode.glimmer import heads, modelopt, packing, ref
 from mega_decode.megakernel.bench_support import capture
 
 
@@ -19,6 +19,13 @@ def test_only_full_width_specialized_heads():
     assert not heads.supported(16, 8, head)  # Full noise block, short verification.
     assert not heads.supported(16, 16, head[:128])
     assert not heads.supported(16, 16, head.float())
+    with torch.device("meta"):
+        packed = modelopt.NVFP4(
+            torch.empty(c.vocab_size, c.hidden_size // 2, dtype=torch.uint8),
+            torch.empty(c.vocab_size, c.hidden_size // 16, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+        )
+    assert not heads.supported(16, 16, packed)
 
 
 def edge_rows(raw: torch.Tensor) -> None:

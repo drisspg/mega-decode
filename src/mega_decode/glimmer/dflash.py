@@ -162,7 +162,7 @@ class ReferenceDFlash:
         """Denoise [anchor, mask, ...] once; only the requested masks need the LM head."""
         x = self._embedding(torch.cat((anchor.reshape(1), self.masks)), self.embed)
         x = self._denoise(x, pos.reshape(1))
-        return F.linear(self._norm(x[1 : 1 + self.num_drafts]), self.lm_head)
+        return ref.linear(self._norm(x[1 : 1 + self.num_drafts]), self.lm_head)
 
     def logits(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return self._project(anchor, pos).float()

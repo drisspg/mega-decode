@@ -49,6 +49,24 @@ def oversized_grid(state: cute.Tensor, stream: cuda.CUstream):
     noop().launch(grid=(65536, 1, 1), block=(32, 1, 1), cooperative=True, stream=stream)
 
 
+def reject_full_grid(stack: layer.Layers, monkeypatch, *, rejected=None):
+    """Exercise real CUDA grid rejection on the chosen full-grid recipe."""
+    reject = compile_tvm_ffi(
+        oversized_grid,
+        make_fake_compact_tensor(Int32, (stack.state.numel(),)),
+        name="glimmer_oversized_grid",
+        gpu_arch=stack.gpu_arch,
+    )
+    compile_layer = layer.compile_layer
+
+    def with_rejection(op, arch):
+        if op.ctas == 148 and (rejected is None or op is rejected):
+            return lambda *args: reject(stack.state)
+        return compile_layer(op, arch)
+
+    monkeypatch.setattr(layer, "compile_layer", with_rejection)
+
+
 def oracle(
     model: MuseGlimmerTextModel, x: torch.Tensor, cache: ref.Cache, start: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -130,23 +148,11 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monk
             pytest.raises(RuntimeError, match="eagerly before graph capture"),
         ):
             stack(x, pos)
-        reject = compile_tvm_ffi(
-            oversized_grid,
-            make_fake_compact_tensor(Int32, (stack.state.numel(),)),
-            name="glimmer_oversized_grid",
-            gpu_arch=stack.gpu_arch,
-        )
-        compile_layer = layer.compile_layer
-
-        def with_rejection(op, arch):
-            if op.ctas == 148:
-                return lambda *args: reject(stack.state)
-            return compile_layer(op, arch)
-
-        monkeypatch.setattr(layer, "compile_layer", with_rejection)
-    first = stack(x.clone(), pos)
+    with monkeypatch.context() as patch:
+        if oversized:
+            reject_full_grid(stack, patch)
+        first = stack(x.clone(), pos)
     if oversized:
-        monkeypatch.setattr(layer, "compile_layer", compile_layer)
         assert stack.ctas == 136
     assert torch.equal(first, stack(x.clone(), pos))
     listed = set(target.kernels())

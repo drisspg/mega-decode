@@ -1,18 +1,33 @@
 """Check layer fusion on the production CUDA graph, not just its compile inventory."""
 
 import copy
+from dataclasses import replace
 from graphlib import TopologicalSorter
 
 import pytest
 import torch
-from transformers import MuseGlimmerForConditionalGeneration
+from transformers import MuseGlimmerForConditionalGeneration, MuseGlimmerTextModel
 
-from mega_decode.glimmer import chat, layer, mlp
+from mega_decode.glimmer import chat, layer, layer_quant, mlp, ref, runner
 from mega_decode.glimmer.dflash import ReferenceDFlash
 from mega_decode.megakernel import chat as driver
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
+from .test_glimmer_modelopt import save_mixed
 from .test_glimmer_ref import assert_bf16_accuracy
+
+
+@pytest.fixture
+def mixed_weights(checkpoint):  # noqa: F811
+    config = ref.MuseGlimmerTextConfig.from_pretrained(checkpoint)
+    config.intermediate_size = 1536  # W4 Down spans a full and a partial 1024-column stage.
+    target = MuseGlimmerTextModel._from_config(config, dtype=torch.bfloat16)
+    state = target.state_dict(prefix=ref.TEXT_PREFIX)
+    state["lm_head.weight"] = target.embed_tokens.weight.clone()
+    mixed = checkpoint / "mixed"
+    mixed.mkdir()
+    save_mixed(mixed, config, state)
+    return ref.load_weights(mixed, device="cuda", mixed=True)
 
 
 def capture_layer_graph(stack: layer.Layers, x: torch.Tensor, pos: torch.Tensor):
@@ -55,6 +70,104 @@ def _graph_names(graph: torch.cuda.CUDAGraph) -> list[str]:
         graph.replay()
         torch.cuda.synchronize()
     return [e.name for e in snapshot.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+
+
+@pytest.mark.parametrize("mismatch", ["scale", "partial", "format"])
+def test_incompatible_groups_require_unfused_verification(mixed_weights, mismatch):
+    first, second, *dense = mixed_weights.layers
+    if mismatch == "scale":
+        second.k.input_scale.mul_(2)
+    elif mismatch == "partial":
+        second = replace(second, k=first.k)
+    else:
+        second = replace(second, up_proj=first.up_proj)
+    weights = replace(mixed_weights, layers=(first, second, *dense))
+    cache = ref.Cache.empty(weights.config, 16, device=weights.embed.device)
+    with pytest.raises(layer_quant.UnsupportedRecipe):
+        runner.Target(weights, cache, 16)
+
+
+@torch.no_grad()
+def test_fp8_value_projection(mixed_weights):
+    check_fp8_values(mixed_weights.config, mixed_weights.layers[1])
+
+
+def check_fp8_values(config, block: ref.Layer):
+    cache = ref.Cache.empty(config, 16, device=block.input_norm.device)
+    rows, width = block.v.weight.shape
+    for projection in (block.q, block.k, block.v, block.gate):
+        projection.input_scale.fill_(1 / 256)
+    block.v.weight_scale.fill_(0.5)
+    # Unit RMS keeps the BF16 norm exact. Include E4M3 ties and saturation;
+    # different signs across tokens and stripes expose misplaced bytes.
+    levels = torch.tensor([0, 1, 17, 33, 272, 304, 448, 512], device="cuda")
+    levels = levels.repeat(width // len(levels))
+    block.input_norm.copy_(levels / 256 - 1)
+    x = torch.randint(2, (16, width)).cuda().bfloat16() * 2 - 1
+    # Each V column probes two K positions. The dot and both scales are
+    # exact in FP32, so we can check the actual cache, not just similarity.
+    v = torch.eye(rows, device="cuda")
+    block.v.weight.zero_()
+    block.v.weight[:, :rows].copy_(v)
+    block.v.weight[:, -rows:].copy_(v.roll(3, dims=1))
+    values = x.float() * levels
+    codes = values.clamp(-448, 448).to(torch.float8_e4m3fn).float()
+    expected = (codes[:, :rows] + codes[:, -rows:].roll(-3, dims=1)) / 512
+    stack = layer.Layers(config, (block,), cache, 16)
+    stack(x, torch.zeros(1, dtype=torch.long, device="cuda"))
+    torch.testing.assert_close(cache.v[0].flatten(1), expected.bfloat16(), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("width", [7, 16])
+@torch.no_grad()
+def test_mixed_layer_replay(mixed_weights, width, record_compiles):
+    cache, oracle = (
+        ref.Cache.empty(mixed_weights.config, 64, device=mixed_weights.embed.device)
+        for _ in range(2)
+    )
+    target = runner.Target(mixed_weights, cache, width, (0, 2))
+    listed = set(target.kernels())
+    calls = record_compiles(layer)
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    ids = torch.arange(width, device="cuda")
+    target(ids, pos)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        logits, features = target(ids, pos)
+    graph.instantiate()
+    assert calls == listed
+    names = _graph_names(graph)
+    layers = [name for name in names if "glimmer_layer_target" in name]
+    assert len(layers) == len(mixed_weights.layers)
+    assert sum("mixed" in name for name in layers) == 2
+
+    # The second replay rejects a suffix. Poison everything outside the
+    # accepted prefix, including rows that were valid on the last replay.
+    for start in (0, width, width + 1, 2):
+        ids.add_(width)
+        pos.fill_(start)
+        for kv in (oracle, cache):
+            kv.k[:, start:].fill_(torch.nan)
+            kv.v[:, start:].fill_(torch.nan)
+        graph.replay()
+        expected, taps = ref.forward_tokens(mixed_weights, oracle, ids, start, taps=target.taps)
+        # FP8 thresholds amplify small differences in BF16 inputs. Check
+        # both direction and magnitude against the unfused block. A 0.99
+        # cosine allows a unit-vector distance of sqrt(0.02); cap relative
+        # row error on the same scale so a rescaling alone cannot pass.
+        rows = slice(start, start + width)
+        for actual, want in (
+            (logits, expected),
+            (features, taps),
+            (cache.k[:, rows], oracle.k[:, rows]),
+            (cache.v[:, rows], oracle.v[:, rows]),
+        ):
+            actual, want = actual.float(), want.float()
+            assert torch.nn.functional.cosine_similarity(actual, want, dim=-1).min() > 0.99
+            error = (actual - want).norm(dim=-1)
+            assert (error <= 0.02**0.5 * want.norm(dim=-1)).all()
+        for now in (cache.k, cache.v):
+            assert now[:, start + width :].isnan().all()
 
 
 @pytest.mark.parametrize("width", [1, 16])

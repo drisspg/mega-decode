@@ -1,0 +1,195 @@
+"""B200 T16 replay across two different ModelOpt recipes, without a checkpoint."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
+
+from mega_decode.glimmer import modelopt, ref, runner
+from mega_decode.glimmer.layer_sync import COHORT_SIZE
+from mega_decode.glimmer.target_sm100 import FULL_CTAS, QKVG_CTAS, GateWaves, I, K, M
+from mega_decode.megakernel.spec import greedy_prefix
+
+from .test_glimmer_layer import _graph_names, check_fp8_values
+from .test_glimmer_ref import assert_bf16_accuracy
+from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
+
+
+@pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
+def test_gate_waves_publish_an_exact_down_prefix(ctas):
+    waves = GateWaves(ctas)
+    assert waves.early % COHORT_SIZE == 0
+    early, late = [], []
+    for t in range(ctas):
+        assert waves.third(t) == waves.third(t ^ 1)  # multicast peers
+        tiles = early if t < waves.early else late
+        tiles.extend(waves.tile(t, n) for n in range(2 + waves.third(t)))
+    for columns in (K, 2 * K):
+        split = waves.down_split(I // columns)
+        assert 0 < split < I // columns
+        assert len(early) * M == split * columns
+    assert sorted(early) == list(range(len(early)))
+    assert sorted(late) == list(range(len(early), I // M))
+
+
+def fp8(proj: torch.nn.Linear, weight_scale: float, input_scale: float) -> modelopt.FP8:
+    """Keep the activation quantizer in the promoted HF oracle, not just the weights."""
+    ws = proj.weight.new_tensor(weight_scale, dtype=torch.float32)
+    xs = proj.weight.new_tensor(input_scale, dtype=torch.float32)
+    codes = (proj.weight.float() / ws).clamp(-448, 448).to(torch.float8_e4m3fn)
+    proj.weight.copy_(codes).mul_(ws)
+
+    def round_input(module: torch.nn.Module, args: tuple[torch.Tensor]) -> torch.Tensor:
+        a = (args[0].bfloat16().float() / xs).clamp(-448, 448).to(torch.float8_e4m3fn)
+        return a.double() * xs
+
+    proj.register_forward_pre_hook(round_input)
+    return modelopt.FP8(codes, ws, xs)
+
+
+def nvfp4(proj: torch.nn.Linear, weight_scale: float) -> modelopt.NVFP4:
+    n, k = proj.weight.shape
+    device = proj.weight.device
+    codes = torch.randint(256, (n, k // 2), device=device, dtype=torch.uint8)
+    blocks = torch.rand(n, k // 16, device=device).to(torch.float8_e4m3fn)
+    scale = torch.tensor(weight_scale, device=device, dtype=torch.float32)
+    # Decode one nibble at a time to bound temporary storage on the 19968 x 6656 MLP.
+    levels = proj.weight.new_tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    table = torch.cat((levels, -levels))
+    proj.weight[:, ::2] = table[(codes & 15).long()]
+    proj.weight[:, 1::2] = table[(codes >> 4).long()]
+    proj.weight.view(n, -1, 16).mul_(blocks.float().unsqueeze(-1)).mul_(scale)
+    return modelopt.NVFP4(codes, blocks, scale)
+
+
+def mixed_weights(hf: MuseGlimmerTextModel, recipe: str) -> ref.Weights:
+    """Keep the actual checkpoint storage formats; expand only the independent HF oracle."""
+    state = hf.state_dict(prefix=ref.TEXT_PREFIX)
+    for name, weight in state.items():
+        if name.endswith("layernorm.weight"):
+            weight.normal_(0, 0.2)
+    # Make token i+1 the clear greedy winner for token i, away from rounding ties.
+    state["lm_head.weight"] = hf.embed_tokens.weight.roll(1, dims=0)
+    weights = ref.weights_from_state_dict(hf.config, state)
+    hf.norm = torch.nn.Identity()
+    first, second = hf.double().layers
+    attn = first.self_attn
+
+    def projection(linear: torch.nn.Linear, scale: float, activation: float):
+        if recipe == "w4":
+            return nvfp4(linear, 16 * scale)
+        return fp8(linear, scale, activation)
+
+    a = replace(
+        weights.layers[0],
+        q=projection(attn.q_proj, 0.00031, 0.004),
+        k=projection(attn.k_proj, 0.00042, 0.004),
+        v=projection(attn.v_proj, 0.00053, 0.004),
+        gate=projection(attn.gate_proj, 0.00064, 0.004),
+        o=projection(attn.o_proj, 0.00075, 0.003),
+        gate_proj=nvfp4(first.mlp.gate_proj, 0.007),
+        up_proj=nvfp4(first.mlp.up_proj, 0.011),
+        down_proj=(
+            fp8(first.mlp.down_proj, 0.00061, 0.009)
+            if recipe == "fp8-down"
+            else nvfp4(first.mlp.down_proj, 0.005)
+        ),
+    )
+    # Exercise the opposite feed order too: W4 and plain BF16 share the
+    # attention input, then direct FP8 gate/up feed W4 Down (no gate waves).
+    b = replace(
+        weights.layers[1],
+        q=(nvfp4(second.self_attn.q_proj, 0.005) if recipe == "fp8-down" else weights.layers[1].q),
+        o=fp8(second.self_attn.o_proj, 0.00037, 0.005),
+        gate_proj=fp8(second.mlp.gate_proj, 0.00048, 0.006),
+        up_proj=fp8(second.mlp.up_proj, 0.00059, 0.006),
+        down_proj=(
+            nvfp4(second.mlp.down_proj, 0.005)
+            if recipe == "fp8-down"
+            else fp8(second.mlp.down_proj, 0.00061, 0.009)
+        ),
+    )
+    return replace(weights, layers=(a, b))
+
+
+@pytest.mark.usefixtures(
+    "seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory", "requires_b200"
+)
+@pytest.mark.parametrize(
+    "oversized,recipe",
+    [(False, "mixed"), (True, "mixed"), (False, "w4"), (False, "fp8-down")],
+)
+@torch.no_grad()
+def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
+    config = MuseGlimmerTextConfig(
+        num_hidden_layers=2,
+        hidden_size=6656,
+        intermediate_size=19968,
+        num_attention_heads=32,
+        num_key_value_heads=2,
+        head_dim=128,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=23,
+        layer_rope_theta=[500000.0, 0],
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+        vocab_size=128,
+        eos_token_id=1,
+        bos_token_id=2,
+    )
+    with torch.device("cuda"):
+        hf = MuseGlimmerTextModel._from_config(
+            config, dtype=torch.bfloat16, attn_implementation="eager"
+        ).eval()
+    weights = mixed_weights(hf, recipe)
+    promoted = replace(weights, lm_head=weights.lm_head.double())
+    cache = ref.Cache.empty(config, 48, device=weights.embed.device)
+    target = runner.Target(weights, cache, 16, TAPS)
+    assert target.layers.op.fixed_tokens == 16 and target.layers.ctas == 148
+    offsets = torch.arange(1, 17, device="cuda")
+    ids = offsets.clone()
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    with monkeypatch.context() as patch:
+        if oversized:
+            # The first recipe fits. A failure on the second must not rerun the first.
+            reject_full_grid(target.layers, patch, rejected=target.layers.mixed_ops[1])
+        warm = target(ids, pos)
+    if oversized:
+        assert target.layers.ctas == 136
+        torch.testing.assert_close(warm, target(ids, pos), rtol=0, atol=0)
+    assert {op.ctas for _, op, _ in target.kernels()} == {target.layers.ctas}
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        logits, features = target(ids, pos)
+    graph.instantiate()
+    names = _graph_names(graph)
+    kernels = [op.get_name() for _, op, _ in target.kernels()]
+    hits = [i for i, name in enumerate(names) if any(kernel in name for kernel in kernels)]
+    assert len(hits) == 2 and hits[1] == hits[0] + 1
+
+    # Accept everything, then reject a suffix across the window boundary and
+    # overwrite it with a different anchor. Both oracles read the same accepted KV.
+    for start, commit in ((0, 16), (16, 12), (28, 1), (29, 16)):
+        ids.copy_(offsets + start)
+        ids[commit:].add_(64)
+        pos.fill_(start)
+        cache.k[:, start:].fill_(torch.nan)
+        cache.v[:, start:].fill_(torch.nan)
+        eager = ref.Cache(cache.k.clone(), cache.v.clone())
+        scores, taps = ref.forward_tokens(weights, eager, ids, start, taps=TAPS, eager=True)
+        x = ref.rms_norm(weights.embed[ids], config.rms_norm_eps)
+        high, keys, values = oracle(hf, x, cache, start)
+        features.fill_(torch.nan)
+        graph.replay()
+        count, _ = greedy_prefix(ids[1:], logits.argmax(-1), offsets)
+        assert count.item() == commit
+        assert_bf16_accuracy(features, taps, high)
+        assert_bf16_accuracy(logits, scores, ref.logits(promoted, high[:, 0]))
+        rows = slice(start, start + 16)
+        for actual, low, exact in ((cache.k, eager.k, keys), (cache.v, eager.v, values)):
+            assert_bf16_accuracy(actual[:, rows], low[:, rows], exact)
+            low[:, rows] = actual[:, rows]
+            torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
+
+    if recipe == "mixed" and not oversized:
+        check_fp8_values(config, weights.layers[0])

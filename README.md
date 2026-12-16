@@ -177,7 +177,26 @@ The default verification width is 16. Use `--verify-tokens` to choose a width
 from 2 to 16. A smaller width reduces the target's work, but
 [DFlash](src/mega_decode/glimmer/dflash.py) still processes all 16 positions.
 
-**Decode versus prefill.** Glimmer processes prompts in chunks with FlashAttention.
+**Mixed verification on Blackwell.** Load the [NVIDIA mixed checkpoint](https://huggingface.co/nvidia/Muse-Glimmer-30B-NVFP4/tree/47818374517751c48c55cde2621594926b1888b6)
+with `ref.load_weights(checkpoint, device=device, mixed=True)` in Python. The target and
+BF16 assistant share the packed vocabulary head. Prefill uses separate projections
+and FlashAttention. During decode, the [portable layer](src/mega_decode/glimmer/layer.py)
+reads packed weights directly. For 16-token verification on a 148-SM B200 it uses
+[the same target schedule](src/mega_decode/glimmer/target_sm100.py) as packed BF16.
+[Two groups of warps](src/mega_decode/glimmer/target_sm100_quant.py) expand NVFP4
+weights directly into tensor memory for BF16 tensor cores. When gate and up are
+both NVFP4, they share one matrix multiply. Down can consume the completed
+prefix of activations while the remaining gate/up tiles finish. FP8 projections
+use the checkpoint's activation scales and native FP8 tensor cores. Attention,
+normalization and the MLP stay in the same launch: 52 target kernels for 52 layers.
+The portable and B200 reductions can round differently. The CLI still loads BF16.
+
+Custom recipes must use matching gate/up formats. Within each shared input group
+(Q/K/V/attention gate or MLP gate/up), either all projections use FP8 with the same
+input scale or none use FP8. Otherwise the fused runner raises
+`layer_quant.UnsupportedRecipe`; use `ref.ReferenceTarget` for unfused verification.
+
+**BF16 decode versus prefill.** Glimmer processes prompts in chunks with FlashAttention.
 During decode, each [target](src/mega_decode/glimmer/target_sm100.py) and
 [assistant](src/mega_decode/glimmer/draft_sm100.py) layer runs in a single GPU
 launch, overlapping weight reads with computation. For 16-token verification

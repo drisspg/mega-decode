@@ -1,4 +1,4 @@
-"""Muse Glimmer's BF16 text oracle and chunked prompt prefill.
+"""Muse Glimmer's text oracle, chunked prefill and unfused block verifier.
 
 The eager path follows Transformers' BF16 score and probability rounding for short
 comparisons. CUDA prefill uses FlashAttention's native lower-right causal and sliding
@@ -7,6 +7,7 @@ Both paths write the same position-indexed cache layout as block decode.
 """
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from safetensors import safe_open
 from torch.nn.attention.varlen import varlen_attn
 from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 
+from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
 
 TEXT_PREFIX = "model.language_model."
@@ -26,27 +28,27 @@ STAGE_ELEMENTS = 1 << 27  # 256 MiB of BF16
 
 @dataclass(frozen=True)
 class Layer:
-    """Projection weights may be tiled for B200. Sublayer RMS scales are offsets from one."""
+    """BF16 or ModelOpt projections. Sublayer RMS scales are offsets from one."""
 
     input_norm: torch.Tensor
     post_attn_norm: torch.Tensor
     pre_ffn_norm: torch.Tensor
     post_ffn_norm: torch.Tensor
-    q: torch.Tensor
-    k: torch.Tensor
-    v: torch.Tensor
-    o: torch.Tensor
-    gate: torch.Tensor
-    gate_proj: torch.Tensor
-    up_proj: torch.Tensor
-    down_proj: torch.Tensor
+    q: modelopt.Projection
+    k: modelopt.Projection
+    v: modelopt.Projection
+    o: modelopt.Projection
+    gate: modelopt.Projection
+    gate_proj: modelopt.Projection
+    up_proj: modelopt.Projection
+    down_proj: modelopt.Projection
 
 
 @dataclass(frozen=True)
 class Weights:
     config: MuseGlimmerTextConfig
     embed: torch.Tensor
-    lm_head: torch.Tensor
+    lm_head: modelopt.Projection
     layers: tuple[Layer, ...]
     norm: torch.Tensor
 
@@ -69,7 +71,11 @@ def _projections(config: MuseGlimmerTextConfig) -> dict[str, tuple[str, int, int
 
 
 def weights_from_state_dict(
-    config: MuseGlimmerTextConfig, state: dict[str, torch.Tensor], *, packed: bool = False
+    config: MuseGlimmerTextConfig,
+    state: dict[str, torch.Tensor],
+    *,
+    packed: bool = False,
+    recipes: dict[str, dict] | None = None,
 ) -> Weights:
     """Share the text tensors of a MuseGlimmerForConditionalGeneration state dict."""
     if config.attention_bias or config.hidden_activation != "silu":
@@ -83,6 +89,9 @@ def weights_from_state_dict(
     if config.num_attention_heads % config.num_key_value_heads or config.head_dim % 2:
         raise ValueError("Glimmer requires integral GQA groups and an even head dimension")
 
+    if recipes is not None and packed:
+        raise ValueError("cannot combine ModelOpt recipes with BF16 packing")
+
     def weight(name: str, *shape: int) -> torch.Tensor:
         key = name + ".weight"
         tensor = state.get(key)
@@ -90,8 +99,10 @@ def weights_from_state_dict(
             raise ValueError(f"{key}: expected BF16 {shape}")
         return tensor
 
-    def projection(name: str, rows: int, cols: int) -> torch.Tensor:
-        shape = packed_shape(rows, cols) if packed else (rows, cols)
+    def projection(name: str, rows: int, cols: int) -> modelopt.Projection:
+        if recipes is not None and name in recipes:
+            return modelopt.projection(state, name, rows, cols, recipes[name])
+        shape = packed_shape(rows, cols) if packed and name != "lm_head" else (rows, cols)
         return weight(name, *shape)
 
     h = config.hidden_size
@@ -113,7 +124,7 @@ def weights_from_state_dict(
     return Weights(
         config=config,
         embed=weight(TEXT_PREFIX + "embed_tokens", config.vocab_size, h),
-        lm_head=weight("lm_head", config.vocab_size, h),
+        lm_head=projection("lm_head", config.vocab_size, h),
         layers=tuple(layer(i) for i in range(config.num_hidden_layers)),
         norm=weight(TEXT_PREFIX + "norm", h),
     )
@@ -135,16 +146,25 @@ def load_weights(
     *,
     device: str | torch.device,
     pack_if: Callable[[MuseGlimmerTextConfig], bool] | None = None,
+    mixed: bool = False,
 ) -> Weights:
-    """Load one copy of each text weight, shared by decode and F.linear prefill.
+    """Load one copy of each text weight, shared by prefill and decode.
 
-    Reorder projections at transfer time so temporary GPU storage is bounded
-    by one matrix. Embeddings and the vocabulary head stay row-major.
+    The BF16 megakernel may reorder one projection at a time during transfer.
+    ModelOpt projections keep the checkpoint layout for both prefill and decode.
     """
     metadata = json.loads((checkpoint / "config.json").read_text())
     config = MuseGlimmerTextConfig.from_dict(metadata["text_config"])
     device = torch.device(device)
-    packed = pack_if is not None and pack_if(config)
+    recipes = None
+    if mixed:
+        q = metadata.get("quantization_config", {})
+        if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
+            raise ValueError("expected a ModelOpt MIXED_PRECISION checkpoint")
+        recipes = q.get("quantized_layers")
+        if not isinstance(recipes, dict) or not recipes:
+            raise ValueError("ModelOpt requires per-layer recipes")
+    packed = not mixed and pack_if is not None and pack_if(config)
     # A local checkpoint may also contain adapters ending in _proj.weight.
     pack_keys = set()
     if packed:
@@ -157,14 +177,22 @@ def load_weights(
     for path in sorted(checkpoint.glob("*.safetensors")):
         with safe_open(path, framework="pt", device="cpu") as source:
             for key in source.offset_keys():
-                if key == "lm_head.weight" or key.startswith(TEXT_PREFIX):
-                    tensor = _transfer(source.get_tensor(key), device)
+                if key.startswith((TEXT_PREFIX, "lm_head.")):
+                    tensor = source.get_tensor(key)
+                    if (
+                        mixed
+                        and tensor.ndim == 0
+                        and key.endswith((".weight_scale", ".weight_scale_2", ".input_scale"))
+                        and not 0 < tensor.item() < math.inf
+                    ):
+                        raise ValueError(f"{key}: expected a finite positive scale")
+                    tensor = _transfer(tensor, device)
                     if key in pack_keys:
                         if tensor.ndim != 2:
                             raise ValueError(f"{key}: expected a checkpoint matrix")
                         tensor = pack_projection(tensor)
                     state[key] = tensor
-    return weights_from_state_dict(config, state, packed=packed)
+    return weights_from_state_dict(config, state, packed=packed, recipes=recipes)
 
 
 @dataclass
@@ -210,7 +238,7 @@ def logits(weights: Weights, x: torch.Tensor) -> torch.Tensor:
     """Apply the final norm and LM head, including BF16 scaling and tanh softcap."""
     config = weights.config
     x = rms_norm(x, config.rms_norm_eps, weights.norm)
-    raw = F.linear(x, weights.lm_head)
+    raw = linear(x, weights.lm_head)
     return softcap(raw, config.output_multiplier, config.final_logit_softcapping)
 
 
@@ -231,7 +259,11 @@ def _rotary(
     config: MuseGlimmerTextConfig, start: int, end: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
     positions = torch.arange(start, end, device=device, dtype=torch.float32)
-    phase = positions[:, None] * inverse_frequency(config, device)
+    return _angles(positions, inverse_frequency(config, device))
+
+
+def _angles(positions: torch.Tensor, inv: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    phase = positions[:, None] * inv
     phase = torch.cat((phase, phase), dim=-1)[:, None]
     return phase.cos().bfloat16(), phase.sin().bfloat16()
 
@@ -258,11 +290,21 @@ def _eager_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, left: in
     return (probs @ values).transpose(0, 1)
 
 
+@dataclass(frozen=True)
+class _Block:
+    """Device indices and FlashAttention offsets shared by all layers of a replay."""
+
+    positions: torch.Tensor
+    cu_q: torch.Tensor
+    full: torch.Tensor
+    sliding: torch.Tensor
+
+
 def attention(
     config: MuseGlimmerTextConfig,
     layer_idx: int,
     cache: Cache,
-    start: int,
+    start: int | _Block,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -273,36 +315,45 @@ def attention(
 ) -> torch.Tensor:
     """Write projected KV and return gated attention, before the output projection."""
     rows, d = q.shape[0], config.head_dim
-    end = start + rows
     q = rms_norm(q.view(rows, -1, d), config.rms_norm_eps) * config.qk_scale_factor
     k = rms_norm(k.view(rows, -1, d), config.rms_norm_eps)
     if config.layer_rope_theta[layer_idx]:
         if rotary is None:
-            rotary = _rotary(config, start, end, q.device)
+            assert isinstance(start, int)  # Replay supplies the angles for the entire block.
+            rotary = _rotary(config, start, start + rows, q.device)
         q, k = rotate(q, *rotary), rotate(k, *rotary)
-    cache.k[layer_idx, start:end] = k
-    cache.v[layer_idx, start:end] = v.view_as(k)
+    keys, values = cache.k[layer_idx], cache.v[layer_idx]
 
     # Flash's left extent excludes the query itself. Clip the prefix at the first
     # row's oldest key and let the kernel advance the window for successive rows.
     local = config.layer_types[layer_idx] == "sliding_attention"
     left = config.sliding_window - 1 if local else -1
-    first = max(0, start - left) if local else 0
-    keys = cache.k[layer_idx, first:end]
-    values = cache.v[layer_idx, first:end]
-    if eager or not q.is_cuda:
-        out = _eager_attention(q, keys, values, left)
+    if isinstance(start, _Block):
+        keys.index_copy_(0, start.positions, k)
+        values.index_copy_(0, start.positions, v.view_as(k))
+        cu_q = start.cu_q
+        cu_k = start.sliding if local else start.full
+        n = min(cache.max_len, left + rows) if local else cache.max_len
     else:
+        end = start + rows
+        keys[start:end] = k
+        values[start:end] = v.view_as(k)
+        first = max(0, start - left) if local else 0
+        keys, values = keys[first:end], values[first:end]
+        if eager or not q.is_cuda:
+            out = _eager_attention(q, keys, values, left)
+            return out.flatten(1) * gate.sigmoid()
         cu = torch.arange(2, dtype=torch.int32, device=q.device)
         n = end - first
-        out = varlen_attn(
-            q, keys, values, cu * rows, cu * n, rows, n, window_size=(left, 0), enable_gqa=True
-        )
+        cu_q, cu_k = cu * rows, cu * n
+    out = varlen_attn(q, keys, values, cu_q, cu_k, rows, n, window_size=(left, 0), enable_gqa=True)
     return out.flatten(1) * gate.sigmoid()
 
 
-def _linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return F.linear(x, unpack_projection(weight) if weight.ndim == 4 else weight)
+def linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
+    if isinstance(weight, torch.Tensor):
+        return F.linear(x, unpack_projection(weight) if weight.ndim == 4 else weight)
+    return weight.linear(x)
 
 
 @torch.no_grad()
@@ -326,8 +377,51 @@ def forward_tokens(
     end = start + ids.numel()
     if ids.ndim != 1 or not 0 <= start < end <= cache.max_len:
         raise ValueError(f"expected a nonempty token vector within cache length {cache.max_len}")
+    rotary = _rotary(config, start, end, ids.device)
+    return _forward(weights, cache, ids, start, rotary, taps, last_only=last_only, eager=eager)
+
+
+class ReferenceTarget:
+    """Unfused CUDA verifier for SpecStep. The caller reserves room for the full block."""
+
+    fast_head = False
+
+    def kernels(self) -> list[tuple]:
+        return []
+
+    def __init__(self, weights: Weights, cache: Cache, tokens: int, taps: tuple[int, ...]):
+        self.weights, self.cache = weights, cache
+        self.tokens, self.taps = tokens, taps
+        device = weights.embed.device
+        self.offsets = torch.arange(tokens, device=device)
+        self.cu_q = torch.tensor([0, tokens], dtype=torch.int32, device=device)
+        self.inv = inverse_frequency(weights.config, device)
+
+    @torch.no_grad()
+    def __call__(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        positions = pos + self.offsets
+        end = (pos.reshape(1) + self.tokens).int()
+        full = torch.cat((self.cu_q[:1], end))
+        left = (self.weights.config.sliding_window or 1) - 1
+        sliding = torch.cat(((positions[:1] - left).clamp_min(0).int(), end))
+        block = _Block(positions, self.cu_q, full, sliding)
+        rotary = _angles(positions.float(), self.inv)
+        return _forward(self.weights, self.cache, ids, block, rotary, self.taps)
+
+
+def _forward(
+    weights: Weights,
+    cache: Cache,
+    ids: torch.Tensor,
+    start: int | _Block,
+    rotary: tuple[torch.Tensor, torch.Tensor],
+    taps: tuple[int, ...],
+    *,
+    last_only: bool = False,
+    eager: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    config = weights.config
     x = rms_norm(F.embedding(ids, weights.embed), config.rms_norm_eps)
-    rotary = _rotary(config, start, end, x.device)
     hidden = {}
     for i, layer in enumerate(weights.layers):
         y = centered_norm(x, layer.input_norm, config.rms_norm_eps)
@@ -336,17 +430,17 @@ def forward_tokens(
             i,
             cache,
             start,
-            _linear(y, layer.q),
-            _linear(y, layer.k),
-            _linear(y, layer.v),
-            _linear(y, layer.gate),
+            linear(y, layer.q),
+            linear(y, layer.k),
+            linear(y, layer.v),
+            linear(y, layer.gate),
             rotary=rotary,
             eager=eager,
         )
-        x = x + centered_norm(_linear(out, layer.o), layer.post_attn_norm, config.post_norm_eps)
+        x = x + centered_norm(linear(out, layer.o), layer.post_attn_norm, config.post_norm_eps)
         y = centered_norm(x, layer.pre_ffn_norm, config.rms_norm_eps)
-        y = F.silu(_linear(y, layer.gate_proj)) * _linear(y, layer.up_proj)
-        y = _linear(y, layer.down_proj)
+        y = F.silu(linear(y, layer.gate_proj)) * linear(y, layer.up_proj)
+        y = linear(y, layer.down_proj)
         x = x + centered_norm(y, layer.post_ffn_norm, config.post_norm_eps)
         if i in taps:
             hidden[i] = x

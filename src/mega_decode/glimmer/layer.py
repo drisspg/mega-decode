@@ -29,10 +29,11 @@ from cutlass import BFloat16, Float32, Int32, Int64, cute
 from cutlass.cutlass_dsl.tvm_ffi_provider import CUDADialectError
 from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 
-from mega_decode.glimmer import layer_attention, layer_norm, ref
-from mega_decode.glimmer.layer_params import LayerParams
+from mega_decode.glimmer import layer_attention, layer_norm, layer_quant, ref
+from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch
 from mega_decode.megakernel.constants import (
     BOX,
@@ -74,6 +75,7 @@ class LayerKernel(WarpSpecialized):
         stages: int,
         k_unroll: int,
         split_kv: bool,
+        packing: tuple[int, ...] = (),
     ):
         self.h, self.m, self.nq, self.nkv = h, m, nq, nkv
         self.groups, self.draft = groups, draft
@@ -89,6 +91,9 @@ class LayerKernel(WarpSpecialized):
         # Deal Q, K, V and gate as one round-robin sequence. Each offset is the
         # distance from that matrix's first tile to the end of the sequence.
         self.offsets = tuple(sum(self.outputs[i:]) // ROWS for i in range(len(self.shapes)))
+        # Logical weights per BF16-sized word in the common TMA ring.
+        self.factors = packing or (1,) * len(self.shapes)
+        self.mixed = bool(packing)
         self.k_unroll = k_unroll
         self.split_kv = split_kv
         self.db_floats = layer_attention.SPLIT_FLOATS if split_kv else DBUF_FLOATS
@@ -101,6 +106,8 @@ class LayerKernel(WarpSpecialized):
 
     def get_name(self):
         kind = "draft" if self.draft else "target"
+        if self.mixed:
+            kind += "_mixed_" + "".join(map(str, self.factors))
         return f"glimmer_layer_{kind}_h{self.h}_m{self.m}_g{self.groups}_s{self.w.n}"
 
     @cute.jit
@@ -112,7 +119,7 @@ class LayerKernel(WarpSpecialized):
 
     @role(warps=COMPUTE_WARPS)
     @cute.jit
-    def load(self, p: LayerParams, *, w: Producer):
+    def load(self, p: PortableParams, *, w: Producer):
         w = w.views(WS=p.dest)
         for i in cutlass.range_constexpr(len(self.shapes)):
             # The two SwiGLU matrices share an input fragment and alternate in the ring.
@@ -126,36 +133,59 @@ class LayerKernel(WarpSpecialized):
                     unroll=1,
                 ):
                     with self.trace_region("tile"):
-                        for k in cutlass.range(cols // TILE_K, unroll=1):
+                        for k in cutlass.range(
+                            cute.ceil_div(cols // TILE_K, self.factors[i]), unroll=1
+                        ):
                             for j in cutlass.range_constexpr(count):
                                 w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
         return w
 
     @cute.jit
-    def project(
-        self, w, me, x, out, gate_up: cutlass.Constexpr = False, offset: cutlass.Constexpr = 0
-    ):
+    def project(self, w, me, p, x, out, index: cutlass.Constexpr):
+        factor = self.factors[index]
+        gate_up = index == len(self.shapes) - 3
+        if cutlass.const_expr(factor == 2 and (index == 0 or index >= len(self.outputs))):
+            layer_quant.round_input(x, p.scales[index][0], me)
+            grid_sync(p.state, self.sync, me.tid)
         for tile in cutlass.range(
-            self.first_tile(offset), out.shape[1] // ROWS, cute.arch.grid_dim()[0], unroll=1
+            self.first_tile(self.offsets[index]),
+            out.shape[1] // ROWS,
+            cute.arch.grid_dim()[0],
+            unroll=1,
         ):
             with self.trace_region("tile"):
-                w = dense_tile(
-                    w,
-                    x,
-                    out,
-                    tile,
-                    self.groups,
-                    gate_up,
-                    self.buffer("DB"),
-                    self.sync,
-                    me,
-                    self.k_unroll,
-                )
+                if cutlass.const_expr(factor == 1):
+                    w = dense_tile(
+                        w,
+                        x,
+                        out,
+                        tile,
+                        self.groups,
+                        gate_up,
+                        self.buffer("DB"),
+                        self.sync,
+                        me,
+                        self.k_unroll,
+                    )
+                else:
+                    params = p.scales[index : index + (2 if gate_up else 1)]
+                    w = layer_quant.quant_tile(
+                        w,
+                        x,
+                        out,
+                        tile,
+                        self.groups,
+                        params,
+                        factor,
+                        self.buffer("DB"),
+                        self.sync,
+                        me,
+                    )
         return w
 
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
-    def compute(self, p: LayerParams, *, w: Consumer, me: Local):
+    def compute(self, p: PortableParams, *, w: Consumer, me: Local):
         x = p.x
         tokens = x.shape[0]
         db = self.buffer("DB")
@@ -180,7 +210,7 @@ class LayerKernel(WarpSpecialized):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("qkv.gate"):
             for i in cutlass.range_constexpr(len(self.outputs)):
-                w = self.project(w, me, norm, p.scratch[2 + i], offset=self.offsets[i])
+                w = self.project(w, me, p, norm, p.scratch[2 + i], i)
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("qkv.prepare"):
@@ -224,7 +254,7 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("out.proj"):
-            w = self.project(w, me, attn, proj)
+            w = self.project(w, me, p, attn, proj, len(self.outputs))
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("residual.norm"):
@@ -236,11 +266,11 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("mlp.gate_up"):
-            w = self.project(w, me, norm, act, gate_up=True)
+            w = self.project(w, me, p, norm, act, len(self.outputs) + 1)
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("mlp.down"):
-            w = self.project(w, me, act, proj)
+            w = self.project(w, me, p, act, proj, len(self.outputs) + 3)
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("residual.out"):
@@ -260,6 +290,7 @@ class LayerKernel(WarpSpecialized):
         self,
         atoms,
         sources,
+        scales,
         norms,
         x,
         scratch,
@@ -283,7 +314,7 @@ class LayerKernel(WarpSpecialized):
         stage = parts[0][0]
         dest = StageView(stage, axis=cute.rank(stage) - 1)
         self.run_roles(
-            LayerParams(
+            PortableParams(
                 atoms,
                 tuple(p[1] for p in parts),
                 dest,
@@ -299,6 +330,7 @@ class LayerKernel(WarpSpecialized):
                 rope,
                 taps,
                 tap,
+                scales,
             )
         )
 
@@ -321,11 +353,16 @@ class LayerKernel(WarpSpecialized):
         ctas: Int32,
         stream: cuda.CUstream,
     ):
-        parts = [swizzled_atom(w) for w in weights]
+        if cutlass.const_expr(self.mixed):
+            matrices, scales = weights
+        else:
+            matrices, scales = weights, ()
+        parts = [swizzled_atom(w) for w in matrices]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(p[0] for p in parts),
             tuple(p[1] for p in parts),
+            scales,
             norms,
             x,
             scratch,
@@ -357,6 +394,23 @@ def b200_block(config, tokens: int, device: torch.device | str) -> bool:
     return (props.major, props.minor, props.multi_processor_count) == (10, 0, 148)
 
 
+def _mixed_target(config: MuseGlimmerTextConfig, packing: tuple[int, ...]) -> TargetKernel:
+    # Warpdrive roles bind a fixed set of ring endpoints at compile time.
+    if 4 not in packing:
+        cls = TargetKernel
+    elif all(f == 4 for f in packing):
+        cls = W4OnlyTarget
+    else:
+        cls = W4Target
+    return cls.get_or_build(
+        config.rms_norm_eps,
+        config.post_norm_eps,
+        config.qk_scale_factor,
+        packing=packing,
+        alias_check="strict",
+    )
+
+
 @jit_cache
 def compile_layer(op: WarpSpecialized, gpu_arch: str):
     tokens = op.fixed_tokens or cute.sym_int()
@@ -366,7 +420,10 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
         return make_fake_compact_tensor(BFloat16, shape)
 
     norm = 128 if op.draft else op.h
-    weights = tuple(bf(*shape) for shape in op.shapes)
+    if isinstance(op, (LayerKernel, TargetKernel)) and op.mixed:
+        weights = layer_quant.signature(op.shapes, op.factors)
+    else:
+        weights = tuple(bf(*shape) for shape in op.shapes)
     if op.lookahead:
         weights = weights, weights[: op.lookahead], Int32(1)
     compile_fn = compile_with_prefetch if isinstance(op, TargetKernel) else compile_tvm_ffi
@@ -396,10 +453,10 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
 class Layers:
     """Single-stream residual stack with shared scratch. Each call mutates its embedding input.
 
-    B200 packed target weights serve only the fixed 16-row verifier. Load
-    row-major weights for a different width or to share them across widths.
-    Warm the packed target eagerly before capture: the first launch selects
-    the resident grid, which must not change once graphs share its counters.
+    B200 uses a 16-row target schedule for packed BF16 and for ModelOpt
+    stacks with at least one quantized projection in each layer. Warm it
+    eagerly before capture: the first pass selects the resident grid for
+    all recipes sharing the counters. Other widths need row-major weights.
     """
 
     def __init__(
@@ -439,7 +496,13 @@ class Layers:
             from .draft_sm100 import DraftKernel
 
             self.op = DraftKernel.get_or_build(config.rms_norm_eps, alias_check="strict")
-        elif specialized and not draft and layers and layers[0].q.ndim == 4:
+        elif (
+            specialized
+            and not draft
+            and layers
+            and isinstance(layers[0].q, torch.Tensor)
+            and layers[0].q.ndim == 4
+        ):
             self.op = TargetKernel.get_or_build(
                 config.rms_norm_eps,
                 config.post_norm_eps,
@@ -467,10 +530,6 @@ class Layers:
                 split_kv,
                 alias_check="strict",
             )
-        if self.op.fixed_tokens is not None:
-            self.ctas = self.op.ctas
-        self._admitting = isinstance(self.op, TargetKernel)
-        self.state = torch.zeros(self.op.state_words, device=device, dtype=torch.int32)
         self.freq = ref.inverse_frequency(config, device)
         self.scratch = tuple(
             torch.empty((tokens, n), device=device, dtype=torch.bfloat16) for n in self.op.widths
@@ -479,6 +538,7 @@ class Layers:
             raise ValueError("unaligned Glimmer layer scratch")
         self.tokens, self.h, self.ntaps = tokens, h, len(taps)
         self.layers = []
+        recipes = {}
         for i, layer in enumerate(layers):
             if draft:
                 a = layer.self_attn
@@ -523,32 +583,46 @@ class Layers:
                 raise ValueError("Glimmer attention needs a positive window")
             tap = taps.index(i) if i in taps else -1
             keys, values = cache.k[i].flatten(1), cache.v[i].flatten(1)
-            for tensor, shape in zip(matrices, self.op.shapes, strict=True):
-                if (
-                    tensor.shape != shape
-                    or tensor.device != device
-                    or tensor.dtype != torch.bfloat16
-                    or not tensor.is_contiguous()
-                    or tensor.data_ptr() % 16
-                ):
-                    raise ValueError(
-                        f"expected aligned contiguous BF16 projection {shape} on {device}"
-                    )
+            packing, matrices = layer_quant.bind(matrices, self.op.shapes, device)
+            if packing:
+                recipes[i] = packing
             self.layers.append((matrices, norms, keys, values, window, int(rope), tap))
 
+        # A stack shares counters: row-major BF16 layers need the portable
+        # protocol, so select the fixed grid only for a fully mixed stack.
+        self.mixed_ops = ()
+        if recipes:
+            formats = set(recipes.values())
+            if specialized and not draft and len(recipes) == len(layers):
+                variants = {fmt: _mixed_target(config, fmt) for fmt in formats}
+                self.op = variants[recipes[0]]
+            else:
+                variants = {fmt: self.op.with_settings(packing=fmt) for fmt in formats}
+            self.mixed_ops = tuple(
+                variants[recipes[i]] if i in recipes else self.op for i in range(len(layers))
+            )
+        if self.op.fixed_tokens is not None:
+            self.ctas = self.op.ctas
+        self._admitting = isinstance(self.op, TargetKernel)
+        self.state = torch.zeros(self.op.state_words, device=device, dtype=torch.int32)
+
     def kernels(self):
-        return [(compile_layer, self.op, self.gpu_arch)]
+        ops = dict.fromkeys(self.mixed_ops or (self.op,))
+        return [(compile_layer, op, self.gpu_arch) for op in ops]
 
     def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         if self._admitting:
             with torch.cuda.device(x.device):
                 if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError(
-                        "Warm the packed Glimmer target eagerly before graph capture"
-                    )
+                    raise RuntimeError("Warm the Glimmer target eagerly before graph capture")
         features = x.new_empty((self.tokens, max(self.ntaps, 1), self.h))
-        launch = compile_layer(self.op, self.gpu_arch)
+        if self.mixed_ops:
+            launches = {op: fn(op, arch) for fn, op, arch in self.kernels()}
+        else:
+            launch = compile_layer(self.op, self.gpu_arch)
         for i, (matrices, norms, keys, values, window, rope, tap) in enumerate(self.layers):
+            if self.mixed_ops:
+                launch = launches[self.mixed_ops[i]]
             weights = matrices
             if self.op.lookahead:
                 # Prefetch the next layer's Q/K/V (plus gate for the target).
@@ -574,17 +648,23 @@ class Layers:
             try:
                 launch(*args, self.ctas)
             except CUDADialectError as error:
-                # A cooperative grid can be rejected even on a 148-SM device.
-                # Only retry a rejected first launch, before any in-place updates.
+                # Retry only the rejected layer during the first eager pass.
+                # Both grids advance each retained cohort by eight per edge;
+                # completed layers need neither a counter reset nor a replay.
                 if (
                     error.error_code != cuda.CUresult.CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE
                     or not self._admitting
                 ):
                     raise
-                compact = self.op.compact()
+                op = self.mixed_ops[i] if self.mixed_ops else self.op
+                compact = op.compact()
                 launch = compile_layer(compact, self.gpu_arch)
                 launch(*args, compact.ctas)
-                self.op, self.ctas = compact, compact.ctas
-            if self._admitting:
+                self.ctas = compact.ctas
+                if self.mixed_ops:
+                    self.mixed_ops = tuple(op.compact() for op in self.mixed_ops)
+                    launches = {op: fn(op, arch) for fn, op, arch in self.kernels()}
+                self.op = self.mixed_ops[0] if self.mixed_ops else compact
                 self._admitting = False
+        self._admitting = False
         return features[:, : self.ntaps]

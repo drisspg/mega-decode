@@ -40,5 +40,5 @@ class Target:
             embedding, rms_norm, softcap = F.embedding, ref.rms_norm, ref.softcap
         x = rms_norm(embedding(ids, w.embed), eps)
         features = self.layers(x, pos.long())
-        raw = F.linear(rms_norm(x, eps, w.norm), w.lm_head)
+        raw = ref.linear(rms_norm(x, eps, w.norm), w.lm_head)
         return softcap(raw, w.config.output_multiplier, w.config.final_logit_softcapping), features

@@ -9,13 +9,15 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from mega_decode.glimmer.modelopt import Projection
 from mega_decode.megakernel.spec import split_argmax
 
 
-def supported(fixed_tokens: int | None, tokens: int, lm_head: torch.Tensor) -> bool:
+def supported(fixed_tokens: int | None, tokens: int, lm_head: Projection) -> bool:
     # A shorter verifier still sends all 16 noise rows through the assistant layers.
     return (
         fixed_tokens == tokens == 16
+        and isinstance(lm_head, torch.Tensor)
         and lm_head.shape == (202_048, 6656)
         and lm_head.dtype == torch.bfloat16
     )

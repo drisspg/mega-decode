@@ -58,12 +58,15 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     after_attention = namespaces()
     assert after_attention[:2] == before_attention[:2]
     assert after_attention[2] != before_attention[2]
+    after_target = after_attention
+    for source in ("target_sm100.py", "target_sm100_quant.py"):
+        with (package / "glimmer" / source).open("a") as target:
+            target.write("\n# New revision of the tensor-core target.\n")
+        previous = after_target
+        after_target = namespaces()
+        assert after_target[2] != previous[2]
+        assert after_target[3] == previous[3]
     # The B200 draft and context share projection device helpers.
-    with (package / "glimmer/target_sm100.py").open("a") as target:
-        target.write("\n# New revision of the tensor-core target.\n")
-    after_target = namespaces()
-    assert after_target[2] != after_attention[2]
-    assert after_target[3] == after_attention[3]
     with (package / "glimmer/draft_sm100.py").open("a") as draft:
         draft.write("\n# New revision of the 48-row tiles.\n")
     after_draft = namespaces()

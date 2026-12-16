@@ -26,6 +26,11 @@ class LayerParams:
 
 
 @dataclass(frozen=True)
+class PortableParams(LayerParams):
+    scales: tuple
+
+
+@dataclass(frozen=True)
 class ProjectionParams:
     atoms: tuple
     tiles: tuple

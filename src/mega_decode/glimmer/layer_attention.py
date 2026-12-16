@@ -10,6 +10,7 @@ import cutlass
 from attn_gym.warpdrive import Local
 from cutlass import BFloat16, Float32, Int32, cute
 
+from mega_decode.glimmer import layer_quant
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.constants import COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
@@ -175,7 +176,9 @@ SPLIT_FLOATS = COMPUTE_WARPS * 8 * (2 + HEAD_DIM)
 
 
 @cute.jit
-def _merge(me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, gate, out):
+def _merge(
+    me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, gate, out, scale_out
+):
     # Each lane (g,c) in a producing warp owns 8 channels in each half
     # of heads 2c and 2c+1. Transpose (half, head parity, 4-channel group)
     # into the consumer warp index so four channels share one softmax merge.
@@ -222,7 +225,11 @@ def _merge(me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, ga
             value = BFloat16(merged[j] / den)
             sigmoid = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gates[j]))))
             result[j] = BFloat16(Float32(value) * Float32(sigmoid))
-        cute.autovec_copy(result, cute.local_tile(out, (4,), (col // 4,)))
+        dst = cute.local_tile(out, (4,), (col // 4,))
+        if cutlass.const_expr(scale_out is None):
+            cute.autovec_copy(result, dst)
+        else:
+            layer_quant.store_fp8(dst, result.load(), scale_out)
     # Another task on this CTA can reuse the partials before the next grid sync.
     sync()
 
@@ -230,7 +237,7 @@ def _merge(me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, ga
 @cute.jit
 def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
            nkv: cutlass.Constexpr, tokens, window, draft: cutlass.Constexpr, db,
-           sync: cutlass.Constexpr):  # fmt: skip
+           sync: cutlass.Constexpr, scale_out=None):  # fmt: skip
     """Target counts the query in its window. Draft includes distance window on both sides."""
     # With split KV each CTA owns a task and all compute warps enter the
     # same barriers. Otherwise deal one task to each warp, CTA first.
@@ -283,7 +290,19 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             acc = _accumulate(acc, v, probs, scale, c)
 
         if cutlass.const_expr(db is not None):
-            _merge(me, db, sync, maximum, denom, acc, head0, stop, gate[t, None], out[t, None])
+            _merge(
+                me,
+                db,
+                sync,
+                maximum,
+                denom,
+                acc,
+                head0,
+                stop,
+                gate[t, None],
+                out[t, None],
+                scale_out,
+            )
         else:
             recip = 1.0 / group_sum(denom, 4)
             for e in cutlass.range_constexpr(2):
