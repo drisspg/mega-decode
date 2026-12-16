@@ -34,6 +34,7 @@ from cutlass import BFloat16, Float32, Int32, cute
 from mega_decode.glimmer import layer_norm
 from mega_decode.glimmer.layer_params import ProjectionParams
 from mega_decode.glimmer.layer_sync import grid_sync
+from mega_decode.glimmer.packing import b200_class
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -195,7 +196,7 @@ class CommitContext:
             raise ValueError("DFlash context projection requires tiled widths and int32 offsets")
         self.gpu_arch = device_gpu_arch(device)
         self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
-        if (self.gpu_arch, self.ctas, tokens, h, k) == ("sm_100a", 148, 16, 6656, 33280):
+        if b200_class(device) and (tokens, h, k) == (16, 6656, 33280):
             from .draft_sm100 import ContextKernel
 
             self.op = ContextKernel.get_or_build(

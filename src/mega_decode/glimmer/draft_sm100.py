@@ -1,7 +1,7 @@
 """Glimmer DFlash on B200: one cooperative launch per noise layer or context projection.
 
 The 48-row tile fits all 130 Q/K/V tiles and all 139 output or down tiles in
-one wave each on 148 SMs. Warp 12 streams the original BF16 weights.
+one wave each on a B200's 148 SMs. Warp 12 streams the original BF16 weights.
 In the draft, warp 13 separately streams the activations after the compute
 warps publish each phase. The context projection has a single input. Compute
 warps 0..11 form three groups of four: each group projects 16 channels against

@@ -167,7 +167,7 @@ def main(
         raise typer.BadParameter("Bench always runs both variants")
     device = current_device()
     if not layer.b200_block(config(), target.T, device):
-        raise RuntimeError("This example requires a 148-SM B200")
+        raise RuntimeError("This example requires a B200-class GPU (SM100, 148+ SMs)")
     with torch.cuda.stream(torch.cuda.Stream(device)):
         if mode == "bench":
             bench(output_dir, device)
