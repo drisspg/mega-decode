@@ -43,7 +43,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from mega_decode.megakernel.device import indexed
+from mega_decode.megakernel.device import can_parallel_h2d, indexed, load_safetensors_cuda
 
 CONV_RING = 32  # convolution inputs kept per layer, by position
 STATE_RING = 16  # recurrent states kept per linear-attention layer, by position
@@ -646,12 +646,40 @@ def _load_text_state(
     state = {f"{table}.weight": tensor for table, tensor in tables.items()}
     expert_keys = set()  # All file-backed expert views must be consumed by the packer.
     head_bounds = {}  # Keep these small tensors on CPU until their table bounds are checked.
+    preloaded: dict[str, torch.Tensor] = {}
+    if can_parallel_h2d(device):
+
+        def select_direct(source) -> list[str]:
+            keys = []
+            for key in checkpoint_keys(source):
+                if (name := name_of(key)) is None:
+                    continue
+                if (
+                    (fp8 and ".mlp.experts." in name)
+                    or SHARD.match(name)
+                    or name.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes"))
+                ):
+                    continue
+                keys.append(key)
+            return keys
+
+        preloaded = load_safetensors_cuda(shard_files, select_direct, device)
     # GB10 copies file-backed pages to CUDA much more slowly than pinned staging buffers.
     stage = fp8 and torch.device(device).type == "cuda"
     for path in shard_files:
         with safe_open(str(path), framework="pt", device="cpu") as source:
             for key in checkpoint_keys(source):
                 if (name := name_of(key)) is None:
+                    continue
+                if key in preloaded:
+                    value = preloaded[key]
+                    if (value.is_floating_point() and value.element_size() == 1) or name.endswith(
+                        "weight_scale_inv"
+                    ):
+                        raise ValueError(
+                            f"{key}: unexpected quantized tensor outside routed experts or PLE"
+                        )
+                    state[name] = value
                     continue
                 value = source.get_tensor(key)
                 if fp8 and ".mlp.experts." in name:

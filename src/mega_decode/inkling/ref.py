@@ -71,7 +71,7 @@ from mega_decode.inkling.act_quant import (
     mxfp8_block_values,
     quantize_dequantize,
 )
-from mega_decode.megakernel.device import indexed
+from mega_decode.megakernel.device import can_parallel_h2d, indexed, load_safetensors_cuda
 from mega_decode.megakernel.formats import NVFP4
 
 # Ring length of the convolution input history. Larger than the 3 earlier positions a kernel-4
@@ -485,17 +485,29 @@ def load_inkling_weights(
     config = InklingConfig.from_hf(
         json.loads((checkpoint / "config.json").read_text()), fp32_lm_head=fp32_lm_head
     )
+    shards = sorted(checkpoint.glob("model*.safetensors"))
+    target_str = safetensors_device(device)
+    preloaded: dict[str, torch.Tensor] | None = None
     files = {}
-    for shard in sorted(checkpoint.glob("model*.safetensors")):
-        handle = safe_open(str(shard), "pt", device=safetensors_device(device))
-        files.update({name: handle for name in handle.keys() if name.startswith("model.llm.")})  # noqa: SIM118 (safe_open is not a dict)
+    if can_parallel_h2d(device):
+        preloaded = load_safetensors_cuda(
+            shards,
+            lambda fh: [name for name in fh.keys() if name.startswith("model.llm.")],  # noqa: SIM118 (safe_open is not a dict)
+            device,
+        )
+    else:
+        for shard in shards:
+            handle = safe_open(str(shard), "pt", device=target_str)
+            files.update({name: handle for name in handle.keys() if name.startswith("model.llm.")})  # noqa: SIM118 (safe_open is not a dict)
 
     def get(name: str, dtype: torch.dtype | None = torch.bfloat16) -> torch.Tensor:
-        tensor = files[f"model.llm.{name}"].get_tensor(f"model.llm.{name}")
+        key = f"model.llm.{name}"
+        tensor = preloaded[key] if preloaded is not None else files[key].get_tensor(key)
         return tensor if dtype is None else tensor.to(dtype).contiguous()
 
     def has(name: str) -> bool:
-        return f"model.llm.{name}" in files
+        key = f"model.llm.{name}"
+        return key in (preloaded if preloaded is not None else files)
 
     def load_experts(prefix: str, gate_up: bool) -> tuple[torch.Tensor, ExpertQuant | None]:
         parts = [f"{prefix}_scale", f"{prefix}_amax", f"{prefix}_outer_scale_denominator"]

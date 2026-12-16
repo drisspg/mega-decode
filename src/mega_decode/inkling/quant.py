@@ -36,6 +36,7 @@ The layout follows the GEMV: 32-row x 256-column subtiles, warp w of 8 owning ro
 
 import dataclasses
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -113,6 +114,8 @@ class QuantExperts:
         scale: torch.Tensor,
         amax: torch.Tensor | None,
         denominator: torch.Tensor | None,
+        *,
+        deferred_errors: list[torch.Tensor] | None = None,
     ) -> "QuantExperts":
         """The kernel layout of checkpoint tensors as ``ref.dequantize_experts`` takes them:
         NVFP4 when ``amax`` is given, else MXFP8."""
@@ -122,20 +125,27 @@ class QuantExperts:
         if rows % ROWS:
             raise ValueError(f"rows must be a multiple of {ROWS}, got {rows}")
         if amax is None:
-            if int(scale.min()) < MIN_MX_SCALE:
-                raise ValueError(
-                    f"MXFP8 scale bytes below {MIN_MX_SCALE} give subnormal products, which the "
-                    "kernel's bf16 multiply does not reproduce"
-                )
-            if int(scale.max()) == 255:
-                raise ValueError("MXFP8 scale byte 255 is NaN (E8M0)")
+            if deferred_errors is not None:
+                deferred_errors.append((scale < MIN_MX_SCALE).any() | (scale == 255).any())
+            else:
+                if int(scale.min()) < MIN_MX_SCALE:
+                    raise ValueError(
+                        f"MXFP8 scale bytes below {MIN_MX_SCALE} give subnormal products, which "
+                        "the kernel's bf16 multiply does not reproduce"
+                    )
+                if int(scale.max()) == 255:
+                    raise ValueError("MXFP8 scale byte 255 is NaN (E8M0)")
             scales = tile_scales(scale, BLOCK_COLUMNS[MXFP8])
             return cls(MXFP8, weight.shape[2], weight.view(torch.uint8), scales)
         amax, denominator = amax.float(), denominator.float().reshape(1)
-        if not bool(torch.isfinite(amax / denominator).all()):
-            raise ValueError("NVFP4 amax / denominator must be finite")
-        if bool(scale.float().isnan().any()):
-            raise ValueError("NVFP4 scales must not be NaN")
+        if deferred_errors is not None:
+            deferred_errors.append(~torch.isfinite(amax / denominator).all())
+            deferred_errors.append(scale.float().isnan().any())
+        else:
+            if not bool(torch.isfinite(amax / denominator).all()):
+                raise ValueError("NVFP4 amax / denominator must be finite")
+            if bool(scale.float().isnan().any()):
+                raise ValueError("NVFP4 scales must not be NaN")
         scales = tile_scales(scale, BLOCK_COLUMNS[NVFP4])
         columns = 2 * weight.shape[2]
         return cls(NVFP4, columns, weight.view(torch.uint8), scales, amax, denominator)
@@ -213,12 +223,19 @@ def load_quantized_inkling_weights(
     """``ref.load_inkling_weights`` with every layer's ``w13``/``w2`` a ``QuantExperts`` in
     checkpoint row order (bf16 checkpoint experts, if any, are rejected); ``activation_quant``
     as ``ref.load_inkling_weights``'."""
-    return ref.load_inkling_weights(
+    errors: list[torch.Tensor] = []
+    weights = ref.load_inkling_weights(
         path_or_repo,
         device=device,
-        experts=QuantExperts.from_checkpoint,
+        experts=partial(QuantExperts.from_checkpoint, deferred_errors=errors),
         activation_quant=activation_quant,
     )
+    # Batch all expert scale checks into one device readback; on failure, raise the exact error.
+    if errors and bool(torch.stack(errors).any()):
+        for layer in weights.layers:
+            for experts in (layer.w13, layer.w2):
+                QuantExperts.from_checkpoint(*experts.checkpoint_tensors())
+    return weights
 
 
 def dense_layer(w: ref.LayerWeights, experts: torch.Tensor | None = None) -> ref.LayerWeights:

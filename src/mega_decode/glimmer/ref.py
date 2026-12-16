@@ -20,6 +20,7 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 
 from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
+from mega_decode.megakernel.device import can_parallel_h2d, load_safetensors_cuda
 
 TEXT_PREFIX = "model.language_model."
 # A whole MLP matrix fits, without retaining a multi-GiB pinned block for the embedding.
@@ -173,25 +174,63 @@ def load_weights(
             for name in _projections(config)
             for i in range(config.num_hidden_layers)
         }
+    shards = sorted(checkpoint.glob("*.safetensors"))
+    scale_suffixes = (".weight_scale", ".weight_scale_2", ".input_scale")
     state = {}
-    for path in sorted(checkpoint.glob("*.safetensors")):
-        with safe_open(path, framework="pt", device="cpu") as source:
+    if can_parallel_h2d(device):
+
+        def select_bulk(source) -> list[str]:
+            selected = []
             for key in source.offset_keys():
-                if key.startswith((TEXT_PREFIX, "lm_head.")):
-                    tensor = source.get_tensor(key)
-                    if (
-                        mixed
-                        and tensor.ndim == 0
-                        and key.endswith((".weight_scale", ".weight_scale_2", ".input_scale"))
-                        and not 0 < tensor.item() < math.inf
-                    ):
-                        raise ValueError(f"{key}: expected a finite positive scale")
-                    tensor = _transfer(tensor, device)
-                    if key in pack_keys:
-                        if tensor.ndim != 2:
-                            raise ValueError(f"{key}: expected a checkpoint matrix")
-                        tensor = pack_projection(tensor)
-                    state[key] = tensor
+                if not key.startswith((TEXT_PREFIX, "lm_head.")):
+                    continue
+                if (
+                    mixed
+                    and key.endswith(scale_suffixes)
+                    and not source.get_slice(key).get_shape()
+                ):
+                    continue
+                selected.append(key)
+            return selected
+
+        state = load_safetensors_cuda(shards, select_bulk, device)
+        if mixed:
+            for path in shards:
+                with safe_open(path, framework="pt", device="cpu") as source:
+                    for key in source.offset_keys():
+                        if (
+                            key.startswith((TEXT_PREFIX, "lm_head."))
+                            and key.endswith(scale_suffixes)
+                            and not source.get_slice(key).get_shape()
+                        ):
+                            tensor = source.get_tensor(key)
+                            if tensor.ndim == 0 and not 0 < tensor.item() < math.inf:
+                                raise ValueError(f"{key}: expected a finite positive scale")
+                            state[key] = _transfer(tensor, device)
+        for key in pack_keys:
+            if key in state:
+                if state[key].ndim != 2:
+                    raise ValueError(f"{key}: expected a checkpoint matrix")
+                state[key] = pack_projection(state[key])
+    else:
+        for path in shards:
+            with safe_open(path, framework="pt", device="cpu") as source:
+                for key in source.offset_keys():
+                    if key.startswith((TEXT_PREFIX, "lm_head.")):
+                        tensor = source.get_tensor(key)
+                        if (
+                            mixed
+                            and tensor.ndim == 0
+                            and key.endswith(scale_suffixes)
+                            and not 0 < tensor.item() < math.inf
+                        ):
+                            raise ValueError(f"{key}: expected a finite positive scale")
+                        tensor = _transfer(tensor, device)
+                        if key in pack_keys:
+                            if tensor.ndim != 2:
+                                raise ValueError(f"{key}: expected a checkpoint matrix")
+                            tensor = pack_projection(tensor)
+                        state[key] = tensor
     return weights_from_state_dict(config, state, packed=packed, recipes=recipes)
 
 

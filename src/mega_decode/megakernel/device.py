@@ -3,7 +3,10 @@ visible GPUs' capabilities (``visible_capabilities``), for checks that span ever
 CUDA-graph capture on a given device. Code that holds a tensor uses its device instead. Only
 torch: benchmarks and the oracle's tools import it without the chat driver."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
 
 import torch
 
@@ -31,6 +34,68 @@ def indexed(device: torch.device | str) -> torch.device:
 def device_capability(device: torch.device) -> tuple[int, int] | None:
     """``device``'s compute capability; None without a GPU."""
     return torch.cuda.get_device_capability(device) if torch.cuda.is_available() else None
+
+
+def can_parallel_h2d(device: torch.device | str) -> bool:
+    """Whether ``device`` is a real, non-GB10 (non-DGX-Spark) CUDA GPU suitable for
+    multi-threaded pinned H2D checkpoint loading."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or dev.index is None or not torch.cuda.is_available():
+        return False
+    try:
+        cap = device_capability(dev)
+    except (AssertionError, RuntimeError):
+        return False
+    return cap is not None and cap != (12, 1)
+
+
+def load_safetensors_cuda(
+    shards: Sequence[Path],
+    select_keys: Callable[[Any], list[str]],
+    device: torch.device | str,
+    *,
+    workers: int = 8,
+) -> dict[str, torch.Tensor]:
+    """Load selected safetensors keys onto an indexed CUDA ``device`` via threaded pinned H2D."""
+    from safetensors import safe_open
+
+    target = indexed(device)
+    # Deduplicate in shard order (last shard wins) before dispatching across workers.
+    selected: dict[str, Path] = {}
+    for shard in shards:
+        with safe_open(str(shard), "pt", device="cpu") as fh:
+            for key in select_keys(fh):
+                selected[key] = shard
+    if not selected:
+        return {}
+    items = [(shard, key) for key, shard in selected.items()]
+    caller = torch.cuda.current_stream(target)
+    n = min(workers, len(items))
+
+    def load_chunk(chunk: list[tuple[Path, str]]) -> dict[str, torch.Tensor]:
+        stream = torch.cuda.Stream(device=target)
+        out: dict[str, torch.Tensor] = {}
+        by_shard: dict[Path, list[str]] = {}
+        for shard, key in chunk:
+            by_shard.setdefault(shard, []).append(key)
+        with torch.cuda.stream(stream):
+            for shard, keys in by_shard.items():
+                with safe_open(str(shard), "pt", device="cpu") as fh:
+                    for key in keys:
+                        tensor = fh.get_tensor(key).pin_memory().to(target, non_blocking=True)
+                        tensor.record_stream(caller)
+                        out[key] = tensor
+        stream.synchronize()
+        return out
+
+    if n == 1:
+        return load_chunk(items)
+    chunks = [items[i::n] for i in range(n)]
+    result: dict[str, torch.Tensor] = {}
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        for part in pool.map(load_chunk, chunks):
+            result.update(part)
+    return result
 
 
 def visible_capabilities() -> set[tuple[int, int]]:
