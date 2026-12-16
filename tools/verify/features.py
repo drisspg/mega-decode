@@ -183,13 +183,13 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_megakernel_serve.py::test_a_context_without_room_for_a_token_is_rejected_before_streaming",
         "tests/test_megakernel_serve.py::test_a_token_limit_that_is_not_a_positive_integer_gets_400_before_streaming",
     ),
-    # Bug: Inkling drops a final U+FFFD when a length cut splits a UTF-8 character.
     "serve streaming end-of-reply flush (needs cached tokenizers)": (
         "tests/test_qwen4_serve.py::test_only_special_token_ids_delimit_a_streamed_reply",
         "tests/test_qwen4_serve.py::test_streamed_utf8_is_append_only_through_a_control_token_and_eof",
         "tests/test_glimmer_serve.py::test_cut_or_mismatched_invocation_is_text_not_an_action",
         "tests/test_glimmer_serve.py::test_text_streams_immediately_and_only_control_ids_switch_recipients",
         "tests/test_inkling_chat.py::test_server_prompts_with_the_requests_tools_and_streams_the_reply_as_written",
+        "tests/test_inkling_chat.py::test_a_reply_cut_inside_a_character_ends_with_its_u_fffd",
     ),
     "serve tool calls (needs cached tokenizers)": (
         "tests/test_megakernel_serve.py::test_streamed_tool_call_and_next_prefill[echo]",

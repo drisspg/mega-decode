@@ -25,18 +25,28 @@ class ReplyParser(serve.StreamingReply):
 
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
+        self.decoded = ""  # the reply so far, with its special tokens
         self.sent: dict[int, int] = {}  # text part index -> characters sent
         self.calls: dict[int, tuple[int, dict]] = {}  # tool part index -> (position, call)
         self.message = {"role": "assistant", "content": None}
 
     def deltas(self, tokens: list[int]) -> list[dict]:
-        decoded = self.tokenizer.decode(tokens, skip_special_tokens=False)
+        self.decoded = self.tokenizer.decode(tokens, skip_special_tokens=False)
+        return self.part_deltas(final=False)
+
+    def finish(self) -> list[dict]:
+        """Send the U+FFFD that ``deltas`` withheld from the end of a text or reasoning part,
+        where no later token can complete its character."""
+        return self.part_deltas(final=True)
+
+    def part_deltas(self, *, final: bool) -> list[dict]:
         deltas = []
-        for index, match in enumerate(PART.finditer(decoded)):
+        for index, match in enumerate(PART.finditer(self.decoded)):
             name, kind, body, closed = match[1] or "", match[2], match[3], bool(match[4])
+            text = kind in ("thinking", "text")
             # A multi-byte character split across tokens decodes as U+FFFD until complete.
-            body = body if closed else body.rstrip("\ufffd")
-            if kind in ("thinking", "text"):
+            body = body if closed or (final and text) else body.rstrip("\ufffd")
+            if text:
                 new = body[self.sent.get(index, 0) :]
                 if new:
                     self.sent[index] = len(body)

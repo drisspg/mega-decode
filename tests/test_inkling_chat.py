@@ -171,6 +171,21 @@ def test_http_keeps_reasoning_and_structured_tool_calls():
     assert [c["function"]["arguments"] for c in parser.message["tool_calls"]] == arguments
 
 
+def test_a_reply_cut_inside_a_character_ends_with_its_u_fffd():
+    """A length cut can leave only a character's first bytes, which no later token completes:
+    the U+FFFD they decode to ends the streamed text and the message."""
+    pieces = [b"<|message_model|>", b"<|content_text|>", *(bytes([b]) for b in "café".encode())]
+
+    def decode(ids: list[int], skip_special_tokens: bool) -> str:
+        return b"".join(pieces[i] for i in ids).decode(errors="replace")
+
+    parser = serve.ReplyParser(SimpleNamespace(decode=decode))
+    cut = len(pieces) - 1  # é's last byte is past the token limit
+    deltas = [d for end in range(1, cut + 1) for d in parser.deltas([*range(end)])]
+    deltas += parser.finish()
+    assert "".join(d["content"] for d in deltas) == "caf\ufffd" == parser.message["content"]
+
+
 def test_server_prompts_with_the_requests_tools_and_streams_the_reply_as_written():
     """Over HTTP: the prompt has the developer turn as the system's and lists the request's
     tools, and each request streams its whole reply: the reasoning, the text (a split character
