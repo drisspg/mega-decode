@@ -2,7 +2,7 @@
 
 # Inside a Glimmer Layer
 
-Compare the row-major and packed BF16 target schedules on a 148-SM B200 using Warpdrive IKET traces. The [capture script](../examples/trace_glimmer_layer.py) runs both schedules on identical synthetic BF16 inputs — one sliding layer, 16 tokens, 63 cached positions — with no checkpoint required.
+Compare the row-major and packed BF16 target schedules on a B200-class GPU (SM100 with 148+ SMs) using Warpdrive IKET traces. The [capture script](../examples/trace_glimmer_layer.py) runs both schedules on identical synthetic BF16 inputs — one sliding layer, 16 tokens, 63 cached positions — with no checkpoint required.
 
 ## Capturing Traces
 

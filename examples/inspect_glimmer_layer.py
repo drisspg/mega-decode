@@ -87,7 +87,7 @@ def capture_layer(root: Path) -> None:
 def main(
     root: Path,
     capture: Annotated[
-        bool, typer.Option(help="Capture on B200 into a new ROOT before rendering.")
+        bool, typer.Option(help="Capture on a B200-class GPU into a new ROOT before rendering.")
     ] = False,
     cta: Annotated[list[int] | None, typer.Option(min=0, max=max(CTAS.values()) - 1)] = None,
     min_wait_ns: Annotated[int, typer.Option(min=0)] = 128,

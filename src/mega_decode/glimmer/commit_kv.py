@@ -10,6 +10,7 @@ import triton.language as tl
 from transformers import MuseGlimmerAssistantModel
 
 from . import ref
+from .packing import b200_class
 
 
 @triton.jit
@@ -84,16 +85,9 @@ class CommitKV:
             raise ValueError("DFlash commit requires default RoPE")
         self.cache, self.tokens = cache, tokens
         # Only 80 CTAs for the full assistant: use the spare shared memory to
-        # keep six K slices in flight on B200 (221,200 bytes per CTA).
-        props = torch.cuda.get_device_properties(cache.k.device)
-        self.stages = (
-            6
-            if (
-                (tokens, self.h, self.nkv, config.num_hidden_layers) == (16, 6656, 8, 5)
-                and (props.major, props.minor, props.multi_processor_count) == (10, 0, 148)
-            )
-            else 2
-        )
+        # keep six K slices in flight on a B200-class GPU (221,200 bytes per CTA).
+        full = (tokens, self.h, self.nkv, config.num_hidden_layers) == (16, 6656, 8, 5)
+        self.stages = 6 if b200_class(cache.k.device) and full else 2
         self.freq = model.rotary_emb.inv_freq.float()
         self.projections = tuple(
             projection.weight

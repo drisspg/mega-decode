@@ -191,7 +191,8 @@ def test_eager_mtp_repair_launches_on_its_operands_gpu(launches):
 
 @pytest.fixture
 def sms() -> int:
-    """The SM count of GPU 0, an SM100 GPU: a B200's; a test parametrizes 152, a GB200's."""
+    """The SM count of GPU 0, an SM100 GPU: a B200's; a test parametrizes a GB200's 152 and a smaller
+    SM100's 132."""
     return 148
 
 
@@ -374,17 +375,18 @@ def glimmer_target_layer(packed: bool = True):
     "sms, kernels, stages",
     [
         (148, ["TargetKernel", "DraftKernel", "ContextKernel"], 6),
-        (152, ["LayerKernel", "LayerKernel", "Projection"], 2),
+        (152, ["TargetKernel", "DraftKernel", "ContextKernel"], 6),
+        (132, ["LayerKernel", "LayerKernel", "Projection"], 2),
     ],
-    ids=["B200", "GB200"],
+    ids=["B200", "GB200", "smaller-SM100"],
 )
 def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
     launches, gpus_apart, sms, kernels, stages, compiler
 ):
     """The target's packing, its layers, the assistant's layers, its context projection and its
     K/V commit each check their cache's or weights' GPU for a B200 and allocate there, not on the
-    current GPU, and the kernels compile for that GPU's architecture. A 152-SM GB200, the same
-    SM100 architecture, gets the portable kernels."""
+    current GPU, and the kernels compile for that GPU's architecture. A 152-SM GB200 holds the
+    B200 kernels' grids too; an SM100 GPU with fewer than 148 SMs gets the portable kernels."""
     assistant = MuseGlimmerAssistantConfig()
     with torch.device("meta"):
         model = MuseGlimmerAssistantModel._from_config(assistant, dtype=torch.bfloat16)
@@ -402,7 +404,7 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
             compiled = compiler([*layers.kernels(), *draft.kernels(), *context.kernels()])
     assert [type(op).__name__ for op in (layers.op, draft.op, context.op)] == kernels
     assert compiled == [(kernel, "sm_100a") for kernel in kernels]
-    assert packed == (sms == 148) and commit.stages == stages
+    assert packed == (sms >= 148) and commit.stages == stages
     assert gpus_apart and set(gpus_apart) == {GPU0}
     assert {"state", "freq", "scratch[0]"} <= held_tensors(layers).keys()
     assert {"state", "out"} <= held_tensors(context).keys()

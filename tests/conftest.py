@@ -299,7 +299,9 @@ def requires_gb10(requires_cuda) -> None:
 
 @pytest.fixture(scope="session")
 def requires_b200(requires_sm100) -> None:
-    if torch.cuda.get_device_properties("cuda").multi_processor_count != 148:
+    from mega_decode.glimmer.packing import b200_class
+
+    if not b200_class("cuda"):
         pytest.skip(B200_ONLY)
 
 

@@ -32,6 +32,7 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 from mega_decode.glimmer import layer_attention, layer_norm, layer_quant, ref
 from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
+from mega_decode.glimmer.packing import b200_class
 from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch
@@ -379,7 +380,8 @@ class LayerKernel(WarpSpecialized):
 
 
 def b200_block(config, tokens: int, device: torch.device | str) -> bool:
-    """Dispatch only the measured 30B and assistant shapes, not smaller local checkpoints."""
+    """Dispatch only the measured 30B and assistant shapes, not smaller local checkpoints,
+    on a GPU that holds the B200 kernels' grids (``packing.b200_class``)."""
     draft = isinstance(config, MuseGlimmerAssistantConfig)
     if not (
         tokens == 16
@@ -390,8 +392,7 @@ def b200_block(config, tokens: int, device: torch.device | str) -> bool:
         and config.num_key_value_heads == (8 if draft else 2)
     ):
         return False
-    props = torch.cuda.get_device_properties(device)
-    return (props.major, props.minor, props.multi_processor_count) == (10, 0, 148)
+    return b200_class(device)
 
 
 def _mixed_target(config: MuseGlimmerTextConfig, packing: tuple[int, ...]) -> TargetKernel:
@@ -511,7 +512,7 @@ class Layers:
             )
         else:
             # Two 32-row Q/K/V/gate tiles per CTA on the large row-major target.
-            if split_kv and self.ctas == 148 and (nq, nkv) == (32, 2):
+            if split_kv and b200_class(device) and (nq, nkv) == (32, 2):
                 self.ctas = 136
             # GB10 has less shared memory per CTA for in-flight weight tiles.
             stages, k_unroll = (6, 4) if self.gpu_arch == "sm_100a" else (2, 1)

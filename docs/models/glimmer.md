@@ -18,7 +18,7 @@ uv run --locked mega-decode --model glimmer serve
 
 Glimmer processes prompts in chunks with FlashAttention. During decode, each [target](../../src/mega_decode/glimmer/target_sm100.py) and [assistant](../../src/mega_decode/glimmer/draft_sm100.py) layer runs in a single GPU launch, overlapping weight reads with computation.
 
-- On a **148-SM B200 with 16-token verification**, the loader [packs target weights](../../src/mega_decode/glimmer/packing.py) in the order the decoder reads them so the decode kernel loads tiles directly. Prefill uses PyTorch dense linear layers, so each prompt chunk needs an extra read and write to unpack each matrix; unpacking one at a time avoids keeping another 50 GB of weights on the GPU.
+- On a **B200-class GPU (SM100 with 148+ SMs: a B200 or a 152-SM GB200) with 16-token verification**, the loader [packs target weights](../../src/mega_decode/glimmer/packing.py) in the order the decoder reads them so the decode kernel loads tiles directly. Prefill uses PyTorch dense linear layers, so each prompt chunk needs an extra read and write to unpack each matrix; unpacking one at a time avoids keeping another 50 GB of weights on the GPU.
 - **Other widths and GPUs** use the [row-major kernel](../../src/mega_decode/glimmer/layer.py). Both paths use BF16 weights, but differing reduction orders can change logits and replies.
 
 To inspect the row-major and packed layer schedules with Warpdrive IKET traces, see [Inside a Glimmer layer](../glimmer-internals.md).
@@ -28,7 +28,7 @@ To inspect the row-major and packed layer schedules with Warpdrive IKET traces, 
 Load the [NVIDIA mixed checkpoint](https://huggingface.co/nvidia/Muse-Glimmer-30B-NVFP4/tree/47818374517751c48c55cde2621594926b1888b6) in Python with `ref.load_weights(checkpoint, device=device, mixed=True)` (the CLI still loads BF16).
 
 - The target and BF16 assistant share the packed vocabulary head; prefill uses separate projections and FlashAttention.
-- During decode, the [portable layer](../../src/mega_decode/glimmer/layer.py) reads packed weights directly. For 16-token verification on a 148-SM B200, it uses [the same target schedule](../../src/mega_decode/glimmer/target_sm100.py) as packed BF16:
+- During decode, the [portable layer](../../src/mega_decode/glimmer/layer.py) reads packed weights directly. For 16-token verification on a B200-class GPU, it uses [the same target schedule](../../src/mega_decode/glimmer/target_sm100.py) as packed BF16:
   - [Two groups of warps](../../src/mega_decode/glimmer/target_sm100_quant.py) expand NVFP4 weights directly into tensor memory for BF16 tensor cores.
   - When MLP gate and up are both NVFP4, they share one matrix multiply, and down can consume completed activation prefixes while remaining gate/up tiles finish.
   - FP8 projections use the checkpoint's activation scales and native FP8 tensor cores.
@@ -40,7 +40,7 @@ Load the [NVIDIA mixed checkpoint](https://huggingface.co/nvidia/Muse-Glimmer-30
 
 In a December 2026 run on a B200, useful BF16 matrix bandwidth reached **about 83% of the nominal 8 TB/s** for a batch-1 greedy step with a 63-token prefix and 16-token verification. The [benchmark](../../src/mega_decode/glimmer/bench.py) counts matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the time for one full step (draft, verify, accept, and cache updates). This is not a DRAM counter, a per-token rate, or a performance guarantee.
 
-To measure on an idle 148-SM B200:
+To measure on an idle B200-class GPU:
 
 ```bash
 uv run --locked python -m mega_decode.glimmer.bench
