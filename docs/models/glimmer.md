@@ -1,0 +1,47 @@
+[← Back to README](../../README.md) · [Usage guide](../usage.md) · [Inside a Glimmer layer](../glimmer-internals.md)
+
+# Muse Glimmer 30B
+
+The BF16 [target](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/1297fd7dfeac4598948a5d15886968435c81c2b7) is a 59.6 GB download; the loader skips the vision tensors in the checkpoint. Speculative decoding also loads the 5.1 GB [DFlash assistant](https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant/tree/c676cce91658f9568aaf264a416211e2782735b7). With `--checkpoint DIR`, a local `DIR/assistant/` takes precedence over the Hub assistant. Use `--backend megakernel` to run without it.
+
+## Common Invocations
+
+```bash
+uv run --locked mega-decode --model glimmer pi
+uv run --locked mega-decode --model glimmer serve
+```
+
+- **Reasoning effort:** `--reasoning-effort` accepts `low`, `medium`, `high` (default), or `xhigh`. Glimmer has no reasoning-off mode.
+- **Cache & verification width:** Maximum cache is 131,072 tokens. Default verification width is `16`; use `--verify-tokens` to pick `2` to `16`. A smaller width reduces target work, though [DFlash](../../src/mega_decode/glimmer/dflash.py) still processes all 16 positions.
+
+## BF16 Decode vs. Prefill
+
+Glimmer processes prompts in chunks with FlashAttention. During decode, each [target](../../src/mega_decode/glimmer/target_sm100.py) and [assistant](../../src/mega_decode/glimmer/draft_sm100.py) layer runs in a single GPU launch, overlapping weight reads with computation.
+
+- On a **148-SM B200 with 16-token verification**, the loader [packs target weights](../../src/mega_decode/glimmer/packing.py) in the order the decoder reads them so the decode kernel loads tiles directly. Prefill uses PyTorch dense linear layers, so each prompt chunk needs an extra read and write to unpack each matrix; unpacking one at a time avoids keeping another 50 GB of weights on the GPU.
+- **Other widths and GPUs** use the [row-major kernel](../../src/mega_decode/glimmer/layer.py). Both paths use BF16 weights, but differing reduction orders can change logits and replies.
+
+To inspect the row-major and packed layer schedules with Warpdrive IKET traces, see [Inside a Glimmer layer](../glimmer-internals.md).
+
+## Mixed FP8 & NVFP4 Verification on Blackwell
+
+Load the [NVIDIA mixed checkpoint](https://huggingface.co/nvidia/Muse-Glimmer-30B-NVFP4/tree/47818374517751c48c55cde2621594926b1888b6) in Python with `ref.load_weights(checkpoint, device=device, mixed=True)` (the CLI still loads BF16).
+
+- The target and BF16 assistant share the packed vocabulary head; prefill uses separate projections and FlashAttention.
+- During decode, the [portable layer](../../src/mega_decode/glimmer/layer.py) reads packed weights directly. For 16-token verification on a 148-SM B200, it uses [the same target schedule](../../src/mega_decode/glimmer/target_sm100.py) as packed BF16:
+  - [Two groups of warps](../../src/mega_decode/glimmer/target_sm100_quant.py) expand NVFP4 weights directly into tensor memory for BF16 tensor cores.
+  - When MLP gate and up are both NVFP4, they share one matrix multiply, and down can consume completed activation prefixes while remaining gate/up tiles finish.
+  - FP8 projections use the checkpoint's activation scales and native FP8 tensor cores.
+  - Attention, normalization, and the MLP stay in one launch: 52 target kernels for 52 layers.
+- Portable and B200 reductions can round differently.
+- **Custom recipe constraints:** Gate and up must use matching formats. Within each shared input group (Q/K/V/attention gate or MLP gate/up), either all projections use FP8 with the same input scale or none use FP8. Otherwise the fused runner raises `layer_quant.UnsupportedRecipe`; use `ref.ReferenceTarget` for unfused verification.
+
+## B200 Step Benchmark
+
+In a December 2026 run on a B200, useful BF16 matrix bandwidth reached **about 83% of the nominal 8 TB/s** for a batch-1 greedy step with a 63-token prefix and 16-token verification. The [benchmark](../../src/mega_decode/glimmer/bench.py) counts matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the time for one full step (draft, verify, accept, and cache updates). This is not a DRAM counter, a per-token rate, or a performance guarantee.
+
+To measure on an idle 148-SM B200:
+
+```bash
+uv run --locked python -m mega_decode.glimmer.bench
+```

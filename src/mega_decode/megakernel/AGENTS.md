@@ -2,7 +2,7 @@
 
 `mega_decode.megakernel` holds the model-independent pieces of the decoders; module docstrings specify each one. Each family owns its shape checks, table words, schedule, scratch layout, rounding boundaries, kernels and oracle.
 
-For a new family, follow the [model-port skill](../../../.agents/skills/adding-megakernel-model/SKILL.md). Reuse [device primitives](../../../README.md#reusing-decoder-primitives) inside the caller's kernel. Calling a compiled runner instead introduces a launch boundary. Compare how [Qwen4](../qwen4/visit_kernel.py) and [Inkling](../inkling/visit_kernel.py) pass tagged results between layer halves with how [Glimmer](../glimmer/layer.py) orders phases using a cooperative grid barrier.
+For a new family, follow the [model-port skill](../../../.agents/skills/adding-megakernel-model/SKILL.md). Reuse [device primitives](../../../docs/development.md#reusing-decoder-primitives) inside the caller's kernel. Calling a compiled runner instead introduces a launch boundary. Compare how [Qwen4](../qwen4/visit_kernel.py) and [Inkling](../inkling/visit_kernel.py) pass tagged results between layer halves with how [Glimmer](../glimmer/layer.py) orders phases using a cooperative grid barrier.
 
 ## Device and launch contracts
 

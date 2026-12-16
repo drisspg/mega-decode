@@ -44,7 +44,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_inkling_chat.py::test_adapter_download_progress",
         "tests/test_inkling_chat.py::test_unpinned_repos_download_their_default_branch",
         "tests/test_docs.py::test_every_pin_names_a_commit",
-        "tests/test_docs.py::test_the_readme_links_the_pi_adapter_inkling_serves",
+        "tests/test_docs.py::test_docs_link_the_pi_adapter_inkling_serves",
     ),
     "qwen4 refuses mixed GPU architectures or another CUTE_DSL_ARCH": (
         "tests/test_app.py::test_qwen4_refuses_gpus_of_two_architectures",

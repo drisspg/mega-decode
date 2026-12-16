@@ -86,7 +86,7 @@ gpu-run --timeout 3600 auto -- timeout --kill-after=5s 600s \
 
 Use the new family's model name and pinned checkpoint for its real smoke, and add the family to
 `tools/verify/real.py` so that `real` scripts its conversation. Tests on tiny weights do not
-replace a real prompt; see the [README](../../../README.md#development) for current hardware,
+replace a real prompt; see the [development guide](../../../docs/development.md) for current hardware,
 checkpoint and Transformers requirements.
 
 Use `megakernel.bench_support` for warm fixed-position graph replays in both AB and BA
@@ -105,7 +105,7 @@ importers, not compatibility aliases. Extend [the import-boundary test](../../..
 for a new family and [the compile-key test](../../../tests/test_megakernel_cache.py) for any new
 source dependency. For a device-code move, compare the uncached emitted PTX before and after;
 for a runner change, replay each affected family on supported hardware. Document the family's
-invocation and limits in `README.md` and new shared contracts in the package notes.
+invocation and limits in `README.md` and `docs/models/`, and new shared contracts in the package notes.
 
 Run the [verify commands](../../../AGENTS.md#verify) that apply to the change.
 

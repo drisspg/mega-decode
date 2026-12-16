@@ -1,0 +1,70 @@
+[← Back to README](../../README.md) · [Usage guide](../usage.md)
+
+# Qwen4-35B-A3B
+
+The default [FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e) is a 60 GB download. For the [BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb) (about 106 GB), pass `--precision bf16` on SM100. Omit `--precision` when loading a local snapshot with `--checkpoint`.
+
+## Common Invocations
+
+```bash
+uv run --locked mega-decode --model qwen4 generate 'Explain speculative decoding in two sentences.'
+uv run --locked mega-decode --model qwen4 --precision bf16 generate 'Explain speculative decoding in two sentences.'
+uv run --locked mega-decode --model qwen4 --backend megakernel generate 'Explain a CUDA graph.'
+uv run --locked mega-decode --model qwen4 pi --no-tools 'What is the capital of France?'
+uv run --locked mega-decode --model qwen4 serve
+```
+
+## Options & Behavior
+
+- **Sampling:** Both Hub checkpoints default to temperature `1.0`, top-k `20`, and top-p `0.95`. Local checkpoints read `generation_config.json` and fall back to greedy if the file is missing or sampling is off. Sampling can help avoid [repetitive greedy replies](../../examples/reproduce_qwen4_greedy_loop.py).
+- **Thinking mode:** Pass `--thinking` after the command to enable reasoning. Pi starts at `high`; pass `pi --no-thinking` to disable it.
+- **MTP verification & cache:** The checkpoint's [multi-token predictor](../../src/mega_decode/qwen4/mtp_kernel.py) supports verification widths `2`, `3` (default), and `4`. Cache capacity must be a multiple of 4 because the attention index groups tokens in fours.
+- **DGX Spark:** Pass `--backend spark` to select single-token PyTorch decode instead of Warpdrive.
+- **GPU check:** Qwen4 refuses to start if `CUDA_VISIBLE_DEVICES` exposes mixed GPU architectures.
+
+## Why Prompt Length Can Affect Results
+
+For short turns, the [chat driver](../../src/mega_decode/qwen4/chat.py) can replay known tokens through the decode kernels without drafting or sampling. Longer prompts, or blocks that can't be padded within the cache, use [batched prefill](../../src/mega_decode/qwen4/prefill.py).
+
+With FP8 weights, batched prefill and Spark decode use BF16 activations for routed experts, while SM100 decode quantizes those inputs to FP8 as well — so the two prefill paths can produce different logits from the same checkpoint.
+
+## Optional Draft Vocabulary
+
+The drafter scores the full vocabulary by default. A [shortlist for English and code](../../examples/draft_vocab/ids_comb-96.json) reduces draft work, though it may lower acceptance on other text. Only the drafter is restricted; the target still scores the full vocabulary before filtering.
+
+```bash
+uv run --locked mega-decode --model qwen4 --draft-vocab examples/draft_vocab/ids_comb-96.json generate 'Write a Python binary search.'
+```
+
+To [build your own shortlist](../../examples/draft_vocab/choose_vocab.py) on CPU, count Qwen4 token IDs separately for target completions (without prompts) and an independent corpus, saving each histogram as `{"token_ids":[10,42],"counts":[3,1]}`:
+
+```bash
+uv run --locked python examples/draft_vocab/choose_vocab.py --target completions.json --corpus corpus.json --size 98304 my-ids.json
+```
+
+## Developer CLI, Benchmarks & Replay Checks
+
+The developer CLI exposes additional backends and `--revision` (omit `--prompt` for interactive use), and the benchmark module measures one fixed-position decode step on SM100:
+
+```bash
+uv run --locked python -m mega_decode.qwen4.chat --help
+uv run --locked python -m mega_decode.qwen4.bench --schedule megakernel --json-out qwen4.json
+```
+
+For the [Qwen4 examples](../../examples), replace `/path/to/snapshot` with your local BF16 checkpoint directory. The [long-prompt](../../examples/bench_qwen4_prefill.py) and [short-turn](../../examples/bench_qwen4_resume.py) benchmarks share the same corpus and allocate a 524,288-token cache (pass `--backend megakernel` to `bench_qwen4_resume.py` for single-token replay):
+
+```bash
+curl -fL 'https://raw.githubusercontent.com/GITenberg/Moby-Dick--Or-the-Whale_2701/bdf1948e6cd00963730971e5624e764a35f238c3/2701-0.txt' -o 2701-0.txt
+uv run --locked python examples/bench_qwen4_prefill.py /path/to/snapshot 2701-0.txt qwen4-prefill.json --validate
+uv run --locked python examples/bench_qwen4_resume.py /path/to/snapshot 2701-0.txt qwen4-resume.json --backend megakernel-spec
+```
+
+Check [greedy trajectories](../../examples/qwen4_trajectories.json), time [decode](../../examples/bench_qwen4_decode.py) and [sampling](../../examples/bench_qwen4_sampling.py), or [verify the sampler](../../examples/check_qwen4_sampling.py):
+
+```bash
+uv run --locked python examples/bench_qwen4_decode.py /path/to/snapshot --json-out qwen4-decode.json
+uv run --locked python examples/bench_qwen4_sampling.py /path/to/snapshot --json-out qwen4-sampling.json
+uv run --locked python examples/check_qwen4_sampling.py confirm /path/to/snapshot --json-out confirmation.json
+uv run --locked python examples/check_qwen4_sampling.py replay /path/to/snapshot --json-out replay.json
+uv run --locked python examples/check_qwen4_sampling.py seeds /path/to/snapshot --json-out seed-cohorts.json
+```

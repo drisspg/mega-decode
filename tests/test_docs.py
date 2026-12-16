@@ -79,10 +79,14 @@ def test_every_pin_names_a_commit():
     assert not {repo: rev for repo, rev in pins().items() if not re.fullmatch("[0-9a-f]{40}", rev)}
 
 
-def test_the_readme_links_the_pi_adapter_inkling_serves():
-    """Each of the README's Pi adapter links names the snapshot Inkling downloads."""
+def test_docs_link_the_pi_adapter_inkling_serves():
+    """Each Pi adapter link in the Markdown docs names the snapshot Inkling downloads."""
     adapter = inkling_ref.PI_ADAPTER
-    urls = re.findall(r"\[Pi adapter\]\(([^)\s]+)\)", (ROOT / "README.md").read_text())
+    urls = [
+        url
+        for path in markdown_files()
+        for url in re.findall(r"\[Pi adapter\]\(([^)\s]+)\)", path.read_text())
+    ]
     assert urls
     assert set(urls) == {f"https://huggingface.co/{adapter}/tree/{inkling_ref.REVISIONS[adapter]}"}
 

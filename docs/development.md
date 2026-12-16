@@ -1,0 +1,42 @@
+[← Back to README](../README.md) · [AGENTS.md](../AGENTS.md)
+
+# Development
+
+## Architecture
+
+- **[Runtime](../src/mega_decode/runtime.py):** Selects a model-specific decoder — [Inkling](../src/mega_decode/inkling), [Glimmer](../src/mega_decode/glimmer), or [Qwen4](../src/mega_decode/qwen4).
+- **[Shared decoder](../src/mega_decode/megakernel):** Handles sampling, CUDA graph replay, and [HTTP streaming](../src/mega_decode/megakernel/serve.py). See [the shared package notes](../src/mega_decode/megakernel/AGENTS.md) for device and launch contracts.
+- **Warpdrive:** Provided by the [pinned Attention Gym dependency](../pyproject.toml). See Warpdrive's [warp roles](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/roles.md) and [compile cache](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/cache.md) docs for how kernels overlap loads with compute and reuse compiled binaries.
+
+To port a new model family, follow the [adding-megakernel-model skill](../.agents/skills/adding-megakernel-model/SKILL.md).
+
+## Local Verification
+
+There is no hosted CI. Run checks locally from the repository root ([AGENTS.md](../AGENTS.md) lists all subcommands):
+
+```bash
+uv run --locked python -m tools.verify host                            # lockfile, ruff, and all CPU tests (GPUs hidden)
+uv run --locked python -m tools.verify device --transformers-src DIR   # all GPU tests on one reserved SM100 GPU
+```
+
+- **Hardware:** Fused Qwen4 tests run on SM100 or GB10; some staged tests require SM100. Only skips for other hardware (GB10, 148-SM B200, or a second GPU) are allowed under `device`.
+- **Test prerequisites:** Full `host` and `device` runs require each family's tokenizer and chat template in the local Hugging Face cache. Qwen4 Hugging Face parity tests require Transformers `src` at revision `cff9901b` (`--transformers-src`; optional for `host`, required for a full `device` run). CLI tests need neither, nor real weights.
+- **Real-checkpoint smoke tests:** Run `uv run --locked python -m tools.verify real --model qwen4` (default) or `--model inkling`. For Glimmer, run `uv run --locked mega-decode --model glimmer pi --no-tools 'What is the capital of France?'`.
+
+For model-specific fixture replays and benchmarks, see:
+- [Inkling GB200 fixture replay](models/inkling.md#gb200-fixture-replay)
+- [Glimmer B200 step benchmark](models/glimmer.md#b200-step-benchmark) and [layer trace inspector](glimmer-internals.md)
+- [Qwen4 benchmarks & replay checks](models/qwen4.md#developer-cli-benchmarks--replay-checks)
+
+## Reusing Decoder Primitives
+
+Choose the smallest device operation that matches the checkpoint. These CuTeDSL helpers run inside the caller's kernel, not as separate launches.
+
+| Operation | Shared primitive | Example |
+| --- | --- | --- |
+| Dense BF16 projection | [`multi_gemv.dense_tile`](../src/mega_decode/megakernel/multi_gemv.py) consumes [`ring.load_boxes`](../src/mega_decode/megakernel/ring.py) stages, with optional paired gate/up weights | [Portable Glimmer target and DFlash](../src/mega_decode/glimmer/layer.py) |
+| Uncapped BF16 SwiGLU | [`regmath.swiglu`](../src/mega_decode/megakernel/regmath.py) rounds both inputs, SiLU, and the product separately | [Qwen4 experts](../src/mega_decode/qwen4/moe_kernel.py) and Glimmer |
+| BF16 dot products with custom layouts | [`multi_gemv.mma_unit`](../src/mega_decode/megakernel/multi_gemv.py) takes two rows of packed A words and one of B | [Inkling draft QK](../src/mega_decode/inkling/draft_backbone_kernel.py) and [Qwen4 indexed attention](../src/mega_decode/qwen4/indexed_half.py) |
+| Split attention | [`attention.split_scales`](../src/mega_decode/megakernel/attention.py) merges log2 softmax statistics | [Inkling draft attention](../src/mega_decode/inkling/draft_backbone_kernel.py) |
+
+Keep the schedule, masking, cache updates, and model-specific math inside the family. For example, Inkling softcaps its gate and up projections, so it cannot substitute the uncapped SwiGLU. See [the shared package notes](../src/mega_decode/megakernel/AGENTS.md) for launch epochs, cache keys, and the speculative driver.
