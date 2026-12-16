@@ -196,6 +196,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_inkling_chat.py::test_http_keeps_reasoning_and_structured_tool_calls",
         "tests/test_qwen4_serve.py::test_streamed_reply_is_the_same_at_every_chunk_boundary",
         "tests/test_qwen4_serve.py::test_call_arrives_once_whole",
+        "tests/test_megakernel_serve.py::test_a_parameter_schema_that_is_not_an_object_leaves_its_value_text",
         "tests/test_glimmer_serve.py::test_streamed_recipients_and_calls_at_different_chunk_boundaries",
         "tests/test_glimmer_serve.py::test_cut_or_mismatched_invocation_is_text_not_an_action",
         "tests/test_glimmer_serve.py::test_undeclared_tool_is_text",
@@ -273,7 +274,6 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_inkling_prefill.py::test_incremental_prefill_keeps_the_retry_block",
         "tests/test_inkling_chat.py::test_secondary_prefill_uses_weight_device",
     ),
-    # Bug: Qwen4 closes the connection with no status for a non-object parameter schema.
     "serve malformed request or full context 400 (needs cached tokenizers)": (
         "tests/test_megakernel_serve.py::test_malformed_request_gets_400_before_streaming",
         "tests/test_megakernel_serve.py::test_full_context_is_rejected_before_streaming",
@@ -282,6 +282,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_inkling_chat.py::test_server_rejects_invalid_effort_before_generating",
         "tests/test_megakernel_serve.py::test_a_context_without_room_for_a_token_is_rejected_before_streaming",
         "tests/test_inkling_chat.py::test_request_reasoning_effort_rejects_other_values",
+        "tests/test_megakernel_serve.py::test_a_tool_whose_parameters_are_not_an_object_gets_400_before_streaming",
     ),
 }
 

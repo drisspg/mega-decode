@@ -332,6 +332,30 @@ def test_a_token_limit_that_is_not_a_positive_integer_gets_400_before_streaming(
     assert not model.prefills
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [["city"], [], "object", {"properties": ["city"]}],
+    ids=["array", "empty-array", "string", "array-properties"],
+)
+def test_a_tool_whose_parameters_are_not_an_object_gets_400_before_streaming(endpoint, parameters):
+    port, model = endpoint
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": parameters}}
+    with request(port, [{"role": "user", "content": "Hi"}], tools=[tool]) as response:
+        assert response.status == 400 and "must be objects" in response.read().decode()
+    assert not model.prefills
+
+
+def test_a_parameter_schema_that_is_not_an_object_leaves_its_value_text(endpoint):
+    """JSON Schema's ``true`` accepts any value; neither it nor a malformed schema has a type."""
+    port, _ = endpoint
+    parameters = {"properties": {"city": True, "days": "integer"}}
+    tool = {"type": "function", "function": {"name": "lookup", "parameters": parameters}}
+    chunks = stream(port, [{"role": "user", "content": "Hi"}], tools=[tool])
+    deltas = [c["choices"][0]["delta"] for c in chunks[:-2]]
+    [call] = [call for d in deltas for call in d.get("tool_calls", [])]
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris", "days": "3"}
+
+
 class ReasoningTokenizer(TinyTokenizer):
     """Renders an assistant message's reasoning_content back before its content."""
 

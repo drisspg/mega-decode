@@ -47,11 +47,24 @@ PARAMETER = re.compile(r"\s*<parameter=([^\n]*?)>\r?\n((?s:.*?))\r?\n</parameter
 END_FUNCTION = re.compile(r"\s*</function>\s*")
 
 
-def is_text(schema: dict | None) -> bool:
+def is_text(schema: object) -> bool:
     """Whether a parameter's value is the text the model wrote: the template writes strings
     bare and other values as JSON, so only the tool's schema tells ``"10"`` from ``10``.
     Parameters the schema gives no type stay text."""
-    return schema is None or schema.get("type", "string") == "string"
+    return not isinstance(schema, dict) or schema.get("type", "string") == "string"
+
+
+def parameter_schemas(function: dict) -> dict:
+    """A declared function's parameter schemas by name. ``parameters`` and its ``properties`` must
+    each be an object, null or absent: anything else raises ``TypeError``, which the server
+    answers with 400 before generating."""
+    parameters = function.get("parameters")
+    schemas = parameters.get("properties") if isinstance(parameters, dict) else parameters
+    if schemas is None:
+        return {}
+    if not isinstance(schemas, dict):
+        raise TypeError(f"tool {function['name']!r}: parameters and properties must be objects")
+    return schemas
 
 
 def typed(text: str) -> object:
@@ -108,9 +121,7 @@ class ReplyParser(serve.StreamingReply):
             raise ValueError("the tokenizer needs one control token for each reply tag")
         self.part = "reasoning_content" if thinking else "content"
         functions = [tool.get("function", tool) for tool in tools]
-        self.parameters = {  # function name -> its parameters' schemas
-            f["name"]: (f.get("parameters") or {}).get("properties", {}) for f in functions
-        }
+        self.parameters = {f["name"]: parameter_schemas(f) for f in functions}
         self.consumed = 0
         self.parts = {"reasoning_content": StringIO(), "content": StringIO()}
         self.started: set[str] = set()
