@@ -44,8 +44,8 @@ def test_declared_unembed_preserves_close_logits(tmp_path):
 @pytest.mark.parametrize("tokens", [4, 8])
 @pytest.mark.parametrize("messages", [False, True], ids=["plain", "gated"])
 @pytest.mark.parametrize("full", [False, True], ids=["sliding", "full"])
-def test_block_visit_attention_table_places_every_tile_once(ctas, tokens, messages, full):
-    """Each attention tile appears once (test_schedule_liveness checks their order)."""
+def test_block_visit_attention_table_can_drain(ctas, tokens, messages, full):
+    """Preserve every tile and never strand its producer behind a waiting consumer."""
     from mega_decode.inkling.attn_half import ATTN, OPROJ, QKV
     from mega_decode.inkling.megakernel import (
         build_visit_table,
@@ -60,6 +60,14 @@ def test_block_visit_attention_table_places_every_tile_once(ctas, tokens, messag
     for c in range(ctas):
         work = [r[:3] for r in table[c::ctas] if r[0] in (QKV, ATTN, OPROJ)]
         packets.update(map(tuple, work))
+        kinds = [r[0] for r in work]
+        # A merge cannot wait for a GATE still queued locally, and ATTN/OPROJ reuse the
+        # projection input buffer.
+        assert kinds == sorted(kinds)
+        if ctas >= op.kv_heads * op.splits:
+            assert kinds.count(ATTN) <= 1  # Distributed merge polls other CTAs' splits.
+        reducers = [s == op.o_splits - 1 for k, _, s in work if k == OPROJ]
+        assert reducers == sorted(reducers)  # All O partial producers can run before reducers.
     assert packets == Counter(map(tuple, op.attention_rows()))
     if tokens == 8 and ctas == op.kv_heads * (op.splits + 1):
         # The measured T=8 placement is active: split-free CTAs hold each O tile 0 alone.
