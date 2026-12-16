@@ -320,7 +320,13 @@ class MegakernelSpec(Speculative):
         ).reserve_steps
 
     def kernels(self) -> list[tuple]:
-        return self.target.decoder.kernels(block=True) + self.drafter.kernels()
+        calls = self.target.decoder.kernels(block=True) + self.drafter.kernels()
+        if self.parallel_prefill:
+            from mega_decode.inkling.prefill import MIN_PREFILL, prefill_kernels
+
+            if self.cache.max_len >= MIN_PREFILL:
+                calls += prefill_kernels(self.weights.embed.device)
+        return calls
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         if not self.parallel_prefill:
@@ -482,8 +488,8 @@ class InklingChatModel:
         return ref.chat_prompt_ids(self.tokenizer, messages, self.effort)
 
     def warm_prefill(self) -> torch.Tensor | None:
-        """Warm parallel prefill's compiled Torch ops before the first long prompt; verify-block
-        kernels are precompiled with decode."""
+        """Load parallel prefill's cached Warpdrive kernels and warm cuBLAS before the first long
+        prompt; prefill and verify-block kernels are precompiled with decode."""
         if not (isinstance(self.backend, MegakernelSpec) and self.backend.parallel_prefill):
             return None
         from mega_decode.inkling.prefill import MIN_PREFILL, warm_prefill

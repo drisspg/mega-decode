@@ -556,9 +556,9 @@ def test_warm_prefill_warms_parallel_prefill_when_enabled_and_context_permits(
     from mega_decode.inkling.prefill import WARM_CHUNK
 
     assert logits is blocks.return_value
-    assert reserved == [2 * WARM_CHUNK + 1]
-    assert chunks == [(backend, WARM_CHUNK, 0), (backend, WARM_CHUNK, WARM_CHUNK)]
-    blocks.assert_called_once_with([0], 2 * WARM_CHUNK)
+    assert reserved == [WARM_CHUNK + 1]
+    assert chunks == [(backend, WARM_CHUNK, 0)]
+    blocks.assert_called_once_with([0], WARM_CHUNK)
 
 
 @pytest.mark.parametrize("backend_type", [chat.Backend, chat.Megakernel, chat.SpecTorch])

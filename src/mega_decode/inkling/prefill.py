@@ -2,8 +2,8 @@
 
 Reuse the PyTorch decoder with decode's weights and caches. Replace the oracle's Python
 loop over experts with two batched GEMMs sharing a device-side routing permutation, and
-its dense attention with FlexAttention. Compile the repeated operations, not the loop of
-48 visits.
+quantization, expert unpacking and attention with persistent Warpdrive CuTeDSL kernels
+precompiled alongside decode.
 """
 
 import math
@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mega_decode.inkling import act_quant, quant, ref
+from mega_decode.inkling import quant, ref
 from mega_decode.inkling.prefill_attention import flex_attend
-from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.formats import MXFP8, NVFP4
 
 if TYPE_CHECKING:
     from mega_decode.inkling.chat import MegakernelSpec
@@ -22,26 +22,38 @@ if TYPE_CHECKING:
 # Avoid unpacking every expert for a short tool result. Bound the attention and MoE temporaries.
 MIN_PREFILL = 512
 CHUNK = 2048
-# >= 128 so FlexAttention compiles the prefill kernel (not flex_decoding), and != 128 so Dynamo
-# does not duck-size q_len against head_dim; 2 * WARM_CHUNK + 1 fits inside MIN_PREFILL.
-WARM_CHUNK = 160
-
-# Rounding the two NVFP4 candidate scales to e4m3 *before* measuring their errors matters.
-quantize = torch.compile(
-    act_quant.quantize_dequantize,
-    fullgraph=True,
-    dynamic=True,
-    options={"emulate_precision_casts": True, "eager_numerics.division_rounding": True},
-)
+WARM_CHUNK = 1
 
 
-@torch.compile(fullgraph=True, dynamic=False)
-def block_values(packed: quant.QuantExperts) -> torch.Tensor:
-    """Unpack a projection into bf16 without expanding the entire model or the routed rows."""
-    codes, scales, _, _ = packed.checkpoint_tensors()
-    if packed.format == NVFP4:
-        return act_quant.nvfp4_block_values(codes, scales)
-    return act_quant.mxfp8_block_values(codes, scales)
+def prefill_kernels(device: torch.device | str) -> list[tuple]:
+    """Warpdrive ``jit_cache`` compile calls for parallel prefill on ``device``."""
+    from mega_decode.inkling.prefill_act_quant_kernel import compile_act_quant
+    from mega_decode.inkling.prefill_attn_kernel import compile_attention
+    from mega_decode.inkling.prefill_weight_kernel import compile_block_values
+    from mega_decode.megakernel.launch import device_gpu_arch
+
+    gpu_arch = device_gpu_arch(device)
+    return [
+        (compile_act_quant, NVFP4, gpu_arch),
+        (compile_act_quant, MXFP8, gpu_arch),
+        (compile_block_values, NVFP4, gpu_arch),
+        (compile_block_values, MXFP8, gpu_arch),
+        (compile_attention, gpu_arch),
+    ]
+
+
+def quantize(quant_spec, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Quantize and decode expert activations with the cached Warpdrive kernel."""
+    from mega_decode.inkling.prefill_act_quant_kernel import quantize_dequantize
+
+    return quantize_dequantize(quant_spec, x)
+
+
+def block_values(packed: quant.QuantExperts, owners: torch.Tensor | None = None) -> torch.Tensor:
+    """Gather and unpack quantized expert weights into bf16 with the cached Warpdrive kernel."""
+    from mega_decode.inkling.prefill_weight_kernel import unpack_block_values
+
+    return unpack_block_values(packed, owners)
 
 
 def grouped_experts(
@@ -60,6 +72,17 @@ def grouped_experts(
     # gap at each expert boundary. No tile mixes experts. The extra tiles fit all
     # routed rows; the other tiles cover the gaps, independent of routing skew.
     # One extra tile per four experts limits unpacked weights to 1.25x for Inkling.
+    if w.w13.experts != config.num_experts or w.w2.experts != config.num_experts:
+        raise ValueError(
+            f"expert count mismatch: config has {config.num_experts}, "
+            f"got w13={w.w13.experts}, w2={w.w2.experts}"
+        )
+    router = getattr(w, "router", None)
+    router_bias = getattr(w, "router_bias", None)
+    if (router is not None and router.shape[0] != config.num_experts) or (
+        router_bias is not None and tuple(router_bias.shape) != (config.num_experts,)
+    ):
+        raise ValueError(f"router shape does not match config.num_experts={config.num_experts}")
     flat = experts.flatten()
     sorted_experts, order = flat.sort()
     extra = math.ceil(config.num_experts / 4)
@@ -78,7 +101,7 @@ def grouped_experts(
     ) -> torch.Tensor:
         padded = values.new_zeros(tiles * tile, values.shape[1])
         padded.index_copy_(0, rows, values)
-        matrix = block_values(packed.select(owners))
+        matrix = block_values(packed, owners)
         dots = torch.bmm(
             padded.view(tiles, tile, -1), matrix.transpose(1, 2), out_dtype=torch.float32
         )
@@ -126,13 +149,12 @@ def prefill_chunk(backend: "MegakernelSpec", ids: torch.Tensor, start: int) -> N
 
 @torch.no_grad()
 def warm_prefill(backend: "MegakernelSpec") -> torch.Tensor:
-    """Compile parallel prefill's Torch ops for zero-prefix and cached-prefix chunks, returning
+    """Load cached parallel-prefill kernels and warm cuBLAS before the first prompt, returning
     final logits so startup also warms sampling."""
-    backend.reserve_steps(2 * WARM_CHUNK + 1)
+    backend.reserve_steps(WARM_CHUNK + 1)
     tokens = torch.zeros(WARM_CHUNK, device=backend.weights.embed.device, dtype=torch.long)
     prefill_chunk(backend, tokens, 0)
-    prefill_chunk(backend, tokens, WARM_CHUNK)
-    return backend.prefill_blocks([0], 2 * WARM_CHUNK)
+    return backend.prefill_blocks([0], WARM_CHUNK)
 
 
 @torch.no_grad()
