@@ -290,12 +290,14 @@ def test_rendered_reply_without_stop_finishes_and_rerenders_the_next_turn(stop):
         ({"max_tokens": 2}, None),
         ({"max_completion_tokens": 2}, None),
         ({"max_completion_tokens": 2, "max_tokens": 4}, None),
+        ({"max_completion_tokens": None, "max_tokens": 2}, None),
         ({"max_tokens": 4}, 2),
     ],
-    ids=["max_tokens", "max_completion_tokens", "both", "past-the-context"],
+    ids=["max_tokens", "max_completion_tokens", "both", "null", "past-the-context"],
 )
 def test_a_requested_token_limit_cuts_the_reply(limits, room):
-    """The cut is the request's limit, max_completion_tokens first, or the context's room."""
+    """The cut is the request's limit, max_completion_tokens first unless null, or the context's
+    room."""
     chat = ScriptedChat(list(b"Hello"))
     server = Qwen4Server(chat)
     messages = [{"role": "user", "content": "Hi"}]
@@ -309,6 +311,25 @@ def test_a_requested_token_limit_cuts_the_reply(limits, room):
     assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks[:-2]) == "He"
     assert chunks[-2]["choices"][0]["finish_reason"] == "length"
     assert chunks[-1]["usage"]["completion_tokens"] == 2
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {"max_tokens": 0},
+        {"max_completion_tokens": 0, "max_tokens": 2},
+        {"max_tokens": -1},
+        {"max_tokens": True},
+        {"max_tokens": 1.5},
+        {"max_completion_tokens": 2, "max_tokens": "2"},
+    ],
+    ids=["zero", "zero-over-the-alias", "negative", "true", "fraction", "invalid-alias"],
+)
+def test_a_token_limit_that_is_not_a_positive_integer_gets_400_before_streaming(endpoint, limits):
+    port, model = endpoint
+    with request(port, [{"role": "user", "content": "Hi"}], **limits) as response:
+        assert response.status == 400 and "positive integer" in response.read().decode()
+    assert not model.prefills
 
 
 class ReasoningTokenizer(TinyTokenizer):

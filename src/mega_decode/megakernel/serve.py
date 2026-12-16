@@ -144,6 +144,16 @@ def write_events(output: BinaryIO, events: SimpleQueue[bytes | None], disconnect
         disconnected.set()
 
 
+def token_limit(body: dict) -> int | None:
+    """The request's limit on reply tokens: ``max_completion_tokens``, else its older alias
+    ``max_tokens``. Each must be a positive integer, null or absent."""
+    limits = {key: body.get(key) for key in ("max_completion_tokens", "max_tokens")}
+    for key, limit in limits.items():
+        if limit is not None and (type(limit) is not int or limit < 1):  # True is an int
+            raise ValueError(f"{key} must be a positive integer")
+    return next((limit for limit in limits.values() if limit is not None), None)
+
+
 def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         timeout = 60  # a stalled socket must not hold the only conversation indefinitely
@@ -165,11 +175,10 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
                         raise TypeError("each message must be an object")
                     if not isinstance(message.get("role"), str):
                         raise TypeError("each message's role must be a string")
+                limit = token_limit(body)
                 ids = server.prompt_ids(body)
                 room = server.chat.room(ids)
-                cap = min(
-                    body.get("max_completion_tokens") or body.get("max_tokens") or room, room
-                )
+                cap = room if limit is None else min(limit, room)
                 parser = server.parser(body)
             except (ValueError, TypeError, KeyError, OverflowError, TemplateError) as error:
                 # User text belongs in the escaped response body, not the HTTP status line.

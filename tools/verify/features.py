@@ -168,7 +168,6 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_qwen4_chat.py::test_cli_rejects_qwen4_options_before_loading",
         "tests/test_megakernel_spec.py::test_prepare_builds_the_policys_decoder_without_advancing_the_seed",
     ),
-    # Bug: max_tokens and max_completion_tokens take 0 as absent and accept true and 1.5.
     "serve streaming /v1/chat/completions, max_tokens, developer role and usage": (
         "tests/test_megakernel_serve.py::test_streamed_tool_call_and_next_prefill[echo]",
         "tests/test_megakernel_serve.py::test_qwen_literal_tag_prefix_at_end_of_stream",
@@ -182,6 +181,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_glimmer_serve.py::test_text_streams_immediately_and_only_control_ids_switch_recipients",
         "tests/test_glimmer_serve.py::test_streamed_recipients_and_calls_at_different_chunk_boundaries",
         "tests/test_megakernel_serve.py::test_a_context_without_room_for_a_token_is_rejected_before_streaming",
+        "tests/test_megakernel_serve.py::test_a_token_limit_that_is_not_a_positive_integer_gets_400_before_streaming",
     ),
     # Bug: Inkling drops a final U+FFFD when a length cut splits a UTF-8 character.
     "serve streaming end-of-reply flush (needs cached tokenizers)": (
