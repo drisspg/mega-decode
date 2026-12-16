@@ -1,8 +1,8 @@
 """Weight-only NVFP4 for Glimmer's SM100 target.
 
 Warp 11 loads two 64x128 panels in the original checkpoint layout. Two
-four-warp groups expand E2M1 times E4M3 directly to BF16 in tensor memory.
-Both groups publish one stage to warp 10, which multiplies by unquantized
+four-warp groups alternate stages. Each expands both panels from E2M1
+and E4M3 to BF16 in tensor memory, then publishes to warp 10 for MMA with
 BF16 activations in ascending K order. No decoded weight leaves the CTA.
 
 Gate and up share B, so one stage interleaves their rows in an M128 MMA.
@@ -17,6 +17,7 @@ from attn_gym.warpdrive import (
     Producer,
     Ring,
     RoleConfig,
+    Sharing,
     Tma,
     Tmem,
     Umma,
@@ -78,13 +79,20 @@ class W4Target(TargetKernel):
             6,
             Tma(STAGE_BYTES),
             Warps,
+            consumer_sharing=Sharing.ROUND_ROBIN,
             buffer={"Codes": codes, "Scales": scales},
         )
-        self.decoded = Ring(2, Warps, Umma, commit_fence="tmem_store")
+        self.decoded = Ring(
+            2, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
+        )
         self.tmem_plan.region("Decoded", K, self.decoded.n)
         self.indices = tuple(i for i, f in enumerate(packing) if f == 4)
-        # TMA scale rows span two K128 steps, including at the K boundary.
-        assert all(self.steps[i] % 2 == 0 for i in self.indices)
+
+    def stages_per_tile(self, i: int) -> int:
+        # Every tile starts with group 0, including after skipped projections.
+        stages, tail = divmod(self.steps[i], 1 if i == 5 else 2)
+        assert tail == 0 and stages % 2 == 0
+        return stages
 
     def extra_layouts(self):
         return {
@@ -133,7 +141,7 @@ class W4Target(TargetKernel):
 
     @cute.jit
     def load_tile(self, p: Params, raw, i: cutlass.Constexpr, tile, width: cutlass.Constexpr):
-        count = self.steps[i] if i == 5 else self.steps[i] // 2
+        count = self.stages_per_tile(i)
         for k in cutlass.range(count, unroll=2 if i == 7 else 1):
             for j in cutlass.range_constexpr(width):
                 row = self.waves.tile(tile, j) if cutlass.const_expr(i == 5) else tile
@@ -195,29 +203,35 @@ class W4Target(TargetKernel):
         shape = part.partition_S(cute.make_identity_tensor(target.shape)).shape
         row = me.warp * 16 + me.lane % 16
         half = me.lane // 16
-        # Gate/up: the half-warp selects the projection, the group selects
-        # the K64 half. For K256 those roles swap.
-        plane = half if cutlass.const_expr(i == 5) else group
-        panel = group if cutlass.const_expr(i == 5) else half
-        count = self.steps[i] * width if i == 5 else self.steps[i] // 2
-        for j in cutlass.range(count, unroll=1):
-            with raw.consume() as h:
-                src = cute.local_tile(h.data["Codes"][row, None, plane], (K // 8,), (panel,))
-                words = [cute.recast_tensor(load_frag(src, offset, 8), Int32) for offset in (0, 8)]
-                scales = cute.recast_tensor(h.data["Scales"][row, None, plane], Int32)
-                k = (j // width) % 2 if cutlass.const_expr(i == 5) else group
-                sf = scales[2 * k + panel]
-            with decoded.produce() as h:
-                regs = cute.make_rmem_tensor(shape, Int32)
-                for u in cutlass.range_constexpr(4):
-                    scale = nvfp4_scale(sf, u)
-                    for v in cutlass.range_constexpr(2):
-                        values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
-                        for n in cutlass.range_constexpr(4):
-                            regs[u * 8 + v * 4 + n] = values[n]
-                cols = K // 4 if i == 5 else K // 2
-                dst = cute.make_tensor(target.iterator + h.index * K + group * cols, layout)
-                cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+        count = self.stages_per_tile(i) * width
+        for j in cutlass.range(count // 2, unroll=1):
+            with raw.consume() as packed, decoded.produce() as ready:
+                # Gate/up: the half-warp selects the projection and the store
+                # selects the K64 half. For K256 those roles swap.
+                for side in cutlass.range_constexpr(2):
+                    plane = half if cutlass.const_expr(i == 5) else side
+                    panel = side if cutlass.const_expr(i == 5) else half
+                    src = cute.local_tile(
+                        packed.data["Codes"][row, None, plane], (K // 8,), (panel,)
+                    )
+                    words = [
+                        cute.recast_tensor(load_frag(src, offset, 8), Int32) for offset in (0, 8)
+                    ]
+                    scales = cute.recast_tensor(packed.data["Scales"][row, None, plane], Int32)
+                    # Each scale row spans two K128 steps. Gate/up visits all
+                    # pairs at the same K before advancing to the next step.
+                    k = ((2 * j + group) // width) % 2 if cutlass.const_expr(i == 5) else side
+                    sf = scales[2 * k + panel]
+                    regs = cute.make_rmem_tensor(shape, Int32)
+                    for u in cutlass.range_constexpr(4):
+                        scale = nvfp4_scale(sf, u)
+                        for v in cutlass.range_constexpr(2):
+                            values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
+                            for n in cutlass.range_constexpr(4):
+                                regs[u * 8 + v * 4 + n] = values[n]
+                    cols = K // 4 if i == 5 else K // 2
+                    dst = cute.make_tensor(target.iterator + ready.index * K + side * cols, layout)
+                    cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
         return raw, decoded
 
     @cute.jit
@@ -252,7 +266,7 @@ class W4Target(TargetKernel):
             if self.owns(tile, i, width):
                 with self.trace_region("tile"), acc.produce() as h:
                     if cutlass.const_expr(i == 5):
-                        for k in cutlass.range(self.steps[i], unroll=1):
+                        for k in cutlass.range(self.stages_per_tile(i), unroll=1):
                             with b.consume() as x:
                                 for j in cutlass.range_constexpr(width):
                                     with w.consume() as a:
@@ -260,7 +274,7 @@ class W4Target(TargetKernel):
                                         self.issue(mma, dst, weights, 2 * a.index, x, k)
                     else:
                         dst = accs[0][None, None, None, h.index]
-                        for k in cutlass.range(self.steps[i] // 2, unroll=2 if i == 7 else 1):
+                        for k in cutlass.range(self.stages_per_tile(i), unroll=2 if i == 7 else 1):
                             with w.consume() as a:
                                 for j in cutlass.range_constexpr(2):
                                     with b.consume() as x:
