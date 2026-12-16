@@ -521,6 +521,46 @@ def test_speculative_prefill_routes_the_final_block(tmp_path, monkeypatch, paral
     blocks.assert_called_once_with(ids[-remaining:], 31 + len(ids) - remaining)
 
 
+@pytest.mark.parametrize(
+    ("parallel", "max_len", "warms"),
+    [(False, 1024, False), (True, 256, False), (True, 1024, True)],
+    ids=["blocks", "short-cache", "parallel"],
+)
+def test_warm_prefill_warms_parallel_prefill_when_enabled_and_context_permits(
+    tmp_path, monkeypatch, parallel, max_len, warms
+):
+    options = ChatOptions("megakernel-spec", max_len=max_len, parallel_prefill=parallel)
+    monkeypatch.setattr(chat.MegakernelSpec, "__init__", chat.Speculative.__init__)
+    weights = SimpleNamespace(embed=torch.empty(0))
+    backend = chat.MegakernelSpec.from_options(weights, None, tmp_path, options)
+    reserved = []
+    backend.reserve_steps = reserved.append
+    chunks = []
+    blocks = Mock(return_value=torch.tensor([1.0, 2.0]))
+    monkeypatch.setattr(backend, "prefill_blocks", blocks)
+    if parallel:
+        monkeypatch.setattr(
+            f"{chat.__package__}.prefill.prefill_chunk",
+            lambda b, ids, start: chunks.append((b, ids.numel(), start)),
+        )
+    else:
+        monkeypatch.setitem(sys.modules, f"{chat.__package__}.prefill", None)
+    model = chat.InklingChatModel.__new__(chat.InklingChatModel)
+    model.backend = backend
+    model.max_len = max_len
+    logits = model.warm_prefill()
+    if not warms:
+        assert logits is None and not chunks and not reserved
+        blocks.assert_not_called()
+        return
+    from mega_decode.inkling.prefill import WARM_CHUNK
+
+    assert logits is blocks.return_value
+    assert reserved == [2 * WARM_CHUNK + 1]
+    assert chunks == [(backend, WARM_CHUNK, 0), (backend, WARM_CHUNK, WARM_CHUNK)]
+    blocks.assert_called_once_with([0], 2 * WARM_CHUNK)
+
+
 @pytest.mark.parametrize("backend_type", [chat.Backend, chat.Megakernel, chat.SpecTorch])
 def test_secondary_prefill_uses_weight_device(backend_type, monkeypatch):
     weights = SimpleNamespace(embed=torch.empty(0))

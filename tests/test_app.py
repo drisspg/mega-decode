@@ -479,6 +479,33 @@ def test_pi_serves_only_its_own_endpoint(
         node.write_text('#!/bin/sh\n[ "$1" = -e ] && exit 0\nexec python3 "$@"\n')
         node.chmod(0o755)
         monkeypatch.setenv("PI_NODE", str(node))
+    pi_home = tmp_path / "pi-home"
+    user_agent_dir = pi_home / "agent"
+    user_agent_dir.mkdir(parents=True)
+    (pi_home / "shared.ts").write_text("// parent-relative extension")
+    original_settings = {
+        "theme": "herdr",
+        "enabledModels": ["other/model"],
+        "defaultTools": ["+codemode"],
+        "codemode": {"mode": "only"},
+        "compaction": {
+            "enabled": True,
+            "reserveTokens": 192000,
+            "keepRecentTokens": 20000,
+            "modelOverrides": {
+                "inkling/inkling-2-mini": {"reserveTokens": 192000, "keepRecentTokens": 50000}
+            },
+        },
+    }
+    settings_path = user_agent_dir / "settings.json"
+    settings_path.write_text(json.dumps(original_settings))
+    settings_path.chmod(0o444)  # read-only dotfiles store must still stage cleanly
+    (user_agent_dir / "settings.json.lock").write_text("stale lock")
+    (user_agent_dir / "models.json").write_text(
+        '{"providers":{"stale":{"baseUrl":"http://stale"}}}'
+    )
+    (user_agent_dir / "extensions").mkdir()
+    (user_agent_dir / "extensions" / "custom.ts").write_text("// user extension")
     binary.write_text(
         shebang
         + """
@@ -488,27 +515,53 @@ from urllib.request import urlopen
 args = sys.argv
 # Pi releases predating --agent-dir still honor the config directory environment variable.
 assert "--agent-dir" not in args
-cfg = Path(os.environ["PI_CODING_AGENT_DIR"]) / "models.json"
+for disabled in (
+    "--no-extensions",
+    "--no-skills",
+    "--no-context-files",
+    "--no-themes",
+    "--no-prompt-templates",
+):
+    assert disabled not in args, f"unexpected {disabled}"
+agent_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
+cfg = agent_dir / "models.json"
 providers = json.loads(cfg.read_text())["providers"]
 provider, = providers.values()
 url = provider["baseUrl"]
 # Print mode answers once; "--" keeps a prompt that starts with "-" from parsing as a flag.
 assert args[-4:] == ["--no-session", "--print", "--", "Hi"]
+assert Path(args[args.index("-e") + 1]).name == "tok_s.ts"
 assert Path(args[args.index("-e") + 1]).is_file()
+# Parent-relative paths resolve against the user agent dir's parent, not /tmp.
+assert (agent_dir / ".." / "shared.ts").resolve().read_text() == "// parent-relative extension"
+assert not (agent_dir / "settings.json.lock").exists()
+assert not (agent_dir / "settings.json").is_symlink()
+settings = json.loads((agent_dir / "settings.json").read_text())
+assert settings["theme"] == "herdr"
+assert "enabledModels" not in settings and "codemode" not in settings
+assert "defaultTools" not in settings  # stripping +codemode must not leave []
+(agent_dir / "settings.json").write_text('{"mutated": true}')
+assert (agent_dir / "extensions" / "custom.ts").read_text() == "// user extension"
 with urlopen(url, timeout=5) as response:
     assert response.read() == b"connected"
 Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     "model": args[args.index("--model")+1], "thinking": args[args.index("--thinking")+1],
-    "providers": providers, "no_tools": "--no-tools" in args}))
+    "providers": providers, "no_tools": "--no-tools" in args, "settings": settings}))
 """
     )
     binary.chmod(0o755)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(user_agent_dir))
     monkeypatch.setattr(cli, "endpoint", endpoint)
     result = CliRunner().invoke(cli.app, [*args, "pi", *options, "Hi"])
     assert result.exit_code == 0, result.output
+    # User's own files stay untouched while the overlay exposed only our ephemeral server.
+    assert json.loads((user_agent_dir / "models.json").read_text()) == {
+        "providers": {"stale": {"baseUrl": "http://stale"}}
+    }
+    assert json.loads((user_agent_dir / "settings.json").read_text()) == original_settings
     client = json.loads(Path("client.json").read_text())
     assert client["no_tools"] == ("--no-tools" in options)
     assert client["model"] == model and client["thinking"] == thinking
@@ -522,6 +575,99 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     assert not Path(client["config"]).exists()
     assert (tmp_path / "mega-decode").stat().st_mode & 0o077 == 0
     assert client["url"].startswith("http://127.0.0.1:")
+    compaction = client["settings"]["compaction"]
+    assert compaction["reserveTokens"] == context // 4
+    assert compaction["keepRecentTokens"] == min(20000, context // 4)
+    override = compaction["modelOverrides"]["inkling/inkling-2-mini"]
+    assert override["reserveTokens"] == context // 4
+    assert override["keepRecentTokens"] == context // 4
+
+
+def test_pi_overlay_handles_small_context_missing_source_codemode_and_unwritable_parent(
+    tmp_path, monkeypatch, sm100_host
+):
+    # Small context without user settings synthesizes safe compaction below Pi defaults.
+    overlay_small = tmp_path / "overlay-small"
+    overlay_small.mkdir()
+    cli.stage_pi_agent_dir(tmp_path / "missing", overlay_small, {"providers": {}}, context=4096)
+    small = json.loads((overlay_small / "settings.json").read_text())
+    assert small["compaction"] == {"reserveTokens": 1024, "keepRecentTokens": 1024}
+
+    # Large context without user settings needs no synthetic settings.json.
+    overlay_large = tmp_path / "overlay-large"
+    overlay_large.mkdir()
+    cli.stage_pi_agent_dir(tmp_path / "missing", overlay_large, {"providers": {}}, context=131072)
+    assert not (overlay_large / "settings.json").exists()
+
+    # Unwritable parent fails closed instead of falling back to /tmp.
+    locked = tmp_path / "locked"
+    locked_agent = locked / "agent"
+    locked_agent.mkdir(parents=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(cli.os, "access", lambda p, m: p != locked)
+        with pytest.raises(typer.BadParameter, match="not writable"):
+            cli.pi_overlay_parent(locked_agent)
+
+    # Symlinked agent directory preserves its lexical parent, not the symlink target's parent.
+    real_target = tmp_path / "dotfiles-pi" / "agent"
+    real_target.mkdir(parents=True)
+    logical_home = tmp_path / "logical-pi"
+    logical_home.mkdir()
+    linked_agent = logical_home / "agent"
+    linked_agent.symlink_to(real_target)
+    with monkeypatch.context() as mp:
+        mp.setenv("PI_CODING_AGENT_DIR", str(linked_agent))
+        source = cli.pi_agent_source()
+        assert source == linked_agent and cli.pi_overlay_parent(source) == logical_home
+
+    # Explicit empty defaultTools, allowlists, and UTF-8 BOM settings preserve Pi semantics.
+    for raw_tools, expected in [
+        ([], []),
+        (["+codemode"], None),
+        (["+codemode", "+tool_search"], ["+tool_search"]),
+        (["read", "codemode"], ["read"]),
+        (["codemode", "+grep"], []),
+    ]:
+        case_src = tmp_path / f"case-{len(expected or ())}-{raw_tools}"
+        case_src.mkdir()
+        (case_src / "settings.json").write_text(
+            json.dumps({"defaultTools": raw_tools}), encoding="utf-8-sig"
+        )
+        case_out = tmp_path / f"out-{case_src.name}"
+        case_out.mkdir()
+        cli.stage_pi_agent_dir(case_src, case_out, {"providers": {}}, context=131072)
+        adapted = json.loads((case_out / "settings.json").read_text())
+        assert adapted.get("defaultTools") == expected
+
+    # --codemode through the CLI launcher preserves codemode settings.
+    pi_home = tmp_path / "codemode-home"
+    source = pi_home / "agent"
+    source.mkdir(parents=True)
+    (source / "settings.json").write_text(
+        json.dumps({"defaultTools": ["+codemode"], "codemode": {"mode": "only"}})
+    )
+    seen = {}
+
+    @contextmanager
+    def fake_endpoint(*_args):
+        yield SimpleNamespace(server_port=12345, timeout=0)
+
+    @contextmanager
+    def fake_popen(_args, *, env):
+        seen["settings"] = json.loads(
+            (Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text()
+        )
+        yield SimpleNamespace(poll=lambda: 0, returncode=0, terminate=lambda: None)
+
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(source))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(cli, "endpoint", fake_endpoint)
+    monkeypatch.setattr(cli, "pi_command", lambda: ["unused-pi"])
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    result = CliRunner().invoke(cli.app, ["pi", "--codemode", "Hi"])
+    assert result.exit_code == 0, result.output
+    assert seen["settings"]["defaultTools"] == ["+codemode"]
+    assert seen["settings"]["codemode"] == {"mode": "only"}
 
 
 @pytest.mark.parametrize("pick", ["requested", "free"])
@@ -576,7 +722,7 @@ def test_command_defaults_and_bounds(monkeypatch, args, called):
 
 
 @pytest.fixture
-def launch(monkeypatch, sm100_host):
+def launch(tmp_path, monkeypatch, sm100_host):
     """Invoke the CLI up to the point where it would load real weights."""
 
     class ReachedLoad(Exception):
@@ -585,6 +731,7 @@ def launch(monkeypatch, sm100_host):
     def load(family, checkpoint, options, **_):
         raise ReachedLoad(family, checkpoint, options)
 
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-launch-pi"))
     monkeypatch.setattr(driver, "load_chat", load)
     monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
 
@@ -969,6 +1116,7 @@ def test_public_commands_use_and_display_loaded_sampling(
             request()
         yield SimpleNamespace(server_port=12345, serve_forever=request)
 
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-pi-agent"))
     monkeypatch.setattr(cli, "endpoint", endpoint)
     monkeypatch.setattr(cli, "pi_command", lambda: ["unused-pi"])
     monkeypatch.setattr(

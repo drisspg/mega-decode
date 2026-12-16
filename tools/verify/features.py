@@ -32,6 +32,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_app.py::test_inkling_launches_with_sampled_speculation_and_parallel_prefill",
         "tests/test_inkling_chat.py::test_parallel_prefill_requires_quantized_megakernel_spec",
         "tests/test_inkling_prefill.py::test_incremental_prefill_keeps_the_retry_block",
+        "tests/test_inkling_chat.py::test_warm_prefill_warms_parallel_prefill_when_enabled_and_context_permits",
     ),
     "inkling --checkpoint backend choice": (
         "tests/test_app.py::test_local_profiles",

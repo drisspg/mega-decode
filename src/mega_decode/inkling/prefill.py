@@ -7,6 +7,7 @@ its dense attention with FlexAttention. Compile the repeated operations, not the
 """
 
 import math
+from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
 import torch
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
 # Avoid unpacking every expert for a short tool result. Bound the attention and MoE temporaries.
 MIN_PREFILL = 512
 CHUNK = 2048
+# >= 128 so FlexAttention compiles the prefill kernel (not flex_decoding), and != 128 so Dynamo
+# does not duck-size q_len against head_dim; 2 * WARM_CHUNK + 1 fits inside MIN_PREFILL.
+WARM_CHUNK = 160
 
 # Rounding the two NVFP4 candidate scales to e4m3 *before* measuring their errors matters.
 quantize = torch.compile(
@@ -106,7 +110,8 @@ PARALLEL = ref.Kernels(experts=grouped_experts, attend=flex_attend)
 
 def prefill_chunk(backend: "MegakernelSpec", ids: torch.Tensor, start: int) -> None:
     """Populate the target and drafter caches without doing a vocabulary projection."""
-    positions = torch.arange(start, start + ids.numel(), device=ids.device)
+    device = ids.device
+    positions = torch.arange(start, start + ids.numel(), device=device)
     visits = backend.drafter.config.target_visits
     features = []
 
@@ -114,8 +119,20 @@ def prefill_chunk(backend: "MegakernelSpec", ids: torch.Tensor, start: int) -> N
         if visit in visits:
             features.append(h)
 
-    ref.hidden_states(backend.weights, ids, positions, backend.cache, start, PARALLEL, observe)
-    backend.drafter.commit_rows(torch.stack(features, dim=1), start)
+    with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+        ref.hidden_states(backend.weights, ids, positions, backend.cache, start, PARALLEL, observe)
+        backend.drafter.commit_rows(torch.stack(features, dim=1), start)
+
+
+@torch.no_grad()
+def warm_prefill(backend: "MegakernelSpec") -> torch.Tensor:
+    """Compile parallel prefill's Torch ops for zero-prefix and cached-prefix chunks, returning
+    final logits so startup also warms sampling."""
+    backend.reserve_steps(2 * WARM_CHUNK + 1)
+    tokens = torch.zeros(WARM_CHUNK, device=backend.weights.embed.device, dtype=torch.long)
+    prefill_chunk(backend, tokens, 0)
+    prefill_chunk(backend, tokens, WARM_CHUNK)
+    return backend.prefill_blocks([0], 2 * WARM_CHUNK)
 
 
 @torch.no_grad()

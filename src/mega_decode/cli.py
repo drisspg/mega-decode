@@ -220,6 +220,114 @@ def pi_config(selected: Profile, port: int) -> tuple[dict, str]:
     return {"providers": {selected.provider: provider}}, level
 
 
+def pi_agent_source() -> Path:
+    raw = os.environ.get("PI_CODING_AGENT_DIR") or str(Path.home() / ".pi" / "agent")
+    # Make relative paths absolute without dereferencing symlinks: Pi resolves ../ paths lexically.
+    return Path(os.path.abspath(os.path.expanduser(raw)))
+
+
+PI_COMPACTION_DEFAULTS = (("reserveTokens", 16384), ("keepRecentTokens", 20000))
+
+
+def clamp_compaction_thresholds(entry: dict, limit: int, *, fill_defaults: bool = False) -> None:
+    """Clamp Pi compaction token thresholds to at most ``limit``."""
+    for key, default in PI_COMPACTION_DEFAULTS:
+        value = entry.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if value > limit:
+                entry[key] = limit
+        elif fill_defaults and key not in entry and default > limit:
+            entry[key] = limit
+
+
+def adapt_pi_settings(path: Path, context: int, *, codemode: bool) -> None:
+    """Adapt Pi settings to this local server's context window and toolset."""
+    limit = max(1, context // 4)
+    max_default = max(default for _, default in PI_COMPACTION_DEFAULTS)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+    elif limit < max_default:
+        data = {}
+    else:
+        return
+    # Drop global model allowlists so startup does not warn about providers outside models.json.
+    data.pop("enabledModels", None)
+    compaction = data.get("compaction")
+    if not isinstance(compaction, dict):
+        if limit < max_default:
+            compaction = {}
+            data["compaction"] = compaction
+        else:
+            compaction = None
+    if compaction is not None:
+        # Clamp frontier-sized and built-in compaction thresholds below this server's cache so Pi
+        # cannot trigger auto-compaction on every turn.
+        clamp_compaction_thresholds(compaction, limit, fill_defaults=True)
+        overrides = compaction.get("modelOverrides")
+        if isinstance(overrides, dict):
+            for override in overrides.values():
+                if isinstance(override, dict):
+                    clamp_compaction_thresholds(override, limit)
+    if not codemode:
+        data.pop("codemode", None)
+        tools = data.get("defaultTools")
+        if isinstance(tools, list) and tools:
+            modifier_only = all(isinstance(t, str) and t.startswith(("+", "-")) for t in tools)
+            filtered = [t for t in tools if t not in ("codemode", "+codemode")]
+            if modifier_only:
+                if filtered:
+                    data["defaultTools"] = filtered
+                else:
+                    # Omitting defaultTools restores Pi's built-in defaults; [] would disable all tools.
+                    data.pop("defaultTools", None)
+            else:
+                if filtered and all(
+                    isinstance(t, str) and t.startswith(("+", "-")) for t in filtered
+                ):
+                    filtered = []
+                data["defaultTools"] = filtered
+    path.write_text(json.dumps(data))
+    os.chmod(path, 0o600)
+
+
+def pi_overlay_parent(source: Path) -> Path | None:
+    """Stage next to ``source`` when it exists so parent-relative resource paths resolve identically."""
+    if not source.is_dir():
+        return None
+    if not os.access(source.parent, os.W_OK | os.X_OK):
+        raise typer.BadParameter(
+            f"Cannot stage Pi config next to {source}: {source.parent} is not writable"
+        )
+    return source.parent
+
+
+def stage_pi_agent_dir(
+    source: Path, directory: Path, config: dict, *, context: int, codemode: bool = False
+) -> None:
+    """Overlay the ephemeral models.json onto the user's Pi agent directory.
+
+    Regular files (such as settings.json and auth.json) are copied with private writable mode so
+    Pi writes and locks stay isolated inside the temporary directory; subdirectories are symlinked.
+    """
+    if source.is_dir():
+        for entry in source.iterdir():
+            if entry.name == "models.json" or entry.name.endswith(".lock"):
+                continue
+            target = directory / entry.name
+            if entry.is_dir():
+                target.symlink_to(entry)
+            elif entry.is_file():
+                shutil.copyfile(entry, target)
+                os.chmod(target, 0o600)
+    adapt_pi_settings(directory / "settings.json", context, codemode=codemode)
+    (directory / "models.json").write_text(json.dumps(config))
+
+
 def pi_command() -> list[str]:
     binary = shutil.which("pi")
     if binary is None:
@@ -245,6 +353,12 @@ def pi(
     ctx: typer.Context,
     prompt: Annotated[str | None, typer.Argument()] = None,
     no_tools: bool = False,
+    codemode: Annotated[
+        bool,
+        typer.Option(
+            help="Keep Pi's codemode tool enabled (disabled by default for local models)."
+        ),
+    ] = False,
     max_len: MaxLen = 131072,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
@@ -256,23 +370,25 @@ def pi(
     command = pi_command()
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mega-decode"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    source = pi_agent_source()
+    parent = pi_overlay_parent(source)
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
-    with endpoint(selected, 0) as httpd, TemporaryDirectory() as directory:
+    with (
+        endpoint(selected, 0) as httpd,
+        TemporaryDirectory(prefix=".mega-decode-pi-", dir=parent) as directory,
+    ):
         config, level = pi_config(selected, httpd.server_port)
         model = config["providers"][selected.provider]["models"][0]
-        (Path(directory) / "models.json").write_text(json.dumps(config))
+        stage_pi_agent_dir(
+            source, Path(directory), config, context=selected.settings.max_len, codemode=codemode
+        )
         args = [
             *command,
             "--session-dir",
             str(state / "sessions"),
             "--offline",
-            "--no-extensions",
             "-e",
             str(HERE / "tok_s.ts"),
-            "--no-skills",
-            "--no-context-files",
-            "--no-themes",
-            "--no-prompt-templates",
             "--model",
             f"{selected.provider}/{model['id']}",
             "--thinking",

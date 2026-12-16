@@ -69,7 +69,7 @@ uv run --project /path/to/mega-decode --locked mega-decode --model qwen4 pi
 uv run --project /path/to/mega-decode --locked mega-decode --model glimmer pi
 ```
 
-- The launcher starts its own model server on a fresh loopback port and connects Pi with a temporary configuration — no separate `serve` process needed.
+- The launcher starts its own model server on a fresh loopback port and runs Pi with your default Pi config (`PI_CODING_AGENT_DIR` or `~/.pi/agent`) in a temporary overlay — keeping mutable files like `settings.json` isolated from your real config, clamping oversized compaction reserves to the server's cache, disabling `codemode` by default (pass `--codemode` to keep it), replacing `models.json` for the local server, and loading the `tok_s.ts` latency and decode-speed extension. No separate `serve` process is needed.
 - Interactive sessions and `serve.log` live under `$XDG_STATE_HOME/mega-decode` (default `~/.local/state/mega-decode`).
 - Exit Pi to release the GPU (an in-flight prefill may need to finish first).
 

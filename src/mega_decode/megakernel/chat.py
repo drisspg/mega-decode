@@ -607,9 +607,11 @@ def prepare(chat: Chat, sampling: Sampling):
     """Prepare the family's prompt kernels and its decode graph before accepting requests."""
     sampling = check_sampling(sampling)
     compile_kernels(chat.model.backend.kernels())
-    with console.status("warming up prefill and decode"):
+    start = time.perf_counter()
+    with console.status("warming up prefill") as status:
         chat.cached = []  # warm-up overwrites real cache rows
         logits = chat.model.warm_prefill()
+        status.update("warming up decode")
         if logits is not None and sampling.temperature > 0:
             # Warm the full-vocab seed even with a shortlist. This extra draw must not
             # advance the RNG beyond what the original decoder warm-up already consumed.
@@ -617,6 +619,7 @@ def prepare(chat: Chat, sampling: Sampling):
                 sample(logits, sampling)
         chat.decoder(sampling)
         torch.cuda.synchronize(chat.pos.device)
+    console.print(f"[dim]warmed up prefill and decode in {time.perf_counter() - start:.1f} s[/]")
 
 
 def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, sampling: Sampling):

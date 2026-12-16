@@ -117,3 +117,37 @@ def test_incremental_prefill_keeps_the_retry_block(monkeypatch, k, new, remainin
     expected_features = expected[:, None].expand_as(draft).clone()
     expected_features[start:end] += torch.tensor(visits)
     assert torch.equal(draft, expected_features)
+
+
+@torch.no_grad()
+@pytest.mark.usefixtures("requires_sm100_or_sm121")
+def test_warm_prefill_flex_attend_avoids_recompiles():
+    """Warming zero-prefix and cached-prefix chunks of ``WARM_CHUNK`` tokens prevents
+    FlexAttention recompiles on real prompt chunk sizes."""
+    from mega_decode.inkling.prefill_attention import flex_attend
+
+    torch._dynamo.reset()
+    device = torch.device("cuda")
+    h, kv, d, extent = 24, 8, 128, 1024
+    cache_k = torch.randn(kv, 4096, d, device=device, dtype=torch.bfloat16)
+    cache_v = torch.randn(kv, 4096, d, device=device, dtype=torch.bfloat16)
+
+    def call(start: int, q_len: int, full: bool) -> torch.Tensor:
+        first = 0 if full else max(0, start - extent + 1)
+        span = slice(first, start + q_len)
+        q = torch.randn(q_len, h, d, device=device, dtype=torch.bfloat16).transpose(0, 1)
+        rel = torch.randn(q_len, h, extent, device=device, dtype=torch.bfloat16).transpose(0, 1)
+        sinks = torch.randn(q_len, h, device=device, dtype=torch.bfloat16).transpose(0, 1)[
+            ..., None
+        ]
+        return flex_attend(q, cache_k[:, span], cache_v[:, span], rel, sinks, full, None)
+
+    warm = prefill.WARM_CHUNK
+    for full in (False, True):
+        call(0, warm, full)
+        call(warm, warm, full)
+    with torch.compiler.set_stance("fail_on_recompile"):
+        for start, q_len in ((0, 508), (1500, 508), (0, 1388), (1388, 1388)):
+            for full in (False, True):
+                out = call(start, q_len, full)
+                assert out.shape == (h, q_len, d) and out.isfinite().all()

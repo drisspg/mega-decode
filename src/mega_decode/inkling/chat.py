@@ -481,8 +481,16 @@ class InklingChatModel:
     def prompt_ids(self, messages: list[dict]) -> list[int]:
         return ref.chat_prompt_ids(self.tokenizer, messages, self.effort)
 
-    def warm_prefill(self) -> None:
-        """Verify-block kernels are precompiled with decode; parallel prefill compiles on demand."""
+    def warm_prefill(self) -> torch.Tensor | None:
+        """Warm parallel prefill's compiled Torch ops before the first long prompt; verify-block
+        kernels are precompiled with decode."""
+        if not (isinstance(self.backend, MegakernelSpec) and self.backend.parallel_prefill):
+            return None
+        from mega_decode.inkling.prefill import MIN_PREFILL, warm_prefill
+
+        if self.max_len < MIN_PREFILL:
+            return None
+        return warm_prefill(self.backend)
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         if isinstance(self.backend, EpochLimitedBackend):
