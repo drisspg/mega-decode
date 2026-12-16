@@ -80,9 +80,13 @@ class NVFP4:
             raise ValueError("NVFP4 activations and weights must share a device")
         y = x.new_empty((m, n))
         bm = 16 if m <= 16 else 64
-        # For short blocks, a 512-wide tile reads a full 32-byte sector of scales per
-        # weight row. Narrow N to keep the stage small and expose more parallelism.
-        if m <= 16 and k % 512 == 0:
+        if m <= 16 and (n, k) == (202_048, 6656):
+            # The vocabulary already fills the grid at N64. Reuse X across more
+            # words and halve K to keep more CTAs resident.
+            bn, bk, warps, stages = 64, 256, 4, 3
+        elif m <= 16 and k % 512 == 0:
+            # For smaller grids expose more parallelism and read a full 32-byte
+            # sector of scales per weight row.
             bn, bk, warps, stages = 16, 512, 2, 4
         else:
             bn, bk, warps, stages = 64, 128, 4, 3
