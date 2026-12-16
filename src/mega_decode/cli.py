@@ -7,8 +7,10 @@ HTTP and Pi ignore per-request sampling fields; set them here at startup.
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 from contextlib import redirect_stderr
 from functools import partial
 from http.server import HTTPServer
@@ -348,6 +350,34 @@ def pi_command() -> list[str]:
     return [node, binary]
 
 
+TURN_LOG = re.compile(r"(\d+) tokens in ([0-9.]+) s")
+
+
+def print_session_decode_summary(log_path: Path, start_offset: int) -> None:
+    """Print this session's server-side prefill/decode lines and overall tok/s after Pi exits."""
+    try:
+        with log_path.open("r", encoding="utf-8", errors="replace") as f:
+            f.seek(start_offset)
+            lines = [line.strip() for line in f if line.strip()]
+    except OSError:
+        return
+    if not lines:
+        return
+    tokens, seconds, turns = 0, 0.0, 0
+    for line in lines:
+        print(line, file=sys.stderr)
+        if match := TURN_LOG.search(line):
+            turns += 1
+            tokens += int(match[1])
+            seconds += float(match[2])
+    if turns and seconds > 0:
+        print(
+            f"session: {turns} turn{'s' * (turns != 1)}, {tokens} tokens in {seconds:.2f} s "
+            f"({tokens / seconds:.0f} tok/s)",
+            file=sys.stderr,
+        )
+
+
 @app.command()
 def pi(
     ctx: typer.Context,
@@ -399,15 +429,21 @@ def pi(
         if prompt is not None:
             args.extend(["--no-session", "--print", "--", prompt])
         httpd.timeout = 0.25
+        log_path = state / "serve.log"
         with (
-            (state / "serve.log").open("a", buffering=1) as log,
+            log_path.open("a", buffering=1) as log,
             redirect_stderr(log),
             subprocess.Popen(args, env={**os.environ, "PI_CODING_AGENT_DIR": directory}) as client,
         ):
+            start_offset = log.tell()
             try:
                 while client.poll() is None:
                     httpd.handle_request()
+            except KeyboardInterrupt:
+                pass
             finally:
                 if client.poll() is None:
                     client.terminate()
+        if prompt is None:
+            print_session_decode_summary(log_path, start_offset)
         raise typer.Exit(client.returncode)

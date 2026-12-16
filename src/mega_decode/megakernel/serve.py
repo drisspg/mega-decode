@@ -250,9 +250,12 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
                 server.remember(body, ids, reply.tokens, message)
             else:  # a cut reply may end inside a tool call the client will not run
                 server.echo = None
+            rate = (
+                f" ({len(reply.tokens) / reply.decode_s:.0f} tok/s)" if reply.decode_s > 0 else ""
+            )
             print(
                 f"prompt {len(ids)} ({cached} cached, prefill {reply.prefill_s:.2f} s), "
-                f"{len(reply.tokens)} tokens in {reply.decode_s:.2f} s",
+                f"{len(reply.tokens)} tokens in {reply.decode_s:.2f} s{rate}",
                 file=sys.stderr,
             )
 
