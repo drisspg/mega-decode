@@ -280,7 +280,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_inkling_chat.py::test_server_stream_and_prompt_reuse[done]",
         "tests/test_megakernel_serve.py::test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo",
         "tests/test_megakernel_serve.py::test_disconnect_mid_reply_stops_decoding",
-        "tests/test_glimmer_serve.py::test_disconnect_replays_only_last_prompt_token",
+        "tests/test_glimmer_serve.py::test_disconnect_replays_the_final_prefill_chunk",
         "tests/test_megakernel_chat.py::test_callback_can_switch_streams_between_token_readbacks",
         "tests/test_inkling_prefill.py::test_incremental_prefill_keeps_the_retry_block",
         "tests/test_inkling_chat.py::test_secondary_prefill_uses_weight_device",

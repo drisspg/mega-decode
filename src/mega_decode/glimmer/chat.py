@@ -127,6 +127,11 @@ class GlimmerChatModel:
     def use_long(self, long: bool) -> None:
         self.target.layers.split = long
 
+    @property
+    def prefill_chunk(self) -> int:
+        """``prefill`` feeds a prompt suffix in pieces of this many tokens from its start."""
+        return CHUNK
+
     @torch.no_grad()
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         from . import ref

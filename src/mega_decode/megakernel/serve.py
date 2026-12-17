@@ -106,6 +106,11 @@ class Server(ABC):
         """Recover a disconnected request. Without a snapshot, rebuild on the next prefill."""
         self.chat.cached = []
 
+    def refeed_final_chunk(self, ids: list[int], prefilled: int, chunk: int) -> None:
+        """Uncache the final piece of a prompt whose ``prefilled`` new tokens were fed in
+        ``chunk``-token pieces counted from the cached prefix, so the next prefill refeeds it."""
+        self.chat.cached = ids[: -((prefilled - 1) % chunk + 1)]
+
     def prompt_ids(self, body: dict) -> list[int]:
         ids = self.render(body, template_messages(body["messages"]), generation_prompt=True)
         return self.echo.restore(ids) if self.echo else ids
