@@ -133,13 +133,27 @@ def test_fp8_requires_e4m3_storage():
         modelopt.FP8(codes, torch.ones(()), torch.ones(()))
 
 
+def nvfp4_values(projection: modelopt.NVFP4) -> torch.Tensor:
+    """Decode the nibbles and per-group scales in FP64, before the global scale."""
+    weight = projection.weight
+    table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64, device=weight.device)
+    codes = torch.stack((weight & 15, weight >> 4), dim=-1).flatten(1).long()
+    values = torch.cat((table, -table))[codes]
+    return values * projection.weight_scale.double().repeat_interleave(16, dim=1)
+
+
+def assert_projection_accuracy(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    # Allow one BF16 rounding unit per row, including FP32 dot error.
+    error = (actual - expected).abs()
+    eps = torch.finfo(torch.bfloat16).eps
+    assert (error.norm(dim=-1) <= eps * expected.norm(dim=-1)).all()
+    assert (error.amax(dim=-1) <= eps * expected.abs().amax(dim=-1)).all()
+
+
 def test_projection_rounding_and_saturation(weights):
     head = weights.lm_head
     assert isinstance(head, modelopt.NVFP4)
-    table = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float64, device="cuda")
-    codes = torch.stack((head.weight & 15, head.weight >> 4), dim=-1).flatten(1).long()
-    values = torch.cat((table, -table))[codes]
-    w = values * head.weight_scale.double().repeat_interleave(16, dim=1)
+    w = nvfp4_values(head)
     # One-hot rows isolate both nibbles and every block scale with no reduction error.
     identity = torch.eye(128, device="cuda", dtype=torch.bfloat16)
     torch.testing.assert_close(
@@ -152,25 +166,34 @@ def test_projection_rounding_and_saturation(weights):
         a = (x.float() / q.input_scale).clamp(-448, 448).to(torch.float8_e4m3fn)
         fp8 = (a.double() @ q.weight.double().T) * q.input_scale * q.weight_scale
         fp4 = (x.double() @ w.T) * head.weight_scale_2
-        for actual, expected in ((q.linear(x), fp8), (head.linear(x), fp4)):
-            # Allow one BF16 rounding unit per row, including FP32 dot error.
-            error = (actual - expected).abs()
-            eps = torch.finfo(torch.bfloat16).eps
-            assert (error.norm(dim=-1) <= eps * expected.norm(dim=-1)).all()
-            assert (error.amax(dim=-1) <= eps * expected.abs().amax(dim=-1)).all()
+        assert_projection_accuracy(q.linear(x), fp8)
+        assert_projection_accuracy(head.linear(x), fp4)
 
 
-def test_short_blocks_match_prefill_across_scale_tiles(weights):
+# Both seeds failed the old bitwise comparison across the 16/17-row boundary on GB200.
+@pytest.mark.parametrize("seed", [39, 55])
+def test_short_blocks_and_prefill_across_scale_tiles(requires_sm100_or_sm121, seed):
+    """Speculation verifies a fixed-width block, not a slice of a longer prefill.
+    On SM100 the short and prefill tiles use mma.sync and tcgen05.mma respectively;
+    their FP32 dot products can round differently even before the global scale.
+    """
     # Exercise multiple 512-column tiles, including the first and last scale in each.
+    rng = torch.Generator(device="cuda").manual_seed(seed)
     wide = modelopt.NVFP4(
-        torch.randint(256, (64, 512), dtype=torch.uint8, device="cuda"),
-        torch.rand(64, 64, device="cuda").to(torch.float8_e4m3fn),
-        weights.lm_head.weight_scale_2,
+        torch.randint(256, (64, 512), dtype=torch.uint8, device="cuda", generator=rng),
+        torch.rand(64, 64, device="cuda", generator=rng).to(torch.float8_e4m3fn),
+        torch.tensor(0.013, device="cuda"),
     )
-    x = torch.randn(17, 1024, dtype=torch.bfloat16, device="cuda")
-    expected = wide.linear(x)
-    for rows in (1, 15, 16):
-        torch.testing.assert_close(wide.linear(x[:rows]), expected[:rows], rtol=0, atol=0)
+    x = torch.randn(17, 1024, dtype=torch.bfloat16, device="cuda", generator=rng)
+    expected = (x.double() @ nvfp4_values(wide).T) * wide.weight_scale_2
+    for rows in (1, 15, 16, 17):
+        actual = wide.linear(x[:rows])
+        assert_projection_accuracy(actual, expected[:rows])
+        if rows > 1:
+            # Replacing a rejected suffix at fixed width must not change the prefix.
+            changed = x[:rows].clone()
+            changed[-1].fill_(torch.nan)
+            torch.testing.assert_close(wide.linear(changed)[:-1], actual[:-1], rtol=0, atol=0)
 
 
 @torch.no_grad()
