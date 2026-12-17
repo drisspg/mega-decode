@@ -20,7 +20,7 @@ from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_leaves
 from transformers import MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
 
-from mega_decode.glimmer import commit_kv, heads, packing
+from mega_decode.glimmer import commit_kv, head_sm100, heads, modelopt, packing
 from mega_decode.glimmer import layer as glimmer_layer
 from mega_decode.glimmer import mlp as glimmer_mlp
 from mega_decode.glimmer import ref as glimmer_ref
@@ -328,6 +328,7 @@ def compiler(monkeypatch):
 
     def compile_tvm_ffi(op, *args, gpu_arch="sm_121a", **kwargs):
         compiled.append((type(op).__name__, gpu_arch))
+        return lambda *_: None
 
     class Unrecorded:
         def __getitem__(self, options):
@@ -335,7 +336,14 @@ def compiler(monkeypatch):
                 f"a compile bypassed the recorder, its target unchecked: {options}"
             )
 
-    for module in (glimmer_layer, glimmer_mlp, inkling_head, inkling_msg, code_prefetch):
+    for module in (
+        glimmer_layer,
+        glimmer_mlp,
+        head_sm100,
+        inkling_head,
+        inkling_msg,
+        code_prefetch,
+    ):
         monkeypatch.setattr(module, "compile_tvm_ffi", compile_tvm_ffi)
     monkeypatch.setattr(cute, "compile", Unrecorded())
     monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")
@@ -350,6 +358,29 @@ def compiler(monkeypatch):
     yield compile_cold
     for fn in compilers:
         fn.cache_clear()
+
+
+@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
+    gpus_apart, sms, compiler, monkeypatch
+):
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+    c = glimmer_ref.MuseGlimmerTextConfig()
+    with torch.device(GPU0):
+        weight = modelopt.NVFP4(
+            torch.empty(c.vocab_size, c.hidden_size // 2, dtype=torch.uint8),
+            torch.empty(c.vocab_size, c.hidden_size // 16, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+        )
+        x = torch.empty(16, c.hidden_size, dtype=torch.bfloat16)
+    with on_gpu1():
+        head = head_sm100.VocabHead(weight, c)
+        assert compiler(head.kernels()) == [("HeadKernel", "sm_100a")] * 2
+        logits, ids = head(x), head(x, greedy=True)
+    assert head.ctas == sms and set(gpus_apart) == {GPU0}
+    assert misplaced(head) == {}
+    assert logits.device == ids.device == GPU0
 
 
 def glimmer_target_layer(packed: bool = True):

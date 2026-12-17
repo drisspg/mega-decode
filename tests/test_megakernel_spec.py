@@ -395,6 +395,31 @@ def test_device_accept_matches_host_reference(graph, temperature, compile_accept
 
 
 @needs_cuda
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_fused_target_is_only_used_for_greedy(temperature):
+    class Target(ScriptedTarget):
+        def __call__(self, tokens, pos):
+            assert temperature > 0, "greedy verification must not materialize logits"
+            return super().__call__(tokens, pos)
+
+        def greedy(self, tokens, pos):
+            assert temperature == 0
+            positions = pos + torch.arange(self.tokens, device=pos.device)
+            return target_next(tokens, positions), positions.view(-1, 1, 1).float()
+
+    target = Target(4)
+    drafter = ScriptedDrafter(4, [2], 64)
+    step = SpecStep(target, drafter, compile_accept=True, greedy_target=target.greedy)
+    token = torch.tensor([11], device="cuda")
+    pos = torch.tensor([40], device="cuda", dtype=torch.int32)
+    out = token.new_empty(5)
+    step(token, pos, out, Sampling(temperature))
+    _, expected = reference_steps(11, 40, [2], 1)
+    assert out[:4].tolist() == [3, *expected]
+    assert (token.item(), pos.item(), drafter.last.item()) == (expected[-1], 43, 43)
+
+
+@needs_cuda
 def test_chunked_verify_argmax_ties_padding_and_nans():
     logits = torch.full((4, 1027), -torch.inf, device="cuda")
     logits[0, [3, 511, 512]] = 1  # equal winners in the same and adjacent chunks
@@ -407,7 +432,7 @@ def test_chunked_verify_argmax_ties_padding_and_nans():
     out = torch.empty(5, dtype=torch.long, device="cuda")
     offsets = torch.arange(1, 5, device="cuda")
     accept = torch.compile(accept_drafts, fullgraph=True)
-    accept(logits, verified[:-1], token, pos, out, offsets, split=True)
+    accept(verified[:-1], token, pos, out, offsets, logits=logits, split=True)
     assert out.tolist() == [4, 3, 600, 1026, 0]
     assert (token.item(), pos.item()) == (0, 4)
 

@@ -7,7 +7,9 @@ import torch
 import torch.nn.functional as F
 
 from . import heads, ref
+from .head_sm100 import VocabHead
 from .layer import Layers
+from .modelopt import NVFP4
 
 
 class Target:
@@ -22,16 +24,24 @@ class Target:
         self.fast_head = heads.supported(
             self.layers.op.fixed_tokens, tokens, weights.lm_head
         ) and bool(weights.config.final_logit_softcapping)
+        self.vocab = (
+            VocabHead(weights.lm_head, weights.config)
+            if self.fast_head and isinstance(weights.lm_head, NVFP4)
+            else None
+        )
 
     def kernels(self) -> list[tuple]:
-        return self.layers.kernels()
+        return self.layers.kernels() + (self.vocab.kernels() if self.vocab is not None else [])
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         logits, _ = self(token, pos)
         return logits[0]
 
     @torch.no_grad()
-    def __call__(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def __call__(
+        self, ids: torch.Tensor, pos: torch.Tensor, *, greedy: bool = False
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        assert not greedy or self.vocab is not None
         w = self.weights
         eps = w.config.rms_norm_eps
         if self.fast_head:
@@ -40,5 +50,8 @@ class Target:
             embedding, rms_norm, softcap = F.embedding, ref.rms_norm, ref.softcap
         x = rms_norm(embedding(ids, w.embed), eps)
         features = self.layers(x, pos.long())
-        raw = ref.linear(rms_norm(x, eps, w.norm), w.lm_head)
+        x = rms_norm(x, eps, w.norm)
+        if greedy:
+            return self.vocab(x, greedy=True), features
+        raw = self.vocab(x) if self.vocab is not None else ref.linear(x, w.lm_head)
         return softcap(raw, w.config.output_multiplier, w.config.final_logit_softcapping), features

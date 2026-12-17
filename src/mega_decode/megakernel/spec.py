@@ -21,6 +21,7 @@ block rewrites them. A target with state that is not (short-convolution rings, r
 bounds ``k`` by how far that state can rewind (see ``mega_decode.qwen4.spec``).
 """
 
+from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -144,9 +145,21 @@ def split_argmax(logits: torch.Tensor) -> torch.Tensor:
     return (lanes.gather(1, tiles) + chunk * tiles).flatten()
 
 
-def accept_drafts(logits, drafts, token, pos, out, offsets, *, split: bool):
-    """Write the target's greedy tokens and advance by the first mismatch (or the whole block)."""
-    verified = split_argmax(logits) if split else logits.argmax(-1)
+def accept_drafts(
+    drafts: torch.Tensor,
+    token: torch.Tensor,
+    pos: torch.Tensor,
+    out: torch.Tensor,
+    offsets: torch.Tensor,
+    *,
+    logits: torch.Tensor | None = None,
+    split: bool = False,
+    verified: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Accept from target logits or directly from a fused verifier's vector of token IDs."""
+    if verified is None:
+        assert logits is not None
+        verified = split_argmax(logits) if split else logits.argmax(-1)
     count, _ = greedy_prefix(drafts, verified, offsets)
     last = count - 1
     out[0].copy_(count)
@@ -165,16 +178,27 @@ class SpecStep:
     sync. The first step builds the block's position offsets on ``pos``'s device, since
     ``TargetBlock`` names none, and later steps reuse them, so it refuses stream capture there:
     run it eagerly before capturing one, as ``capture_graph``'s warm-up does.
-    ``compile_accept=True`` compiles greedy acceptance with a chunked vocabulary argmax;
-    positive temperatures require a sampling drafter and use rejection sampling instead."""
+    ``compile_accept=True`` compiles greedy acceptance with a chunked vocabulary argmax.
+    An optional ``greedy_target`` implements the same block forward but returns the int64
+    argmax IDs in place of the logits. Positive temperatures always use ``target`` and
+    require a sampling drafter for rejection sampling."""
 
-    def __init__(self, target: TargetBlock, drafter: DraftModel, *, compile_accept: bool = False):
+    def __init__(
+        self,
+        target: TargetBlock,
+        drafter: DraftModel,
+        *,
+        compile_accept: bool = False,
+        greedy_target: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+        | None = None,
+    ):
         if target.tokens < 2 or drafter.num_drafts != target.tokens - 1:
             raise ValueError(
                 f"a block of {target.tokens} tokens needs >= 2 tokens and {target.tokens - 1} "
                 f"drafts, got {drafter.num_drafts}"
             )
         self.target, self.drafter = target, drafter
+        self.greedy_target = greedy_target
         self.tokens_per_step = target.tokens
         self.offsets: torch.Tensor | None = None
         self.split = compile_accept
@@ -204,10 +228,17 @@ class SpecStep:
             drafts, q = self.drafter.sample(token, anchor_pos, sampling)
         else:
             drafts = self.drafter.propose(token, anchor_pos)
-        logits, features = self.target(torch.cat([token.reshape(1), drafts]), anchor_pos)
+        ids = torch.cat([token.reshape(1), drafts])
         if sampling.temperature > 0:
+            logits, features = self.target(ids, anchor_pos)
             accept = sampling_region(accept_sampled, logits, sampling)
             accepted = accept(logits, drafts, q, token, pos, out, sampling)
+        elif self.greedy_target is not None:
+            verified, features = self.greedy_target(ids, anchor_pos)
+            accepted = self.accept(drafts, token, pos, out, offsets, verified=verified)
         else:
-            accepted = self.accept(logits, drafts, token, pos, out, offsets, split=self.split)
+            logits, features = self.target(ids, anchor_pos)
+            accepted = self.accept(
+                drafts, token, pos, out, offsets, logits=logits, split=self.split
+            )
         self.drafter.commit(features, positions, last=accepted)

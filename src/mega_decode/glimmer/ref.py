@@ -424,6 +424,7 @@ class ReferenceTarget:
     """Unfused CUDA verifier for SpecStep. The caller reserves room for the full block."""
 
     fast_head = False
+    vocab = None
 
     def kernels(self) -> list[tuple]:
         return []

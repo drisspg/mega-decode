@@ -1,0 +1,379 @@
+"""Glimmer's SM100 NVFP4 vocabulary projection for a full DFlash block.
+
+A CTA streams consecutive 128-word tiles. Four warpgroups take turns
+expanding one K128 panel of checkpoint codes into BF16 tensor memory.
+The MMA warp computes W[128,6656] @ X[16,6656].T in ascending K, with
+FP32 accumulation. Each epilogue lane owns one word across all 16 tokens.
+For greedy verification, reduce scores in registers rather than writing
+202,048 logits per token. Sampling uses the identical MMA with a BF16 store.
+"""
+
+from dataclasses import dataclass
+
+import cutlass
+import cutlass.utils.blackwell_helpers as sm100
+import torch
+from attn_gym.warpdrive import (
+    Consumer,
+    Instance,
+    Local,
+    Producer,
+    Ring,
+    Sharing,
+    SmemPlan,
+    StageView,
+    Tma,
+    Tmem,
+    TmemPlan,
+    Umma,
+    Warps,
+    WarpSpecialized,
+    role,
+)
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+from cuda.bindings import driver as cuda
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, cute
+from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
+
+from mega_decode.glimmer import ref
+from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
+from mega_decode.megakernel.constants import EVICT_FIRST
+from mega_decode.megakernel.launch import device_gpu_arch
+from mega_decode.megakernel.quant_gemv import nvfp4_k64
+from mega_decode.megakernel.regmath import load_frag
+from mega_decode.megakernel.ring import tma_atom, tma_partition
+
+M, T, K = TILE = (128, 16, 128)
+TILES = (VOCAB + M - 1) // M
+STEPS = H // K
+CODES = (M, K // 4)  # Four codes per BF16 storage element.
+SCALES = (M, 16)  # A 16-byte TMA row spans two K128 panels.
+
+
+def _code_layout(*stages):
+    # A 64-byte row per lane, swizzled across the shared banks.
+    layout = cute.make_ordered_layout((*CODES, *stages), order=(1, 0, 2) if stages else (1, 0))
+    return cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, layout)
+
+
+@dataclass(frozen=True)
+class Params:
+    start: Int32
+    end: Int32
+    codes: tuple
+    scales: tuple
+    b_atom: cute.CopyAtom
+    b_tiles: cute.Tensor
+    b_dest: StageView
+    b_frag: StageView
+    mma: cute.TiledMma
+    acc: cute.Tensor
+    acc_layout: cute.Layout
+    scale: cute.Tensor
+    keys: cute.Tensor
+    out: cute.Tensor
+
+
+class HeadKernel(WarpSpecialized):
+    def __init__(self, ctas: int, greedy: bool):
+        self.ctas, self.greedy = ctas, greedy
+        assert (TILES + ctas - 1) // ctas * M <= 65536  # 16-bit local word indices
+        self.smem_plan = SmemPlan()
+        codes = self.smem_plan.buffer("Codes", BFloat16, align=512)
+        scales = self.smem_plan.buffer("Scales", Uint8, align=128)
+        b = self.smem_plan.buffer("B", BFloat16, align=1024)
+        self.raw = Ring(
+            16,
+            Tma(M * (K // 2 + SCALES[1])),
+            Warps,
+            consumer_sharing=Sharing.ROUND_ROBIN,
+            buffer={"Codes": codes, "Scales": scales},
+        )
+        self.decoded = Ring(
+            4, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
+        )
+        self.b = Ring(8, Tma(T * K * 2), Umma, buffer={"B": b})
+        self.acc = Ring(2, Umma, Warps, release_fence="tmem_load")
+        self.tmem_plan = (
+            TmemPlan().region("Decoded", K // 2, self.decoded.n).region("Acc", T, self.acc.n)
+        )
+
+    def get_name(self) -> str:
+        mode = "argmax" if self.greedy else "logits"
+        return f"glimmer_head_w4a16_{mode}_{self.ctas}"
+
+    @role(warps=4, regs=56)
+    @cute.jit
+    def load_weights(self, p: Params, *, raw: Producer):
+        wa, wt = p.codes
+        sa, st = p.scales
+        for tile in cutlass.range(p.start, p.end, unroll=1):
+            for k in cutlass.range(STEPS, unroll=1):
+                with raw.produce() as h:
+                    wd, wg = tma_partition(wa, h.data["Codes"], wt, CODES)
+                    sd, sg = tma_partition(sa, h.data["Scales"], st, SCALES)
+                    cute.copy(
+                        wa,
+                        wg[None, tile, k],
+                        wd,
+                        tma_bar_ptr=h.barrier,
+                        cache_policy=Int64(EVICT_FIRST),
+                    )
+                    cute.copy(sa, sg[None, tile, k // 2], sd, tma_bar_ptr=h.barrier)
+        return raw
+
+    @role(warps=5, regs=56)
+    @cute.jit
+    def load_activations(self, p: Params, *, b: Producer):
+        b = b.views(B=p.b_dest)
+        for tile in cutlass.range(p.start, p.end, unroll=1):
+            for k in cutlass.range(STEPS, unroll=1):
+                with b.produce() as h:
+                    cute.copy(p.b_atom, p.b_tiles[None, 0, k], h.view("B"), tma_bar_ptr=h.barrier)
+        return b
+
+    @role(warps=[range(i, i + 4) for i in (8, 12, 16, 20)], regs=88, shared_body=True)
+    @cute.jit
+    def decode(
+        self,
+        p: Params,
+        *,
+        raw: Consumer,
+        decoded: Producer,
+        me: Local,
+        group: Instance,
+        tmem: Tmem,
+    ):
+        # A K128 panel fills 64 TMEM columns with two 32-column stores.
+        layout = cute.make_layout(
+            (M, K // 4, 2, self.decoded.n), stride=(1 << 16, 1, K // 4, K // 2)
+        )
+        target = cute.make_tensor(tmem.ptr("Decoded"), layout)
+        store = tcgen05.St32x32bOp(tcgen05.Repetition.x32, tcgen05.Unpack.NONE)
+        copy = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(store, Float32), target[None, None, 0, 0]
+        )
+        part = copy.get_slice(me.tid)
+        shape = part.partition_S(cute.make_identity_tensor((M, K // 4))).shape
+        # Each group always owns the same slot. 52 K panels per tile
+        # make the slot's parity select the same half of each scale row.
+        count = (p.end - p.start) * (STEPS // self.decoded.n)
+        for j in cutlass.range(count, unroll=1):
+            with raw.consume() as packed, decoded.produce() as ready:
+                row = packed.data["Codes"][me.tid, None]
+                scales = cute.recast_tensor(packed.data["Scales"][me.tid, None], Int32)
+                for side in cutlass.range_constexpr(2):
+                    words = [
+                        cute.recast_tensor(load_frag(row, side * 16 + offset, 8), Int32)
+                        for offset in (0, 8)
+                    ]
+                    sf = scales[2 * (group % 2) + side]
+                    regs = nvfp4_k64(words, sf, shape)
+                    dst = target[None, None, side, ready.index]
+                    cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+        return raw, decoded
+
+    @role(warps=6, regs=56)
+    @cute.jit
+    def mma(self, p: Params, *, decoded: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
+        # make_fragment_A places the BF16 operand at column zero, the first
+        # region in the TMEM plan. Each column holds two BF16 weights.
+        shape = p.mma.partition_shape_A((M, K))
+        weights = p.mma.make_fragment_A(
+            cute.make_tensor(tmem.base, cute.make_layout(cute.append(shape, self.decoded.n)))
+        )
+        accs = cute.make_tensor(tmem.ptr("Acc"), p.acc_layout)
+        b = b.views(B=p.b_frag)
+        for tile in cutlass.range(p.start, p.end, unroll=1):
+            with acc.produce() as h:
+                dst = accs[None, None, None, h.index]
+                for k in cutlass.range(STEPS, unroll=1):
+                    with decoded.consume() as a, b.consume() as x:
+                        for d in cutlass.range_constexpr(K // 16):
+                            issue = p.mma.with_()
+                            issue.set(tcgen05.Field.ACCUMULATE, (k != 0) | (d != 0))
+                            cute.gemm(
+                                issue,
+                                dst,
+                                weights[None, None, d, a.index],
+                                x.view("B", None, None, d),
+                                dst,
+                            )
+        return decoded, b, acc
+
+    @role(warps=range(4), regs=72)
+    @cute.jit
+    def finish(self, p: Params, *, acc: Consumer, tmem: Tmem, me: Local):
+        load = tcgen05.Ld32x32bOp(tcgen05.Repetition.x16)
+        part = tcgen05.make_tmem_copy(cute.make_copy_atom(load, Float32), p.acc).get_slice(me.tid)
+        accs = cute.make_tensor(tmem.ptr("Acc"), p.acc_layout)
+        shape = part.partition_D(cute.make_identity_tensor(p.acc.shape)).shape
+        best = cute.make_rmem_tensor(T, Int32)
+        best.fill(Int32(-2147483648))
+        scale = p.scale[0]
+        for tile in cutlass.range(p.start, p.end, unroll=1):
+            with acc.consume() as h:
+                src = part.partition_S(accs[None, None, None, h.index])
+                values = cute.make_rmem_tensor(shape, Float32)
+                cute.copy(part, src, values)
+            word = tile * M + me.tid
+            if word < VOCAB:
+                raw = cute.make_rmem_tensor(shape, BFloat16)
+                raw.store((values.load() * scale).to(BFloat16))
+                if cutlass.const_expr(self.greedy):
+                    bits = cute.recast_tensor(raw, Uint16)
+                    offset = word - p.start * M
+                    for i in cutlass.range_constexpr(T):
+                        key = p.keys[Int32(bits[i])] - offset
+                        best[i] = cutlass.max(best[i], key)
+                else:
+                    for i in cutlass.range_constexpr(T):
+                        p.out[i, word] = raw[i]
+        if cutlass.const_expr(self.greedy):
+            for i in cutlass.range_constexpr(T):
+                winner = cute.arch.warp_redux_sync(best[i], "max")
+                if me.lane == 0:
+                    p.out[i, cute.arch.block_idx()[0], me.warp] = winner
+        return acc
+
+    @cute.kernel
+    def kernel(self, mma, codes, scales, b_atom, bx, b_layout, scale, keys, out):
+        self.begin_roles(
+            layouts={
+                "Codes": _code_layout(self.raw.n),
+                "Scales": cute.make_ordered_layout((*SCALES, self.raw.n), order=(1, 0, 2)),
+                "B": b_layout,
+            }
+        )
+        b = self.buffer("B")
+        g = cute.local_tile(bx, TILE, (None, None, None), proj=(None, 1, 1))
+        bd, bg = tma_partition_tiles(b_atom, b, mma.get_slice(0).partition_B(g))
+        shape = mma.partition_shape_C((M, T))
+        cta = cute.arch.block_idx()[0]
+        self.run_roles(
+            Params(
+                cta * TILES // self.ctas,
+                (cta + 1) * TILES // self.ctas,
+                codes,
+                scales,
+                b_atom,
+                bg,
+                StageView(bd, axis=1),
+                StageView(mma.make_fragment_B(b), axis=3),
+                mma,
+                mma.make_fragment_C(shape),
+                mma.make_fragment_C(cute.append(shape, self.acc.n)).layout,
+                scale,
+                keys,
+                out,
+            )
+        )
+
+    @cute.jit
+    def __call__(
+        self,
+        x: cute.Tensor,
+        w: cute.Tensor,
+        scales: cute.Tensor,
+        scale: cute.Tensor,
+        keys: cute.Tensor,
+        out: cute.Tensor,
+        stream: cuda.CUstream,
+    ):
+        mma = cute.make_tiled_mma(
+            tcgen05.MmaF16BF16Op(
+                BFloat16,
+                Float32,
+                (M, T, 16),
+                tcgen05.CtaGroup.ONE,
+                tcgen05.OperandSource.TMEM,
+                OperandMajorMode.K,
+                OperandMajorMode.K,
+            )
+        )
+        b_layout = sm100.make_smem_layout_b(mma, TILE, BFloat16, self.b.n)
+        op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
+        b_atom, bx = cute.nvgpu.make_tiled_tma_atom_B(
+            op, x, cute.select(b_layout, mode=[0, 1, 2]), TILE, mma
+        )
+        codes = cpasync.make_tiled_tma_atom(op, w, _code_layout(), CODES)
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel(
+            mma, codes, tma_atom(scales, SCALES), b_atom, bx, b_layout, scale, keys, out
+        ).launch(
+            **self.launch_config(grid=(self.ctas, 1, 1)),
+            stream=stream,
+        )
+
+
+@jit_cache
+def compile_head(op: HeadKernel, gpu_arch: str):
+    return compile_tvm_ffi(
+        op,
+        make_fake_compact_tensor(BFloat16, (cute.sym_int(), H)),
+        make_fake_compact_tensor(BFloat16, (VOCAB, H // 4)),
+        make_fake_compact_tensor(Uint8, (VOCAB, H // 16)),
+        make_fake_compact_tensor(Float32, (1,), assumed_align=4),
+        make_fake_compact_tensor(Int32, (65536,)),
+        make_fake_compact_tensor(Int32, (T, op.ctas, 4))
+        if op.greedy
+        else make_fake_compact_tensor(BFloat16, (T, VOCAB)),
+        gpu_arch=gpu_arch,
+    )
+
+
+def greedy_keys(config: ref.MuseGlimmerTextConfig | None, device: torch.device) -> torch.Tensor:
+    """Order all BF16 encodings by draft score or the target's four softcap roundings."""
+    scores = torch.arange(65536, device=device).short().view(torch.bfloat16)
+    if config is not None:
+        scores = ref.softcap(
+            scores, config.output_multiplier, config.final_logit_softcapping
+        ).bfloat16()
+    bits = scores.view(torch.int16).int()
+    ordered = torch.where(bits < 0, -(bits & 0x7FFF), bits)
+    # NaNs win, +/-0 tie. The low half counts down from 65535 so earlier
+    # words win a tie within the CTA's contiguous slice of the vocabulary.
+    return (ordered.masked_fill_(scores.isnan(), 0x7FFF) << 16) | 0xFFFF
+
+
+def _winners(partials: torch.Tensor) -> torch.Tensor:
+    # Max over four warps of each CTA, then first CTA with the maximum score.
+    keys = partials.amax(-1)
+    tiles = (keys >> 16).argmax(-1, keepdim=True)
+    offsets = ~keys.gather(1, tiles) & 0xFFFF
+    return (tiles * TILES // keys.shape[-1] * M + offsets).flatten()
+
+
+class VocabHead:
+    """The same projection feeds full logits for sampling or split argmax for greedy."""
+
+    def __init__(self, head: NVFP4, config: ref.MuseGlimmerTextConfig | None = None):
+        device = self.device = head.weight.device
+        self.arch = device_gpu_arch(device)
+        self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
+        self.ops = tuple(
+            HeadKernel.get_or_build(self.ctas, greedy, alias_check="strict")
+            for greedy in (False, True)
+        )
+        self.weights = (
+            head.weight.view(torch.bfloat16),
+            head.weight_scale.view(torch.uint8),
+            head.weight_scale_2.view(1),
+        )
+        self.keys = greedy_keys(config, device)
+        self.reduce = torch.compile(_winners, fullgraph=True)
+
+    def kernels(self) -> list[tuple]:
+        return [(compile_head, op, self.arch) for op in self.ops]
+
+    def __call__(self, x: torch.Tensor, *, greedy: bool = False) -> torch.Tensor:
+        assert x.shape in ((T, H), (T - 1, H)) and x.dtype == torch.bfloat16 and x.is_contiguous()
+        assert x.device == self.device and x.data_ptr() % 16 == 0
+        out = (
+            x.new_empty((T, self.ctas, 4), dtype=torch.int32)
+            if greedy
+            else x.new_empty((T, VOCAB))
+        )
+        compile_head(self.ops[greedy], self.arch)(x, *self.weights, self.keys, out)
+        return (self.reduce(out) if greedy else out)[: len(x)]

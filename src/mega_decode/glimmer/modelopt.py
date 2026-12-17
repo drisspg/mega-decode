@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+VOCAB, H = 202_048, 6656
+
 
 @triton.jit
 def _w4a16(
@@ -56,20 +58,24 @@ class NVFP4:
     weight_scale_2: torch.Tensor
 
     def __post_init__(self):
-        w, blocks, scale = self.weight, self.weight_scale, self.weight_scale_2
+        w = self.weight
         if w.ndim != 2 or w.shape[0] % 64 or w.shape[1] % 64:
             raise ValueError("NVFP4 requires complete 64 x 128 weight tiles")
-        if (
-            w.dtype != torch.uint8
-            or blocks.dtype != torch.float8_e4m3fn
-            or blocks.shape != (w.shape[0], w.shape[1] // 8)
-            or scale.dtype != torch.float32
-            or scale.ndim != 0
-            or not w.is_contiguous()
-            or not blocks.is_contiguous()
-            or not w.device == blocks.device == scale.device
-        ):
+        if not self.has_valid_storage():
             raise ValueError("expected contiguous NVFP4 codes and matching scales on one device")
+
+    def has_valid_storage(self) -> bool:
+        w, blocks, scale = self.weight, self.weight_scale, self.weight_scale_2
+        return (
+            w.dtype == torch.uint8
+            and blocks.dtype == torch.float8_e4m3fn
+            and blocks.shape == (w.shape[0], w.shape[1] // 8)
+            and scale.dtype == torch.float32
+            and scale.ndim == 0
+            and w.is_contiguous()
+            and blocks.is_contiguous()
+            and w.device == blocks.device == scale.device
+        )
 
     def linear(self, x: torch.Tensor) -> torch.Tensor:
         m, k = x.shape
@@ -80,7 +86,7 @@ class NVFP4:
             raise ValueError("NVFP4 activations and weights must share a device")
         y = x.new_empty((m, n))
         bm = 16 if m <= 16 else 64
-        if m <= 16 and (n, k) == (202_048, 6656):
+        if m <= 16 and (n, k) == (VOCAB, H):
             # The vocabulary already fills the grid at N64. Reuse X across more
             # words and halve K to keep more CTAs resident.
             bn, bk, warps, stages = 64, 256, 4, 3

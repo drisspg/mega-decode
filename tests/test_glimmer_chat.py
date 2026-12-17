@@ -261,7 +261,9 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(monkeypatch, 
     monkeypatch.setattr(
         runner,
         "Target",
-        lambda weights, cache, *_: SimpleNamespace(cache=cache, tokens=16, fast_head=False),
+        lambda weights, cache, *_: SimpleNamespace(
+            cache=cache, tokens=16, fast_head=False, vocab=None
+        ),
     )
     monkeypatch.setattr(chat, "SpecStep", lambda target, drafter, **_: None)
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)

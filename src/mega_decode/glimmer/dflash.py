@@ -15,6 +15,7 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
 from mega_decode.megakernel.sampling import Sampling, sample_logits
 
 from . import ref
+from .modelopt import NVFP4
 
 
 def _argmax(raw: torch.Tensor) -> torch.Tensor:
@@ -73,6 +74,7 @@ class ReferenceDFlash:
         self.model = model.to(device).eval()
         self.embed, self.lm_head = weights.embed, weights.lm_head
         self._embedding, self._norm, self._argmax = F.embedding, self.model.norm, _argmax
+        self.vocab = None  # Only DFlash can fuse NVFP4 projection and greedy selection.
         self.num_drafts = tokens - 1
         self.offsets = torch.arange(config.block_size, device=device)
         self.masks = torch.full((config.block_size - 1,), config.mask_token_id, device=device)
@@ -158,17 +160,23 @@ class ReferenceDFlash:
         return x
 
     @torch.no_grad()
-    def _project(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    def _project(
+        self, anchor: torch.Tensor, pos: torch.Tensor, *, greedy: bool = False
+    ) -> torch.Tensor:
         """Denoise [anchor, mask, ...] once; only the requested masks need the LM head."""
         x = self._embedding(torch.cat((anchor.reshape(1), self.masks)), self.embed)
         x = self._denoise(x, pos.reshape(1))
-        return ref.linear(self._norm(x[1 : 1 + self.num_drafts]), self.lm_head)
+        x = self._norm(x[1 : 1 + self.num_drafts])
+        if self.vocab is not None:
+            return self.vocab(x, greedy=greedy)
+        raw = ref.linear(x, self.lm_head)
+        return self._argmax(raw) if greedy else raw
 
     def logits(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return self._project(anchor, pos).float()
 
     def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
-        return self._argmax(self._project(anchor, pos))
+        return self._project(anchor, pos, greedy=True)
 
     def sample(
         self, anchor: torch.Tensor, pos: torch.Tensor, sampling: Sampling
@@ -183,6 +191,7 @@ class DFlash(ReferenceDFlash):
     def _init_layers(self, config, device):
         from . import heads
         from .commit_kv import CommitKV
+        from .head_sm100 import VocabHead
         from .layer import Layers
         from .mlp import CommitContext
 
@@ -195,10 +204,14 @@ class DFlash(ReferenceDFlash):
             self._norm = partial(
                 heads.rms_norm, eps=config.rms_norm_eps, weight=self.model.norm.weight
             )
-            self._argmax = torch.compile(heads.draft_argmax, fullgraph=True)
+            if isinstance(self.lm_head, NVFP4):
+                self.vocab = VocabHead(self.lm_head)
+            else:
+                self._argmax = torch.compile(heads.draft_argmax, fullgraph=True)
 
     def kernels(self):
-        return self.layers.kernels() + self.context.kernels() + self.kv.kernels()
+        calls = self.layers.kernels() + self.context.kernels() + self.kv.kernels()
+        return calls + (self.vocab.kernels() if self.vocab is not None else [])
 
     def commit(
         self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None

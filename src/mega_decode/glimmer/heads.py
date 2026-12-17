@@ -1,7 +1,7 @@
 """Embedding, RMSNorm, softcap and greedy draft selection for Glimmer's B200 T16 block.
 
-Keep both vocabulary projections in F.linear. The fused RMSNorm uses one CTA per
-row but preserves ATen's FP32 reduction order and each model's BF16 rounding.
+Both BF16 and NVFP4 vocabulary projections share the fused RMSNorm. It uses one
+CTA per row but preserves ATen's FP32 reduction order and each model's BF16 rounding.
 """
 
 import torch
@@ -9,16 +9,24 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from mega_decode.glimmer.modelopt import Projection
+from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H, Projection
 from mega_decode.megakernel.spec import split_argmax
 
 
 def supported(fixed_tokens: int | None, tokens: int, lm_head: Projection) -> bool:
     # A shorter verifier still sends all 16 noise rows through the assistant layers.
+    if not fixed_tokens == tokens == 16:
+        return False
+    if isinstance(lm_head, NVFP4):
+        return (
+            lm_head.weight.shape == (VOCAB, H // 2)
+            and lm_head.has_valid_storage()
+            and lm_head.weight.data_ptr() % 16 == 0
+            and lm_head.weight_scale.data_ptr() % 16 == 0
+        )
     return (
-        fixed_tokens == tokens == 16
-        and isinstance(lm_head, torch.Tensor)
-        and lm_head.shape == (202_048, 6656)
+        isinstance(lm_head, torch.Tensor)
+        and lm_head.shape == (VOCAB, H)
         and lm_head.dtype == torch.bfloat16
     )
 
@@ -68,7 +76,7 @@ def _rms_norm(X, Weight, Out, eps, H: tl.constexpr, DRAFT: tl.constexpr):
 def rms_norm(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:
     """Normalize the 15 assistant mask rows or the 16 target rows."""
     rows, h = x.shape
-    assert rows in (15, 16) and h == 6656 and x.dtype == torch.bfloat16 and x.is_contiguous()
+    assert rows in (15, 16) and h == H and x.dtype == torch.bfloat16 and x.is_contiguous()
     assert weight is None or (weight.shape == (h,) and weight.is_contiguous())
     out = torch.empty_like(x)
     with torch.cuda.device(x.device):

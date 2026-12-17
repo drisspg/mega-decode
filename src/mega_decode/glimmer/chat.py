@@ -63,10 +63,17 @@ class Speculative:
 
     def __init__(self, target, drafter):
         self.tokens_per_step = target.tokens
-        self.decode = SpecStep(target, drafter, compile_accept=target.fast_head)
+        self.decode = SpecStep(
+            target,
+            drafter,
+            compile_accept=target.fast_head,
+            greedy_target=partial(target, greedy=True) if target.vocab is not None else None,
+        )
 
     def kernels(self) -> list[tuple]:
-        return self.decode.target.kernels() + self.decode.drafter.kernels()
+        # The target and drafter share both NVFP4 vocabulary kernels.
+        calls = self.decode.target.kernels() + self.decode.drafter.kernels()
+        return list(dict.fromkeys(calls))
 
 
 class GlimmerChatModel:

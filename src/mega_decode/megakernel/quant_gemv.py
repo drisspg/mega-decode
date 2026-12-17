@@ -169,6 +169,19 @@ def nvfp4_scale(scales, r: int, *, loc=None, ip=None) -> Int32:
     return Int32(out[0])
 
 
+@cute.jit
+def nvfp4_k64(words: list[cute.Tensor], scales: Int32, shape: cutlass.Constexpr) -> cute.Tensor:
+    """Expand two 128-bit code fragments and four E4M3 scales into 32 BF16 pairs."""
+    regs = cute.make_rmem_tensor(shape, Int32)
+    for u in cutlass.range_constexpr(4):
+        scale = nvfp4_scale(scales, u)
+        for v in cutlass.range_constexpr(2):
+            values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
+            for n in cutlass.range_constexpr(4):
+                regs[u * 8 + v * 4 + n] = values[n]
+    return regs
+
+
 def mx_scale(byte) -> Int32:
     """bf16x2 ``2 ** (s - 127)`` twice for the MXFP8 scale byte ``byte`` = s (s >= 1): s in
     each half's exponent field."""
