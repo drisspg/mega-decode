@@ -27,7 +27,6 @@ from mega_decode.inkling import ref as inkling_ref
 from mega_decode.inkling.head_kernel import InklingHeadKernel
 from mega_decode.inkling.spec import BLOCK_TOKENS
 from mega_decode.megakernel.formats import BF16, MXFP8, NVFP4
-from mega_decode.megakernel.launch import device_smem_bytes
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import geometry, mtp, ple_kernel, visit_kernel
 from mega_decode.qwen4 import ref as qwen4_ref
@@ -60,7 +59,7 @@ def inkling(arch: str, sms: int) -> Iterator[tuple]:
     )
     cache = inkling_ref.InklingCache.empty(c, 1024, device=META)
     draft = dspark.random_weights(dspark.DSparkConfig(), c.vocab_size, c.vocab_size, device=META)
-    smem = device_smem_bytes(META)
+    smem = torch.cuda.get_device_properties(META).shared_memory_per_block_optin
     with (
         patch.object(inkling_chat, "load_dspark_weights", return_value=draft),
         # The test builder constructs BF16-exact gate and router weights. Their equality
@@ -86,7 +85,7 @@ def inkling(arch: str, sms: int) -> Iterator[tuple]:
             for fmt, full, messages in product((NVFP4, MXFP8), (False, True), (False, True)):
                 # Both the dequantized and the packed checkpoints quantize activations.
                 for storage, native in ((BF16, False), (fmt, False), (fmt, True)):
-                    if native and (tokens == 1 or not megakernel.supports_tcgen05(arch)):
+                    if native and (tokens == 1 or arch != "sm_100a"):
                         continue
                     op = megakernel.visit_kernel_for(
                         c,

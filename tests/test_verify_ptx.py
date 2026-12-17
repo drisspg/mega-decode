@@ -9,6 +9,7 @@ from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel, compile_head_kernel
 from mega_decode.inkling.multi_tc_kernel import InklingMultiTcVisitKernel
 from mega_decode.inkling.visit_kernel import InklingVisitKernel
+from mega_decode.megakernel.constants import SMEM_BYTES
 from mega_decode.qwen4.tma_mlp import TmaMlpKernel
 from mega_decode.qwen4.visit_kernel import IndexedVisitKernel
 from tools.verify.ptx import diff
@@ -27,7 +28,7 @@ def test_diff_pairs_by_identity_not_digest_or_position():
 
 
 def test_same_symbol_preserves_both_production_precisions_but_rejects_checked_builds():
-    head = InklingHeadKernel(2304, 200058, 1e-6, 30.0)
+    head = InklingHeadKernel(2304, 200058, 1e-6, 30.0, smem_bytes=SMEM_BYTES)
     fp32 = head.with_settings(fp32_lm_head=True)
     assert head.get_name() == fp32.get_name()
 
