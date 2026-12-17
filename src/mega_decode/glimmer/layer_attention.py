@@ -32,7 +32,7 @@ from mega_decode.megakernel.flash_tile import (
     tile_layout,
     tile_scores,
 )
-from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
+from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit, pv_words
 from mega_decode.megakernel.regmath import (
     bf16_round,
     group_reduce,
@@ -175,18 +175,11 @@ def online_softmax(scores, high, maximum, denom):
 
 
 @cute.jit
-def _accumulate(acc, values, probs, scale, c):
-    # P is already in the B operand's layout. As in Qwen4's value_mma, lane
-    # (g, c) now owns heads 2c and 2c+1, hence the shuffles of the row scales.
+def accumulate_pv(acc, values, probs, scale, c):
+    """Rescale the online numerator for both heads before each channel pair's MMA."""
     scales = [cute.arch.shuffle_sync(scale, offset=4 * (2 * c + e)) for e in range(2)]
-    for j in cutlass.range_constexpr(8):
-        words = []
-        for b in cutlass.range_constexpr(2):
-            for m in cutlass.range_constexpr(2):
-                pair = cute.make_rmem_tensor((2,), BFloat16)
-                for e in cutlass.range_constexpr(2):
-                    pair[e] = values[2 * b + e][m][j]
-                words.append(cute.recast_tensor(pair, Int32)[0])
+    for j in cutlass.range_constexpr(len(acc)):
+        words = pv_words(lambda b, m, e, j=j: values[2 * b + e][m][j])
         partial = [acc[j][x] * scales[x % 2] for x in range(4)]
         acc[j] = mma_bf16(partial, words, probs)
     return acc
@@ -382,7 +375,7 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             for cache in (keys, values):
                 cute.arch.prefetch((cache[ahead, None].iterator + col).llvm_ptr, cache_level="L2")
             probs, maximum, denom, scale = _probabilities(query, k, base, end, c, maximum, denom)
-            acc = _accumulate(acc, v, probs, scale, c)
+            acc = accumulate_pv(acc, v, probs, scale, c)
 
         if cutlass.const_expr(db is not None):
             _merge(

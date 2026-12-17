@@ -37,7 +37,7 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row, reduce_tile
-from mega_decode.megakernel.multi_gemv import finish, mma_bf16, mma_unit
+from mega_decode.megakernel.multi_gemv import finish, mma_bf16, mma_unit, pv_words
 from mega_decode.megakernel.regmath import (
     cta_reduce,
     group_sum,
@@ -403,8 +403,11 @@ class IndexedRows:
                 self.ready(p.inodes, node, epoch, me)
 
     @cute.jit
-    def normalize_scores(self, p, head, n, me):
+    def normalize_scores(self, p, head, n, epoch, me):
         """The staged softmax tree, tiled so DRAM does not serve three dependent warp scans."""
+        self.wait_for(
+            p.iflags, F_QK + (head // GQA) * QK_CHUNKS, cute.ceil_div(n, QK_CHUNK), epoch, me
+        )
         scores = cute.make_rmem_tensor((ATTN_ROUNDS,), Float32)
         maximum = Float32(-Float32.inf)
         for r in cutlass.range_constexpr(ATTN_ROUNDS):
@@ -435,6 +438,7 @@ class IndexedRows:
                 i = r * COMPUTE_THREADS + me.tid
                 if i < n:
                     p.iprob[head, i] = BFloat16(scores[r] / denom)
+        self.ready(p.iflags, F_SOFTMAX + head, epoch, me)
 
     @cute.jit
     def group_for_tile(self, p, row0, n, count):
@@ -512,6 +516,27 @@ class IndexedRows:
             self.value_mma(p, tile, split, kvh, n, me)
 
     @cute.jit
+    def value_tile(self, p, split, kvh, n, count, epoch, me):
+        if split * SPLIT < n:
+            self.wait_for(p.iflags, F_SOFTMAX + kvh * GQA, GQA, epoch, me)
+            # Acquiring softmax transitively orders selection and the live KV append.
+            # With no resident V tile, gather only the selected rows again.
+            row0 = split * SPLIT + me.warp * GROUP
+            gid = self.group_for_tile(p, row0, n, count)
+            tile = cute.make_tensor(p.xs.iterator, cute.make_layout((SPLIT, DIM), stride=(DIM, 1)))
+            for j in cutlass.range_constexpr(GROUP):
+                frag = cute.make_rmem_tensor((8,), BFloat16)
+                frag.fill(0)
+                if (gid >= 0) & (row0 + j < n):
+                    frag = load_frag(p.ivcache[kvh, gid * GROUP + j, None], me.lane * 8, 8)
+                cute.autovec_copy(
+                    frag, cute.local_tile(tile[me.warp * GROUP + j, None], (8,), (me.lane,))
+                )
+            self.csync.sync()
+            self.value_mma(p, tile, split, kvh, n, me)
+            self.ready(p.iflags, F_PV + kvh * SPLITS + split, epoch, me)
+
+    @cute.jit
     def value_mma(self, p, tile, split, kvh, n, me):
         """Two m16n8k16s reduce 32 selected bf16 probabilities against each V stripe."""
         start = split * SPLIT
@@ -534,21 +559,18 @@ class IndexedRows:
             d0 = (h * COMPUTE_WARPS + me.warp) * 16 + g
             acc = [Float32(0.0)] * 4
             for k in cutlass.range_constexpr(2):
-                words = []
-                for j in cutlass.range_constexpr(2):
-                    for m in cutlass.range_constexpr(2):
-                        pair = cute.make_rmem_tensor((2,), BFloat16)
-                        for e in cutlass.range_constexpr(2):
-                            pair[e] = tile[k * 16 + j * 8 + 2 * c + e, d0 + m * 8]
-                        words.append(cute.recast_tensor(pair, Int32)[0])
+                words = pv_words(
+                    lambda b, m, e, k=k, d0=d0: tile[k * 16 + 8 * b + 2 * c + e, d0 + 8 * m]
+                )
                 acc = mma_bf16(acc, words, probs[k])
             for m in cutlass.range_constexpr(2):
                 for j in cutlass.range_constexpr(2):
                     p.ipartial[kvh * GQA + 2 * c + j, split, d0 + 8 * m] = acc[2 * m + j]
 
     @cute.jit
-    def gate_stripe(self, p, head, stripe, n, me):
+    def gate_stripe(self, p, head, stripe, n, epoch, me):
         """Two lanes fetch alternate splits of each column, then sum in ascending split order."""
+        self.wait_for(p.iflags, F_PV + (head // GQA) * SPLITS, cute.ceil_div(n, SPLIT), epoch, me)
         cols = GATE_COLS // COMPUTE_WARPS
         groups = 32 // cols
         col = me.warp * cols + me.lane % cols
@@ -568,6 +590,7 @@ class IndexedRows:
         if me.lane < cols:
             i = head * DIM + d
             p.igated[i] = sigmoid_gate_bf16(total, p.igate[i])
+        self.ready(p.iflags, F_GATE + head * (DIM // GATE_COLS) + stripe, epoch, me)
 
     @cute.jit
     def output_projection(self, p, w, part, epoch, me):
@@ -608,36 +631,11 @@ class IndexedRows:
                 self.score_tile(p, a, b, n, count, epoch, me, True)
                 self.ready(p.iflags, F_PV + b * SPLITS + a, epoch, me)
         elif op == SOFTMAX:
-            self.wait_for(
-                p.iflags, F_QK + (a // GQA) * QK_CHUNKS, cute.ceil_div(n, QK_CHUNK), epoch, me
-            )
-            self.normalize_scores(p, a, n, me)
-            self.ready(p.iflags, F_SOFTMAX + a, epoch, me)
+            self.normalize_scores(p, a, n, epoch, me)
         elif op == PV:
-            if a * SPLIT < n:
-                self.wait_for(p.iflags, F_SOFTMAX + b * GQA, GQA, epoch, me)
-                # Acquiring softmax transitively orders selection and the live KV append.
-                # With no resident V tile, gather only the selected rows again.
-                row0 = a * SPLIT + me.warp * GROUP
-                gid = self.group_for_tile(p, row0, n, count)
-                tile = cute.make_tensor(
-                    p.xs.iterator, cute.make_layout((SPLIT, DIM), stride=(DIM, 1))
-                )
-                for j in cutlass.range_constexpr(GROUP):
-                    frag = cute.make_rmem_tensor((8,), BFloat16)
-                    frag.fill(0)
-                    if (gid >= 0) & (row0 + j < n):
-                        frag = load_frag(p.ivcache[b, gid * GROUP + j, None], me.lane * 8, 8)
-                    cute.autovec_copy(
-                        frag, cute.local_tile(tile[me.warp * GROUP + j, None], (8,), (me.lane,))
-                    )
-                self.csync.sync()
-                self.value_mma(p, tile, a, b, n, me)
-                self.ready(p.iflags, F_PV + b * SPLITS + a, epoch, me)
+            self.value_tile(p, a, b, n, count, epoch, me)
         elif op == GATE:
-            self.wait_for(p.iflags, F_PV + (a // GQA) * SPLITS, cute.ceil_div(n, SPLIT), epoch, me)
-            self.gate_stripe(p, a, b, n, me)
-            self.ready(p.iflags, F_GATE + a * (DIM // GATE_COLS) + b, epoch, me)
+            self.gate_stripe(p, a, b, n, epoch, me)
         elif op == OPROJ:
             value, row, w = self.output_projection(p, w, b, epoch, me)
             if owns_row(me.lane):

@@ -34,6 +34,8 @@ units in one phase use disjoint banks. Rows past the tokens present point at any
 columns of the result are discarded.
 """
 
+from collections.abc import Callable
+
 import cutlass
 from cutlass import BFloat16, Float32, Int32, cute
 from cutlass.cute.nvgpu.warp import LdMatrix8x8x16bOp
@@ -105,6 +107,20 @@ def mma_unit(acc, a0, a1, b):
     """The two MMAs of one unit: A rows g, g + 8 (``a0``, ``a1``: 4 words each), B ``b``."""
     acc = mma_bf16(acc, (a0[0], a1[0], a0[1], a1[1]), (b[0], b[1]))
     return mma_bf16(acc, (a0[2], a1[2], a0[3], a1[3]), (b[2], b[3]))
+
+
+def pv_words(value_at: Callable[[int, int, int], BFloat16]) -> list[Int32]:
+    """Pack the A operand of VᵀPᵀ. For lane (g, c), value_at(b, m, e) reads the BF16
+    at key 8b + 2c + e and the channel for MMA row g + 8m.
+    """
+    words = []
+    for b in range(2):
+        for m in range(2):
+            pair = cute.make_rmem_tensor((2,), BFloat16)
+            for e in range(2):
+                pair[e] = value_at(b, m, e)
+            words.append(cute.recast_tensor(pair, Int32)[0])
+    return words
 
 
 @cute.jit

@@ -242,19 +242,9 @@ def _pv(scores, i, values, col, base, end, g, c, maximum, denom, acc):
     for j in cutlass.range_constexpr(4):
         high = cute.arch.fmax(high, s[j])
     probs, high, denom, scale = layer_attention.online_softmax(s, high, maximum, denom)
-    # Lane (g, c) now owns heads 2c and 2c+1. The two MMAs interleave four
-    # adjacent channels: row g holds channels 0,1 and row g+8 holds 2,3.
-    scales = [cute.arch.shuffle_sync(scale, offset=4 * (2 * c + e)) for e in range(2)]
-    for j in cutlass.range_constexpr(2):
-        words = []
-        for b in cutlass.range_constexpr(2):
-            for m in cutlass.range_constexpr(2):
-                pair = cute.make_rmem_tensor((2,), BFloat16)
-                for e in cutlass.range_constexpr(2):
-                    pair[e] = v[2 * b + e][2 * m + j]
-                words.append(cute.recast_tensor(pair, Int32)[0])
-        partial = [acc[j][x] * scales[x % 2] for x in range(4)]
-        acc[j] = mma_bf16(partial, words, probs)
+    # Interleave four adjacent channels: MMA row g holds 0,1 and row g+8 holds 2,3.
+    halves = [[cute.local_tile(row, (2,), (m,)) for m in range(2)] for row in v]
+    acc = layer_attention.accumulate_pv(acc, halves, probs, scale, c)
     return high, denom, acc
 
 

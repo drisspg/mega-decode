@@ -15,7 +15,6 @@ from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
 from mega_decode.megakernel.constants import MMA_N, ROWS, STRICT_CHECKS, TILE_K
-from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.qwen4 import common, geometry
 from mega_decode.qwen4 import indexed_half as ix
@@ -23,7 +22,6 @@ from mega_decode.qwen4 import tma_block_common as bc
 from mega_decode.qwen4.indexed_attn_kernel import (
     BUDGET,
     DIM,
-    GQA,
     GROUP,
     HEADS,
     KV_HEADS,
@@ -220,36 +218,11 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
                     self.wait_for(v.iflags, ix.F_APPEND + HEADS + b, 1, p.epoch, me)
                 self.score_tile(v, a, b, n, count, p.epoch, me, False)
         elif op == ix.SOFTMAX:
-            self.wait_for(
-                v.iflags, ix.F_QK + (a // GQA) * ix.QK_CHUNKS, cute.ceil_div(n, SPLIT), p.epoch, me
-            )
-            self.normalize_scores(v, a, n, me)
-            self.ready(v.iflags, ix.F_SOFTMAX + a, p.epoch, me)
+            self.normalize_scores(v, a, n, p.epoch, me)
         elif op == ix.PV:
-            if a * SPLIT < n:
-                self.wait_for(v.iflags, ix.F_SOFTMAX + b * GQA, GQA, p.epoch, me)
-                row0 = a * SPLIT + me.warp * GROUP
-                gid = self.group_for_tile(v, row0, n, count)
-                tile = cute.make_tensor(
-                    v.xs.iterator, cute.make_layout((SPLIT, DIM), stride=(DIM, 1))
-                )
-                for j in cutlass.range_constexpr(GROUP):
-                    frag = cute.make_rmem_tensor((8,), BFloat16)
-                    frag.fill(0)
-                    if (gid >= 0) & (row0 + j < n):
-                        frag = load_frag(p.ivcache[b, gid * GROUP + j, None], me.lane * 8, 8)
-                    cute.autovec_copy(
-                        frag, cute.local_tile(tile[me.warp * GROUP + j, None], (8,), (me.lane,))
-                    )
-                self.sync.sync()
-                self.value_mma(v, tile, a, b, n, me)
-                self.ready(v.iflags, ix.F_PV + b * SPLITS + a, p.epoch, me)
+            self.value_tile(v, a, b, n, count, p.epoch, me)
         elif op == ix.GATE:
-            self.wait_for(
-                v.iflags, ix.F_PV + (a // GQA) * SPLITS, cute.ceil_div(n, SPLIT), p.epoch, me
-            )
-            self.gate_stripe(v, a, b, n, me)
-            self.ready(v.iflags, ix.F_GATE + a * (DIM // ix.GATE_COLS) + b, p.epoch, me)
+            self.gate_stripe(v, a, b, n, p.epoch, me)
 
     @cute.jit
     def compute_body(self, p, w, op, a, b, count, me):
