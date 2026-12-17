@@ -1,0 +1,143 @@
+"""FlashAttention steps over K/V tiles staged in shared memory, with warp MMA.
+
+A CTA's threads copy key tiles into shared memory with cp.async. Each warp keeps 16 query rows in registers as A operands and streams a tile through
+``tile_scores`` (16 x 128 @ 128 x tile), the caller's logits, ``softmax_row`` and
+``tile_accumulate`` (16 x tile @ tile x 128), all on ``mma.sync.m16n8k16``, so both
+SM100 and SM121 run it. Lane (g, c) owns rows g and g + 8 and columns 2c and 2c + 1
+of each 8-column strip: four lanes reduce a row, and pairs of adjacent score strips
+become the A registers of the second product without a shuffle.
+
+The caller owns the mask, logit scale (or ``prescale``, which ``softmax_row`` fuses into
+its max scan), sink and rounding of the output. Probabilities are rounded to bf16 for
+the second product; statistics and outputs stay in fp32.
+"""
+
+import cutlass
+from cutlass import BFloat16, Float32, Int32, cute
+from cutlass.cute.nvgpu.cpasync import CopyG2SOp
+
+from .act_quant import pack_bf16x2
+from .constants import HEAD_DIM
+from .multi_gemv import ldmatrix_x4, mma_bf16
+from .regmath import group_reduce, group_sum, load_frag
+
+CHUNKS = HEAD_DIM // 8  # 16-byte chunks per row
+
+
+def tile_layout(rows: int) -> cute.Layout:
+    """Shared-memory layout of ``rows`` bf16 rows of one head: (8, chunk, row).
+
+    The layout omits the swizzle: ``stage_rows`` and ``tile_matrix`` XOR each chunk with
+    ``row % 8``, and any other writer of the tile must apply the same XOR.
+    """
+    return cute.make_layout((8, CHUNKS, rows))
+
+
+@cute.jit
+def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
+    """Issue cp.async copies of rows ``first ..`` of ``src`` (row, HEAD_DIM) into ``dst``.
+
+    Needs ``first < end``. Rows from ``end`` on replicate the last valid row: zero
+    probabilities do not neutralize NaN padding in V. Each 16-byte chunk is XORed with
+    ``row % 8`` so ldmatrix hits distinct bank groups. The caller commits the group.
+    """
+    atom = cute.make_copy_atom(CopyG2SOp(), BFloat16, num_bits_per_copy=128)
+    rows = dst.shape[2]
+    if cutlass.const_expr(threads % CHUNKS or rows * CHUNKS % threads):
+        raise ValueError(f"{threads} threads cannot evenly copy {rows} rows of {CHUNKS} chunks")
+    for i in cutlass.range(rows * CHUNKS // threads, unroll=4):
+        row = i * (threads // CHUNKS) + tid // CHUNKS
+        col = tid % CHUNKS
+        src_row = src[cutlass.min(first + row, end - 1), None]
+        vec = cute.local_tile(src_row, (8,), (col,))
+        dest = dst[None, col ^ (row & 7), row]
+        if (vec.iterator.toint() & 15) == 0:
+            cute.copy(atom, cute.make_tensor(vec.iterator.align(16), vec.layout), dest)
+        else:
+            cute.autovec_copy(vec, dest)
+
+
+@cute.jit
+def tile_matrix(tile, row, col, lane, trans: cutlass.Constexpr):
+    """Four 8x8 quadrants of a 16x16 matrix, top/bottom of the left then right half."""
+    r = row + lane % 16
+    c = col // 8 + lane // 16
+    return ldmatrix_x4(tile[None, c ^ (lane & 7), r], trans)
+
+
+@cute.jit
+def query_words(row_g, row_g8, lane):
+    """A registers of query rows g and g + 8 (1-D, HEAD_DIM bf16) for each 16-dim step."""
+    c = lane % 4
+    words = []
+    for k in cutlass.range_constexpr(HEAD_DIM // 16):
+        step = []
+        for half in cutlass.range_constexpr(2):
+            for row in (row_g, row_g8):
+                pair = load_frag(row, 16 * k + 8 * half + 2 * c, 2)
+                step.append(cute.recast_tensor(pair, Int32)[0])
+        words.append(step)
+    return words
+
+
+@cute.jit
+def tile_scores(q, keys, lane):
+    """Raw fp32 scores of the warp's 16 rows against a staged key tile: [strip][4]."""
+    tile = keys.shape[2]
+    scores = [[Float32(0.0)] * 4 for _ in range(tile // 8)]
+    for k in cutlass.range_constexpr(HEAD_DIM // 16):
+        a = [q[k][j] for j in range(4)]
+        for n in cutlass.range_constexpr(tile // 16):
+            b = tile_matrix(keys, 16 * n, 16 * k, lane, False)
+            for j in cutlass.range_constexpr(2):
+                scores[2 * n + j] = mma_bf16(scores[2 * n + j], a, (b[j], b[j + 2]))
+    return scores
+
+
+@cute.jit
+def softmax_row(logits, h: cutlass.Constexpr, maximum, total, out, probs,
+                prescale: cutlass.Constexpr = None):  # fmt: skip
+    """Fold the logits (2, strips) of row ``g + 8 h`` in log2 units into its statistics.
+
+    ``prescale`` first multiplies each logit in place. Rescale the row's fp32 outputs and
+    write its bf16 probabilities into the A registers ``probs`` (strips // 2, 4).
+    ``maximum[h]`` must start finite (a sink or ``attention.EMPTY_MAX``): from ``-inf``, a
+    fully masked tile gives ``exp2(-inf - -inf)``, which is NaN.
+    """
+    strips = logits.shape[1]
+    mx = maximum[h]
+    for n in cutlass.range_constexpr(strips):
+        for j in cutlass.range_constexpr(2):
+            if cutlass.const_expr(prescale is not None):
+                logits[j, n] *= prescale
+            mx = cute.arch.fmax(mx, logits[j, n])
+    mx = group_reduce(cute.arch.fmax, mx, 4)
+    alpha = cute.math.exp2(maximum[h] - mx)
+    part = Float32(0.0)
+    for n in cutlass.range_constexpr(strips):
+        p0 = cute.math.exp2(logits[0, n] - mx)
+        p1 = cute.math.exp2(logits[1, n] - mx)
+        probs[n // 2, 2 * (n % 2) + h] = pack_bf16x2(p0, p1)
+        part = part + (p0 + p1)
+    maximum[h] = mx
+    total[h] = total[h] * alpha + group_sum(part, 4)
+    for n in cutlass.range_constexpr(out.shape[0]):
+        for j in cutlass.range_constexpr(2):
+            out[n, 2 * h + j] *= alpha
+
+
+@cute.jit
+def tile_accumulate(probs, values, out, lane, col=0):
+    """Add probabilities (A registers) times a staged value tile to the fp32 outputs.
+
+    ``out`` (value columns // 8, 4) holds the value columns from ``col``, a multiple of 16.
+    """
+    for k in cutlass.range_constexpr(values.shape[2] // 16):
+        a = [probs[k, j] for j in range(4)]
+        for n in cutlass.range_constexpr(out.shape[0] // 2):
+            b = tile_matrix(values, 16 * k, col + 16 * n, lane, True)
+            for j in cutlass.range_constexpr(2):
+                acc = [out[2 * n + j, e] for e in range(4)]
+                acc = mma_bf16(acc, a, (b[2 * j], b[2 * j + 1]))
+                for e in cutlass.range_constexpr(4):
+                    out[2 * n + j, e] = acc[e]
