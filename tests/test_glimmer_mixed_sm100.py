@@ -1,6 +1,7 @@
 """B200 T16 replay across two different ModelOpt recipes, without a checkpoint."""
 
 from dataclasses import replace
+from math import prod
 
 import pytest
 import torch
@@ -23,7 +24,7 @@ from mega_decode.glimmer.target_sm100 import (
     TargetKernel,
     pairs,
 )
-from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
+from mega_decode.glimmer.target_sm100_quant import CODES, SCALES, W4OnlyTarget, W4Target
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
 from mega_decode.megakernel.spec import greedy_prefix
 
@@ -33,10 +34,18 @@ from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
 
 
 def w4_smem_budget(op: W4Target) -> int:
-    # SmemPlan binds layouts only at compile time and omits alignment padding
-    # from its report. Check this host budget against the captured launch below.
-    stages = sum(ring.n * ring.producer.tx_bytes for ring in (op.raw, op.b, op.w))
-    return SMEM_HEADROOM + stages + 4 * layer_attention.SPLIT_FLOATS
+    sizes = {
+        "A": op.w.n * op.w.producer.tx_bytes,
+        "B": op.b.n * op.b.producer.tx_bytes,
+        "DB": 4 * layer_attention.SPLIT_FLOATS,
+        "Codes": op.raw.n * 2 * prod(CODES) * 2,
+        "Scales": op.raw.n * 2 * prod(SCALES),
+    }
+    usage = SMEM_HEADROOM
+    for buf in op.smem_plan.buffers.values():
+        if buf.overlaps is None:
+            usage += -usage % buf.align + sizes[buf.name]
+    return usage
 
 
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
@@ -243,6 +252,11 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
     offsets = torch.arange(1, 17, device="cuda")
     ids = offsets.clone()
     pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    if oversized and recipe == "mixed":
+        # Grid rejection can trigger a retry only on a target's first eager pass.
+        full = runner.Target(weights, cache, 16, TAPS)
+        full_logits, full_features = full(ids, pos)
+        assert full.layers.ctas == FULL_CTAS
     with monkeypatch.context() as patch:
         if oversized:
             # The first recipe fits. A failure on the second must not rerun the first.
@@ -250,7 +264,12 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         warm = target(ids, pos)
     if oversized:
         assert target.layers.ctas == 136
-        torch.testing.assert_close(warm, target(ids, pos), rtol=0, atol=0)
+        # The retry ran only the second layer on 136 CTAs. Now run both on 136.
+        compact_logits, compact_features = target(ids, pos)
+        torch.testing.assert_close(warm, (compact_logits, compact_features), rtol=0, atol=0)
+        if recipe == "mixed":
+            assert torch.equal(full_logits, compact_logits)
+            assert torch.equal(full_features, compact_features)
     assert {op.ctas for _, op, _ in target.kernels()} == {target.layers.ctas}
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(graph):
@@ -265,7 +284,7 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         for i, op in zip(hits, target.layers.mixed_ops, strict=True):
             # A driver without kernel names falls back to profiler names in _graph_names.
             if isinstance(op, W4Target) and names[i] in usage:
-                assert 0 < usage[names[i]] <= w4_smem_budget(op) <= SMEM_BYTES
+                assert usage[names[i]] == w4_smem_budget(op) <= SMEM_BYTES
 
     # Accept everything, then reject a suffix across the window boundary and
     # overwrite it with a different anchor. Both oracles read the same accepted KV.
