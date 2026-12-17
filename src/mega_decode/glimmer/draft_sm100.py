@@ -8,12 +8,15 @@ warps 0..11 form three groups of four: each group projects 16 channels against
 both 8-token halves, with the same four FP32 K chains as multi_gemv.dense_tile.
 The first eight warps retain the usual RMSNorm reduction order.
 
-For draft attention one CTA owns four query heads of one token. All 12 warps
-score disjoint 16-key blocks (Q Kᵀ, reducing 128) into the projection scratch.
-Warps 0..3 each compute a 32-channel stripe of Vᵀ Pᵀ, reducing 16 keys at a
-time in the generic kernel's online softmax order. No partial outputs to merge.
+For draft attention over fewer than SPLIT_MIN_KEYS keys, one CTA owns four query
+heads of one token. All 12 warps score disjoint 16-key blocks (Q Kᵀ, reducing 128)
+into the projection scratch. Warps 0..3 each compute a 32-channel stripe of Vᵀ Pᵀ,
+reducing 16 keys at a time in the generic kernel's online softmax order. Longer
+blocks split each KV head's keys across 18 CTAs (``attend_split``), then merge each
+(token, head) row's split states in one warp (``merge_split``).
 """
 
+import math
 from dataclasses import dataclass
 
 import cutlass
@@ -37,7 +40,12 @@ from cutlass.cute.nvgpu import cpasync
 from mega_decode.glimmer import layer_attention, layer_norm
 from mega_decode.glimmer.layer_params import LayerParams, ProjectionParams
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
-from mega_decode.megakernel.attention import EMPTY_MAX, symmetric_window, window_before
+from mega_decode.megakernel.attention import (
+    EMPTY_MAX,
+    lane_scales,
+    symmetric_window,
+    window_before,
+)
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -46,6 +54,16 @@ from mega_decode.megakernel.constants import (
     LOG2E,
     MMA_N,
     TILE_K,
+)
+from mega_decode.megakernel.flash_tile import (
+    fetch_rows,
+    query_words,
+    ring_tiles,
+    softmax_row,
+    store_rows,
+    tile_accumulate,
+    tile_layout,
+    tile_scores,
 )
 from mega_decode.megakernel.multi_gemv import lane_units, mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import group_sum, load_frag, load_words16, swiglu
@@ -58,6 +76,7 @@ ROWS, WARPS = 48, 12
 QUARTERS = TILE_K // BOX
 TILE = (ROWS, BOX, QUARTERS)
 B_TILE = (TOKENS, BOX, QUARTERS)
+DB_SHAPE = (2, ROWS, MMA_N, QUARTERS, 2)  # FP32 projection exchange, reused by attention.
 # Matrix indices after the three Q/K/V projections in the layer ABI.
 OUTPUT, GATE, UP, DOWN = range(3, 7)
 NEXT_HINTS = 8
@@ -258,13 +277,15 @@ class DraftParams(LayerParams):
 
 # One counter per edge per cohort, incremented by all eight CTAs even if
 # they have no output. Only readers wait, and only for the writer cohorts.
-INPUT, PROJECTED, PREPARED, ATTENDED, RESIDUAL, FFN, ACTIVATED = range(7)
+# Every CTA may read prepared K/V; SPLIT advances only in blocks that split keys.
+INPUT, PROJECTED, PREPARED, SPLIT, ATTENDED, RESIDUAL, FFN, ACTIVATED = range(8)
 CTAS = 144  # 18 complete cohorts, enough for all output tiles in one wave.
 QKV_CTAS = sum((n * HEAD_DIM + ROWS - 1) // ROWS for n in (NQ, NKV, NKV))
 MLP_CTAS = (H + ROWS - 1) // ROWS
 EDGES = (
     (TOKENS, QKV_CTAS),
     (QKV_CTAS, CTAS),
+    (CTAS, CTAS),
     (CTAS, TOKENS * NKV),
     (TOKENS * NKV, MLP_CTAS),
     (MLP_CTAS, TOKENS),
@@ -272,6 +293,159 @@ EDGES = (
     (MLP_CTAS, MLP_CTAS),
 )
 assert len(EDGES) <= COUNTER_STRIDE and CTAS % COHORT_SIZE == 0
+
+# Split-KV attention. CTA b scores split b // NKV of KV head b % NKV for all 16 tokens,
+# streaming K/V through a ring of KV_STAGES SPLIT_TILE-key tiles in the DB buffer:
+#
+#   warp w:  tokens 4 * (w % 4) .. +3  x  the KV head's GROUP query heads  = 16 MMA rows
+#            head dims SPLIT_DIMS * (w // 4) .. +SPLIT_DIMS
+#
+# One MMA's rows belong to four tokens, so each row is masked by its own token's window.
+# The FP32 partials (PARTIAL_ROW, GROUP, TOKENS, SPLITS, NKV) are a trailing scratch.
+#
+# Follow-up: split_keys, attend_split and merge_split repeat layer_attention's split_keys,
+# attend_split and merge_splits but for where each row's key range comes from. Once the
+# target's tcgen05 split loop (TCSPLIT) lands, one loop taking per-row (lo, hi), the ring
+# depth and the tile size should serve both kernels.
+SPLITS = CTAS // NKV
+# Below this many block keys, one CTA per token and KV head finishes sooner: a synthetic
+# GB200 layer measured 155.2/156.8 us (window/split) at 512 keys, 161.7/157.8 at 1024.
+SPLIT_MIN_KEYS = 512
+SPLIT_TILE, KV_STAGES = 16, 2
+STAGED = SPLIT_TILE * HEAD_DIM // 8 // COMPUTE_THREADS  # 16-byte chunks per thread and tile.
+assert STAGED * COMPUTE_THREADS == SPLIT_TILE * HEAD_DIM // 8, "every tile row must be staged"
+ROW_TOKENS = 16 // GROUP  # Tokens per warp: 16 MMA rows of GROUP heads each.
+SPLIT_DIMS = HEAD_DIM // 2
+PARTIAL_ROW = layer_attention.PARTIAL_ROW
+PARTIAL_WIDTH = PARTIAL_ROW * NQ * SPLITS * 2  # BF16 columns of TOKENS scratch rows.
+assert COMPUTE_WARPS == TOKENS // ROW_TOKENS * (HEAD_DIM // SPLIT_DIMS)
+assert KV_STAGES * 2 * SPLIT_TILE * HEAD_DIM * 2 <= 4 * math.prod(DB_SHAPE)
+
+
+@cute.jit
+def split_count(start, window):
+    """Splits of a KV head's keys: one per key tile visible to the block, at most SPLITS."""
+    lo, hi = _block_keys(start, window)
+    return cutlass.min(Int32(SPLITS), (hi - lo + SPLIT_TILE - 1) // SPLIT_TILE)
+
+
+@cute.jit
+def split_keys(start, window, split, splits):
+    """Whole tiles of the block's keys for ``split``; trailing splits may be empty."""
+    lo, hi = _block_keys(start, window)
+    per = ((hi - lo + SPLIT_TILE - 1) // SPLIT_TILE + splits - 1) // splits * SPLIT_TILE
+    first = cutlass.min(lo + split * per, hi)
+    return first, cutlass.min(first + per, hi)
+
+
+@cute.jit
+def _block_keys(start, window):
+    # Both window ends grow with the token: the union runs from token 0's to the last's.
+    lo, _ = symmetric_window(start, 0, TOKENS, window)
+    _, hi = symmetric_window(start, TOKENS - 1, TOKENS, window)
+    return lo, hi
+
+
+@cute.jit
+def attend_split(me: Local, q, keys, values, start, window, kv, first, end, smem, partial,
+                 sync: cutlass.Constexpr):  # fmt: skip
+    """Publish the partial states of KV head ``kv``'s keys ``[first, end)`` into ``partial``.
+
+    ``partial`` is (PARTIAL_ROW, GROUP, TOKENS) FP32; ``smem`` holds the K/V ring. All
+    COMPUTE_WARPS warps enter; an empty range publishes empty states. Unlike the target's,
+    it ends without a barrier after its last ring reads: the caller's ``exchange(SPLIT)``
+    syncs before DB is reused.
+    """
+    g, c = me.lane // 4, me.lane % 4
+    blocks = TOKENS // ROW_TOKENS
+    dims = me.warp // blocks * SPLIT_DIMS
+    head = kv * GROUP + g % GROUP
+    # Row g + 8h is query head g % GROUP of token ROW_TOKENS * block + g // GROUP + 2h.
+    tokens = [ROW_TOKENS * (me.warp % blocks) + g // GROUP + 2 * h for h in range(2)]
+    windows = [symmetric_window(start, t, TOKENS, window) for t in tokens]
+    qa = query_words(
+        cute.local_tile(q[tokens[0], None], (HEAD_DIM,), (head,)),
+        cute.local_tile(q[tokens[1], None], (HEAD_DIM,), (head,)),
+        me.lane,
+    )
+    layout = tile_layout(SPLIT_TILE)
+    ring = cute.recast_ptr(smem.iterator, dtype=BFloat16)
+    rows = cute.make_layout((keys.shape[0], HEAD_DIM), stride=(keys.layout.stride[0], 1))
+    kc = cute.make_tensor(keys.iterator + kv * HEAD_DIM, rows)
+    vc = cute.make_tensor(values.iterator + kv * HEAD_DIM, rows)
+
+    maximum = cute.make_rmem_tensor((2,), Float32)
+    total = cute.make_rmem_tensor((2,), Float32)
+    out = cute.make_rmem_tensor((SPLIT_DIMS // 8, 4), Float32)
+    maximum.fill(EMPTY_MAX)
+    total.fill(0.0)
+    out.fill(0.0)
+    tiles = (end - first + SPLIT_TILE - 1) // SPLIT_TILE
+    # Iteration i stores tile i + 1 from registers, loads tile i + 3 into them and scores
+    # tile i: K/V registers by tile parity, so each load has two tiles' scoring to land.
+    staged = [[cute.make_rmem_tensor((STAGED, 8), BFloat16) for _ in range(2)] for _ in range(2)]
+    for t in cutlass.range_constexpr(2):
+        if t < tiles:
+            for src, frag in zip((kc, vc), staged[t]):
+                fetch_rows(src, first + t * SPLIT_TILE, end, frag, me.tid, COMPUTE_THREADS)
+    for i in cutlass.range(-1, tiles, unroll=1):
+        if i >= 0:
+            # Publishes tile i and retires every reader of tile i - 1's slot.
+            sync()
+        for parity in cutlass.range_constexpr(2):
+            if (i + 1 < tiles) & ((i + 1) % 2 == parity):
+                for frag, dst in zip(staged[parity], ring_tiles(ring, layout, i + 1, KV_STAGES)):
+                    store_rows(frag, dst, me.tid, COMPUTE_THREADS)
+                if i + 3 < tiles:
+                    kb = first + (i + 3) * SPLIT_TILE
+                    for src, frag in zip((kc, vc), staged[parity]):
+                        fetch_rows(src, kb, end, frag, me.tid, COMPUTE_THREADS)
+        if i >= 0:
+            keys_tile, values_tile = ring_tiles(ring, layout, i, KV_STAGES)
+            kb = first + i * SPLIT_TILE
+            scores = tile_scores(qa, keys_tile, me.lane)
+            probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
+            for h in cutlass.range_constexpr(2):
+                lo, hi = windows[h]
+                logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
+                for n in cutlass.range_constexpr(SPLIT_TILE // 8):
+                    for j in cutlass.range_constexpr(2):
+                        key = kb + 8 * n + 2 * c + j
+                        x = scores[n][2 * h + j] * (LOG2E * HEAD_DIM**-0.5)
+                        logits[j, n] = x if (key >= lo) & (key < hi) else -Float32.inf
+                softmax_row(logits, h, maximum, total, out, probs)
+            tile_accumulate(probs, values_tile, out, me.lane, dims)
+    for h in cutlass.range_constexpr(2):
+        dst = partial[None, g % GROUP, tokens[h]]
+        for n in cutlass.range_constexpr(SPLIT_DIMS // 8):
+            pair = cute.make_rmem_tensor((2,), Float32)
+            pair[0], pair[1] = out[n, 2 * h], out[n, 2 * h + 1]
+            cute.autovec_copy(pair, cute.local_tile(dst, (2,), ((dims + 8 * n) // 2 + c,)))
+        if (c == 0) & (dims == 0):
+            dst[HEAD_DIM], dst[HEAD_DIM + 1] = maximum[h], total[h]
+
+
+@cute.jit
+def merge_split(lane, rows, splits, out):
+    """Merge one (token, head) row's split states in a warp and store it in BF16.
+
+    ``rows`` is (PARTIAL_ROW, SPLITS) FP32 and ``out`` the head's HEAD_DIM outputs.
+    """
+    # Issue every split's loads, clamped to the last split, before the first shuffle.
+    vecs = [load_frag(rows[None, cutlass.min(Int32(s), splits - 1)], 4 * lane, 4)
+            for s in range(SPLITS)]  # fmt: skip
+    mine = rows[None, cutlass.min(lane, splits - 1)]
+    m = cutlass.select_(lane < splits, mine[HEAD_DIM], Float32(EMPTY_MAX))
+    den = cutlass.select_(lane < splits, mine[HEAD_DIM + 1], Float32(0))
+    scale, den = lane_scales(m, den)
+    merged = cute.make_rmem_tensor((4,), Float32)
+    merged.fill(0.0)
+    for s in cutlass.range_constexpr(SPLITS):
+        weight = cutlass.select_(s < splits, cute.arch.shuffle_sync(scale, offset=s), Float32(0))
+        for e in cutlass.range_constexpr(4):
+            merged[e] = merged[e] + vecs[s][e] * weight
+    dst = cute.local_tile(out, (4,), (lane,))
+    dst.store((merged.load() * (1.0 / den)).to(BFloat16))
 
 
 class DraftKernel(_Tiles48):
@@ -286,7 +460,7 @@ class DraftKernel(_Tiles48):
     ctas = CTAS
     state_words = ctas // COHORT_SIZE * COUNTER_STRIDE
     outputs = (NQ * HEAD_DIM, NKV * HEAD_DIM, NKV * HEAD_DIM)
-    widths = (H, *outputs, NQ * HEAD_DIM, M)
+    widths = (H, *outputs, NQ * HEAD_DIM, M, PARTIAL_WIDTH)
     shapes = tuple((n, H) for n in outputs) + ((H, NQ * HEAD_DIM), (M, H), (M, H), (H, M))
 
     def __init__(self, eps: float):
@@ -342,7 +516,22 @@ class DraftKernel(_Tiles48):
         return b
 
     @cute.jit
-    def attend(self, p: LayerParams, me: Local, q, out):
+    def attend(self, p: LayerParams, me: Local, q, out, partial):
+        # One decision for the whole block: every CTA takes the same branch. The untaken
+        # split code costs under 0.1 us per layer at short prefixes, since its staging avoids
+        # cp.async, and host dispatch, with the target's 4096-key long_prefix, would lose the
+        # split's win from SPLIT_MIN_KEYS.
+        start = Int32(p.pos[0])
+        lo, hi = _block_keys(start, p.window)
+        if hi - lo >= SPLIT_MIN_KEYS:
+            self.attend_splits(p, me, q, out, partial, start)
+        else:
+            with self.trace_region("attention.window"):
+                self.attend_window(p, me, q, out)
+
+    @cute.jit
+    def attend_window(self, p: LayerParams, me: Local, q, out):
+        """Attend from one CTA per token and KV head, for blocks with few keys."""
         task = cute.arch.block_idx()[0]
         db = self.buffer("DB")
         # Reuse the 24 KiB projection buffer for 96 blocks. The two fastest
@@ -382,6 +571,34 @@ class DraftKernel(_Tiles48):
                             frag[j] = acc[j % 2][2 * (j // 2) + e]
                         dst = cute.local_tile(out[t, None], (4,), ((head * HEAD_DIM + col) // 4,))
                         dst.store((frag.load() * inv).to(BFloat16))
+
+    @cute.jit
+    def attend_splits(self, p: LayerParams, me: Local, q, out, partial, start):
+        """Split each KV head's keys over SPLITS CTAs, then merge them on the token CTAs."""
+        t = cute.arch.block_idx()[0]
+        splits = split_count(start, p.window)
+        partials = cute.make_tensor(
+            cute.recast_ptr(partial.iterator, dtype=Float32),
+            cute.make_layout((PARTIAL_ROW, GROUP, TOKENS, SPLITS, NKV)),
+        )
+        kv, split = t % NKV, t // NKV
+        with self.trace_region("attention.split"):
+            if (split < splits) & (me.warp < COMPUTE_WARPS):
+                first, end = split_keys(start, p.window, split, splits)
+                attend_split(
+                    me, q, p.keys, p.values, start, p.window, kv, first, end,
+                    self.buffer("DB"), partials[None, None, None, split, kv], self.norm_sync.sync,
+                )  # fmt: skip
+        with self.trace_region("attention.join"):
+            self.exchange(p, me, SPLIT)
+        # CTA (token, kv) merges and stores the KV head's GROUP query heads, one per warp.
+        with self.trace_region("attention.merge"):
+            if (t < TOKENS * NKV) & (me.warp < GROUP):
+                token, kv = t // NKV, t % NKV
+                merge_split(
+                    me.lane, partials[None, me.warp, token, None, kv], splits,
+                    cute.local_tile(out[token, None], (HEAD_DIM,), (kv * GROUP + me.warp,)),
+                )  # fmt: skip
 
     @cute.jit
     def prefetch_kv(self, p: LayerParams, me: Local):
@@ -451,7 +668,7 @@ class DraftKernel(_Tiles48):
     @role(warps=range(WARPS), regs=152)
     @cute.jit
     def compute(self, p: DraftParams, *, w: Consumer, b: Consumer, me: Local):
-        norm, q, k, v, attn, act = p.scratch
+        norm, q, k, v, attn, act, partial = p.scratch
         before, ffn, q_norm, k_norm = p.norms
         db = self.buffer("DB")
         t = cute.arch.block_idx()[0]
@@ -476,7 +693,7 @@ class DraftKernel(_Tiles48):
                 pos = self.w.n + j * 2 + tile % 2
                 with cute.arch.elect_one():
                     cute.prefetch(p.atoms[OUTPUT], p.tiles[OUTPUT][None, tile, pos])
-        self.attend(p, me, q, attn)
+        self.attend(p, me, q, attn, partial)
         self.publish()
         w, b = self.project(p, w, b, me, p.x, OUTPUT)
         self.exchange(p, me, RESIDUAL)
@@ -505,7 +722,7 @@ class DraftKernel(_Tiles48):
         self.begin_roles(
             layouts={
                 "WS": _stage_layout(TILE, self.w.n),
-                "DB": cute.make_layout((2, ROWS, MMA_N, QUARTERS, 2)),
+                "DB": cute.make_layout(DB_SHAPE),
                 "B": _stage_layout(B_TILE, self.b.n),
             }
         )
@@ -534,7 +751,8 @@ class DraftKernel(_Tiles48):
     ):
         matrices, future, has_next = weights
         parts = [_tile_atom(w, TILE) for w in matrices + future]
-        b_parts = [_tile_atom(x, B_TILE) for x in (scratch[0], scratch[-2], scratch[-1])]
+        # The input norm, attention output and SwiGLU activations.
+        b_parts = [_tile_atom(x, B_TILE) for x in (scratch[0], scratch[4], scratch[5])]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(a for a, _ in parts),

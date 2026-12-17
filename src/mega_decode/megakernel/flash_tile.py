@@ -1,6 +1,8 @@
 """FlashAttention steps over K/V tiles staged in shared memory, with warp MMA.
 
-A CTA's threads copy key tiles into shared memory with cp.async. Each warp keeps 16 query rows in registers as A operands and streams a tile through
+A CTA's threads copy K/V tiles into shared memory, with cp.async (``stage_rows``) or
+through registers (``fetch_rows``, ``store_rows``). Each warp keeps 16 query rows in
+registers as A operands and streams a tile through
 ``tile_scores`` (16 x 128 @ 128 x tile), the caller's logits, ``softmax_row`` and
 ``tile_accumulate`` (16 x tile @ tile x 128), all on ``mma.sync.m16n8k16``, so both
 SM100 and SM121 run it. Lane (g, c) owns rows g and g + 8 and columns 2c and 2c + 1
@@ -46,8 +48,7 @@ def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
     if cutlass.const_expr(threads % CHUNKS or rows * CHUNKS % threads):
         raise ValueError(f"{threads} threads cannot evenly copy {rows} rows of {CHUNKS} chunks")
     for i in cutlass.range(rows * CHUNKS // threads, unroll=4):
-        row = i * (threads // CHUNKS) + tid // CHUNKS
-        col = tid % CHUNKS
+        row, col = _chunk(i, tid, threads)
         src_row = src[cutlass.min(first + row, end - 1), None]
         vec = cute.local_tile(src_row, (8,), (col,))
         dest = dst[None, col ^ (row & 7), row]
@@ -55,6 +56,41 @@ def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
             cute.copy(atom, cute.make_tensor(vec.iterator.align(16), vec.layout), dest)
         else:
             cute.autovec_copy(vec, dest)
+
+
+def _chunk(i, tid, threads: cutlass.Constexpr):
+    # The row and 16-byte chunk of a thread's i-th copy into a tile.
+    return i * (threads // CHUNKS) + tid // CHUNKS, tid % CHUNKS
+
+
+@cute.jit
+def fetch_rows(src, first, end, frag, tid, threads: cutlass.Constexpr):
+    """Load a thread's chunks of the tile of rows ``first ..`` of ``src`` into ``frag``.
+
+    ``frag`` is (copies, 8) bf16 registers, ``store_rows`` writes them into the tile, and
+    rows from ``end`` on replicate the last valid row as in ``stage_rows``. Staging through
+    registers keeps cp.async out of a kernel: with it, ptxas pads every CTA fence.
+    """
+    for i in cutlass.range_constexpr(frag.shape[0]):
+        row, col = _chunk(i, tid, threads)
+        src_row = src[cutlass.min(first + row, end - 1), None]
+        frag[i, None].store(load_frag(src_row, 8 * col, 8).load())
+
+
+@cute.jit
+def store_rows(frag, dst, tid, threads: cutlass.Constexpr):
+    """Store a thread's ``fetch_rows`` registers into the tile ``dst``, swizzled as ``stage_rows``."""
+    for i in cutlass.range_constexpr(frag.shape[0]):
+        row, col = _chunk(i, tid, threads)
+        cute.autovec_copy(frag[i, None], dst[None, col ^ (row & 7), row])
+
+
+@cute.jit
+def ring_tiles(ring, layout, tile, stages: cutlass.Constexpr):
+    """Key and value tiles of ring slot ``tile % stages``, each ``layout`` (a ``tile_layout``)."""
+    elems = cute.cosize(layout)
+    slot = (ring + (tile % stages) * 2 * elems).align(16)
+    return cute.make_tensor(slot, layout), cute.make_tensor((slot + elems).align(16), layout)
 
 
 @cute.jit
