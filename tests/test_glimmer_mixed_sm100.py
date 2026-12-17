@@ -6,14 +6,29 @@ import pytest
 import torch
 from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
-from mega_decode.glimmer import modelopt, ref, runner
+from mega_decode.glimmer import layer_attention, modelopt, ref, runner
 from mega_decode.glimmer.layer_sync import COHORT_SIZE
 from mega_decode.glimmer.target_sm100 import FULL_CTAS, QKVG_CTAS, GateWaves, I, K, M
+from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
+from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
 from mega_decode.megakernel.spec import greedy_prefix
 
 from .test_glimmer_layer import _graph_names, check_fp8_values
 from .test_glimmer_ref import assert_bf16_accuracy
 from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
+
+
+@pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
+@pytest.mark.parametrize(
+    "kernel,packing", [(W4Target, (2,) * 5 + (4,) * 3), (W4OnlyTarget, (4,) * 8)]
+)
+def test_w4_target_fits_sm100_shared_memory(kernel, packing, ctas):
+    op = kernel.get_or_build(1e-6, 1e-6, 1.0, ctas, packing=packing, alias_check="strict")
+    # Each TMA transfer fills one stage. The other allocations are FP32 attention
+    # partials and the aligned header for barriers and the TMEM pointer.
+    rings = (op.raw, op.b, op.w) if op.direct else (op.raw, op.b)
+    stages = sum(ring.n * ring.producer.tx_bytes for ring in rings)
+    assert SMEM_HEADROOM + stages + 4 * layer_attention.SPLIT_FLOATS <= SMEM_BYTES
 
 
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])

@@ -45,6 +45,7 @@ from mega_decode.megakernel.ring import tma_atom, tma_partition
 CODES = (M, K // 4)  # Four packed weights per BF16 storage element.
 SCALES = (M, 16)  # Minimum TMA row: scales for two consecutive K128 tiles.
 STAGE_BYTES = 2 * M * (CODES[1] * 2 + SCALES[1])
+DECODE_GROUPS = (range(12, 16), range(16, 20))
 
 
 def code_layout(*modes):
@@ -54,12 +55,25 @@ def code_layout(*modes):
     return cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, layout)
 
 
+@cute.jit
+def _expand_panel(shape, words, sf: Int32) -> cute.Tensor:
+    regs = cute.make_rmem_tensor(shape, Int32)
+    for u in cutlass.range_constexpr(4):
+        scale = nvfp4_scale(sf, u)
+        for v in cutlass.range_constexpr(2):
+            values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
+            for n in cutlass.range_constexpr(4):
+                regs[u * 8 + v * 4 + n] = values[n]
+    return cute.recast_tensor(regs, Float32)
+
+
 class W4Target(TargetKernel):
     direct_stages = 6
     # Down needs two activation tiles per decoded stage. Keep enough in
     # flight to recycle TMEM without waiting on the multicast round trip.
     activation_stages = 8
     activation_wait = "spin"
+    decoded_wait = "spin"
     warm = None
 
     def __init__(
@@ -73,10 +87,15 @@ class W4Target(TargetKernel):
         super().__init__(eps, post_eps, scale, ctas, packing)
         self.roles = {
             "compute": RoleConfig(range(8), regs=152),
-            "load_activations": RoleConfig(9, regs=64),
+            "load_activations": RoleConfig(9, regs=64 if self.direct else 48),
         }
         if self.direct:
             self.roles["load_weights"] = RoleConfig(8, regs=64)
+        else:
+            # Without direct weights the loader/MMA group can donate 16 registers per
+            # thread to keep both decode groups' panel addresses out of local memory.
+            self.roles["load_packed"] = RoleConfig(11, regs=48)
+            self.roles["decode"] = RoleConfig(DECODE_GROUPS, regs=64, shared_body=True)
         codes = self.smem_plan.buffer("Codes", BFloat16, align=512)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         self.raw = Ring(
@@ -92,7 +111,7 @@ class W4Target(TargetKernel):
             Umma,
             producer_sharing=Sharing.ROUND_ROBIN,
             commit_fence="tmem_store",
-            wait="spin",
+            wait=self.decoded_wait,
         )
         self.tmem_plan.region("Decoded", K, self.decoded.n)
         self.indices = tuple(i for i, f in enumerate(packing) if f == 4)
@@ -173,7 +192,7 @@ class W4Target(TargetKernel):
                         )
         return raw
 
-    @role(warps=[range(12, 16), range(16, 20)], regs=56, shared_body=True)
+    @role(warps=DECODE_GROUPS, regs=56, shared_body=True)
     @cute.jit
     def decode(
         self,
@@ -234,20 +253,13 @@ class W4Target(TargetKernel):
                     # pairs at the same K before advancing to the next step.
                     k = ((2 * j + group) // width) % 2 if cutlass.const_expr(i == 5) else side
                     panels.append((words, scales[2 * k + panel]))
-            for side in cutlass.range_constexpr(2):
-                words, sf = panels[side]
-                regs = cute.make_rmem_tensor(shape, Int32)
-                for u in cutlass.range_constexpr(4):
-                    scale = nvfp4_scale(sf, u)
-                    for v in cutlass.range_constexpr(2):
-                        values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
-                        for n in cutlass.range_constexpr(4):
-                            regs[u * 8 + v * 4 + n] = values[n]
-                if cutlass.const_expr(side == 0):
-                    ready = decoded.acquire()
-                cols = K // 4 if i == 5 else K // 2
-                dst = cute.make_tensor(target.iterator + ready.index * K + side * cols, layout)
-                cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+            first = _expand_panel(shape, *panels[0])
+            ready = decoded.acquire()
+            base = target.iterator + ready.index * K
+            cols = K // 4 if i == 5 else K // 2
+            cute.copy(copy, first, part.partition_D(cute.make_tensor(base, layout)))
+            second = _expand_panel(shape, *panels[1])
+            cute.copy(copy, second, part.partition_D(cute.make_tensor(base + cols, layout)))
             ready.commit()
         return raw, decoded
 
@@ -327,7 +339,7 @@ class W4OnlyTarget(W4Target):
     direct_stages = 0
     load_weights = None
 
-    @role(warps=10, regs=64)
+    @role(warps=10, regs=48)
     @cute.jit
     def mma(self, p: Params, *, decoded: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
         accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in ACC_NAMES]
