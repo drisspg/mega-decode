@@ -65,7 +65,7 @@ from mega_decode.inkling.common import (
 from mega_decode.megakernel.attention import (
     EMPTY_MAX,
     head_vec,
-    merge_states,
+    merge_partials,
     split_blocks,
     split_scales,
     stage_row,
@@ -630,18 +630,22 @@ class AttentionHalf:
                         att[COMPUTE_WARPS, HEAD_DIM + 1] = Float32(1.0)
         self.csync.sync()
         if tid < HEAD_DIM:
-            self.merge_partials(p, hq, split, is_newest, tid, epoch)
+            self.publish_partial(p, hq, split, is_newest, tid, epoch)
         # The next attention row rewrites ATT and QKVS.
         self.csync.sync()
         return w
 
     @cute.jit
-    def merge_partials(self, p, hq, split, newest, d, epoch):
+    def publish_partial(self, p, hq, split, newest, d, epoch):
         """Merge the warps' online-softmax states in ATT (plus the new token's in the newest
         split) into this split's partial O (dim ``d``), m and l, and publish them."""
-        num, mx, den = merge_states(p.att, 1, 0, d, newest)
+        count = COMPUTE_WARPS + 1
+        nums = cute.composition(p.att[None, d], cute.make_layout((1, count)))
+        num, mx, den = merge_partials(
+            p.att[None, HEAD_DIM], p.att[None, HEAD_DIM + 1], nums, count, include_last=newest
+        )
         item = hq * self.splits + split
-        publish(p.attn_o, item * HEAD_DIM + d, num, epoch)
+        publish(p.attn_o, item * HEAD_DIM + d, num[0], epoch)
         if d == 0:
             if newest:  # release this item's TMA reads of the block of pos (module docstring)
                 cute.arch.fence_proxy("async.global")

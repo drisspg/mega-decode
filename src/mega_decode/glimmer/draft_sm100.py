@@ -37,7 +37,7 @@ from cutlass.cute.nvgpu import cpasync
 from mega_decode.glimmer import layer_attention, layer_norm
 from mega_decode.glimmer.layer_params import LayerParams, ProjectionParams
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
-from mega_decode.megakernel.attention import symmetric_window, window_before
+from mega_decode.megakernel.attention import EMPTY_MAX, symmetric_window, window_before
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -367,7 +367,7 @@ class DraftKernel(_Tiles48):
             h = kvh * GROUP + g % GROUP
             query = [load_words16(q[t, None], h * HEAD_DIM + 32 * j + 8 * c) for j in range(4)]
             col = me.warp * STRIPE + 4 * g
-            maximum, denom = -Float32.inf, Float32(0)
+            maximum, denom = Float32(EMPTY_MAX), Float32(0)
             acc = [[Float32(0)] * 4 for _ in range(2)]
             for origin in cutlass.range(first, end, 16 * chunk, unroll=1):
                 count = cutlass.min(Int32(chunk), (end - origin + 15) // 16)

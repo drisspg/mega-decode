@@ -1,6 +1,6 @@
 """Flash-decoding helpers for KV split assignment, head slices and online-softmax merges.
 
-In the attention rows' lane layout, lane group ``lane // 8`` holds a position and lane
+In ``head_vec`` and ``stage_row``, lane group ``lane // 8`` holds a position and lane
 ``j = lane % 8`` its dims ``8j .. 8j + 7`` and their rotate-half partners
 ``64 + 8j .. 64 + 8j + 7``.
 """
@@ -8,10 +8,11 @@ In the attention rows' lane layout, lane group ``lane // 8`` holds a position an
 import cutlass
 from cutlass import BFloat16, Float32, Int32, cute
 
-from .constants import BLOCK, COMPUTE_WARPS, HEAD_DIM
+from .constants import BLOCK
 from .regmath import load_vec
 
-# Finite so subtracting two empty maxima is defined; empty partials have zero sum.
+# Empty partials have zero numerator and denominator. Their max must be finite so
+# even an all-empty merge has defined scales (exp2(EMPTY_MAX - EMPTY_MAX) = 1).
 EMPTY_MAX = -1e30
 
 
@@ -100,29 +101,62 @@ def stage_row(stage, t, d0):
 
 
 @cute.jit
-def merge_states(att: cute.Tensor, heads: cutlass.Constexpr, hq, d, newest):
-    """Merge the warps' states for head ``hq``, dim ``d`` into ``(num, max, den)``.
+def combine2(m, den, num, other_m, other_den, other_num: cute.Tensor):
+    """Merge two log2 softmax states without normalizing either one."""
+    peak = cute.arch.fmax(m, other_m)
+    a, b = cute.math.exp2(m - peak), cute.math.exp2(other_m - peak)
+    den = a * den + b * other_den
+    merged = [a * num[j] + b * other_num[j] for j in range(len(num))]
+    return merged, peak, den
 
-    Each row of ``att`` stores all heads' numerators, then maxima in log2 units, then
-    denominator sums. The last row holds the new token's state, written only in the
-    newest split. Merge it after the compute warps, when present.
+
+@cute.jit
+def merge_partials(
+    maxes: cute.Tensor | Float32,
+    dens: cute.Tensor | Float32,
+    nums: cute.Tensor | None,
+    count: cutlass.Constexpr,
+    *,
+    include_last=True,
+    sink=None,
+    maximum: cutlass.Constexpr = cutlass.max,
+):
+    """Merge log2 states in split order into ``(numerator, max, denominator)``.
+
+    ``nums[channel, split]`` holds unnormalized outputs. Without it, each lane
+    supplies one split's max and sum; return scales so the caller can stream the
+    outputs. A missing last split is never read. An empty one contributes zero,
+    even to an entirely empty group, which can be merged again but not normalized.
+    ``maximum`` preserves the caller's NaN policy (cutlass.max or cute.arch.fmax).
     """
-    mx = Float32(EMPTY_MAX)
-    for e in cutlass.range_constexpr(COMPUTE_WARPS):
-        mx = cutlass.max(mx, att[e, heads * HEAD_DIM + hq])
-    if newest:
-        mx = cutlass.max(mx, att[COMPUTE_WARPS, heads * HEAD_DIM + hq])
-    num = Float32(0.0)
-    den = Float32(0.0)
-    for e in cutlass.range_constexpr(COMPUTE_WARPS):
-        scale = cute.math.exp2(att[e, heads * HEAD_DIM + hq] - mx)
-        num = num + att[e, hq * HEAD_DIM + d] * scale
-        den = den + att[e, heads * HEAD_DIM + heads + hq] * scale
-    if newest:
-        scale = cute.math.exp2(att[COMPUTE_WARPS, heads * HEAD_DIM + hq] - mx)
-        num = num + att[COMPUTE_WARPS, hq * HEAD_DIM + d] * scale
-        den = den + att[COMPUTE_WARPS, heads * HEAD_DIM + heads + hq] * scale
-    return num, mx, den
+    if cutlass.const_expr(nums is None):
+        peaks = cute.make_rmem_tensor((count,), Float32)
+        result = peaks
+    else:
+        peaks = maxes
+        result = [Float32(0.0)] * nums.shape[0]
+    present = [True] * (count - 1) + [include_last]
+    peak = Float32(EMPTY_MAX) if cutlass.const_expr(sink is None) else sink
+    for s in cutlass.range_constexpr(count):
+        if present[s]:
+            if cutlass.const_expr(nums is None):
+                peaks[s] = cute.arch.shuffle_sync(maxes, offset=s)
+            peak = maximum(peak, peaks[s])
+    den = Float32(0) if cutlass.const_expr(sink is None) else cute.math.exp2(sink - peak)
+    for s in cutlass.range_constexpr(count):
+        if present[s]:
+            scale = cute.math.exp2(peaks[s] - peak)
+            if cutlass.const_expr(nums is None):
+                result[s] = scale
+                weight = cute.arch.shuffle_sync(dens, offset=s)
+            else:
+                vec = cute.make_rmem_tensor((nums.shape[0],), Float32)
+                cute.autovec_copy(nums[None, s], vec)
+                for j in cutlass.range_constexpr(nums.shape[0]):
+                    result[j] = result[j] + vec[j] * scale
+                weight = dens[s]
+            den += weight * scale
+    return result, peak, den
 
 
 @cute.jit
@@ -133,13 +167,5 @@ def split_scales(ml: cute.Tensor, splits: cutlass.Constexpr, sink=None):
     ``s < splits <= 32``. The optional sink logit (also in log2 units) contributes
     to the maximum and seeds the denominator before accumulating in split order.
     """
-    ms = cute.make_rmem_tensor((splits,), Float32)
-    m = Float32(EMPTY_MAX) if cutlass.const_expr(sink is None) else sink
-    for sp in cutlass.range_constexpr(splits):
-        ms[sp] = cute.arch.shuffle_sync(ml[0], offset=sp)
-        m = cutlass.max(m, ms[sp])
-    den = Float32(0.0) if cutlass.const_expr(sink is None) else cute.math.exp2(sink - m)
-    for sp in cutlass.range_constexpr(splits):
-        ms[sp] = cute.math.exp2(ms[sp] - m)
-        den = den + cute.arch.shuffle_sync(ml[1], offset=sp) * ms[sp]
-    return ms, den
+    scales, _peak, den = merge_partials(ml[0], ml[1], None, splits, sink=sink)
+    return scales, den

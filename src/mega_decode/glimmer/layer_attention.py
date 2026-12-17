@@ -15,7 +15,13 @@ from cutlass import BFloat16, Boolean, Float32, Int32, cute
 from mega_decode.glimmer import layer_quant
 from mega_decode.glimmer.layer_sync import COUNTER_STRIDE
 from mega_decode.megakernel.act_quant import pack_bf16x2
-from mega_decode.megakernel.attention import symmetric_window, window_first
+from mega_decode.megakernel.attention import (
+    EMPTY_MAX,
+    combine2,
+    merge_partials,
+    symmetric_window,
+    window_first,
+)
 from mega_decode.megakernel.constants import COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import (
@@ -239,12 +245,7 @@ class KVPair:
                     self.wait(0)
                 sync()
                 cute.autovec_copy(buf[None, 0], vec)
-                other = buf[0, 1]
-                peak = cute.arch.fmax(high, other)
-                a, b = cute.math.exp2(high - peak), cute.math.exp2(other - peak)
-                den = a * den + b * buf[1, 1]
-                for j in cutlass.range_constexpr(4):
-                    merged[j] = a * merged[j] + b * vec[j]
+                merged, _peak, den = combine2(high, den, merged, buf[0, 1], buf[1, 1], vec)
         return den, merged
 
 
@@ -278,20 +279,13 @@ def _merge(
             frag[j] = acc[(w % 2) * 4 + j][w // 2]
         cute.autovec_copy(frag, partial[None, me.lane, w, me.warp])
     sync()
-    # The first split sees at least one key. Empty splits have max=-inf
-    # and zeros for both the denominator and the unnormalized output.
-    high = -Float32.inf
-    for s in cutlass.range_constexpr(COMPUTE_WARPS):
-        high = cute.arch.fmax(high, stats[0, h, s])
-    den = Float32(0)
-    merged = [Float32(0)] * 4
-    for s in cutlass.range_constexpr(COMPUTE_WARPS):
-        scale = cute.math.exp2(stats[0, h, s] - high)
-        den += scale * stats[1, h, s]
-        vec = cute.make_rmem_tensor((4,), Float32)
-        cute.autovec_copy(partial[None, me.lane, me.warp, s], vec)
-        for j in cutlass.range_constexpr(4):
-            merged[j] += scale * vec[j]
+    merged, high, den = merge_partials(
+        stats[0, h, None],
+        stats[1, h, None],
+        partial[None, me.lane, me.warp, None],
+        COMPUTE_WARPS,
+        maximum=cute.arch.fmax,
+    )
     writer = head0 + h < stop
     if cutlass.const_expr(pair is not None):
         den, merged = pair.combine(me, sync, high, den, merged)
@@ -343,14 +337,14 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             pair.prepare(me, sync)
         h = cutlass.min(head0 + g, stop - 1)
         query = [load_words16(q[t, None], h * HEAD_DIM + 32 * j + 8 * c) for j in range(4)]
-        maximum = -Float32.inf
+        maximum = Float32(EMPTY_MAX)
         denom = Float32(0)
         acc = [[Float32(0)] * 4 for _ in range(8)]
         if cutlass.const_expr(db is not None):
             first += me.warp * 16
         step = 16 if cutlass.const_expr(db is None) else 16 * COMPUTE_WARPS
         if cutlass.const_expr(pair is not None):
-            # Alternate complete stripes so the owner always has the first visible key.
+            # Alternate complete stripes. A positive window guarantees the pair has a key.
             first += cutlass.select_(pair.helper, step, 0)
             step = cutlass.select_(pair.enabled, 2 * step, step)
         for base in cutlass.range(first, end, step, unroll=1):

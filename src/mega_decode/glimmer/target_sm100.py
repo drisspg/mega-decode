@@ -91,8 +91,6 @@ FIRST_HELPER = ATTENTION_TASKS + T * KV // (HEAD_DIM * COMPUTE_WARPS)
 PAIR_FLAGS = writer_groups(FULL_CTAS) * COUNTER_STRIDE
 # GB200 T16: the second CTA pays for its handoff at about eight 128-key stripes.
 PAIR_MIN_KEYS = 8 * 16 * COMPUTE_WARPS
-# The helper needs a visible key in its first stripe to avoid exp2(-inf - -inf).
-assert PAIR_MIN_KEYS > 16 * COMPUTE_WARPS
 assert FIRST_HELPER + ATTENTION_TASKS <= QKVG_CTAS
 assert 4 * COMPUTE_THREADS * 2 * ATTENTION_TASKS <= T * I // 2  # FP32 in BF16 act.
 

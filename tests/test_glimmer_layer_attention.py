@@ -9,18 +9,19 @@ import torch.nn.functional as F
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
-from cutlass import BFloat16, Float32, Int32, Int64, cute
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64, cute
 from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer_attention, ref
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.device import hardware
 
 
 class Probe(WarpSpecialized):
     """Test only: stream ordering takes the place of the parent layer's grid barrier."""
 
-    def __init__(self, nq: int, nkv: int, draft: bool, split: bool):
-        self.split = split
+    def __init__(self, nq: int, nkv: int, draft: bool, split: bool, paired: bool = False):
+        self.split, self.paired = split, paired
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("DB", Float32, align=16)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
@@ -45,11 +46,20 @@ class Probe(WarpSpecialized):
                 self.nq, self.nkv, q.shape[0], 1e-5, scale, p.rope,
             )  # fmt: skip
         else:
+            if cutlass.const_expr(self.paired):
+                # One task, one owner and one helper, even for a single visible key.
+                pair = layer_attention.KVPair(
+                    Int32(0), Boolean(True), cute.arch.block_idx()[0] == 1,
+                    extra[1].iterator, extra[2],
+                )  # fmt: skip
+            else:
+                pair = None
             layer_attention.attend(
                 me, q, keys, values, pos, gate, out, self.nq, self.nkv,
                 q.shape[0], p.window, self.draft,
                 self.buffer("DB") if cutlass.const_expr(self.split) else None,
                 self.sync.sync if cutlass.const_expr(self.split) else None,
+                pair=pair,
             )  # fmt: skip
 
     @cute.kernel
@@ -62,7 +72,9 @@ class Probe(WarpSpecialized):
         for phase in cutlass.range_constexpr(2):
             self.kernel.set_name_prefix(f"{self.get_name()}_{phase}")
             self.kernel(args, rope, window, phase == 0).launch(
-                **self.launch_config(grid=(48, 1, 1)), stream=stream
+                **self.launch_config(grid=(2 if self.paired else 48, 1, 1)),
+                cooperative=self.paired,
+                stream=stream,
             )
 
 
@@ -77,8 +89,37 @@ def compile_probe(op: Probe, gpu_arch: str):
     freq = make_fake_compact_tensor(Float32, (64,))
     norm = make_fake_compact_tensor(BFloat16, (128,))
     extra = (norm, norm) if op.draft else (q,)
+    if op.paired:
+        flag = make_fake_compact_tensor(Int32, (1,))
+        partial = make_fake_compact_tensor(
+            Float32, (4, COMPUTE_THREADS, 2, 1), stride_order=(0, 1, 2, 3)
+        )
+        extra = (q, flag, partial)
     args = (q, k, k, cache, cache, pos, freq, extra, q)
     return compile_tvm_ffi(op, args, Int32(1), Int32(1), gpu_arch=gpu_arch)
+
+
+@pytest.mark.usefixtures("requires_sm100")
+def test_empty_helper():
+    """Every helper warp is empty. Only the owner has a key to normalize against."""
+    op = Probe.get_or_build(8, 1, draft=False, split=True, paired=True)
+    q = torch.ones((1, 8 * 128), device="cuda", dtype=torch.bfloat16)
+    k = -torch.ones_like(q[:, :128])
+    v = torch.arange(1, 129, device="cuda", dtype=q.dtype).view(1, 128)
+    keys = k.new_full((16, 128), torch.nan)
+    values = keys.clone()
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    freq = torch.zeros(64, device="cuda")
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    partial = torch.full((1, 2, COMPUTE_THREADS, 4), torch.nan, device="cuda").permute(3, 2, 1, 0)
+    out = torch.full_like(q, torch.nan)
+    extra = (torch.zeros_like(q), flag, partial)
+    args = (q, k, v, keys, values, pos, freq, extra, out)
+    compile_probe(op, hardware(q.device).gpu_arch)(args, 0, 1)
+    assert flag.item() == 0
+    assert torch.equal(out.view(8, 128), (v / 2).expand(8, 128))  # sigmoid(0) = 1/2
+    assert (partial[:, :, 0, 0] == 0).all()  # numerator
+    assert (partial[1, :, 1, 0] == 0).all()  # denominator
 
 
 def oracle(args, start: int, rope: bool, window: int, draft: bool):
