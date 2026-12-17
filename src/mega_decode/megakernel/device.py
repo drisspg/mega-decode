@@ -99,13 +99,14 @@ def indexed(device: torch.device | str) -> torch.device:
 
 
 def can_parallel_h2d(device: torch.device | str) -> bool:
-    """Whether ``device`` is a real, non-GB10 (non-DGX-Spark) CUDA GPU suitable for
+    """Whether ``device`` is a real, indexed CUDA GPU suitable for
     multi-threaded pinned H2D checkpoint loading."""
     dev = torch.device(device)
     if dev.type != "cuda" or dev.index is None or not torch.cuda.is_available():
         return False
     try:
-        return not hardware(dev).gb10
+        hardware(dev)
+        return True
     except (AssertionError, RuntimeError):
         return False
 
@@ -121,6 +122,10 @@ def load_safetensors_cuda(
     from safetensors import safe_open
 
     target = indexed(device)
+    if hardware(target).gb10:
+        from .checkpoint import load_direct
+
+        return load_direct(shards, select_keys, target)
     # Deduplicate in shard order (last shard wins) before dispatching across workers.
     selected: dict[str, Path] = {}
     for shard in shards:

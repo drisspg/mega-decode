@@ -6,6 +6,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import ref
 
 
@@ -86,10 +87,18 @@ def test_fp8_nested_config_and_optional_conversions():
     assert not ref.is_fp8_checkpoint({"text_config": None})
 
 
+@pytest.fixture(params=["cpu", "spark"])
+def checkpoint_device(request):
+    if request.param == "cpu":
+        return torch.device("cpu")
+    request.getfixturevalue("requires_gb10")
+    return current_device()
+
+
 @pytest.mark.parametrize(
     "issue", ["missing-scale", "scale-shape", "wrong-codes", "unexpected-fp8"]
 )
-def test_reject_malformed_fp8_expert(tmp_path, issue):
+def test_reject_malformed_fp8_expert(tmp_path, issue, checkpoint_device):
     cfg = ref.Qwen4Config(
         hidden_size=128,
         moe_intermediate_size=128,
@@ -114,10 +123,10 @@ def test_reject_malformed_fp8_expert(tmp_path, issue):
         state[ref.TEXT_PREFIX + "norm.weight"] = torch.empty(128, dtype=torch.float8_e8m0fnu)
     save_file(state, tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match=r"gate_proj.weight.*expected|norm.weight.*unexpected"):
-        ref._load_text_state(tmp_path, cfg, "cpu", fp8=True)
+        ref._load_text_state(tmp_path, cfg, checkpoint_device, fp8=True)
 
 
-def test_fp8_expert_and_embedding_shards(tmp_path):
+def test_fp8_expert_and_embedding_shards(tmp_path, checkpoint_device):
     cfg = ref.Qwen4Config(
         hidden_size=256,
         moe_intermediate_size=128,
@@ -136,7 +145,7 @@ def test_fp8_expert_and_embedding_shards(tmp_path):
     fp8 = torch.float8_e4m3fn
     rows = torch.arange(16).view(4, 4).to(fp8)
     for i in range(2):
-        data[table + f"ngram_embedding.shard_{i}.weight"] = rows[2 * i : 2 * i + 2]
+        data[table + f"ngram_embedding.shard_{i:02}.weight"] = rows[2 * i : 2 * i + 2]
         for j, part in enumerate(("gate", "up", "down")):
             key = prefix + f"{i}.{part}_proj.weight"
             shape = (256, 128) if part == "down" else (128, 256)
@@ -146,7 +155,9 @@ def test_fp8_expert_and_embedding_shards(tmp_path):
     for shard in range(2):
         items = list(data.items())[shard::2]
         save_file({ref.TEXT_PREFIX + k: v for k, v in items}, tmp_path / f"{shard}.safetensors")
-    loaded = ref._load_text_state(tmp_path, cfg, "cpu", fp8=True)
+    loaded = ref._load_text_state(tmp_path, cfg, checkpoint_device, fp8=True)
+    assert all(t.device == checkpoint_device for t in loaded.values())
+    loaded = {name: t.cpu() for name, t in loaded.items()}
     assert loaded[table + "ngram_embedding.weight_scale"].shape == (1,)
     actual = loaded[table + "ngram_embedding.weight"]
     assert actual.dtype == fp8

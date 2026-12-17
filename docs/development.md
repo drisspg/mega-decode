@@ -55,6 +55,15 @@ Both paths check the emitted `.target` before hashing. A match proves equality o
 
 The historical [Qwen4 FP8](../examples/qwen4_fp8_ptx.json) record compares uncached host-wrapper builds and also reports cubin extraction, disassembly and lint results. The [sampling](../examples/qwen4_sampling_ptx.json) record compares BF16/FP8 T=1..4 inventories and separately compiles MTP Triton launches from their bound signatures. Keep those records as evidence for their revisions. `ptx --family qwen4` covers both PTX matrices, including the full and 98,304-token draft vocabularies, not their additional analyses.
 
+## Loading checkpoints on DGX Spark
+
+On GB10, the [shared checkpoint reader](../src/mega_decode/megakernel/checkpoint.py)
+reads the original shards in file order through bounded pinned buffers. It uses direct
+I/O where available and buffered reads otherwise. Copies are ordered on the caller's
+stream. No conversion step or second checkpoint is needed. Inkling and Glimmer use
+load_safetensors_cuda with a key selector. Qwen4 passes contiguous destination views
+to the same reader for expert rows and PLE shards.
+
 ## Reusing Decoder Primitives
 
 Choose the smallest device operation that matches the checkpoint. These CuTeDSL helpers run inside the caller's kernel, not as separate launches.

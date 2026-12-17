@@ -32,7 +32,6 @@ and the BF16 routed sum, as in batched prefill and GB10 decode. For SM100 decode
 """
 
 import functools
-import itertools
 import json
 import math
 import re
@@ -43,7 +42,12 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from mega_decode.megakernel.device import can_parallel_h2d, indexed, load_safetensors_cuda
+from mega_decode.megakernel.device import (
+    can_parallel_h2d,
+    hardware,
+    indexed,
+    load_safetensors_cuda,
+)
 
 CONV_RING = 32  # convolution inputs kept per layer, by position
 STATE_RING = 16  # recurrent states kept per linear-attention layer, by position
@@ -612,11 +616,18 @@ def _load_text_state(
         shard_files = sorted(checkpoint.glob("*.safetensors"))
 
     # The PLE table's shards stack along rows, in shard order: size it first.
-    shards: dict[str, dict[int, list[int]]] = {}  # table -> shard index -> shard shape
+    expert_keys = set()
+    shards: dict[str, dict[int, tuple[str, list[int]]]] = {}
     for path in shard_files:
         with safe_open(str(path), framework="pt") as source:
             for key in checkpoint_keys(source):
-                if (name := name_of(key)) and (match := SHARD.match(name)):
+                if not (name := name_of(key)):
+                    continue
+                if fp8 and ".mlp.experts." in name:
+                    if name in expert_keys:
+                        raise ValueError(f"{key}: duplicate expert tensor")
+                    expert_keys.add(name)
+                if match := SHARD.match(name):
                     view = source.get_slice(key)
                     expected = "F8_E4M3" if fp8 else "BF16"
                     if view.get_dtype() != expected:
@@ -625,77 +636,85 @@ def _load_text_state(
                     part = int(match[2])
                     if part in parts:
                         raise ValueError(f"{key}: duplicate n-gram embedding shard")
-                    parts[part] = view.get_shape()
-    tables, row_starts = {}, {}
-    for table, shapes in shards.items():
+                    parts[part] = name, view.get_shape()
+    tables = {}
+    ple_rows = {}
+    for table, parts in shards.items():
+        names, shapes = zip(*(parts[i] for i in sorted(parts)), strict=True)
         if (
-            shapes.keys() != set(range(len(shapes)))
-            or any(len(shape) != 2 for shape in shapes.values())
-            or len({shape[1] for shape in shapes.values()}) != 1
+            parts.keys() != set(range(len(parts)))
+            or any(len(shape) != 2 for shape in shapes)
+            or len({shape[1] for shape in shapes}) != 1
         ):
             raise ValueError(f"{table}: expected consecutive PLE shards with equal row width")
-        rows = [shapes[j][0] for j in range(len(shapes))]
-        row_starts[table] = list(itertools.accumulate(rows, initial=0))
+        rows = [shape[0] for shape in shapes]
         tables[table] = torch.empty(
-            row_starts[table][-1],
+            sum(rows),
             shapes[0][1],
             device=device,
             dtype=torch.float8_e4m3fn if fp8 else torch.bfloat16,
         )
 
+        ple_rows.update(zip(names, tables[table].split(rows), strict=True))
+
     state = {f"{table}.weight": tensor for table, tensor in tables.items()}
-    expert_keys = set()  # All file-backed expert views must be consumed by the packer.
     head_bounds = {}  # Keep these small tensors on CPU until their table bounds are checked.
     preloaded: dict[str, torch.Tensor] = {}
-    if can_parallel_h2d(device):
+    parallel = can_parallel_h2d(device)
+    direct = parallel and hardware(device).gb10
+    into: dict[str, torch.Tensor] = {}
+    if direct:
+        if fp8:
+            for i in range(config.num_layers):
+                _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config, device, into=into)
+            if unexpected := expert_keys.difference(into):
+                raise ValueError(f"unexpected FP8 expert tensor: {next(iter(unexpected))}")
+        into.update(ple_rows)
+
+    if parallel:
 
         def select_direct(source) -> list[str]:
             keys = []
             for key in checkpoint_keys(source):
                 if (name := name_of(key)) is None:
                     continue
-                if (
-                    (fp8 and ".mlp.experts." in name)
-                    or SHARD.match(name)
-                    or name.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes"))
-                ):
+                if name.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes")):
+                    continue
+                if not direct and (name in expert_keys or name in ple_rows):
                     continue
                 keys.append(key)
             return keys
 
-        preloaded = load_safetensors_cuda(shard_files, select_direct, device)
-    # GB10 copies file-backed pages to CUDA much more slowly than pinned staging buffers.
+        if direct:
+            from mega_decode.megakernel.checkpoint import load_direct
+
+            preloaded = load_direct(
+                shard_files,
+                select_direct,
+                torch.device(device),
+                into={prefix + k: v for k, v in into.items()},
+            )
+        else:
+            preloaded = load_safetensors_cuda(shard_files, select_direct, device)
     stage = fp8 and torch.device(device).type == "cuda"
     for path in shard_files:
         with safe_open(str(path), framework="pt", device="cpu") as source:
             for key in checkpoint_keys(source):
                 if (name := name_of(key)) is None:
                     continue
-                if key in preloaded:
-                    value = preloaded[key]
-                    if (value.is_floating_point() and value.element_size() == 1) or name.endswith(
-                        "weight_scale_inv"
-                    ):
-                        raise ValueError(
-                            f"{key}: unexpected quantized tensor outside routed experts or PLE"
-                        )
-                    state[name] = value
+                if name in into:
                     continue
-                value = source.get_tensor(key)
-                if fp8 and ".mlp.experts." in name:
-                    # Keep file-backed views until the whole projection can be packed.
+                value = preloaded.get(key)
+                if value is None:
+                    value = source.get_tensor(key)
                     if name in expert_keys:
-                        raise ValueError(f"{key}: duplicate expert tensor")
-                    expert_keys.add(name)
-                    state[name] = value
-                    continue
-                if stage:
-                    value = value.pin_memory()
-                if match := SHARD.match(name):
-                    start = row_starts[match[1]][int(match[2])]
-                    tables[match[1]][start : start + value.shape[0]].copy_(
-                        value, non_blocking=stage
-                    )
+                        # Keep file-backed views until the whole projection can be packed.
+                        state[name] = value
+                        continue
+                    if stage:
+                        value = value.pin_memory()
+                if name in ple_rows:
+                    ple_rows[name].copy_(value, non_blocking=stage)
                 elif name.endswith((".ngram_heads_offsets", ".ngram_heads_vocab_sizes")):
                     head_bounds[name] = value
                 else:
@@ -720,22 +739,30 @@ def _load_text_state(
                 raise ValueError(
                     f"{embedding}: head {head} offset {offset}, size {size} outside {rows} table rows"
                 )
-    state.update((name, value.to(device)) for name, value in head_bounds.items())
+    state.update(
+        (name, value.to(device, non_blocking=direct)) for name, value in head_bounds.items()
+    )
     if fp8:
         for table in tables:
             scale = state.get(f"{table}.weight_scale")
             if scale is None or scale.numel() != 1 or scale.dtype != torch.bfloat16:
                 raise ValueError(f"{table}: expected one BF16 scale for the FP8 embedding")
             state[f"{table}.weight_scale"] = scale.view(1)
-        for i in range(config.num_layers):
-            _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config, device)
+        if not direct:
+            for i in range(config.num_layers):
+                _pack_fp8_experts(state, f"layers.{i}.mlp.experts.", config, device)
         if unexpected := expert_keys.intersection(state):
             raise ValueError(f"unexpected FP8 expert tensor: {next(iter(unexpected))}")
     return state
 
 
 def _pack_fp8_experts(
-    state: dict[str, torch.Tensor], prefix: str, config: Qwen4Config, device: str | torch.device
+    state: dict[str, torch.Tensor],
+    prefix: str,
+    config: Qwen4Config,
+    device: str | torch.device,
+    *,
+    into: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Pack separate HF projections and their scales in the decoder's expert-major order."""
     stage = torch.device(device).type == "cuda"
@@ -754,19 +781,24 @@ def _pack_fp8_experts(
             ("_scale_inv", FP8_BLOCK, torch.float32),
         ):
             shape = rows // divisor, cols // divisor
-            tensors = []
-            for key in keys:
-                value = state.pop(key + suffix, None)
-                if value is None or value.shape != shape or value.dtype != dtype:
-                    raise ValueError(f"{key}{suffix}: expected {dtype} {shape}")
-                tensors.append(value)
-            packed = torch.empty(
-                (len(tensors), *shape), device="cpu", dtype=dtype, pin_memory=stage
-            )
-            torch.stack(tensors, out=packed)
-            state[prefix + output + suffix] = packed.view(config.num_experts, -1, shape[1]).to(
-                device, non_blocking=stage
-            )
+            if into is not None:
+                # On Spark the reader fills the final expert-major rows directly.
+                packed = torch.empty((len(keys), *shape), device=device, dtype=dtype)
+                for key, view in zip(keys, packed.unbind(), strict=True):
+                    into[key + suffix] = view
+            else:
+                tensors = []
+                for key in keys:
+                    value = state.pop(key + suffix, None)
+                    if value is None or value.shape != shape or value.dtype != dtype:
+                        raise ValueError(f"{key}{suffix}: expected {dtype} {shape}")
+                    tensors.append(value)
+                host = torch.empty(
+                    (len(keys), *shape), device="cpu", dtype=dtype, pin_memory=stage
+                )
+                torch.stack(tensors, out=host)
+                packed = host.to(device, non_blocking=stage)
+            state[prefix + output + suffix] = packed.view(config.num_experts, -1, shape[1])
 
 
 def expert_matrix(
