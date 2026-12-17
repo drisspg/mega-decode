@@ -38,7 +38,7 @@ from mega_decode.glimmer.target_sm100 import (
     TargetKernel,
 )
 from mega_decode.megakernel.constants import EVICT_FIRST
-from mega_decode.megakernel.quant_gemv import nvfp4_bf16x8, nvfp4_scale
+from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
 
@@ -53,18 +53,6 @@ def code_layout(*modes):
     shape = (*CODES, *modes)
     layout = cute.make_ordered_layout(shape, order=(1, 0, 2, 3)[: len(shape)])
     return cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, layout)
-
-
-@cute.jit
-def _expand_panel(shape, words, sf: Int32) -> cute.Tensor:
-    regs = cute.make_rmem_tensor(shape, Int32)
-    for u in cutlass.range_constexpr(4):
-        scale = nvfp4_scale(sf, u)
-        for v in cutlass.range_constexpr(2):
-            values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
-            for n in cutlass.range_constexpr(4):
-                regs[u * 8 + v * 4 + n] = values[n]
-    return cute.recast_tensor(regs, Float32)
 
 
 class W4Target(TargetKernel):
@@ -253,12 +241,12 @@ class W4Target(TargetKernel):
                     # pairs at the same K before advancing to the next step.
                     k = ((2 * j + group) // width) % 2 if cutlass.const_expr(i == 5) else side
                     panels.append((words, scales[2 * k + panel]))
-            first = _expand_panel(shape, *panels[0])
+            first = cute.recast_tensor(nvfp4_k64(*panels[0], shape), Float32)
             ready = decoded.acquire()
             base = target.iterator + ready.index * K
             cols = K // 4 if i == 5 else K // 2
             cute.copy(copy, first, part.partition_D(cute.make_tensor(base, layout)))
-            second = _expand_panel(shape, *panels[1])
+            second = cute.recast_tensor(nvfp4_k64(*panels[1], shape), Float32)
             cute.copy(copy, second, part.partition_D(cute.make_tensor(base + cols, layout)))
             ready.commit()
         return raw, decoded
