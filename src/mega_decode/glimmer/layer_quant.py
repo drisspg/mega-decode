@@ -18,8 +18,8 @@ from mega_decode.glimmer import modelopt
 from mega_decode.megakernel.act_quant import f32_op, halves, round_pair
 from mega_decode.megakernel.constants import COMPUTE_THREADS, MMA_N, ROWS, TILE_K
 from mega_decode.megakernel.formats import MXFP8, NVFP4
-from mega_decode.megakernel.multi_gemv import e4m3_scale, finish, lane_units, mma_unit, tile_rows
-from mega_decode.megakernel.quant_gemv import nvfp4_bf16x8
+from mega_decode.megakernel.multi_gemv import finish, lane_units, mma_unit, tile_rows
+from mega_decode.megakernel.quant_gemv import e4m3_scale, nvfp4_bf16x8
 from mega_decode.megakernel.regmath import load_frag, load_words16, swiglu
 
 

@@ -26,13 +26,15 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
                     "from mega_decode.inkling.draft_ctx_kernel import compile_draft_ctx_kernel; "
                     "from mega_decode.inkling.draft_backbone_kernel import compile_draft_backbone_kernel; "
                     "from mega_decode.inkling.draft_head_kernel import compile_draft_head_kernel; "
+                    "from mega_decode.inkling.prefill_act_quant_kernel import compile_act_quant; "
                     "from mega_decode.glimmer.layer import compile_layer; "
                     "from mega_decode.glimmer.mlp import compile_projection; "
                     "print(compile_visit.cache_namespace(), compile_visit_kernel.cache_namespace(), "
                     "compile_layer.cache_namespace(), compile_projection.cache_namespace(), "
                     "compile_draft_ctx_kernel.cache_namespace(), "
                     "compile_draft_backbone_kernel.cache_namespace(), "
-                    "compile_draft_head_kernel.cache_namespace())"
+                    "compile_draft_head_kernel.cache_namespace(), "
+                    "compile_act_quant.cache_namespace())"
                 ),
             ],
             cwd=tmp_path,
@@ -48,7 +50,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     # Inkling and Glimmer both patch instruction prefetch tables in native objects.
     with (package / "megakernel/_prefetch_cubin.py").open("a") as patcher:
         patcher.write("\n# New revision of the native export format.\n")
-    qwen, inkling, glimmer, projection, *drafts = namespaces()
+    qwen, inkling, glimmer, projection, *drafts, _ = namespaces()
     assert qwen == before[0] and inkling != before[1]
     assert glimmer != before[2] and projection == before[3]
     # Inkling's visit and all three DSpark launches read the same register budgets.
@@ -56,7 +58,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
         budgets.write("\n# New warpgroup budgets.\n")
     after_budgets = namespaces()
     assert after_budgets[1] != inkling
-    assert all(a != b for a, b in zip(drafts, after_budgets[4:], strict=True))
+    assert all(a != b for a, b in zip(drafts, after_budgets[4:7], strict=True))
     assert after_budgets[0] == qwen and after_budgets[2:4] == [glimmer, projection]
     # visit_kernel -> qwen4.common -> megakernel.gemv
     with (package / "megakernel/gemv.py").open("a") as helper:
@@ -89,7 +91,14 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     # Qwen4's indexed visit, Glimmer layers and both DSpark rotations, not Inkling's target.
     with (package / "megakernel/rope.py").open("a") as helper:
         helper.write("\n# New revision of the rotary rounding rules.\n")
-    qwen, inkling, glimmer, _, ctx, backbone, head = namespaces()
+    after_rope = namespaces()
+    qwen, inkling, glimmer, _, ctx, backbone, head, _ = after_rope
     assert qwen != after_draft[0] and inkling == after_draft[1]
     assert glimmer != after_draft[2]
     assert ctx != after_draft[4] and backbone != after_draft[5] and head == after_draft[6]
+    # The one-token visits, Glimmer layer and Inkling prefill activations all decode pairs.
+    with (package / "megakernel/quant_gemv.py").open("a") as helper:
+        helper.write("\n# New revision of the packed-code decoder.\n")
+    after_decode = namespaces()
+    for i in (0, 1, 2, 7):
+        assert after_decode[i] != after_rope[i]

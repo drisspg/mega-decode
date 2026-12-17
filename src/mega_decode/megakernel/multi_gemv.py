@@ -41,7 +41,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .constants import MMA_N, ROWS, TILE_K
 from .formats import BF16, BLOCKS, MXFP8, NVFP4
-from .quant_gemv import mx_scale, mxfp8_bf16x8, nvfp4_bf16x8
+from .quant_gemv import e4m3_scale, mx_scale, mxfp8_bf16x8, nvfp4_bf16x8
 from .regmath import inline_asm, load_frag, load_words16, swiglu
 
 # The tile row of MMA row g (of each 8-row half) per weight format, as the ``(shape, stride)``
@@ -64,20 +64,6 @@ def mma_bf16(acc, a, b, *, loc=None, ip=None) -> list:
         ip,
     )
     return [Float32(v) for v in out]
-
-
-@dsl_user_op
-def e4m3_scale(byte, *, loc=None, ip=None) -> Int32:
-    """bf16x2 (s, s) of the e4m3 scale byte ``byte`` (an exact ``cvt``)."""
-    out = inline_asm(
-        [T.i32()],
-        [Int32(byte) * Int32(0x0101)],
-        "{\n.reg .b16 lo, hi;\nmov.b32 {lo, hi}, $1;\ncvt.rn.bf16x2.e4m3x2 $0, lo;\n}",
-        "=r,r",
-        loc,
-        ip,
-    )
-    return Int32(out[0])
 
 
 @cute.jit

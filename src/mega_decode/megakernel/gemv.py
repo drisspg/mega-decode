@@ -54,7 +54,12 @@ def reduce_tile(acc, warp, lane):
     for r in cutlass.range_constexpr(ROWS_PER_WARP):
         acc[r, 0] = acc[r, 0] + acc[r, 1]
     v = warp_transpose_reduce(acc[None, 0], lane, ROWS_PER_WARP)
-    return v, warp * ROWS_PER_WARP + lane // (32 // ROWS_PER_WARP)
+    return v, tile_row(warp, lane)
+
+
+def tile_row(warp, lane):
+    """Tile row assigned to this lane's group by ``warp_transpose_reduce``."""
+    return warp * ROWS_PER_WARP + lane // (32 // ROWS_PER_WARP)
 
 
 def owns_row(lane):

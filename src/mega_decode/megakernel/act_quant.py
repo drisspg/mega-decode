@@ -35,6 +35,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from .constants import COMPUTE_THREADS
 from .formats import BLOCK_COLUMNS, NVFP4
+from .quant_gemv import e2m1x2_bf16x2, e4m3x2_bf16x2
 from .regmath import (
     as_bits,
     as_float,
@@ -71,14 +72,14 @@ def round_pair(fmt: str, lo, hi, *, loc=None, ip=None) -> tuple:
     """``(values, codes)`` of two fp32 values rounded to ``fmt`` (``e2m1`` or ``e4m3``,
     ``cvt.rn.satfinite``): their values as a bf16x2 word (exact) and their codes (an E2M1 code
     byte or two e4m3 bytes), ``lo`` in the low half and nibble or byte."""
-    bits = {"e2m1": 8, "e4m3": 16}[fmt]
+    bits, decode = {"e2m1": (8, e2m1x2_bf16x2), "e4m3": (16, e4m3x2_bf16x2)}[fmt]
     out = inline_asm(
         [T.i32(), T.i32()],
         [Float32(lo), Float32(hi)],
         "{\n"
         f".reg .b{bits} c;\n"
         f"cvt.rn.satfinite.{fmt}x2.f32 c, $3, $2;\n"  # the first operand fills the high part
-        f"cvt.rn.bf16x2.{fmt}x2 $0, c;\n"
+        f"{decode('$0', 'c')}\n"
         f"cvt.u32.u{bits} $1, c;\n"
         "}",
         "=r,=r,f,f",

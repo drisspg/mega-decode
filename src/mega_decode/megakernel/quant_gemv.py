@@ -1,6 +1,6 @@
-"""The one-token GEMV of quantized expert tiles (``formats``; Inkling's loader packs them as
-``mega_decode.inkling.quant.QuantExperts``): ``quant_tile`` decodes a lane's weight words in
-registers to bf16x2 words and accumulates them.
+"""Packed E4M3 and E2M1 register decode and the one-token GEMV of quantized expert tiles
+(``formats``; Inkling's loader packs them as ``mega_decode.inkling.quant.QuantExperts``):
+``quant_tile`` decodes a lane's weight words in registers to bf16x2 words and accumulates them.
 
 The decode gives the weights' exact block values (NVFP4 ``e2m1 x e4m3`` without the
 per-expert global scale, which the caller applies to the dot product; MXFP8 ``e4m3 x
@@ -40,6 +40,8 @@ long as a bf16 one (2.3 vs 2.5 us in a globaltimer trace of visit 1 at context 1
 earlier HF-numerics decode).
 """
 
+from collections.abc import Callable
+
 import cutlass
 from cutlass import Float32, Int32, cute
 from cutlass.cutlass_dsl import T, dsl_user_op
@@ -50,6 +52,62 @@ from .gemv import reduce_tile
 from .regmath import inline_asm, load_tile
 
 # ------------------------------------------------------------------ register decode
+
+# Build the cvt inside each caller's asm block: the source is a local .b16 or .b8 register,
+# and splitting the block would change operand constraints and register lifetimes.
+
+
+def e4m3x2_bf16x2(dst: str, src: str) -> str:
+    return f"cvt.rn.bf16x2.e4m3x2 {dst}, {src};"
+
+
+def e2m1x2_bf16x2(dst: str, src: str) -> str:
+    return f"cvt.rn.bf16x2.e2m1x2 {dst}, {src};"
+
+
+def scaled_pairs(decode: Callable[[str, str], str], pairs: tuple[str, ...], scale: str) -> str:
+    """Decode through the local bf16x2 register v, scaling each pair into its output operand."""
+    return "".join(
+        f"{decode('v', pair)}\nmul.rn.bf16x2 ${j}, v, {scale};\n" for j, pair in enumerate(pairs)
+    )
+
+
+@dsl_user_op
+def e4m3_scale(byte, *, loc=None, ip=None) -> Int32:
+    """bf16x2 (s, s) of the e4m3 scale byte ``byte`` (an exact ``cvt``)."""
+    out = inline_asm(
+        [T.i32()],
+        [Int32(byte) * Int32(0x0101)],
+        "{\n"
+        ".reg .b16 lo, hi;\n"
+        "mov.b32 {lo, hi}, $1;\n"  # Multiplication by 0x0101 put both copies in lo.
+        f"{e4m3x2_bf16x2('$0', 'lo')}\n"
+        "}",
+        "=r,r",
+        loc,
+        ip,
+    )
+    return Int32(out[0])
+
+
+@dsl_user_op
+def e4m3x4_bf16x4(word, *, loc=None, ip=None) -> list[Int32]:
+    """The values of a word of four e4m3 codes as two bf16x2 words (columns 0, 1 and 2, 3; the
+    lower column in the low half), each an exact ``cvt``."""
+    out = inline_asm(
+        [T.i32()] * 2,
+        [Int32(word)],
+        "{\n"
+        ".reg .b16 a, b;\n"
+        "mov.b32 {a, b}, $2;\n"
+        f"{e4m3x2_bf16x2('$0', 'a')}\n"
+        f"{e4m3x2_bf16x2('$1', 'b')}\n"
+        "}",
+        "=r,=r,r",
+        loc,
+        ip,
+    )
+    return [Int32(v) for v in out]
 
 
 @dsl_user_op
@@ -73,14 +131,7 @@ def nvfp4_bf16x8(word, scale, *, loc=None, ip=None) -> list:
         "cvt.u8.u16 b1, h2;\n"
         "cvt.u8.u16 b2, h1;\n"
         "cvt.u8.u16 b3, h3;\n"
-        "cvt.rn.bf16x2.e2m1x2 v, b0;\n"
-        "mul.rn.bf16x2 $0, v, $5;\n"
-        "cvt.rn.bf16x2.e2m1x2 v, b1;\n"
-        "mul.rn.bf16x2 $1, v, $5;\n"
-        "cvt.rn.bf16x2.e2m1x2 v, b2;\n"
-        "mul.rn.bf16x2 $2, v, $5;\n"
-        "cvt.rn.bf16x2.e2m1x2 v, b3;\n"
-        "mul.rn.bf16x2 $3, v, $5;\n"
+        f"{scaled_pairs(e2m1x2_bf16x2, ('b0', 'b1', 'b2', 'b3'), '$5')}"
         "}",
         "=&r,=&r,=&r,=&r,r,r",  # early clobber: $0 is written before $5 is last read
         loc,
@@ -103,14 +154,7 @@ def mxfp8_bf16x8(word0, word1, scale, *, loc=None, ip=None) -> list:
         ".reg .b32 v;\n"
         "mov.b32 {a, b}, $4;\n"
         "mov.b32 {c, d}, $5;\n"
-        "cvt.rn.bf16x2.e4m3x2 v, a;\n"
-        "mul.rn.bf16x2 $0, v, $6;\n"
-        "cvt.rn.bf16x2.e4m3x2 v, b;\n"
-        "mul.rn.bf16x2 $1, v, $6;\n"
-        "cvt.rn.bf16x2.e4m3x2 v, c;\n"
-        "mul.rn.bf16x2 $2, v, $6;\n"
-        "cvt.rn.bf16x2.e4m3x2 v, d;\n"
-        "mul.rn.bf16x2 $3, v, $6;\n"
+        f"{scaled_pairs(e4m3x2_bf16x2, ('a', 'b', 'c', 'd'), '$6')}"
         "}",
         "=&r,=&r,=&r,=&r,r,r,r",  # early clobber: $0 is written before $6 is last read
         loc,
@@ -160,7 +204,7 @@ def nvfp4_scale(scales, r: int, *, loc=None, ip=None) -> Int32:
         ".reg .b16 lo, hi;\n"
         f"prmt.b32 t, $1, 0, {0x4400 + 0x11 * r:#x};\n"
         "mov.b32 {lo, hi}, t;\n"
-        "cvt.rn.bf16x2.e4m3x2 $0, lo;\n"
+        f"{e4m3x2_bf16x2('$0', 'lo')}\n"
         "}",
         "=r,r",
         loc,

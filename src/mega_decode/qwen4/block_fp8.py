@@ -23,15 +23,14 @@ combined by the same ``finish`` as the BF16 GEMV.
 import cutlass
 from cutlass import Float8E4M3FN, Float32, Int32, cute
 from cutlass.cute.nvgpu.warp import MmaFP8Op
-from cutlass.cutlass_dsl import T, dsl_user_op
 
 from mega_decode.megakernel.act_quant import block_max, f32_op, round_pair
 from mega_decode.megakernel.constants import ROWS, ROWS_PER_WARP, STAGE_BYTES
+from mega_decode.megakernel.gemv import tile_row
 from mega_decode.megakernel.multi_gemv import finish, tile_rows
-from mega_decode.megakernel.quant_gemv import fma_bf16x2
+from mega_decode.megakernel.quant_gemv import e4m3x4_bf16x4, fma_bf16x2
 from mega_decode.megakernel.regmath import (
     fp32,
-    inline_asm,
     load_frag,
     load_words16,
     warp_transpose_reduce,
@@ -61,26 +60,6 @@ def fp8_block(x, lanes: int = 16) -> tuple:
         values.append(word)
         codes.append(code)
     return values, codes, scale
-
-
-@dsl_user_op
-def e4m3x4_bf16x4(word, *, loc=None, ip=None) -> list:
-    """The values of a word of four e4m3 codes as two bf16x2 words (columns 0, 1 and 2, 3; the
-    lower column in the low half), each an exact ``cvt``."""
-    out = inline_asm(
-        [T.i32()] * 2,
-        [Int32(word)],
-        "{\n"
-        ".reg .b16 a, b;\n"
-        "mov.b32 {a, b}, $2;\n"
-        "cvt.rn.bf16x2.e4m3x2 $0, a;\n"
-        "cvt.rn.bf16x2.e4m3x2 $1, b;\n"
-        "}",
-        "=r,=r,r",
-        loc,
-        ip,
-    )
-    return [Int32(v) for v in out]
 
 
 def lane_block(stage, lane, k: int):
@@ -131,7 +110,7 @@ def fp8_tile(w, xs, xrow, x_scales, w_scales, k: cutlass.Constexpr, warp, lane):
                 part = cutlass.select_(lane * LANE_K < live, part, Float32(0.0))
             acc[r] = acc[r] + part
     v = warp_transpose_reduce(acc, lane, ROWS_PER_WARP)
-    return v, warp * ROWS_PER_WARP + lane // (32 // ROWS_PER_WARP), w
+    return v, tile_row(warp, lane), w
 
 
 @cute.jit
