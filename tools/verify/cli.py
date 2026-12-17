@@ -24,6 +24,7 @@ from .gpu import (
     process_group,
     remove_bytecode,
 )
+from .ptx import ptx
 from .real import real
 from .reservations import NO_LOCKS, NO_RESERVATIONS, RESERVATION
 
@@ -192,4 +193,5 @@ def feature(
     raise typer.Exit(subprocess.run(pytest, check=False, cwd=ROOT, env=env).returncode)
 
 
+app.command()(ptx)
 app.command()(real)

@@ -1,0 +1,277 @@
+"""Compile calls of tiny, checkpoint-free decoders at production tile widths.
+
+The HF parity fixtures have deliberately small heads that the decode kernels reject. Use the
+kernel tests' weight builders instead, with meta storage even for a full vocabulary. Only the
+host constructors run here; the actual compilers take CuTe fake tensors, not these weights.
+"""
+
+from collections.abc import Iterator
+from dataclasses import fields, is_dataclass, replace
+from itertools import product
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from attn_gym.warpdrive.cache import canonical_key
+from attn_gym.warpdrive.scheduling import WorkStream
+from transformers import MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
+
+from mega_decode.glimmer import chat as glimmer_chat
+from mega_decode.glimmer import dflash, layer, modelopt, packing, runner
+from mega_decode.glimmer import ref as glimmer_ref
+from mega_decode.glimmer.head_sm100 import VocabHead
+from mega_decode.inkling import chat as inkling_chat
+from mega_decode.inkling import dspark, megakernel
+from mega_decode.inkling import ref as inkling_ref
+from mega_decode.inkling.head_kernel import InklingHeadKernel
+from mega_decode.inkling.spec import BLOCK_TOKENS
+from mega_decode.megakernel.formats import BF16, MXFP8, NVFP4
+from mega_decode.megakernel.launch import device_smem_bytes
+from mega_decode.qwen4 import chat as qwen4_chat
+from mega_decode.qwen4 import geometry, mtp, ple_kernel, visit_kernel
+from mega_decode.qwen4 import ref as qwen4_ref
+from mega_decode.qwen4.runner import KERNEL_STAGES
+from mega_decode.qwen4.tma_block_common import compile_tma_block
+from tests.qwen4_tiny import fp8_layer
+from tests.test_inkling_megakernel_visit import random_core_layer
+
+META = torch.device("meta")
+
+
+def bf16(*shape: int) -> torch.Tensor:
+    return torch.empty(shape, dtype=torch.bfloat16, device=META)
+
+
+def inkling(arch: str, sms: int) -> Iterator[tuple]:
+    c = inkling_ref.InklingConfig()
+    h = c.hidden_size
+    sliding, full = (random_core_layer(c, i, 0, device="cpu") for i in (1, c.full_layers[0]))
+    layers = tuple(full if c.is_full(i) else sliding for i in range(c.num_layers))
+    weights = inkling_ref.InklingWeights(
+        bf16(c.vocab_size, h),
+        bf16(h),
+        bf16(h),
+        bf16(h),
+        bf16(c.vocab_size, h),
+        bf16(c.loop_layers, 4, h),
+        layers,
+        c,
+    )
+    cache = inkling_ref.InklingCache.empty(c, 1024, device=META)
+    draft = dspark.random_weights(dspark.DSparkConfig(), c.vocab_size, c.vocab_size, device=META)
+    smem = device_smem_bytes(META)
+    with (
+        patch.object(inkling_chat, "load_dspark_weights", return_value=draft),
+        # The test builder constructs BF16-exact gate and router weights. Their equality
+        # check would read data from a meta tensor.
+        patch.object(megakernel, "bf16_exact", lambda t, name: t.bfloat16()),
+    ):
+        for tokens in (1, *BLOCK_TOKENS):
+            if arch == "sm_121a" and tokens == 8:  # exceeds GB10's shared memory
+                continue
+            if tokens == 1:
+                backend = inkling_chat.Megakernel(weights, cache, Path())
+                runners = backend.decoder.token_runners
+            else:
+                backend = inkling_chat.MegakernelSpec(weights, cache, Path(), tokens)
+                backend.parallel_prefill = True
+                runners = backend.target.decoder.block_runners
+                msg = megakernel.InklingMsgMegakernel(c, runners.gates)
+                yield megakernel.compile_msg_kernel, msg.launch.op, arch
+            yield from backend.kernels()
+            # The declared-precision head shares its symbol name with the BF16 head.
+            op = runners.head.launch.op.with_settings(fp32_lm_head=True)
+            yield megakernel.compile_head_kernel, op, arch, op.final_norm
+            for fmt, full, messages in product((NVFP4, MXFP8), (False, True), (False, True)):
+                # Both the dequantized and the packed checkpoints quantize activations.
+                for storage, native in ((BF16, False), (fmt, False), (fmt, True)):
+                    if native and (tokens == 1 or not megakernel.supports_tcgen05(arch)):
+                        continue
+                    op = megakernel.visit_kernel_for(
+                        c,
+                        full,
+                        messages,
+                        storage,
+                        fmt,
+                        tokens,
+                        smem_bytes=smem,
+                        tcgen05=native,
+                        max_ctas=sms,
+                    )
+                    yield megakernel.compile_visit_kernel, op, arch
+
+
+def to_meta(value):
+    """Move the remaining small CPU fields (PLE offsets, GDN decay) beside the matrices."""
+    if isinstance(value, torch.Tensor):
+        return value.to(META)
+    if is_dataclass(value):
+        return replace(value, **{f.name: to_meta(getattr(value, f.name)) for f in fields(value)})
+    if isinstance(value, tuple):
+        return tuple(map(to_meta, value))
+    return value
+
+
+def qwen4(arch: str, sms: int) -> Iterator[tuple]:
+    sm100 = arch == "sm_100a"
+    c = qwen4_ref.Qwen4Config(layer_types=(qwen4_ref.LINEAR, qwen4_ref.INDEXED), ple_layers=(0,))
+    length = 524288 if sm100 else 32768
+    cache = qwen4_ref.Qwen4Cache.empty(c, length, device=META)
+    dense = to_meta(qwen4_ref.random_weights(c, device="cpu"))
+    packed = replace(dense, layers=tuple(map(fp8_layer, dense.layers)))
+    indexed = replace(c, layer_types=(qwen4_ref.INDEXED,), ple_layers=())
+    h = c.hidden_size
+    with (
+        patch.object(geometry, "runs_on", return_value=True),
+        patch.object(geometry, "streams_fp8", return_value=sm100),
+    ):
+        for weights in (dense, packed):
+            yield from qwen4_chat.Megakernel(weights, cache).kernels()
+            if sm100:
+                yield from qwen4_chat.Megakernel(weights, cache, layer_mode="visit").kernels()
+            decoder = replace(weights, config=indexed, layers=(weights.layers[-1],))
+            draft = mtp.MTPWeights(decoder, bf16(h), bf16(c.hc_size), bf16(h, h), bf16(h, h))
+            for tokens in range(2, geometry.MAX_VERIFY_TOKENS + 1):
+                backend = qwen4_chat.MegakernelSpec(weights, cache, draft, tokens)
+                for call in backend.kernels():
+                    yield call
+                    if call[0] is compile_tma_block:
+                        yield call[:2]  # standalone halves own private, not leased, epochs
+        if sm100:
+            yield from qwen4_chat.Megakernel(dense, cache, layer_mode="staged").kernels()
+        else:
+            # GB10's runner only admits halves. Exercise the portable components directly.
+            for name, stage in KERNEL_STAGES.items():
+                kwargs = {"max_len": length} if name == "AttnFront" else {}
+                yield from stage(c, device=META, **kwargs).kernels()
+            for linear in (True, False):
+                yield from visit_kernel.Visit(
+                    c, linear=linear, max_len=length, device=META
+                ).kernels()
+
+
+# Q, K, V, attention gate, O, MLP gate, up, down; 1=BF16, 2=FP8, 4=NVFP4.
+# nvidia/Muse-Glimmer-30B-NVFP4 @ 47818374 (all 52 layers), then the custom test recipes.
+GLIMMER_RECIPES = (
+    "22222444",
+    "44442444",
+    "44444444",
+    "11112222",
+    "22222442",
+    "22222222",
+    "11112442",
+    "22224444",
+    "41112224",
+    "11111444",
+)
+
+
+def glimmer(arch: str, sms: int) -> Iterator[tuple]:
+    c = glimmer_ref.MuseGlimmerTextConfig()
+    config = MuseGlimmerAssistantConfig()
+    with torch.device(META):
+        assistant = MuseGlimmerAssistantModel._from_config(config, dtype=torch.bfloat16)
+        h, v = c.hidden_size, c.vocab_size
+        head = modelopt.NVFP4(
+            torch.empty(v, h // 2, dtype=torch.uint8),
+            torch.empty(v, h // 16, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+        )
+    cache = glimmer_ref.Cache.empty(c, 64, device=META)
+    norm = bf16(h)
+    with (
+        patch.object(MuseGlimmerAssistantConfig, "from_pretrained", return_value=config),
+        patch.object(MuseGlimmerAssistantModel, "from_pretrained", return_value=(assistant, {})),
+    ):
+        for tokens in range(1, glimmer_chat.BLOCK + 1):
+            packed = layer.b200_block(c, tokens, META)
+            matrices = {
+                field: bf16(*packing.packed_shape(n, k)) if packed else bf16(n, k)
+                for field, n, k in glimmer_ref._projections(c).values()
+            }
+            block = glimmer_ref.Layer(norm, norm, norm, norm, **matrices)
+            weights = glimmer_ref.Weights(
+                c, bf16(v, h), head, (block,) * c.num_hidden_layers, norm
+            )
+            if tokens == 1:
+                backend = runner.Target(weights, cache)
+            else:
+                draft = dflash.DFlash(Path(), weights, 64, tokens)
+                backend = glimmer_chat.Speculative(
+                    runner.Target(weights, cache, tokens, draft.taps), draft
+                )
+            for call in backend.kernels():
+                yield call
+                fn, op, gpu_arch = call
+                if fn is not layer.compile_layer or op.draft:
+                    continue
+                if packed:
+                    yield fn, op.compact(), gpu_arch
+                for recipe in GLIMMER_RECIPES:
+                    factors = tuple(map(int, recipe))
+                    if packed:
+                        mixed = layer._mixed_target(c, factors)
+                        yield fn, mixed.compact(), gpu_arch
+                    else:
+                        mixed = op.with_settings(packing=factors)
+                    yield fn, mixed, gpu_arch
+        if arch == "sm_100a":
+            with patch.object(
+                torch.cuda.get_device_properties(META), "multi_processor_count", 148
+            ):
+                yield from VocabHead(head, c).kernels()
+            # On smaller SM100s DFlash uses the portable layer even at 16 rows.
+            with patch.object(
+                torch.cuda.get_device_properties(META), "multi_processor_count", 132
+            ):
+                yield from dflash.DFlash(Path(), weights, 64, tokens).kernels()
+
+
+def identity(call: tuple) -> str:
+    fn, op, *args = call
+    if isinstance(op, str):  # Inkling parallel prefill: format and/or target only
+        return fn.__name__ if op.startswith("sm_") else f"{fn.__name__}_{op}"
+    if op.checked:
+        raise ValueError(f"checked=True embeds source locations: {fn.__name__}")
+    if isinstance(op, ple_kernel.NgramGather):
+        return "qwen4_ngram_gather_fp8" if op.fp8 else "qwen4_ngram_gather"
+    if isinstance(op, ple_kernel.PleResidual):
+        return "qwen4_ple_residual"
+    name = op.get_name()
+    if isinstance(op, InklingHeadKernel) and op.fp32_lm_head:
+        return name + "_fp32"
+    if fn is compile_tma_block and args:
+        return name + "_leased"
+    return name
+
+
+def kernels(arch: str, families: list[str]) -> dict[str, tuple]:
+    sm100 = arch == "sm_100a"
+    major, minor = (10, 0) if sm100 else (12, 1)
+    sms = 152 if sm100 else 48
+    props = SimpleNamespace(
+        major=major,
+        minor=minor,
+        multi_processor_count=sms,
+        shared_memory_per_block_optin=232448 if sm100 else 101376,
+    )
+    builders = {"inkling": inkling, "qwen4": qwen4, "glimmer": glimmer}
+    calls = {}
+    with (
+        patch.object(torch.cuda, "get_device_capability", return_value=(major, minor)),
+        patch.object(torch.cuda, "get_device_properties", return_value=props),
+        patch.object(WorkStream, "launch_args", lambda self, device: (None, sms)),
+        patch.object(torch, "randn", lambda *shape, **opts: torch.empty(*shape, device=META)),
+        patch.object(torch, "rand", lambda *shape, **opts: torch.empty(*shape, device=META)),
+    ):
+        for family in families:
+            for call in builders[family](arch, sms):
+                key = f"{arch}/{family}/{identity(call)}"
+                # Different specializations can share a symbol; don't silently drop one.
+                other = calls.setdefault(key, call)
+                if other != call and (
+                    other[0] != call[0] or canonical_key(other[1:]) != canonical_key(call[1:])
+                ):
+                    raise ValueError(f"distinct compile calls named {key}: {other} vs {call}")
+    return calls

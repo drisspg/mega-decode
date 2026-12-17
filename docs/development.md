@@ -28,6 +28,27 @@ For model-specific fixture replays and benchmarks, see:
 - [Glimmer B200 step benchmark](models/glimmer.md#b200-step-benchmark) and [layer trace inspector](glimmer-internals.md)
 - [Qwen4 benchmarks & replay checks](models/qwen4.md#developer-cli-benchmarks--replay-checks)
 
+## Compare Device Code
+
+Run both commands from the checkout containing the tool, with the same locked environment. The first compiles `HEAD` (or another trusted revision); the second compiles the working tree, including uncommitted changes. No GPU, model download or checkout switch is needed.
+
+```bash
+uv run --locked python -m tools.verify ptx agent_space/before.json --revision HEAD
+uv run --locked python -m tools.verify ptx agent_space/after.json --compare agent_space/before.json
+```
+
+Each manifest maps `architecture/family/specialization` to SHA-256 of the raw PTX, including any trailing NULs. The comparison prints counts, names changed, added and removed kernels, and exits 1 on any difference. Use the same `--family` and `--arch` filters on both sides for a narrower check. `--workers` bounds parallel CPU compiles. Keep generated files outside version control.
+
+The [matrix](../tools/verify/ptx_cases.py) runs the backends' `kernels()` inventories on synthetic weights. It retains production widths because the HF parity fixtures' small head dimensions cannot run these kernels. Entries are distinct compiles, not launches: runtime-only grids and token counts share a hash. The current tool and fixtures drive both snapshots, so the selected revision must have compatible host APIs.
+
+- **Inkling:** one token and verification widths 2, 4 and 8 (8 exceeds GB10 shared memory), sliding/full and message variants, dequantized and packed NVFP4/MXFP8, portable and SM100 native experts, both head precisions, DSpark and parallel prefill.
+- **Qwen4:** BF16 and FP8 halves, staged components, visits, MTP and T=2..4 block kernels with both private and leased epochs. On GB10 the staged components and BF16 visits are individual compile probes, not admitted runner schedules; streamed FP8 visits are SM100 only.
+- **Glimmer:** T=1..16, portable target and DFlash, plus SM100's 148/136-CTA packed target and mixed recipes, specialized draft and context, and 148/152-CTA vocabulary logits and argmax. `GLIMMER_RECIPES` lists the eight checkpoint recipes and additional test recipes, not every possible custom packing.
+
+Each architecture gets a fresh process with `CUTE_DSL_ARCH` set before import, `CUTE_DSL_NO_CACHE=1` and private temporary storage. The worker supplies target device properties, calls each `jit_cache` function's `__wrapped__` directly and uses Warpdrive's `capture_ptx` instead of `CUTE_DSL_KEEP_PTX` (long mangled dump filenames can exceed filesystem limits). It checks the emitted `.target` before hashing. A match proves equality only for the listed PTX, not post-link prefetch patches, SASS, numerical results or runtime behavior.
+
+The historical [Qwen4 FP8](../examples/qwen4_fp8_ptx.json) record compares uncached host-wrapper builds and also reports cubin extraction, disassembly and lint results. The [sampling](../examples/qwen4_sampling_ptx.json) record compares BF16/FP8 T=1..4 inventories and separately compiles MTP Triton launches from their bound signatures. Keep those records as evidence for their revisions; this gate compares CuTeDSL output, not Inductor-generated kernels.
+
 ## Reusing Decoder Primitives
 
 Choose the smallest device operation that matches the checkpoint. These CuTeDSL helpers run inside the caller's kernel, not as separate launches.
