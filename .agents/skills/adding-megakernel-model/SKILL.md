@@ -46,6 +46,9 @@ any remaining separate operations and distinguish unfinished paths from the ones
    co-residency and dependency order; reserve epochs across replays and rewinds. Exercise cache
    tails filled with NaNs, positions at block boundaries and repeated steps. Cover each shipped
    specialization and show that runtime-size changes reuse the compile via `cache_info()`.
+   Read SM count, shared memory and the compile target from `megakernel.device.hardware`, and
+   reuse the device helpers in the development guide's
+   [primitive table](../../../docs/development.md#reusing-decoder-primitives) before writing your own.
 4. **Quantized experts, when applicable.** Read the checkpoint's quantization config, including
    activation scaling and where routing weights enter. Use `megakernel.formats` and `inkling/quant.py`
    as packing references. Check codes, scales and dequantized block values bitwise. Compare a
@@ -61,11 +64,12 @@ any remaining separate operations and distinguish unfinished paths from the ones
   actual `jit_cache` calls the backend precompiles; check the list with the `record_compiles`
   fixture. Test prompt suffix reuse and a changed prefix against a fresh chat.
 - For a drafter, implement `DraftModel` and `TargetBlock` from `megakernel/spec.py` and expose
-  `SpecStep` through `MultiTokenBackend`. Compare eager and graph-replayed commits to a host
-  loop over the **same block verifier**: greedy block logits need not round like one-token
-  logits. Test rejection/rewind for every stateful cache, causal masking of future rows and the
-  default and boundary verify widths. Positive-temperature rejection sampling also needs the
-  conditional distribution used to draw each proposal; otherwise reject positive temperatures.
+  `SpecStep` through `megakernel.chat.SpecBackend`. Compare eager and graph-replayed commits to
+  `spec.greedy_host_loop` over the **same block verifier**: greedy block logits need not round
+  like one-token logits. Test rejection/rewind for every stateful cache, causal masking of future
+  rows and the default and boundary verify widths. Positive-temperature rejection sampling also
+  needs the conditional distribution used to draw each proposal; otherwise reject positive
+  temperatures.
 - The public `mega-decode` CLI selects a `Profile` in [`runtime.py`](../../../src/mega_decode/runtime.py),
   not in the shared chat's `FAMILIES` registry. Wire the public model choice, validated options
   and family chat/server there. Pin each Hub repo the family downloads in its `ref.REVISIONS`,
@@ -103,8 +107,10 @@ bonus token, and whether you pooled steps or averaged per request.
 Extract code to `megakernel/` only when it has a current user and no family semantics. Update
 importers, not compatibility aliases. Extend [the import-boundary test](../../../tests/test_megakernel_package.py)
 for a new family and [the compile-key test](../../../tests/test_megakernel_cache.py) for any new
-source dependency. For a device-code move, compare the uncached emitted PTX before and after;
-for a runner change, replay each affected family on supported hardware. Document the family's
+source dependency. For a device-code move, compare [`tools.verify ptx`](../../../docs/development.md#compare-device-code)
+manifests before and after, and add the family's specializations to its
+[matrix](../../../tools/verify/ptx_cases.py); for a runner change, replay each affected family on
+supported hardware. Document the family's
 invocation and limits in `README.md` and `docs/models/`, and new shared contracts in the package notes.
 
 Run the [verify commands](../../../AGENTS.md#verify) that apply to the change.
