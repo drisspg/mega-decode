@@ -16,7 +16,7 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.device import hardware
-from mega_decode.megakernel.regmath import bf16_round, fp32_reciprocal, group_sum
+from mega_decode.megakernel.regmath import bf16_round, fp32_reciprocal, group_sum, warp_inv_rms
 from mega_decode.megakernel.rope import hf_bf16_angle, hf_bf16_rotate
 from mega_decode.qwen4 import geometry, ref
 from mega_decode.qwen4.head_kernel import RowGemv
@@ -40,10 +40,7 @@ def _read_head(src, offset, lane, dim: cutlass.Constexpr):
 def _write_norm_rope(frag, norm, dst, inv_freq, pos, lane, eps: cutlass.Constexpr):
     """Lane l owns dimensions l, l+32, ...: its first two values form one rotary pair."""
     parts = cute.size(frag)
-    ssq = Float32(0)
-    for i in cutlass.range_constexpr(parts):
-        ssq += frag[i] * frag[i]
-    scale = cute.math.rsqrt(group_sum(ssq, 32) * (1.0 / (32 * parts)) + eps)
+    scale = warp_inv_rms(frag, eps)
     for i in cutlass.range_constexpr(parts):
         frag[i] = bf16_round(frag[i] * scale * (1.0 + Float32(norm[lane + 32 * i])))
     c, s = hf_bf16_angle(Float32(pos), inv_freq[lane])

@@ -55,8 +55,8 @@ def rounded_madd(acc, vector, scalar):
 
 
 @cute.jit
-def update_stripe(ring, token, head, stripe, lane, q, k, v, a, b, a_log, dt_bias):
-    """Advance all K rows of eight V columns. Each lane supplies four Q/K dims and its V."""
+def qk_inv_norms(q: cute.Tensor, k: cute.Tensor):
+    """Inverse L2 norms of a warp's Q and K, before the query scale."""
     rows = DIM // 32
     qss, kss = Float32(0), Float32(0)
     for r in cutlass.range_constexpr(rows):
@@ -64,6 +64,14 @@ def update_stripe(ring, token, head, stripe, lane, q, k, v, a, b, a_log, dt_bias
         kss += k[r] * k[r]
     qnorm = cute.math.rsqrt(group_sum(qss, 32) + 1e-6)
     knorm = cute.math.rsqrt(group_sum(kss, 32) + 1e-6)
+    return qnorm, knorm
+
+
+@cute.jit
+def update_stripe(ring, token, head, stripe, lane, q, k, v, a, b, a_log, dt_bias):
+    """Advance all K rows of eight V columns. Each lane supplies four Q/K dims and its V."""
+    rows = DIM // 32
+    qnorm, knorm = qk_inv_norms(q, k)
     q.store((q.load() * qnorm) * fp32_reciprocal(DIM**0.5))
     k.store(k.load() * knorm)
 

@@ -17,7 +17,7 @@ from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.constants import ROWS
 from mega_decode.megakernel.device import hardware
-from mega_decode.megakernel.regmath import group_sum
+from mega_decode.megakernel.regmath import warp_inv_rms
 from mega_decode.qwen4.head_kernel import RowGemv
 
 
@@ -96,10 +96,7 @@ def compile_gdn_conv(op: GdnConvKernel, gpu_arch: str):
 @cute.jit
 def gated_head(values, z, weight, lane, eps: cutlass.Constexpr):
     """One warp normalizes a head; each lane's four values are spaced 32 columns apart."""
-    squares = Float32(0.0)
-    for r in cutlass.range_constexpr(4):
-        squares += values[r] * values[r]
-    inv_rms = cute.math.rsqrt(group_sum(squares, 32) * (1.0 / 128) + eps)
+    inv_rms = warp_inv_rms(values, eps)
     result = cute.make_rmem_tensor((4,), BFloat16)
     for r in cutlass.range_constexpr(4):
         normalized = BFloat16(values[r] * inv_rms)

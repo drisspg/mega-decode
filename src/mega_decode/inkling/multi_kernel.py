@@ -774,23 +774,16 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             with self.trace_region("rows.own"):
                 s = idx // nt
                 t = idx - s * nt
-                vals = cute.make_rmem_tensor((per,), Float32)
-                weights = cute.make_rmem_tensor((per,), BFloat16)
+                vals = cute.make_rmem_tensor((1, per), Float32)
+                weights = cute.make_rmem_tensor((1, per), BFloat16)
                 for r in cutlass.range_constexpr(per):
-                    weights[r] = p.attn_norms[s, r * COMPUTE_THREADS + tid]
+                    weights[0, r] = p.attn_norms[s, r * COMPUTE_THREADS + tid]
                 segments = [
                     (p.gate.gated, (t * GATES + s) * h + r * COMPUTE_THREADS + tid, 1)
                     for r in range(per)
                 ]
                 fetch(segments, vals, epoch, uniform=True, backoff=BACKOFF_NS)
-                ss = Float32(0.0)
-                for r in cutlass.range_constexpr(per):
-                    ss = ss + vals[r] * vals[r]
-                ss = cta_sum(p.red, self.csync, [ss], 2, warp, lane)[0]
-                rinv = cute.math.rsqrt(ss * fp32_reciprocal(h) + Float32(self.rms_eps))
-                for r in cutlass.range_constexpr(per):
-                    k = r * COMPUTE_THREADS + tid
-                    p.xs[0, k] = BFloat16(Float32(weights[r]) * (vals[r] * rinv))
+                self.store_norm_rows(p, vals, weights, 0, tid, warp, lane)
                 self.csync.sync()
                 row = cute.recast_tensor(p.xs[0, None], Int64)
                 for i in cutlass.range_constexpr(-(-chunks // COMPUTE_THREADS)):

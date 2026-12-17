@@ -43,6 +43,7 @@ from mega_decode.megakernel.regmath import (
     group_sum,
     load_frag,
     load_words16,
+    sigmoid_gate_bf16,
 )
 from mega_decode.megakernel.ring import load_tiles
 from mega_decode.megakernel.tagged import fetch, publish
@@ -566,8 +567,7 @@ class IndexedRows:
             )
         if me.lane < cols:
             i = head * DIM + d
-            sig = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(p.igate[i]))))
-            p.igated[i] = BFloat16(Float32(BFloat16(total)) * Float32(sig))
+            p.igated[i] = sigmoid_gate_bf16(total, p.igate[i])
 
     @cute.jit
     def output_projection(self, p, w, part, epoch, me):

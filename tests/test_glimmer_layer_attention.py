@@ -193,6 +193,8 @@ def test_attention_replay(nq, nkv, draft, split, requires_sm100_or_sm121):
         keys, values = rand(capacity, nkv * 128), rand(capacity, nkv * 128)
         pos = torch.zeros(1, dtype=torch.long, device="cuda")
         extra = (rand(128), rand(128)) if draft else (rand(*q.shape),)
+        if not draft and window == 1:
+            extra[0].fill_(-1)  # sigmoid(-1) is not representable in BF16.
         out = torch.empty_like(q)
         args = (q, k, v, keys, values, pos, freq, extra, out)
         compile_probe(op, arch)(args, int(rope), window)
@@ -221,6 +223,10 @@ def test_attention_replay(nq, nkv, draft, split, requires_sm100_or_sm121):
             torch.testing.assert_close(q, query, atol=0, rtol=0)
             torch.testing.assert_close(keys, expected_k, equal_nan=True, atol=0, rtol=0)
             torch.testing.assert_close(values, expected_v, equal_nan=True, atol=0, rtol=0)
+            if not draft and window == 1:
+                # One visible V: only the sigmoid and product can round.
+                assert not torch.equal(low, high.bfloat16())
+                torch.testing.assert_close(out, low, atol=0, rtol=0)
             # P @ abs(V) bounds BF16 probability rounding even under cancellation.
             # Also allow BF16 rounding of PV, sigmoid and the gated product.
             eps = torch.finfo(q.dtype).eps

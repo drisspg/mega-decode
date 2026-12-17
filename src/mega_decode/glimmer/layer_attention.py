@@ -39,6 +39,8 @@ from mega_decode.megakernel.regmath import (
     group_sum,
     load_frag,
     load_words16,
+    sigmoid_gate_bf16,
+    warp_inv_rms_from_squares,
 )
 from mega_decode.megakernel.rope import hf_bf16_angle, hf_bf16_rotate
 
@@ -58,7 +60,7 @@ def _norm_rope(src, dst, head, lane, pos, freq, weight, eps: cutlass.Constexpr,
     for i in cutlass.range_constexpr(4):
         x[i] = Float32(src[base + 32 * i])
         squares += x[i] * x[i]
-    inv = cute.math.rsqrt(group_sum(squares, 32) * (1.0 / HEAD_DIM) + eps)
+    inv = warp_inv_rms_from_squares(squares, HEAD_DIM, eps)
     for i in cutlass.range_constexpr(4):
         # Assistant RMSNorm applies its learned weight *after* rounding to BF16.
         x[i] = bf16_round(x[i] * inv)
@@ -263,9 +265,9 @@ def _gated_store(merged, den, gates, out, col, scale_out):
     """Normalize four channels from ``col`` and multiply by the gate's sigmoid, in BF16."""
     result = cute.make_rmem_tensor((4,), BFloat16)
     for j in cutlass.range_constexpr(4):
+        # Keep the BF16 conversion next to the division, before the sigmoid.
         value = BFloat16(merged[j] / den)
-        sigmoid = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gates[j]))))
-        result[j] = BFloat16(Float32(value) * Float32(sigmoid))
+        result[j] = sigmoid_gate_bf16(value, gates[j])
     dst = cute.local_tile(out, (4,), (col // 4,))
     if cutlass.const_expr(scale_out is None):
         cute.autovec_copy(result, dst)

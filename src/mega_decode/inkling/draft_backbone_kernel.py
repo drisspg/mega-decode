@@ -91,6 +91,7 @@ from mega_decode.megakernel.regmath import (
     load_frag,
     load_words16,
     rcp_approx,
+    warp_inv_rms,
 )
 from mega_decode.megakernel.ring import (
     kv_stages,
@@ -547,7 +548,7 @@ class DraftBackboneKernel(DraftKernel):
         h = self.hidden
         vals = cute.make_rmem_tensor((h // 32,), Float32)
         self.fetch_rows(buf, base, h, vals, epoch, lane)
-        self.store_row(out, n, h, vals, self.warp_rinv(vals, h), weights, lane)
+        self.store_row(out, n, h, vals, warp_inv_rms(vals, self.rms_eps), weights, lane)
 
     @cute.jit
     def fill_norm(self, p: BackboneParams, buf, base, weights, epoch, warp, lane):
@@ -613,7 +614,7 @@ class DraftBackboneKernel(DraftKernel):
         x = cute.make_rmem_tensor((4,), Float32)
         for e in cutlass.range_constexpr(4):
             x[e] = src[4 * i + e]
-        rinv = self.warp_rinv(x, HEAD_DIM)
+        rinv = warp_inv_rms(x, self.rms_eps)
         first = lane < 16
         for e in cutlass.range_constexpr(4):
             x[e] = bf16_round(Float32(weights[4 * lane + e]) * (x[e] * rinv))
@@ -919,7 +920,7 @@ class DraftBackboneKernel(DraftKernel):
             base = (self.layers * TOKENS + warp) * h
             vals = cute.make_rmem_tensor((h // 32,), Float32)
             self.fetch_rows(p.h_pre, base, h, vals, epoch, lane)
-            scale = self.warp_rinv(vals, h)
+            scale = warp_inv_rms(vals, self.rms_eps)
             # Load the weights before writing hidden: the compiler cannot prove that these
             # global arguments are disjoint, so interleaving loads and stores serializes them.
             weights = cute.make_rmem_tensor((4, h // 128), BFloat16)

@@ -313,15 +313,14 @@ class InklingKernel(WarpSpecialized):
         for a single sliced query, ``token`` is its absolute output row."""
         h = self.hidden
         per = h // COMPUTE_THREADS
-        weighted = not self.messages
         mix0 = token * MIX_FLOATS
         # Every load first, so their latencies overlap: the queries and norm weights.
         qv = cute.make_rmem_tensor((nq, per), Float32)
-        weights = cute.make_rmem_tensor((nq, per), BFloat16)
+        weights = None if self.messages else cute.make_rmem_tensor((nq, per), BFloat16)
         for q in cutlass.range_constexpr(nq):
             for r in cutlass.range_constexpr(per):
                 qv[q, r] = query[q, r * COMPUTE_THREADS + tid]
-                if cutlass.const_expr(weighted):
+                if cutlass.const_expr(weights is not None):
                     weights[q, r] = norms[q, r * COMPUTE_THREADS + tid]
         inv_h = fp32_reciprocal(h)
         y = cute.make_rmem_tensor((nq, per), Float32)
@@ -372,23 +371,33 @@ class InklingKernel(WarpSpecialized):
                 row = q * self.tokens + token
                 for r in cutlass.range_constexpr(per):
                     xraw[row * h + r * COMPUTE_THREADS + tid] = y[q, r]
+        self.store_norm_rows(p, y, weights, token, tid, warp, lane)
+        self.csync.sync()
+
+    @cute.jit
+    def store_norm_rows(self, p, values, weights, token, tid, warp, lane):
+        """RMS-normalize residual or gated rows into XS, weighting before the BF16 store.
+
+        The caller's closing barrier protects both these stores and reduction slot 2.
+        """
+        rows, per = values.shape
         squares = []
-        for q in cutlass.range_constexpr(nq):
+        for q in cutlass.range_constexpr(rows):
             ss = Float32(0.0)
             for r in cutlass.range_constexpr(per):
-                ss = ss + y[q, r] * y[q, r]
+                ss = ss + values[q, r] * values[q, r]
             squares.append(ss)
         squares = cta_sum(p.red, self.csync, squares, 2, warp, lane)
-        for q in cutlass.range_constexpr(nq):
+        inv_h = fp32_reciprocal(self.hidden)
+        for q in cutlass.range_constexpr(rows):
             rinv = cute.math.rsqrt(squares[q] * inv_h + Float32(self.rms_eps))
             row = q * self.tokens + token
             for r in cutlass.range_constexpr(per):
                 k = r * COMPUTE_THREADS + tid
-                if cutlass.const_expr(weighted):
-                    p.xs[row, k] = BFloat16(Float32(weights[q, r]) * (y[q, r] * rinv))
+                if cutlass.const_expr(weights is not None):
+                    p.xs[row, k] = BFloat16(Float32(weights[q, r]) * (values[q, r] * rinv))
                 else:
-                    p.xs[row, k] = BFloat16(y[q, r] * rinv)
-        self.csync.sync()
+                    p.xs[row, k] = BFloat16(values[q, r] * rinv)
 
     @cute.jit
     def mixed_state(self, p, query, num_blocks, partial, i, token=0):
@@ -510,20 +519,8 @@ class InklingKernel(WarpSpecialized):
             for r in cutlass.range_constexpr(per):
                 weights[s, r] = norms[s, r * COMPUTE_THREADS + tid]
         fetch(segments, vals, epoch, uniform=True, backoff=backoff)
-        squares = []
-        for s in cutlass.range_constexpr(n):
-            ss = Float32(0.0)
-            for r in cutlass.range_constexpr(per):
-                ss = ss + vals[s * per + r] * vals[s * per + r]
-            squares.append(ss)
-        squares = cta_sum(p.red, self.csync, squares, 2, warp, lane)
-        for s in cutlass.range_constexpr(n):
-            rinv = cute.math.rsqrt(squares[s] * fp32_reciprocal(h) + Float32(self.rms_eps))
-            for r in cutlass.range_constexpr(per):
-                k = r * COMPUTE_THREADS + tid
-                p.xs[s * self.tokens + token, k] = BFloat16(
-                    Float32(weights[s, r]) * (vals[s * per + r] * rinv)
-                )
+        rows = cute.make_tensor(vals.iterator, cute.make_layout((n, per), stride=(per, 1)))
+        self.store_norm_rows(p, rows, weights, token, tid, warp, lane)
         self.csync.sync()
 
 

@@ -47,7 +47,7 @@ from mega_decode.megakernel.multi_gemv import (
     partial_sum,
     store_partials,
 )
-from mega_decode.megakernel.regmath import fp32_reciprocal, group_sum, red_layout
+from mega_decode.megakernel.regmath import red_layout
 from mega_decode.megakernel.ring import (
     box_layout,
     ring_stages,
@@ -209,16 +209,6 @@ class DraftKernel(WarpSpecialized):
         """Tile row ``row`` x token ``n`` after ``gemv_partials``: its quarters summed in
         order."""
         return partial_sum(p.gred[None, gbuf], row, n)
-
-    @cute.jit
-    def warp_rinv(self, vals, width):
-        """The RMSNorm scale ``rsqrt(mean square + rms_eps)`` of a ``width``-element row whose
-        elements the warp's lanes hold (``vals`` each), in every lane."""
-        ss = Float32(0.0)
-        for i in cutlass.range_constexpr(cute.size(vals)):
-            ss = ss + vals[i] * vals[i]
-        ss = group_sum(ss, 32)
-        return cute.math.rsqrt(ss * fp32_reciprocal(width) + Float32(self.rms_eps))
 
     @cute.jit
     def fetch_rows(self, buf, base, width: cutlass.Constexpr, out, epoch, lane):

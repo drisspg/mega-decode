@@ -26,9 +26,9 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.regmath import (
     fp32_reciprocal,
-    group_sum,
     load_tile,
     store_vec,
+    warp_inv_rms_from_squares,
 )
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.megakernel.tagged import fetch, publish
@@ -55,6 +55,7 @@ from mega_decode.qwen4.gdn_state_kernel import (
     DIM,
     K_HEADS,
     V_HEADS,
+    qk_inv_norms,
     softplus,
 )
 
@@ -159,16 +160,13 @@ class TmaGdnKernel(bc.TmaBlockKernel):
                     for r in range(PER_LANE)
                 ]
                 fetch(segments, inputs, p.epoch, uniform=True, backoff=BACKOFF_NS)
-                qss, kss = Float32(0), Float32(0)
-                for r in cutlass.range_constexpr(PER_LANE):
-                    qss += inputs[r] * inputs[r]
-                    kss += inputs[PER_LANE + r] * inputs[PER_LANE + r]
-                qnorm = cute.math.rsqrt(group_sum(qss, 32) + 1e-6)
-                knorm = cute.math.rsqrt(group_sum(kss, 32) + 1e-6)
+                q = cute.local_tile(inputs, (PER_LANE,), (0,))
+                k = cute.local_tile(inputs, (PER_LANE,), (1,))
+                qnorm, knorm = qk_inv_norms(q, k)
                 for r in cutlass.range_constexpr(PER_LANE):
                     i = r * 32 + me.lane
-                    a[t, Q + i] = (inputs[r] * qnorm) * fp32_reciprocal(DIM**0.5)
-                    a[t, K + i] = inputs[PER_LANE + r] * knorm
+                    a[t, Q + i] = (q[r] * qnorm) * fp32_reciprocal(DIM**0.5)
+                    a[t, K + i] = k[r] * knorm
             else:
                 vbase = t * CHANNELS + 2 * KEY + head * DIM
                 zbase = t * VALUES + head * DIM
@@ -204,7 +202,7 @@ class TmaGdnKernel(bc.TmaBlockKernel):
             for r in cutlass.range_constexpr(PER_LANE):
                 vals[r] = a[t, RAW + r * 32 + me.lane]
                 squares += vals[r] * vals[r]
-            inv_rms = cute.math.rsqrt(group_sum(squares, 32) * (1.0 / DIM) + self.eps)
+            inv_rms = warp_inv_rms_from_squares(squares, DIM, self.eps)
             for r in cutlass.range_constexpr(PER_LANE):
                 i = r * 32 + me.lane
                 value = gated_value(vals[r], inv_rms, a[t, WEIGHT + i], a[t, Z_GATE + i])

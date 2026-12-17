@@ -54,6 +54,13 @@ def bf16_round(x):
 
 
 @cute.jit
+def sigmoid_gate_bf16(value, logit) -> BFloat16:
+    """Round the value and the sigmoid to BF16 separately before the BF16 product."""
+    gate = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(logit))))
+    return BFloat16(Float32(BFloat16(value)) * Float32(gate))
+
+
+@cute.jit
 def swiglu(gate, up):
     """Uncapped SwiGLU with separate BF16 rounding of gate, up, SiLU and product."""
     gate = bf16_round(gate)
@@ -109,6 +116,22 @@ def group_reduce(op, v, width: int):
 def group_sum(v, width: int):
     """Sum over aligned groups of ``width`` lanes."""
     return group_reduce(operator.add, v, width)
+
+
+@cute.jit
+def warp_inv_rms(values: cute.Tensor, eps: cutlass.Constexpr) -> Float32:
+    """Inverse RMS of one row per warp. Sum FP32 squares in register order, then by lane."""
+    parts = cute.size(values)
+    squares = Float32(0)
+    for i in cutlass.range_constexpr(parts):
+        squares += values[i] * values[i]
+    return warp_inv_rms_from_squares(squares, 32 * parts, eps)
+
+
+def warp_inv_rms_from_squares(squares, width: int, eps: float):
+    """Finish the same reduction when loads and squaring are interleaved."""
+    total = group_sum(squares, 32)
+    return cute.math.rsqrt(total * fp32_reciprocal(width) + Float32(eps))
 
 
 def red_layout(slots: int) -> cute.Layout:

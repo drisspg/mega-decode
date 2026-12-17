@@ -25,7 +25,7 @@ from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
-from mega_decode.megakernel.regmath import group_reduce, group_sum, load_vec
+from mega_decode.megakernel.regmath import group_reduce, group_sum, load_vec, sigmoid_gate_bf16
 from mega_decode.qwen4.head_kernel import RowGemv
 
 DIM, HEADS, KV_HEADS = 256, 16, 2
@@ -195,8 +195,7 @@ class Gate(AttentionRows):
         for s in cutlass.range(cute.ceil_div(selected_rows(pos[0] + 1), SPLIT), unroll=1):
             v += partial[head, s, d]
         i = head * DIM + d
-        sig = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gate[i]))))
-        gated[i] = BFloat16(Float32(BFloat16(v)) * Float32(sig))
+        gated[i] = sigmoid_gate_bf16(v, gate[i])
 
 
 @jit_cache

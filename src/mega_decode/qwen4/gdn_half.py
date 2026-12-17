@@ -27,7 +27,6 @@ from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
 from mega_decode.megakernel.regmath import (
     fp32_reciprocal,
-    group_sum,
     load_tile,
     store_vec,
     warp_transpose_reduce,
@@ -40,6 +39,7 @@ from mega_decode.qwen4.gdn_state_kernel import (
     DIM,
     K_HEADS,
     V_HEADS,
+    qk_inv_norms,
     rounded_madd,
     softplus,
 )
@@ -250,17 +250,14 @@ class GdnRows:
         ]
         dep = qk + [(p.qkv, 2 * K_HEADS * DIM + head_v + col, VEC), (p.a, head, 1), (p.b, head, 1)]
         fetch(dep, values, epoch, uniform=True, backoff=BACKOFF_NS)
-        qss, kss = Float32(0), Float32(0)
-        for r in cutlass.range_constexpr(width):
-            qss += values[r] * values[r]
-            kss += values[width + r] * values[width + r]
-        qn = cute.math.rsqrt(group_sum(qss, 32) + 1e-6)
-        kn = cute.math.rsqrt(group_sum(kss, 32) + 1e-6)
+        q_values = cute.local_tile(values, (width,), (0,))
+        k_values = cute.local_tile(values, (width,), (1,))
+        qnorm, knorm = qk_inv_norms(q_values, k_values)
         q = cute.make_rmem_tensor((width, GROUPS), Float32)
         k = cute.make_rmem_tensor((width, GROUPS), Float32)
         for r in cutlass.range_constexpr(width):
-            qr = (values[r] * qn) * fp32_reciprocal(DIM**0.5)
-            kr = values[width + r] * kn
+            qr = (q_values[r] * qnorm) * fp32_reciprocal(DIM**0.5)
+            kr = k_values[r] * knorm
             for g in cutlass.range_constexpr(GROUPS):
                 q[r, g] = cute.arch.shuffle_sync(qr, g * k_lanes + k_lane)
                 k[r, g] = cute.arch.shuffle_sync(kr, g * k_lanes + k_lane)

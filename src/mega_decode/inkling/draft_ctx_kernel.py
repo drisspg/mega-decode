@@ -50,6 +50,7 @@ from mega_decode.megakernel.regmath import (
     cta_sum,
     fp32_reciprocal,
     load_frag,
+    warp_inv_rms,
 )
 from mega_decode.megakernel.ring import load_boxes, swizzled_atom
 from mega_decode.megakernel.rope import fp32_rotate
@@ -208,7 +209,7 @@ class DraftCtxKernel(DraftKernel):
                         vals[4 * j + e] = Float32(frag[e]) * weight
                     else:
                         vals[4 * j + e] = vals[4 * j + e] + Float32(frag[e]) * weight
-        rinv = cutlass.select_(warp < rows, self.warp_rinv(vals, h), Float32(0.0))
+        rinv = cutlass.select_(warp < rows, warp_inv_rms(vals, self.rms_eps), Float32(0.0))
         self.store_row(p.xs, warp, h, vals, rinv, p.dflare[layer, None], lane)
         self.csync.sync()
 
@@ -227,7 +228,7 @@ class DraftCtxKernel(DraftKernel):
             epoch,
             uniform=True,
         )
-        rinv = self.warp_rinv(x, HEAD_DIM)
+        rinv = warp_inv_rms(x, self.rms_eps)
         for i in cutlass.range_constexpr(4):
             x[i] = bf16_round(Float32(p.k_norm[layer, lane + 32 * i]) * (x[i] * rinv))
         position = pos0 + warp
