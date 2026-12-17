@@ -1,7 +1,7 @@
 """Glimmer's SM100 NVFP4 vocabulary projection for a full DFlash block.
 
-A CTA streams consecutive 128-word tiles. Four warpgroups take turns
-expanding one K128 panel of checkpoint codes into BF16 tensor memory.
+A CTA streams consecutive 128-word tiles. Four warpgroups share each
+K512 stage, expanding one K128 panel each into BF16 tensor memory.
 The MMA warp computes W[128,6656] @ X[16,6656].T in ascending K, with
 FP32 accumulation. Each epilogue lane owns one word across all 16 tokens.
 For greedy verification, reduce scores in registers rather than writing
@@ -47,14 +47,16 @@ from mega_decode.megakernel.ring import tma_atom, tma_partition
 M, T, K = TILE = (128, 16, 128)
 TILES = (VOCAB + M - 1) // M
 STEPS = H // K
-CODES = (M, K // 4)  # Four codes per BF16 storage element.
-SCALES = (M, 16)  # A 16-byte TMA row spans two K128 panels.
+assert STEPS % 4 == 0
+CODES = (M, 2 * K // 4)  # Four codes per BF16 storage element.
+SCALES = (M, 4 * K // 16)  # One 32-byte row covers both K256 code panels.
 
 
 def _code_layout(*stages):
-    # A 64-byte row per lane, swizzled across the shared banks.
-    layout = cute.make_ordered_layout((*CODES, *stages), order=(1, 0, 2) if stages else (1, 0))
-    return cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, layout)
+    # Two groups share each SW128 row, one 64-byte half per group.
+    shape = (*CODES, *stages)
+    layout = cute.make_ordered_layout(shape, order=(1, 0, 2, 3)[: len(shape)])
+    return cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, layout)
 
 
 @dataclass(frozen=True)
@@ -80,14 +82,13 @@ class HeadKernel(WarpSpecialized):
         self.ctas, self.greedy = ctas, greedy
         assert (TILES + ctas - 1) // ctas * M <= 65536  # 16-bit local word indices
         self.smem_plan = SmemPlan()
-        codes = self.smem_plan.buffer("Codes", BFloat16, align=512)
+        codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         b = self.smem_plan.buffer("B", BFloat16, align=1024)
         self.raw = Ring(
-            16,
-            Tma(M * (K // 2 + SCALES[1])),
+            5,
+            Tma(M * (2 * CODES[1] * 2 + SCALES[1])),
             Warps,
-            consumer_sharing=Sharing.ROUND_ROBIN,
             buffer={"Codes": codes, "Scales": scales},
         )
         self.decoded = Ring(
@@ -109,18 +110,19 @@ class HeadKernel(WarpSpecialized):
         wa, wt = p.codes
         sa, st = p.scales
         for tile in cutlass.range(p.start, p.end, unroll=1):
-            for k in cutlass.range(STEPS, unroll=1):
+            for k in cutlass.range(STEPS // self.decoded.n, unroll=1):
                 with raw.produce() as h:
                     wd, wg = tma_partition(wa, h.data["Codes"], wt, CODES)
                     sd, sg = tma_partition(sa, h.data["Scales"], st, SCALES)
-                    cute.copy(
-                        wa,
-                        wg[None, tile, k],
-                        wd,
-                        tma_bar_ptr=h.barrier,
-                        cache_policy=Int64(EVICT_FIRST),
-                    )
-                    cute.copy(sa, sg[None, tile, k // 2], sd, tma_bar_ptr=h.barrier)
+                    for j in cutlass.range_constexpr(2):
+                        cute.copy(
+                            wa,
+                            wg[None, tile, 2 * k + j],
+                            wd[None, j],
+                            tma_bar_ptr=h.barrier,
+                            cache_policy=Int64(EVICT_FIRST),
+                        )
+                    cute.copy(sa, sg[None, tile, k], sd, tma_bar_ptr=h.barrier)
         return raw
 
     @role(warps=5, regs=56)
@@ -156,19 +158,19 @@ class HeadKernel(WarpSpecialized):
         )
         part = copy.get_slice(me.tid)
         shape = part.partition_S(cute.make_identity_tensor((M, K // 4))).shape
-        # Each group always owns the same slot. 52 K panels per tile
-        # make the slot's parity select the same half of each scale row.
+        # Each group owns one K128 quarter and the corresponding decoded slot.
         count = (p.end - p.start) * (STEPS // self.decoded.n)
         for j in cutlass.range(count, unroll=1):
             with raw.consume() as packed, decoded.produce() as ready:
-                row = packed.data["Codes"][me.tid, None]
+                row = packed.data["Codes"][me.tid, None, group // 2]
+                panel = cute.local_tile(row, (K // 4,), (group % 2,))
                 scales = cute.recast_tensor(packed.data["Scales"][me.tid, None], Int32)
                 for side in cutlass.range_constexpr(2):
                     words = [
-                        cute.recast_tensor(load_frag(row, side * 16 + offset, 8), Int32)
+                        cute.recast_tensor(load_frag(panel, side * 16 + offset, 8), Int32)
                         for offset in (0, 8)
                     ]
-                    sf = scales[2 * (group % 2) + side]
+                    sf = scales[2 * group + side]
                     regs = nvfp4_k64(words, sf, shape)
                     dst = target[None, None, side, ready.index]
                     cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
@@ -241,7 +243,7 @@ class HeadKernel(WarpSpecialized):
     def kernel(self, mma, codes, scales, b_atom, bx, b_layout, scale, keys, out):
         self.begin_roles(
             layouts={
-                "Codes": _code_layout(self.raw.n),
+                "Codes": _code_layout(2, self.raw.n),
                 "Scales": cute.make_ordered_layout((*SCALES, self.raw.n), order=(1, 0, 2)),
                 "B": b_layout,
             }
