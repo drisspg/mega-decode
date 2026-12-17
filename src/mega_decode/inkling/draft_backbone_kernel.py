@@ -78,7 +78,6 @@ from mega_decode.megakernel.constants import (
     HEAD_DIM,
     LOG2E,
     ROWS,
-    SMEM_BYTES,
     TILE_K,
 )
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
@@ -203,7 +202,8 @@ class DraftBackboneKernel(DraftKernel):
         down_splits: int = 4,
         qkv_splits: int = QKV_SPLITS,
         stages: int | None = None,
-        smem_bytes: int = SMEM_BYTES,
+        *,
+        smem_bytes: int,
     ):
         check_draft_sizes(hidden)
         if down_splits < 1 or qkv_splits < 1:

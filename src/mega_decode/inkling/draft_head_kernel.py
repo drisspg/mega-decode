@@ -59,7 +59,6 @@ from mega_decode.megakernel.constants import (
     EVICT_NORMAL,
     ROWS,
     ROWS_PER_WARP,
-    SMEM_BYTES,
     SMEM_HEADROOM,
     STAGE_BYTES,
     TILE_K,
@@ -143,7 +142,8 @@ class DraftHeadKernel(DraftKernel):
         softcap: float,
         slots: int,
         stages: int | None = None,
-        smem_bytes: int = SMEM_BYTES,
+        *,
+        smem_bytes: int,
     ):
         check_draft_sizes(hidden)
         if rank != COMPUTE_THREADS or not 1 <= drafts < TOKENS:

@@ -149,7 +149,8 @@ class InklingHeadKernel(MatrixRowsKernel):
         softcap: float,
         stages: int | None = None,
         tokens: int = 1,
-        smem_bytes: int = SMEM_BYTES,
+        *,
+        smem_bytes: int,
         fp32_lm_head: bool = False,
     ):
         if not 1 <= tokens <= MMA_N:  # an LM-head MMA's tokens

@@ -15,6 +15,7 @@ from attn_gym.warpdrive.cache._key import module_closure
 
 from mega_decode.inkling import ref
 from mega_decode.megakernel.chat import Sampling
+from mega_decode.megakernel.constants import SMEM_BYTES
 
 from .test_megakernel_spec import HostOps
 
@@ -53,8 +54,9 @@ def test_block_visit_attention_table_can_drain(ctas, tokens, messages, full):
     )
 
     op = visit_kernel_for(
-        CONFIG, full, messages, "nvfp4", tokens=tokens, tcgen05=True, max_ctas=ctas
-    )
+        CONFIG, full, messages, "nvfp4", tokens=tokens, tcgen05=True, max_ctas=ctas,
+        smem_bytes=SMEM_BYTES,
+    )  # fmt: skip
     table = build_visit_table(op, ctas).tolist()
     packets = Counter()
     for c in range(ctas):
@@ -87,7 +89,7 @@ def test_draft_prefetch_schedule_keeps_epoch_live(hidden, heads, kv_heads, inter
 
     op = bb.DraftBackboneKernel(
         hidden=hidden, layers=3, q_heads=heads, kv_heads=kv_heads, intermediate=intermediate,
-        rms_eps=1e-6, local=(0, 2), window=1024, qkv_splits=splits,
+        rms_eps=1e-6, local=(0, 2), window=1024, qkv_splits=splits, smem_bytes=SMEM_BYTES,
     )  # fmt: skip
     covered = [[] for _ in range(op.layers)]
     for rows in op.lists(152):
@@ -173,7 +175,7 @@ def test_unsupported_geometry_is_rejected(change, match):
     config = dataclasses.replace(CONFIG, **change)
     for full in (False, True):
         with pytest.raises(ValueError, match=match):
-            visit_kernel_for(config, full)
+            visit_kernel_for(config, full, smem_bytes=SMEM_BYTES)
 
 
 @pytest.mark.parametrize(
@@ -193,9 +195,9 @@ def test_unsupported_block_geometry_is_rejected(change, match):
 
     config = dataclasses.replace(CONFIG, **change)
     for full in (False, True):
-        visit_kernel_for(config, full)
+        visit_kernel_for(config, full, smem_bytes=SMEM_BYTES)
         with pytest.raises(ValueError, match=match):
-            visit_kernel_for(config, full, tokens=8)
+            visit_kernel_for(config, full, tokens=8, smem_bytes=SMEM_BYTES)
 
 
 def test_verify_block_fits_gb10_shared_memory():
@@ -241,15 +243,15 @@ def test_block_features_need_the_drafter_visits(change, match):
 
 
 @pytest.mark.parametrize(
-    "geometry,launch",
+    "geometry,full,smem_bytes",
     [
-        ({"hidden_size": 3840, "moe_intermediate_size": 2048}, {"full": True}),
-        ({"experts_per_token": 4, "moe_intermediate_size": 1024}, {"full": True}),
-        ({}, {"full": False, "smem_bytes": 64 * 1024}),
+        ({"hidden_size": 3840, "moe_intermediate_size": 2048}, True, SMEM_BYTES),
+        ({"experts_per_token": 4, "moe_intermediate_size": 1024}, True, SMEM_BYTES),
+        ({}, False, 64 * 1024),
     ],
     ids=["576-tmem-columns", "fewer-gateup-tiles-than-ctas", "insufficient-native-smem"],
 )
-def test_native_expert_resource_fallback(geometry, launch):
+def test_native_expert_resource_fallback(geometry, full, smem_bytes):
     from mega_decode.inkling.megakernel import (
         mlp_lists_tokens,
         visit_kernel_for,
@@ -261,7 +263,7 @@ def test_native_expert_resource_fallback(geometry, launch):
 
     op = visit_kernel_for(
         dataclasses.replace(CONFIG, **geometry), messages=True, experts_format=NVFP4, tokens=2,
-        tcgen05=True, max_ctas=148, **launch,
+        tcgen05=True, max_ctas=148, full=full, smem_bytes=smem_bytes,
     )  # fmt: skip
     assert isinstance(op, InklingMultiQuantVisitKernel)
     assert len(mlp_lists_tokens(op, 148)) == 148
@@ -278,7 +280,9 @@ def test_static_native_spans_cover_underfilled_grid():
 
     config = dataclasses.replace(CONFIG, experts_per_token=1, moe_intermediate_size=128)
     ctas = 148
-    op = visit_kernel_for(config, False, False, MXFP8, MXFP8, 8, tcgen05=True, max_ctas=ctas)
+    op = visit_kernel_for(
+        config, False, False, MXFP8, MXFP8, 8, tcgen05=True, max_ctas=ctas, smem_bytes=SMEM_BYTES
+    )
     table = mlp_lists_tokens(op, ctas)
     for kind, tiles in (
         (GATEUP, 2 * config.moe_intermediate_size // 128),
@@ -303,7 +307,10 @@ def test_dispatch_rejects_unbuildable_grid(tokens, ctas, error):
 
     config = dataclasses.replace(CONFIG, experts_per_token=1, moe_intermediate_size=128)
     with pytest.raises(ValueError, match=error):
-        visit_kernel_for(config, False, False, NVFP4, NVFP4, tokens, tcgen05=True, max_ctas=ctas)
+        visit_kernel_for(
+            config, False, False, NVFP4, NVFP4, tokens, tcgen05=True, max_ctas=ctas,
+            smem_bytes=SMEM_BYTES,
+        )  # fmt: skip
 
 
 @pytest.mark.parametrize("weight", ["forget", "gain"])
@@ -579,7 +586,10 @@ def test_tcgen05_selects_matching_quantized_block_formats():
         (BF16, NVFP4, 8, None),
         (NVFP4, MXFP8, 8, None),
     ):
-        op = visit_kernel_for(CONFIG, False, False, fmt, act, tokens, tcgen05=True, max_ctas=148)
+        op = visit_kernel_for(
+            CONFIG, False, False, fmt, act, tokens, tcgen05=True, max_ctas=148,
+            smem_bytes=SMEM_BYTES,
+        )  # fmt: skip
         if native_cls is None:
             assert not isinstance(op, InklingMultiTcVisitKernel)
         else:
@@ -615,8 +625,9 @@ def test_dynamic_expert_queue_orders_phases_and_resets_between_visits(monkeypatc
     cfg = dataclasses.replace(CONFIG, experts_per_token=2, moe_intermediate_size=512)
     grid = 152
     op = visit_kernel_for(
-        cfg, False, experts_format="nvfp4", tokens=8, tcgen05=True, max_ctas=grid
-    )
+        cfg, False, experts_format="nvfp4", tokens=8, tcgen05=True, max_ctas=grid,
+        smem_bytes=SMEM_BYTES,
+    )  # fmt: skip
     for rows in mlp_lists_tokens(op, grid):
         assert [row[0] for row in rows if row[0] in (GATEUP, DOWN)] == [GATEUP]
     counter = [0]

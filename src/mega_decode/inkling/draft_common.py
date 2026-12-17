@@ -38,7 +38,6 @@ from mega_decode.megakernel.constants import (
     DBUF_FLOATS,
     MMA_N,
     RED_VALUES,
-    SMEM_BYTES,
     STAGE_BYTES,
     TILE_K,
     X_PAD,
@@ -114,7 +113,7 @@ class DraftKernel(WarpSpecialized):
         reductions: int,
         ring_views: tuple[str, ...] = (),
         *,
-        smem_bytes: int = SMEM_BYTES,
+        smem_bytes: int,
         min_stages: int = 2,
     ):
         """Declares the SMEM every draft launch has, in this order: the weight ring of

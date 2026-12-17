@@ -16,7 +16,6 @@ from .constants import (
     MAX_STAGES,
     QBOX,
     ROWS,
-    SMEM_BYTES,
     SMEM_HEADROOM,
     STAGE_BYTES,
     TILE_K,
@@ -44,9 +43,7 @@ class InsufficientSharedMemory(ValueError):
     """The minimum weight ring and its fixed storage exceed the device's SMEM budget."""
 
 
-def ring_stages(
-    fixed: int, stages: int | None, *, smem_bytes: int = SMEM_BYTES, min_stages: int = 2
-) -> int:
+def ring_stages(fixed: int, stages: int | None, *, smem_bytes: int, min_stages: int = 2) -> int:
     """Depth of a weight ring of ``STAGE_BYTES`` stages beside ``fixed`` bytes of other shared
     memory: ``stages``, by default as many as fit in ``smem_bytes`` up to ``MAX_STAGES``."""
     fit = (smem_bytes - fixed - SMEM_HEADROOM) // STAGE_BYTES

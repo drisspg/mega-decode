@@ -40,7 +40,6 @@ from mega_decode.megakernel.constants import (
     MMA_N,
     RED_VALUES,
     ROWS,
-    SMEM_BYTES,
 )
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
 from mega_decode.megakernel.multi_gemv import finish, gemv_bf16
@@ -80,7 +79,8 @@ class InklingMsgKernel(MatrixRowsKernel):
         rms_eps: float,
         stages: int | None = None,
         tokens: int = 1,
-        smem_bytes: int = SMEM_BYTES,
+        *,
+        smem_bytes: int,
     ):
         if not 1 <= tokens <= RED_VALUES // 2:
             raise ValueError(f"tokens must be in [1, {RED_VALUES // 2}], got {tokens}")

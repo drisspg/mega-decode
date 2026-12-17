@@ -42,7 +42,6 @@ from mega_decode.megakernel.constants import (
     COMPUTE_WARPS,
     HEAD_DIM,
     ROWS,
-    SMEM_BYTES,
     TILE_K,
 )
 from mega_decode.megakernel.regmath import (
@@ -97,7 +96,8 @@ class DraftCtxKernel(DraftKernel):
         taps: int,
         rms_eps: float,
         stages: int | None = None,
-        smem_bytes: int = SMEM_BYTES,
+        *,
+        smem_bytes: int,
     ):
         check_draft_sizes(hidden)
         self.hidden, self.layers, self.kv_heads, self.taps = hidden, layers, kv_heads, taps

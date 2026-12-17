@@ -113,7 +113,7 @@ from mega_decode.inkling.visit_kernel import (
     compile_visit_kernel,
     visit_kernel_class,
 )
-from mega_decode.megakernel.constants import BLOCK, HEAD_DIM, ROWS, SMEM_BYTES
+from mega_decode.megakernel.constants import BLOCK, HEAD_DIM, ROWS
 from mega_decode.megakernel.formats import BF16, BLOCK_COLUMNS, MXFP8, NVFP4
 from mega_decode.megakernel.launch import (
     Launch,
@@ -230,7 +230,7 @@ def visit_kernel_for(
     activation_format: str = NVFP4,
     tokens: int = 1,
     *,
-    smem_bytes: int = SMEM_BYTES,
+    smem_bytes: int,
     checked: bool = False,
     tcgen05: bool = False,
     max_ctas: int | None = None,

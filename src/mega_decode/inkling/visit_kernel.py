@@ -108,7 +108,6 @@ from mega_decode.megakernel.constants import (
     HEAD_DIM,
     RED_VALUES,
     ROWS,
-    SMEM_BYTES,
     STAGE_BYTES,
     TILE_K,
 )
@@ -261,7 +260,8 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
         experts_format: str = BF16,
         activation_format: str = NVFP4,
         stages: int | None = None,
-        smem_bytes: int = SMEM_BYTES,
+        *,
+        smem_bytes: int,
         prefetch_code: bool = True,
     ):
         self.prefetch_code = prefetch_code
