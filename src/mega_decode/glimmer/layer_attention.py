@@ -15,6 +15,7 @@ from cutlass import BFloat16, Boolean, Float32, Int32, cute
 from mega_decode.glimmer import layer_quant
 from mega_decode.glimmer.layer_sync import COUNTER_STRIDE
 from mega_decode.megakernel.act_quant import pack_bf16x2
+from mega_decode.megakernel.attention import symmetric_window, window_first
 from mega_decode.megakernel.constants import COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import (
@@ -331,13 +332,12 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
         t, kvh = i // (nkv * tiles), (i // tiles) % nkv
         head0 = kvh * group + (i % tiles) * 8
         stop = (kvh + 1) * group
-        position = start + t
         if cutlass.const_expr(draft):
-            first = cutlass.max(Int32(0), position - window)
-            end = cutlass.min(start + tokens, position + window + 1)
+            first, end = symmetric_window(start, t, tokens, window)
         else:
+            position = start + t
             end = position + 1
-            first = cutlass.max(Int32(0), end - window)
+            first = cutlass.max(Int32(0), window_first(position, window))
 
         if cutlass.const_expr(pair is not None):
             pair.prepare(me, sync)

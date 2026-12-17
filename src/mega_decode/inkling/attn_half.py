@@ -69,6 +69,7 @@ from mega_decode.megakernel.attention import (
     split_blocks,
     split_scales,
     stage_row,
+    window_first,
 )
 from mega_decode.megakernel.constants import (
     BLOCK,
@@ -162,7 +163,8 @@ class AttentionHalf:
         self.group = q_heads // kv_heads
         self.d_rel, self.rel_width, self.extent = d_rel, rel_width, extent
         self.qk_clip, self.rel_clip = qk_clip, rel_clip
-        self.splits, self.full, self.window = splits, full, window
+        self.splits, self.full = splits, full
+        self.window = None if full else window
         self.log_alpha, self.log_floor = log_alpha, log_floor
         self.queries = 3 if full else 1  # block-residual queries of the prologue
         self.streams = 3 if full or self.messages else 1  # q, k, v input streams
@@ -337,7 +339,7 @@ class AttentionHalf:
     def split_blocks(self, pos, split):
         """``(blk0, blk1, newest)`` of ``split`` over the cached keys this layer reads
         (``attention.split_blocks``; sliding layers: the window)."""
-        return split_blocks(pos, split, self.splits, None if self.full else self.window)
+        return split_blocks(pos, split, self.splits, self.window)
 
     @cute.jit
     def log_scale(self, pos):
@@ -550,7 +552,7 @@ class AttentionHalf:
         q = head_vec(p.qkvs, 0, d0)
         lo = Int32(0)
         if cutlass.const_expr(not self.full):
-            lo = pos - (self.window - 1)
+            lo = window_first(pos, self.window)
         m = Float32(EMPTY_MAX)  # running max (log2 units), warp-uniform
         lsum = Float32(0.0)  # this lane group's sum of p
         o = cute.make_rmem_tensor((16,), Float32)  # this lane group's sum of p * v

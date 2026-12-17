@@ -37,6 +37,7 @@ from cutlass.cute.nvgpu import cpasync
 from mega_decode.glimmer import layer_attention, layer_norm
 from mega_decode.glimmer.layer_params import LayerParams, ProjectionParams
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
+from mega_decode.megakernel.attention import symmetric_window, window_before
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -362,8 +363,7 @@ class DraftKernel(_Tiles48):
             t, kvh = task // NKV, task % NKV
             g, c = me.lane // 4, me.lane % 4
             start = Int32(p.pos[0])
-            first = cutlass.max(Int32(0), start + t - p.window)
-            end = cutlass.min(start + TOKENS, start + t + p.window + 1)
+            first, end = symmetric_window(start, t, TOKENS, p.window)
             h = kvh * GROUP + g % GROUP
             query = [load_words16(q[t, None], h * HEAD_DIM + 32 * j + 8 * c) for j in range(4)]
             col = me.warp * STRIPE + 4 * g
@@ -402,7 +402,7 @@ class DraftKernel(_Tiles48):
         stripe = me.warp * CTAS + cute.arch.block_idx()[0] - tasks
         if stripe >= 0:
             end = Int32(p.pos[0])
-            first = cutlass.max(Int32(0), end - p.window)
+            first = window_before(end, p.window)
             for row in cutlass.range(first + 2 * stripe, end, stride, unroll=1):
                 r = cutlass.min(end - 1, row + me.lane // 16)
                 col = me.lane % 16 * BOX

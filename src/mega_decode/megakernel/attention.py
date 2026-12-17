@@ -16,21 +16,62 @@ EMPTY_MAX = -1e30
 
 
 @cute.jit
-def split_blocks(pos, split, splits: cutlass.Constexpr, window: cutlass.Constexpr = None):
-    """``(blk0, blk1, newest)``: the KV blocks ``[blk0, blk1)`` of cached keys that ``split`` of
-    ``splits`` reads (positions ``[0, pos)``; with a sliding ``window``, only the last
-    ``window - 1``), and the split of the last such block, which also scores the new token at
-    ``pos`` (split 0 when no key is cached). Later splits are empty."""
+def window_first(pos, window):
+    """Unclamped lower bound of a causal window counting the query at ``pos``."""
+    return pos + 1 - window
+
+
+@cute.jit
+def window_before(pos, window):
+    """First of up to ``window`` cached positions strictly before ``pos``."""
+    return cutlass.max(Int32(0), pos - window)
+
+
+@cute.jit
+def symmetric_window(start, token, tokens, window):
+    """Visible range including distance ``window`` either side of the block's query token."""
+    pos = start + token
+    return window_before(pos, window), cutlass.min(start + tokens, pos + window + 1)
+
+
+@cute.jit
+def split_span(pos, splits: cutlass.Constexpr, window: cutlass.Constexpr = None):
+    """First cached block, block count and blocks per split for keys before ``pos``."""
     first = 0
     if cutlass.const_expr(window is not None):
-        first = cutlass.max(pos - (window - 1), Int32(0)) // BLOCK
-    last = (pos + BLOCK - 1) // BLOCK
-    n = last - first
-    per = cutlass.max((n + splits - 1) // splits, Int32(1))
+        first = cutlass.max(window_first(pos, window), Int32(0)) // BLOCK
+    n = (pos + BLOCK - 1) // BLOCK - first
+    return first, n, cutlass.max((n + splits - 1) // splits, Int32(1))
+
+
+@cute.jit
+def split_blocks(
+    pos, split, splits: cutlass.Constexpr, window: cutlass.Constexpr = None,
+    new_keys_in_empty_split: cutlass.Constexpr = False,
+):  # fmt: skip
+    """Cached blocks ``[blk0, blk1)`` read by ``split``, and the split scoring new keys.
+
+    Normally the last reader scores them (split 0 for an empty cache). With
+    ``new_keys_in_empty_split`` the first idle split takes them if one exists.
+    """
+    first, n, per = split_span(pos, splits, window)
     blk0 = first + split * per
-    blk1 = cutlass.max(cutlass.min(blk0 + per, last), blk0)
-    newest = cutlass.max(n - 1, Int32(0)) // per
+    blk1 = cutlass.max(cutlass.min(blk0 + per, first + n), blk0)
+    if cutlass.const_expr(new_keys_in_empty_split):
+        newest = cutlass.min((n + per - 1) // per, Int32(splits - 1))
+    else:
+        newest = cutlass.max(n - 1, Int32(0)) // per
     return blk0, blk1, newest
+
+
+@cute.jit
+def split_of_block(pos, splits: cutlass.Constexpr, window: cutlass.Constexpr = None):
+    """Reader of the partially cached block containing ``pos`` (when not block-aligned).
+
+    This need not be the split that scores the new keys.
+    """
+    first, _n, per = split_span(pos, splits, window)
+    return (pos // BLOCK - first) // per
 
 
 @cute.jit

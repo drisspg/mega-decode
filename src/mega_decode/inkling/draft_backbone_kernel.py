@@ -69,7 +69,7 @@ from mega_decode.inkling.draft_common import (
     compile_draft,
 )
 from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
-from mega_decode.megakernel.attention import EMPTY_MAX, split_scales
+from mega_decode.megakernel.attention import EMPTY_MAX, split_scales, window_before
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     BLOCK,
@@ -581,7 +581,7 @@ class DraftBackboneKernel(DraftKernel):
         lo = Int32(0)
         for li in self.local:
             if layer == li:
-                lo = cutlass.max(pos - self.window, Int32(0))
+                lo = window_before(pos, self.window)
         return lo
 
     @cute.jit

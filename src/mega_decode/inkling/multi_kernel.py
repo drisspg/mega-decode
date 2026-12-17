@@ -110,6 +110,7 @@ from mega_decode.megakernel.act_quant import (
     quantize_chunk,
     quantize_rows,
 )
+from mega_decode.megakernel.attention import split_blocks, split_of_block, window_first
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     BLOCK,
@@ -1041,24 +1042,8 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     @cute.jit
     def split_blocks(self, pos, split):
-        """``AttentionHalf.split_blocks``, except that when a split is left without cached
-        blocks, the first such one scores the new keys (and writes them) alone, in parallel
-        with the splits reading the cache."""
-        blk0, blk1, _newest = AttentionHalf.split_blocks(self, pos, split)
-        _first, n, per = self.split_span(pos)
-        newest = cutlass.min((n + per - 1) // per, Int32(self.splits - 1))
-        return blk0, blk1, newest
-
-    @cute.jit
-    def split_span(self, pos):
-        """``(first, n, per)`` of ``mega_decode.megakernel.attention.split_blocks``: the first KV
-        block of the cached keys, their block count and the blocks per split."""
-        lo = Int32(0)
-        if cutlass.const_expr(not self.full):
-            lo = cutlass.max(pos - (self.window - 1), Int32(0))
-        first = lo // BLOCK
-        n = (pos + BLOCK - 1) // BLOCK - first
-        return first, n, cutlass.max((n + self.splits - 1) // self.splits, Int32(1))
+        """Score the new keys in parallel with the cache reads when a split is free."""
+        return split_blocks(pos, split, self.splits, self.window, new_keys_in_empty_split=True)
 
     @cute.jit
     def attn_item(self, t, hq, split):
@@ -1350,7 +1335,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                             rr, active, _j, t = self.lane_row(mt, hh, g)
                             lo = Int32(0)
                             if cutlass.const_expr(not self.full):
-                                lo = pos + t - (self.window - 1)
+                                lo = window_first(pos + t, self.window)
                             mx = -Float32.inf
                             for e in cutlass.range_constexpr(2):
                                 kp = kb + 2 * c + e
@@ -1394,7 +1379,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 # their zero probabilities take V from the block's nearest visible row.
                 first_row = Int32(0)
                 if cutlass.const_expr(not self.full):
-                    first_row = cutlass.max(pos - (self.window - 1) - blk * BLOCK, Int32(0))
+                    first_row = cutlass.max(window_first(pos, self.window) - blk * BLOCK, Int32(0))
                 last_row = pos - 1 - blk * BLOCK
                 with w.consume() as h:
                     values = h.view("KV")
@@ -1631,8 +1616,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         the ATTN items that read it released before publishing their running max."""
         heads = self.heads_per_split // self.group
         if pos % BLOCK != 0:
-            first, _n, per = self.split_span(pos)
-            reader = (pos // BLOCK - first) // per
+            reader = split_of_block(pos, self.splits, self.window)
             if tid < heads:
                 hq = (split * heads + tid) * self.group
                 seen = cute.make_rmem_tensor((1,), Float32)

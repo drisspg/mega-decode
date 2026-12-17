@@ -47,6 +47,7 @@ from mega_decode.glimmer.layer_sync import (
 )
 from mega_decode.glimmer.packing import packed_shape
 from mega_decode.megakernel.act_quant import pack_bf16x2
+from mega_decode.megakernel.attention import window_first
 from mega_decode.megakernel.code_prefetch import prefetch_code
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST, HEAD_DIM
 from mega_decode.megakernel.device import B200_SMS
@@ -745,7 +746,7 @@ class TargetKernel(WarpSpecialized):
             start = Int32(p.pos[0])
             # Warm the first 16-row stripe of each split while QKV is in flight.
             # Two tasks share a KV head; each pair of lanes covers one cache row.
-            first = cutlass.max(Int32(0), start + token + 1 - p.window) + me.warp * 16
+            first = cutlass.max(Int32(0), window_first(start + token, p.window)) + me.warp * 16
             row = first + me.lane // 2
             # Only committed history, never the pending append.
             if (t < ATTENTION_TASKS) & (row < start):

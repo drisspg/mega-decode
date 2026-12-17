@@ -102,3 +102,10 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     after_decode = namespaces()
     for i in (0, 1, 2, 7):
         assert after_decode[i] != after_rope[i]
+    # Inkling visit, Glimmer layer and projection (via draft_sm100), and DSpark backbone
+    # depend on the shared window bounds.
+    with (package / "megakernel/attention.py").open("a") as helper:
+        helper.write("\n# New revision of the shared window bounds.\n")
+    after_shared = namespaces()
+    changed = {i for i, key in enumerate(after_shared) if key != after_decode[i]}
+    assert changed == {1, 2, 3, 5}
