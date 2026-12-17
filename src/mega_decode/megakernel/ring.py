@@ -2,8 +2,10 @@
 partitions, and the load warp's loads of 16 KB stages (``constants``) of weight or KV tiles,
 whole or as ``multi_gemv``'s swizzled boxes, into a ``Ring`` the compute warps consume."""
 
+from collections.abc import Callable
+
 import cutlass
-from attn_gym.warpdrive import unchecked
+from attn_gym.warpdrive import Ring, SmemPlan, StageView, Tma, Warps, unchecked
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 from cutlass import BFloat16, Int64, cute
 from cutlass.cute.nvgpu import cpasync
@@ -129,3 +131,48 @@ def tma_partition(atom, smem, gtensor, box: tuple[int, ...]) -> tuple:
     rank = len(box)
     tiles = cute.local_tile(gtensor, box, (None,) * rank)
     return tma_partition_tiles(atom, smem, tiles, rank)
+
+
+class WeightRingPlan(Ring):
+    """A Warpdrive ring for complete 32-row BF16 tiles, streamed from column zero.
+
+    ``W`` owns the storage. Boxed GEMVs load and consume it through the overlapping
+    swizzled ``WS`` view. One tile or four boxes contribute the same 16 KiB to the stage
+    barrier. Warpdrive fences generic reads on release before TMA refills the stage.
+    """
+
+    def __init__(self, plan: SmemPlan, stages: int, *, boxed: bool = False):
+        self.boxed = boxed
+        weights = plan.buffer("W", BFloat16, align=1024)
+        buffers = {"W": weights}
+        if boxed:
+            buffers["WS"] = plan.buffer("WS", BFloat16, align=1024, overlaps=weights)
+        super().__init__(stages, Tma(STAGE_BYTES), Warps, buffer=buffers)
+
+    @property
+    def view(self) -> str:
+        return "WS" if self.boxed else "W"
+
+    def layouts(self) -> dict:
+        layouts = {"W": weight_stages(self.n)}
+        if self.boxed:
+            layouts["WS"] = box_layout(self.n)
+        return layouts
+
+    def atom(self, src: cute.Tensor) -> tuple:
+        return swizzled_atom(src) if self.boxed else tma_atom(src, (ROWS, TILE_K))
+
+    def partition(
+        self, buffer: Callable[[str], cute.Tensor], atom: cute.CopyAtom, src: cute.Tensor
+    ) -> tuple[StageView, cute.Tensor]:
+        box = (ROWS, BOX if self.boxed else TILE_K)
+        smem, tiles = tma_partition(atom, buffer(self.view), src, box)
+        return StageView(smem, axis=cute.rank(smem) - 1), tiles
+
+    def bind(self, w, stages: StageView):
+        return w.views(**{self.view: stages})
+
+    def load_rows(self, w, atom, tiles, tile, k_tiles: int):
+        """Stream ``k_tiles`` stages of row tile ``tile`` and return the advanced producer."""
+        load = load_boxes if self.boxed else load_tiles
+        return load(w, atom, tiles, tile, 0, k_tiles, self.view)

@@ -253,7 +253,7 @@ class InklingHeadKernel(MatrixRowsKernel):
         blocks = (block0, block1, block2, block3)
         if cutlass.const_expr(norm is not None):
             norm(h, block0, block1, block2, block3, num_blocks, query, norms, normed, stream)
-        atom, gtensor = self.matrix_atom(lm_head)
+        atom, gtensor = self.w.atom(lm_head)
         bound = self.work.bind(table, workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(

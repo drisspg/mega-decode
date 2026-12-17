@@ -31,12 +31,8 @@ import cutlass
 from attn_gym.warpdrive import (
     NamedBarrier,
     Producer,
-    Ring,
     SmemPlan,
-    StageView,
     StaticPersistent,
-    Tma,
-    Warps,
     WarpSpecialized,
     WorkCursor,
     WorkStream,
@@ -46,14 +42,12 @@ from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, Uint32, cute
 
 from mega_decode.megakernel.constants import (
-    BOX,
     COMPUTE_THREADS,
     COMPUTE_WARPS,
     DBUF_FLOATS,
     RED_VALUES,
     ROWS,
     ROWS_PER_WARP,
-    STAGE_BYTES,
     TILE_K,
     X_PAD,
 )
@@ -70,13 +64,10 @@ from mega_decode.megakernel.regmath import (
     red_layout,
 )
 from mega_decode.megakernel.ring import (
-    box_layout,
-    load_boxes,
+    WeightRingPlan,
     load_tiles,
     ring_stages,
-    swizzled_atom,
     tma_atom,
-    tma_partition,
     weight_stages,
 )
 from mega_decode.megakernel.table import InstructionTable
@@ -228,8 +219,10 @@ class InklingKernel(WarpSpecialized):
     def core_layouts(self, x_rows: int) -> dict:
         """SMEM layouts of the weight stages ``W``, the GEMV inputs ``X`` (``x_rows`` rows) and
         the reductions ``RED``."""
+        return {"W": weight_stages(self.stages)} | self.input_layouts(x_rows)
+
+    def input_layouts(self, x_rows: int) -> dict:
         return {
-            "W": weight_stages(self.stages),
             "X": cute.make_layout((x_rows, self.hidden), stride=(self.hidden + self.x_pad, 1)),
             "RED": red_layout(REDUCTIONS),
         }
@@ -554,16 +547,11 @@ class MatrixRowsKernel(InklingKernel):
         fixed += 4 * DBUF_FLOATS if tokens > 1 else 0
         self.stages = ring_stages(fixed, stages, smem_bytes=smem_bytes)
         self.smem_plan = SmemPlan()
-        w = self.smem_plan.buffer("W", BFloat16, align=1024)
-        stage_buffers = {"W": w}
+        self.w = WeightRingPlan(self.smem_plan, self.stages, boxed=tokens > 1)
         if tokens > 1:
-            stage_buffers["WS"] = self.smem_plan.buffer("WS", BFloat16, align=1024, overlaps=w)
             self.smem_plan.buffer("DBUF", Float32, align=16)
         self.smem_plan.buffer("X", BFloat16, align=16)
         self.smem_plan.buffer("RED", Float32, align=16)
-        # Compute reads stages with generic loads before TMA refills them; the layer emits the
-        # fence.proxy.async on a Warps release of a Tma-filled ring.
-        self.w = Ring(self.stages, Tma(STAGE_BYTES), Warps, buffer=stage_buffers)
         self.csync = NamedBarrier(threads=COMPUTE_THREADS)
         self.work = WorkStream(mapping=InstructionTable(words=WORDS), schedule=StaticPersistent())
 
@@ -571,47 +559,29 @@ class MatrixRowsKernel(InklingKernel):
     @cute.jit
     def load(self, p, *, w: Producer, work: WorkCursor):
         """Every item's weight stages (multi-token: swizzled boxes)."""
-        if cutlass.const_expr(self.tokens > 1):
-            w = w.views(WS=p.sW)
-        else:
-            w = w.views(W=p.sW)
+        w = self.w.bind(w, p.sW)
         while work.valid:
             _op, tile, _b, _row = work.item
-            if cutlass.const_expr(self.tokens > 1):
-                w = load_boxes(w, p.tma[0], p.gmem[0], tile, 0, self.hidden_k_tiles, "WS")
-            else:
-                w = load_tiles(w, p.tma[0], p.gmem[0], tile, 0, self.hidden_k_tiles, "W")
+            w = self.w.load_rows(w, p.tma[0], p.gmem[0], tile, self.hidden_k_tiles)
             work.advance()
         return w, work
 
-    def matrix_atom(self, src) -> tuple:
-        """TMA ``(atom, tensor)`` of the matrix's stages (multi-token: swizzled boxes)."""
-        if self.tokens > 1:
-            return swizzled_atom(src, BFloat16)
-        return tma_atom(src, (ROWS, TILE_K))
-
     def matrix_layouts(self) -> dict:
         """The SMEM layouts for ``begin_roles``."""
-        layouts = self.core_layouts(self.tokens)
+        layouts = self.w.layouts() | self.input_layouts(self.tokens)
         if self.tokens > 1:
-            layouts |= {
-                "WS": box_layout(self.stages),
-                "DBUF": cute.make_layout((DBUF_FLOATS,)),
-            }
+            layouts["DBUF"] = cute.make_layout((DBUF_FLOATS,))
         return layouts
 
     def matrix_params(self, atom, gtensor) -> dict:
-        """The params fields of the matrix (TMA ``atom`` over ``gtensor``, ``matrix_atom``) and
+        """The params fields of the matrix (TMA ``atom`` over ``gtensor``) and
         the SMEM buffers, after ``begin_roles(layouts=self.matrix_layouts())``; ``dbuf`` is
         ``mega_decode.megakernel.multi_gemv.finish``'s buffer of multi-token launches."""
-        if self.tokens > 1:
-            smem, gmem = tma_partition(atom, self.buffer("WS"), gtensor, (ROWS, BOX))
-        else:
-            smem, gmem = tma_partition(atom, self.buffer("W"), gtensor, (ROWS, TILE_K))
+        stages, gmem = self.w.partition(self.buffer, atom, gtensor)
         return {
             "tma": (atom,),
             "gmem": (gmem,),
-            "sW": StageView(smem, axis=cute.rank(smem) - 1),
+            "sW": stages,
             "xs": self.buffer("X"),
             "red": self.buffer("RED"),
             "dbuf": self.buffer("DBUF") if self.tokens > 1 else None,

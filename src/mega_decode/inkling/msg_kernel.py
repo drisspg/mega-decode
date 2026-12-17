@@ -216,7 +216,7 @@ class InklingMsgKernel(MatrixRowsKernel):
         h = self.hidden
         # The message halves: columns hidden .. 2 * hidden of every gate's down projection.
         halves = cute.local_tile(down, (down.shape[0], h), (0, 1))
-        atom, gtensor = self.matrix_atom(halves)
+        atom, gtensor = self.w.atom(halves)
         bound = self.work.bind(table, workspace, max_ctas)
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(atom, gtensor, (block, partial, queries, messages, mhalf), bound).launch(

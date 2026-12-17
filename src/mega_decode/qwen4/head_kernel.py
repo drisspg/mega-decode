@@ -14,11 +14,8 @@ from attn_gym.warpdrive import (
     Local,
     OneShot,
     Producer,
-    Ring,
     SmemPlan,
     StageView,
-    Tma,
-    Warps,
     WarpSpecialized,
     WorkCursor,
     WorkStream,
@@ -28,21 +25,10 @@ from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, cute
 
-from mega_decode.megakernel.constants import (
-    COMPUTE_WARPS,
-    ROWS,
-    STAGE_BYTES,
-    TILE_K,
-)
+from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, TILE_K
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
-from mega_decode.megakernel.ring import (
-    load_tiles,
-    ring_stages,
-    tma_atom,
-    tma_partition,
-    weight_stages,
-)
+from mega_decode.megakernel.ring import WeightRingPlan, ring_stages
 from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 
@@ -68,8 +54,7 @@ class RowKernel(WarpSpecialized):
             )
         self.cols, self.k_tiles, self.fp32_output = cols, cols // TILE_K, fp32_output
         self.smem_plan = SmemPlan()
-        weights = self.smem_plan.buffer("W", BFloat16, align=1024)
-        self.w = Ring(stages, Tma(STAGE_BYTES), Warps, buffer={"W": weights})
+        self.w = WeightRingPlan(self.smem_plan, stages)
         self.work = WorkStream(schedule=OneShot(grid="3d"))
 
     def get_name(self):
@@ -78,10 +63,10 @@ class RowKernel(WarpSpecialized):
     @role(warps=COMPUTE_WARPS)
     @cute.jit
     def load(self, p: RowParams, *, w: Producer, work: WorkCursor):
-        w = w.views(W=p.stages)
+        w = self.w.bind(w, p.stages)
         while work.valid:
             tile, _, _ = work.item
-            w = load_tiles(w, p.atom, p.tiles, tile, 0, self.k_tiles, "W")
+            w = self.w.load_rows(w, p.atom, p.tiles, tile, self.k_tiles)
             work.advance()
         return w, work
 
@@ -104,17 +89,15 @@ class RowKernel(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, atom, gtensor, x, out, bound):
-        self.begin_roles(work=bound, layouts={"W": weight_stages(self.w.n)})
-        smem, tiles = tma_partition(atom, self.buffer("W"), gtensor, (ROWS, TILE_K))
-        self.run_roles(
-            RowParams(atom, tiles, StageView(smem, axis=cute.rank(smem) - 1), input_row(x), out)
-        )
+        self.begin_roles(work=bound, layouts=self.w.layouts())
+        stages, tiles = self.w.partition(self.buffer, atom, gtensor)
+        self.run_roles(RowParams(atom, tiles, stages, input_row(x), out))
 
     @cute.jit
     def __call__(
         self, weight: cute.Tensor, x: cute.Tensor, out: cute.Tensor, stream: cuda.CUstream
     ):
-        atom, gtensor = tma_atom(weight, (ROWS, TILE_K))
+        atom, gtensor = self.w.atom(weight)
         bound = self.work.bind((cute.ceil_div(weight.shape[0], ROWS), 1, 1))
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(atom, gtensor, x, out, bound).launch(

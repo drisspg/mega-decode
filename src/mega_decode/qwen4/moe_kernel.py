@@ -15,11 +15,8 @@ from attn_gym.warpdrive import (
     Consumer,
     Local,
     Producer,
-    Ring,
     SmemPlan,
     StageView,
-    Tma,
-    Warps,
     WarpSpecialized,
     WorkCursor,
     WorkStream,
@@ -29,12 +26,7 @@ from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
-from mega_decode.megakernel.constants import (
-    COMPUTE_WARPS,
-    ROWS,
-    STAGE_BYTES,
-    TILE_K,
-)
+from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, TILE_K
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value
 from mega_decode.megakernel.regmath import (
@@ -46,13 +38,7 @@ from mega_decode.megakernel.regmath import (
     load_vec,
     swiglu,
 )
-from mega_decode.megakernel.ring import (
-    load_tiles,
-    ring_stages,
-    tma_atom,
-    tma_partition,
-    weight_stages,
-)
+from mega_decode.megakernel.ring import WeightRingPlan, ring_stages
 from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv, input_row
 
@@ -234,8 +220,7 @@ class ExpertRows(WarpSpecialized):
         self.tiles = (2 * width if gate_up else hidden) // ROWS
         self.shared_tiles = self.tiles // 2 if gate_up else self.tiles
         self.smem_plan = SmemPlan()
-        buf = self.smem_plan.buffer("W", BFloat16, align=1024)
-        self.w = Ring(stages, Tma(STAGE_BYTES), Warps, buffer={"W": buf})
+        self.w = WeightRingPlan(self.smem_plan, stages)
         self.work = WorkStream()
 
     def get_name(self):
@@ -245,20 +230,20 @@ class ExpertRows(WarpSpecialized):
     @role(warps=COMPUTE_WARPS)
     @cute.jit
     def load(self, p: ExpertParams, *, w: Producer, work: WorkCursor):
-        w = w.views(W=p.dest)
+        w = self.w.bind(w, p.dest)
         while work.valid:
             index, _, _ = work.item
             slot, tile = index // self.tiles, index % self.tiles
             count = self.cols // TILE_K
             if slot < self.k:
                 row = p.ids[slot] * self.tiles + tile
-                w = load_tiles(w, p.atoms[0], p.tiles[0], row, 0, count, "W")
+                w = self.w.load_rows(w, p.atoms[0], p.tiles[0], row, count)
             else:
                 # Shared gate/up are two distinct allocations, not a fused matrix. Stream
                 # each complete 32-row tile, reusing the same ring and the same input.
-                w = load_tiles(w, p.atoms[1], p.tiles[1], tile, 0, count, "W")
+                w = self.w.load_rows(w, p.atoms[1], p.tiles[1], tile, count)
                 if cutlass.const_expr(self.gate_up):
-                    w = load_tiles(w, p.atoms[2], p.tiles[2], tile, 0, count, "W")
+                    w = self.w.load_rows(w, p.atoms[2], p.tiles[2], tile, count)
             work.advance()
         return w, work
 
@@ -287,22 +272,11 @@ class ExpertRows(WarpSpecialized):
 
     @cute.kernel
     def kernel(self, atoms, sources, ids, x, out, bound):
-        self.begin_roles(work=bound, layouts={"W": weight_stages(self.w.n)})
-        parts = [
-            tma_partition(atom, self.buffer("W"), src, (ROWS, TILE_K))
-            for atom, src in zip(atoms, sources)
-        ]
-        stage = parts[0][0]
-        self.run_roles(
-            ExpertParams(
-                atoms,
-                tuple(p[1] for p in parts),
-                StageView(stage, axis=cute.rank(stage) - 1),
-                ids,
-                x,
-                out,
-            )
+        self.begin_roles(work=bound, layouts=self.w.layouts())
+        stages, tiles = zip(
+            *(self.w.partition(self.buffer, atom, src) for atom, src in zip(atoms, sources))
         )
+        self.run_roles(ExpertParams(atoms, tiles, stages[0], ids, x, out))
 
     @cute.jit
     def __call__(
@@ -326,12 +300,12 @@ class ExpertRows(WarpSpecialized):
             layout = cute.make_layout((e * h, i), stride=(i, 1))
             matrices = (cute.make_tensor(routed.iterator, layout), shared)
             xs = x
-        pairs = [tma_atom(src, (ROWS, TILE_K)) for src in matrices]
+        atoms, sources = zip(*(self.w.atom(src) for src in matrices))
         bound = self.work.bind((self.k * self.tiles + self.shared_tiles, 1, 1))
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            tuple(p[0] for p in pairs), tuple(p[1] for p in pairs), ids, xs, out, bound
-        ).launch(**self.launch_config(bound), stream=stream)
+        self.kernel(atoms, sources, ids, xs, out, bound).launch(
+            **self.launch_config(bound), stream=stream
+        )
 
 
 @jit_cache
