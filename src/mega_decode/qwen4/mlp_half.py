@@ -431,8 +431,8 @@ def body_args(w, fp8=False) -> tuple:
 
 
 @jit_cache
-def compile_mlp_half(op: MlpKernel):
-    return common.compile_halves(op)
+def compile_mlp_half(op: MlpKernel, gpu_arch: str):
+    return common.compile_halves(op, gpu_arch)
 
 
 class MlpHalf:
@@ -453,7 +453,9 @@ class MlpHalf:
         stream_fp8 = fp8 and geometry.streams_fp8(device)
         if stream_fp8:
             fixed += 4 * x_scale_count(config.hidden_size, config.moe_intermediate_size)
-        fit = ring_stages(fixed, None, smem_bytes=hardware(device).smem_bytes, min_stages=1)
+        hw = hardware(device)
+        self.gpu_arch = hw.gpu_arch
+        fit = ring_stages(fixed, None, smem_bytes=hw.smem_bytes, min_stages=1)
         op = MlpKernel.get_or_build(
             config.hidden_size,
             config.hc_lowrank,
@@ -472,12 +474,13 @@ class MlpHalf:
         )
 
     def kernels(self) -> list[tuple]:
-        return [(compile_mlp_half, self.launch.op)]
+        return [(compile_mlp_half, self.launch.op, self.gpu_arch)]
 
     def __call__(self, hc, moe, h, h_out, *, generation_slot=None) -> None:
         common.run_halves(
             compile_mlp_half,
             self.launch,
+            self.gpu_arch,
             (hc,),
             (body_args(moe, self.launch.op.fp8),),
             h,

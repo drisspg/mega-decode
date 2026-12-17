@@ -34,8 +34,8 @@ def test_replay_changes_union_and_layer(tokens, checked):
         for _ in layers
     ]
     stage = BlockMlpHalf(c, tokens, checked=checked, device="cuda")
-    ((fn, op),) = stage.kernels()
-    fn(op)
+    ((fn, op, *args),) = stage.kernels()
+    fn(op, *args)
     assert op.checks().channels["w"].tma == "verified"
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

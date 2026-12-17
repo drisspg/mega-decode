@@ -65,7 +65,7 @@ def test_gdn_layer_matches_stages_across_graph_replay_and_rollback(checked):
     h = hc.norm.new_empty(c.hc_size).normal_(generator=rng)
     actual, expected = torch.empty_like(h), torch.empty_like(h)
     run_args = hc, w, conv, state, h, pos, actual
-    [(compile_half, op)] = fused.kernels()
+    [(compile_half, op, *_)] = fused.kernels()
     fused(*run_args)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()

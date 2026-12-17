@@ -94,7 +94,7 @@ def test_block_routes_overlap_and_replay(requires_sm100, tokens, experts, checke
         graph.replay()
         assert torch.equal(previous, out)
     if checked:
-        ((_, op),) = stage.kernels()
+        ((_, op, *_),) = stage.kernels()
         assert op.checks().liveness not in ("error", "possible deadlock"), op.describe()
 
 

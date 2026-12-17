@@ -75,7 +75,7 @@ def test_decode_ple_and_rewind(checked):
 
     # Reuse every stage compile for a different token capacity and position, including the
     # GEMV that runs once for the 8192 key rows and again for the 2048 value rows.
-    calls = [(f, f.cache_info()) for f, _ in stage.kernels()]
+    calls = [(f, f.cache_info()) for f, *_ in stage.kernels()]
     for length in (4, 32):
         stage(w, h, tokens[:length], ring, pos.fill_(length - 1), out)
     for f, before in calls:
@@ -130,7 +130,7 @@ def test_ple_rounding_on_exact_projections(fp8):
 
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-def test_gather_above_int32_row_offset(fp8):
+def test_gather_above_int32_row_offset(fp8, gpu_hardware):
     # 2^32 elements from the low sentinels: a truncated offset would still be a legal address
     # but would return the wrong row. Only the 32 sentinel rows are ever initialized/read.
     base = 2**32 // 128
@@ -153,7 +153,7 @@ def test_gather_above_int32_row_offset(fp8):
     op = NgramGather.get_or_build(CFG.eos_token_id, fp8=fp8)
     for small in (True, False):
         start = offsets - base if small else offsets
-        compile_gather(op)(
+        compile_gather(op, gpu_hardware.gpu_arch)(
             table[:nheads] if small else table,
             scale,
             torch.ones(3, device="cuda", dtype=torch.int64),

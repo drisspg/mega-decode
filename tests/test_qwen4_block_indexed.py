@@ -59,8 +59,8 @@ def test_dense_block_is_causal_and_matches_t_token_oracle(layer, tokens, checked
         )
     ]
     actual = torch.empty_like(h)
-    [(compile_fn, op)] = half.kernels()
-    compile_fn(op)
+    [(compile_fn, *args)] = half.kernels()
+    compile_fn(*args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         half(hc, w, *caches, h, pos, actual)

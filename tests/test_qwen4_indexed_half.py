@@ -101,8 +101,8 @@ def test_indexed_replay_selection_cache_and_residual(indexed_layer, token_budget
         )
         baseline = tuple(torch.empty_like(t) for t in cache)
         fused_args = hc, w, *cache, h, pos, actual
-        [(compile_fn, op)] = half.kernels()
-        compile_fn(op)
+        [(compile_fn, op, *args)] = half.kernels()
+        compile_fn(op, *args)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             half(*fused_args)

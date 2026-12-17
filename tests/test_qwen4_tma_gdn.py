@@ -20,8 +20,8 @@ def test_two_layers_share_tma_workspace_across_rewind(tokens, checked):
     # One graph alternates between unrelated weights and caches on the same half. Stale
     # flags can pass a single-layer replay if its scratch already holds the desired value.
     half = BlockGdnHalf(CONFIG, tokens, checked=checked, device="cuda")
-    [(compile_fn, op)] = half.kernels()
-    compile_fn(op)
+    [(compile_fn, op, *args)] = half.kernels()
+    compile_fn(op, *args)
     assert op.checks().channels["w"].tma == "verified"
     layers = []
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)

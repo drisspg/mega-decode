@@ -22,6 +22,7 @@ from mega_decode.megakernel.constants import (
     ROWS_PER_WARP,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
 from mega_decode.megakernel.regmath import (
     fp32_reciprocal,
@@ -342,8 +343,8 @@ def body_args(w, conv_ring, state_ring, pos):
 
 
 @jit_cache
-def compile_gdn_half(op: GdnKernel):
-    return common.compile_halves(op)
+def compile_gdn_half(op: GdnKernel, gpu_arch: str):
+    return common.compile_halves(op, gpu_arch)
 
 
 class GdnHalf:
@@ -370,18 +371,20 @@ class GdnHalf:
             checked=checked,
             alias_check="strict",
         )
+        self.gpu_arch = hardware(device).gpu_arch
         self.launch = common.launch_of(
             op, lambda ctas: common.half_rows(op, op.body_rows()), device
         )
 
     def kernels(self) -> list[tuple]:
-        return [(compile_gdn_half, self.launch.op)]
+        return [(compile_gdn_half, self.launch.op, self.gpu_arch)]
 
     def __call__(self, attn_hc, w, conv_ring, state_ring, h, pos, h_out, *, generation_slot=None):
         body = body_args(w, conv_ring, state_ring, pos)
         common.run_halves(
             compile_gdn_half,
             self.launch,
+            self.gpu_arch,
             (attn_hc,),
             (body,),
             h,

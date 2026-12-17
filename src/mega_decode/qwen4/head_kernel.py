@@ -21,7 +21,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, cute
 
@@ -29,7 +29,6 @@ from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, TILE_K
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
 from mega_decode.megakernel.ring import WeightRingPlan, ring_stages
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 
 def input_row(x: cute.Tensor) -> cute.Tensor:
@@ -106,14 +105,15 @@ class RowKernel(WarpSpecialized):
 
 
 @jit_cache
-def compile_rows(op: RowKernel):
+def compile_rows(op: RowKernel, gpu_arch: str):
     rows = cute.sym_int()
     dtype = Float32 if op.fp32_output else BFloat16
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (rows, op.cols)),
         make_fake_compact_tensor(BFloat16, (op.cols,)),
         make_fake_compact_tensor(dtype, (rows,), assumed_align=dtype.width // 8),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -128,15 +128,16 @@ class RowGemv:
     def __init__(
         self, cols: int, *, device: torch.device, fp32_output: bool = False, checked=False
     ):
+        self.gpu_arch = hardware(device).gpu_arch
         self.op = RowKernel.get_or_build(
             cols, row_stages(cols, device), fp32_output, checked=checked, alias_check="strict"
         )
 
     def kernels(self) -> list[tuple]:
-        return [(compile_rows, self.op)]
+        return [(compile_rows, self.op, self.gpu_arch)]
 
     def __call__(self, weight: torch.Tensor, x: torch.Tensor, out: torch.Tensor) -> None:
-        compile_rows(self.op)(weight, x, out)
+        compile_rows(self.op, self.gpu_arch)(weight, x, out)
 
 
 class Head(RowGemv):

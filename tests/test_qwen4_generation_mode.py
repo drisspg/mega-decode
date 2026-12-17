@@ -18,8 +18,8 @@ def test_half_rejects_generation_protocol_switch(start_leased):
     launch.op = launch.table = launch.workspace = None
     launch.max_ctas = 1
     slot = torch.tensor([2], dtype=torch.int32)
-    compiled = Mock()
+    args = Mock(), launch, "sm_100a", (), (), h, h
     for _ in range(3):
-        run_halves(compiled, launch, (), (), h, h, generation_slot=slot if start_leased else None)
+        run_halves(*args, generation_slot=slot if start_leased else None)
     with pytest.raises(ValueError, match="generation"):
-        run_halves(compiled, launch, (), (), h, h, generation_slot=None if start_leased else slot)
+        run_halves(*args, generation_slot=None if start_leased else slot)

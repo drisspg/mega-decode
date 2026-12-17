@@ -9,6 +9,7 @@ grid barrier. PLE (when present) precedes this launch and the final mixer/head f
 import torch
 from attn_gym.warpdrive.cache import jit_cache
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4 import common, gdn_half, geometry, indexed_half, mlp_half
 
 
@@ -51,8 +52,8 @@ class IndexedVisitKernel(indexed_half.IndexedRows, VisitKernel):
 
 
 @jit_cache
-def compile_visit(op: VisitKernel):
-    return common.compile_halves(op)
+def compile_visit(op: VisitKernel, gpu_arch: str):
+    return common.compile_halves(op, gpu_arch)
 
 
 class Visit:
@@ -96,17 +97,19 @@ class Visit:
             [common.HALF_STRIDE + code, a, b]
             for code, a, b in common.half_rows(op, mlp_half.MlpRows.body_rows(op), half=1)
         ]
+        self.gpu_arch = hardware(device).gpu_arch
         self.launch = common.launch_of(op, lambda ctas: rows, device)
         if not linear:
             self.launch.epoch_flags = workspace.epoch_flags
 
     def kernels(self) -> list[tuple]:
-        return [(compile_visit, self.launch.op)]
+        return [(compile_visit, self.launch.op, self.gpu_arch)]
 
     def __call__(self, layer, caches, h, pos, h_out):
         common.run_halves(
             compile_visit,
             self.launch,
+            self.gpu_arch,
             (layer.attn_hc, layer.mlp_hc),
             (
                 self.attention_args(layer.mixer, *caches, pos),

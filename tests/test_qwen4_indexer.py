@@ -40,13 +40,13 @@ def test_selector_prefix_ties_and_multilevel_merge(budget, checked):
             best = scores[:count].argsort(descending=True, stable=True)[:budget].sort().values
             expected = F.pad(best.int(), (0, budget - best.numel()), value=-1)
             torch.testing.assert_close(groups, expected, rtol=0, atol=0)
-        sizes = [fn.cache_info().currsize for fn, _ in calls]
+        sizes = [fn.cache_info().currsize for fn, *_ in calls]
         if capacity == 1:
             first_sizes = sizes
         assert sizes == first_sizes
 
 
-def test_scores_skip_prefix_and_unused_rows():
+def test_scores_skip_prefix_and_unused_rows(gpu_hardware):
     """Scoring is skipped for a dense prefix; each visible group is scored once otherwise,
     by one compiled kernel up to a 524288-token cache's 131072 groups."""
     op = ScoreGroups.get_or_build(checked=True)
@@ -59,7 +59,7 @@ def test_scores_skip_prefix_and_unused_rows():
         for count in counts:
             pos.fill_(max(0, 4 * count - 1))
             scores = torch.full((capacity,), float("nan"), device="cuda")
-            compile_scores(op)(q, k, scores, pos, 3)
+            compile_scores(op, gpu_hardware.gpu_arch)(q, k, scores, pos, 3)
             if count <= 3:
                 assert scores.isnan().all()
             else:
@@ -138,7 +138,7 @@ def test_front_matches_oracle_through_close_and_rewind(indexed_weights, budget, 
                 (expected.k, expected.v, expected.index_k, expected.index_groups),
             ):
                 torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
-        sizes = [fn.cache_info().currsize for fn, _ in front.kernels()]
+        sizes = [fn.cache_info().currsize for fn, *_ in front.kernels()]
         if length == 4:
             first_sizes = sizes
         assert sizes == first_sizes

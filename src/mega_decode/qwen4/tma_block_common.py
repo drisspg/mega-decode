@@ -33,7 +33,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 from cutlass._mlir.dialects import llvm
@@ -71,7 +71,6 @@ from mega_decode.megakernel.ring import (
 from mega_decode.megakernel.table import InstructionTable
 from mega_decode.megakernel.tagged import advance_epoch, fetch, publish
 from mega_decode.qwen4 import common, geometry
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
 
 NOP, LOW, MIX, SCALE = range(4)
@@ -427,10 +426,10 @@ class TmaBlockKernel(WarpSpecialized):
 
 
 @jit_cache
-def compile_tma_block(op: TmaBlockKernel, leased: bool = False):
+def compile_tma_block(op: TmaBlockKernel, gpu_arch: str, leased: bool):
     f = make_fake_compact_tensor
     h, r, t = op.hidden, op.rank, op.tokens
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         (
             f(BFloat16, (STREAMS * h,)),
@@ -446,12 +445,14 @@ def compile_tma_block(op: TmaBlockKernel, leased: bool = False):
         f(Int32, (cute.sym_int(), 4)),
         f(Int32, (cute.sym_int(),)),
         Int32(1),
+        gpu_arch=gpu_arch,
     )
 
 
 class TmaBlockHalf:
     def __init__(self, op, *, device: torch.device, rows=None, leased=False):
         self.op = op
+        self.gpu_arch = hardware(device).gpu_arch
         self.workspace, self.ctas = op.work.launch_args(torch.device(device))
         rows = op.hc_rows() + (op.body_rows() if rows is None else rows)
         self.table = launch.table_of(launch.deal(rows, self.ctas), 4).to(device)
@@ -470,7 +471,7 @@ class TmaBlockHalf:
 
     @property
     def compile_args(self):
-        return (self.op, True) if self.state is None else (self.op,)
+        return self.op, self.gpu_arch, self.state is None
 
     def kernels(self):
         return [(compile_tma_block, *self.compile_args)]

@@ -22,7 +22,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
@@ -39,7 +39,6 @@ from mega_decode.megakernel.regmath import (
     swiglu,
 )
 from mega_decode.megakernel.ring import WeightRingPlan, ring_stages
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv, input_row
 
 
@@ -188,15 +187,16 @@ class Route(WarpSpecialized):
 
 
 @jit_cache
-def compile_route(op: Route):
+def compile_route(op: Route, gpu_arch: str):
     fake = make_fake_compact_tensor
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         fake(BFloat16, (op.experts,)),
         fake(BFloat16, (1, op.hidden)),
         fake(BFloat16, (op.hidden,)),
         fake(Int32, (op.k,)),
         fake(BFloat16, (op.k + 1,)),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -309,14 +309,14 @@ class ExpertRows(WarpSpecialized):
 
 
 @jit_cache
-def compile_experts(op: ExpertRows):
+def compile_experts(op: ExpertRows, gpu_arch: str):
     fake = make_fake_compact_tensor
     e, k, h, i = cute.sym_int(), op.k, op.hidden, op.width
     if op.gate_up:
         dims, shared, shared_up, x, y = (e, 2 * i, h), (i, h), fake(BFloat16, (i, h)), (h,), i
     else:
         dims, shared, shared_up, x, y = (e, h, i), (h, i), None, (k + 1, i), h
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         fake(BFloat16, dims),
         fake(BFloat16, shared),
@@ -324,6 +324,7 @@ def compile_experts(op: ExpertRows):
         fake(Int32, (k,)),
         fake(BFloat16, x),
         fake(BFloat16, (k + 1, y)),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -371,11 +372,15 @@ class Reduce(WarpSpecialized):
 
 
 @jit_cache
-def compile_reduce(op: Reduce):
+def compile_reduce(op: Reduce, gpu_arch: str):
     h = cute.sym_int(divisibility=128)
     fake = make_fake_compact_tensor
-    return checked_compile_tvm_ffi(
-        op, fake(BFloat16, (op.k + 1, h)), fake(BFloat16, (op.k + 1,)), fake(BFloat16, (h,))
+    return compile_tvm_ffi(
+        op,
+        fake(BFloat16, (op.k + 1, h)),
+        fake(BFloat16, (op.k + 1,)),
+        fake(BFloat16, (h,)),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -394,7 +399,9 @@ class Moe:
         self.router = RowGemv(h, device=device, checked=checked)
         self.route = Route.get_or_build(h, e, k, checked=checked)
         self.reduce = Reduce.get_or_build(k, checked=checked)
-        stages = ring_stages(0, 2, smem_bytes=hardware(device).smem_bytes)
+        hw = hardware(device)
+        self.gpu_arch = hw.gpu_arch
+        stages = ring_stages(0, 2, smem_bytes=hw.smem_bytes)
         self.gate_up, self.down = (
             ExpertRows.get_or_build(h, i, k, gate, stages, checked=checked, alias_check="strict")
             for gate in (True, False)
@@ -407,15 +414,21 @@ class Moe:
 
     def kernels(self):
         return self.router.kernels() + [
-            (compile_route, self.route),
-            (compile_experts, self.gate_up),
-            (compile_experts, self.down),
-            (compile_reduce, self.reduce),
+            (compile_route, self.route, self.gpu_arch),
+            (compile_experts, self.gate_up, self.gpu_arch),
+            (compile_experts, self.down, self.gpu_arch),
+            (compile_reduce, self.reduce, self.gpu_arch),
         ]
 
     def __call__(self, w, x: torch.Tensor, out: torch.Tensor) -> None:
         self.router(w.router, x, self.logits)
-        compile_route(self.route)(self.logits, w.shared_expert_gate, x, self.ids, self.weights)
-        compile_experts(self.gate_up)(w.gate_up, w.shared_gate, w.shared_up, self.ids, x, self.act)
-        compile_experts(self.down)(w.down, w.shared_down, None, self.ids, self.act, self.projected)
-        compile_reduce(self.reduce)(self.projected, self.weights, out)
+        compile_route(self.route, self.gpu_arch)(
+            self.logits, w.shared_expert_gate, x, self.ids, self.weights
+        )
+        compile_experts(self.gate_up, self.gpu_arch)(
+            w.gate_up, w.shared_gate, w.shared_up, self.ids, x, self.act
+        )
+        compile_experts(self.down, self.gpu_arch)(
+            w.down, w.shared_down, None, self.ids, self.act, self.projected
+        )
+        compile_reduce(self.reduce, self.gpu_arch)(self.projected, self.weights, out)

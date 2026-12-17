@@ -33,7 +33,7 @@ from attn_gym.warpdrive import (
     WorkStream,
     role,
 )
-from attn_gym.warpdrive.cache import make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
 from attn_gym.warpdrive.kernel import RoleContext
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
@@ -75,7 +75,6 @@ from mega_decode.megakernel.tagged import (
     scratch_offsets,
     tagged_views,
 )
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
 
 WORDS = 4
@@ -640,7 +639,7 @@ class HalfKernel(WarpSpecialized):
         ).launch(**self.launch_config(bound), cooperative=True, stream=stream)
 
 
-def compile_halves(op):
+def compile_halves(op: HalfKernel, gpu_arch: str):
     fake = make_fake_compact_tensor
     bodies = tuple(kind.fake_body_args(op) for kind in op.half_kinds)
     hc = STREAMS * op.hidden
@@ -653,7 +652,7 @@ def compile_halves(op):
             fake(BFloat16, (STREAMS, hc), assumed_align=2),
         )
 
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         tuple(mixer() for _ in bodies),
         bodies,
@@ -664,10 +663,11 @@ def compile_halves(op):
         fake(Int32, (cute.sym_int(), WORDS)),
         fake(Int32, (cute.sym_int(),)),
         Int32(1),
+        gpu_arch=gpu_arch,
     )
 
 
-def run_halves(compile_fn, launch, hcs, bodies, h, h_out, *, generation_slot=None):
+def run_halves(compile_fn, launch, gpu_arch: str, hcs, bodies, h, h_out, *, generation_slot=None):
     """Launch one half per hyper-connection of ``hcs`` and argument tuple of ``bodies``.
     ``generation_slot``: the step-owned int32 slot of shape ``(1,)`` that replaces the launch's
     ``[epoch, finished CTAs]`` state; the step's Embed must refresh it first. Scratch must
@@ -683,7 +683,7 @@ def run_halves(compile_fn, launch, hcs, bodies, h, h_out, *, generation_slot=Non
         launch.leased = leased
     elif launch.leased != leased:
         raise ValueError("cannot switch generation protocol on live half scratch")
-    compile_fn(launch.op)(
+    compile_fn(launch.op, gpu_arch)(
         tuple((hc.norm, hc.down, hc.up, hc.inject) for hc in hcs),
         bodies,
         h,

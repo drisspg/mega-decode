@@ -27,9 +27,9 @@ def test_leased_block_kernels_reuse_compiles_across_contexts(requires_sm100, rel
 
     tokens = torch.arange(3, device="cuda")
     short = BlockTarget(weights, small, tokens.numel())
-    for compile_fn, op, leased in short.kernels():
+    for compile_fn, op, gpu_arch, leased in short.kernels():
         assert leased
-        compile_fn(op, leased)
+        compile_fn(op, gpu_arch, leased)
     warmed = compile_tma_block.cache_info()
     long = BlockTarget(weights, large, tokens.numel())
     pos = torch.empty(1, dtype=torch.int32, device="cuda")

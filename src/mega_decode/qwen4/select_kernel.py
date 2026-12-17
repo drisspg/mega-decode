@@ -14,13 +14,13 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import Float32, Int32, Int64, cute
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import as_bits
 from mega_decode.qwen4 import geometry
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 GROUP = 4
 TILE = 1024
@@ -257,10 +257,10 @@ class SelectGroups(WarpSpecialized):
 
 
 @jit_cache
-def compile_select(op: SelectGroups):
+def compile_select(op: SelectGroups, gpu_arch: str):
     make = make_fake_compact_tensor
     budget = cute.sym_int()
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         make(Float32, (cute.sym_int(),), assumed_align=4),
         make(Int32, (1,), assumed_align=4),
@@ -268,6 +268,7 @@ def compile_select(op: SelectGroups):
         make(Int64, (cute.sym_int(), budget), assumed_align=8),
         make(Int64, (cute.sym_int(), budget), assumed_align=8),
         Int32(TILE),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -283,6 +284,7 @@ class GroupSelector:
             raise ValueError(f"group budget must be an integer in [1, {THREADS}]")
         geometry.check_capacity(max_len, GROUP)
         self.budget, self.capacity = budget, max_len // GROUP
+        self.gpu_arch = hardware(device).gpu_arch
         self.op = SelectGroups.get_or_build(checked=checked)
         tiles = math.ceil(self.capacity / TILE)
         dst = torch.empty((tiles, budget), dtype=torch.int64, device=device)
@@ -293,11 +295,11 @@ class GroupSelector:
             src, dst = dst, src
 
     def kernels(self) -> list[tuple]:
-        return [(compile_select, self.op)]
+        return [(compile_select, self.op, self.gpu_arch)]
 
     def __call__(self, scores: torch.Tensor, pos: torch.Tensor, groups: torch.Tensor) -> None:
         if scores.shape != (self.capacity,) or groups.shape != (self.budget,):
             raise ValueError("scores and groups must match the selector's capacity and budget")
-        select = compile_select(self.op)
+        select = compile_select(self.op, self.gpu_arch)
         for src, dst, span in self.levels:
             select(scores, pos, groups, src, dst, span)

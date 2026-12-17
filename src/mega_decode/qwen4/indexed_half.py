@@ -34,6 +34,7 @@ from mega_decode.megakernel.constants import (
     ROWS_PER_WARP,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row, reduce_tile
 from mega_decode.megakernel.multi_gemv import finish, mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import (
@@ -653,8 +654,8 @@ class IndexedKernel(IndexedRows, common.HalfKernel):
 
 
 @jit_cache
-def compile_indexed_half(op: IndexedKernel):
-    return common.compile_halves(op)
+def compile_indexed_half(op: IndexedKernel, gpu_arch: str):
+    return common.compile_halves(op, gpu_arch)
 
 
 class IndexedWorkspace:
@@ -748,13 +749,14 @@ class IndexedHalf:
             checked=checked,
             alias_check="strict",
         )
+        self.gpu_arch = hardware(device).gpu_arch
         self.launch = common.launch_of(
             op, lambda ctas: common.half_rows(op, indexed_rows(max_len, ctas)), device
         )
         self.launch.epoch_flags = self.workspace.epoch_flags
 
     def kernels(self) -> list[tuple]:
-        return [(compile_indexed_half, self.launch.op)]
+        return [(compile_indexed_half, self.launch.op, self.gpu_arch)]
 
     def __call__(
         self,
@@ -774,6 +776,7 @@ class IndexedHalf:
         common.run_halves(
             compile_indexed_half,
             self.launch,
+            self.gpu_arch,
             (attn_hc,),
             (body,),
             h,

@@ -5,7 +5,6 @@ from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
 
-import pytest
 from attn_gym.warpdrive.cache._key import module_closure
 
 import mega_decode
@@ -56,29 +55,11 @@ def test_model_import_boundaries():
                 assert parts[1] not in families or owner == parts[1], origin
 
 
-def test_qwen4_kernels_compile_through_its_target_check():
-    """``qwen4.compile_check.checked_compile_tvm_ffi`` refuses a cold compile for an architecture
-    other than the GPUs'; Warpdrive's own ``compile_tvm_ffi``, which other families import, does
-    not, nor does ``code_prefetch.compile_with_prefetch``, which calls it. No Qwen4 module but
-    compile_check.py imports or reads either."""
-    unchecked = ("compile_tvm_ffi", "compile_with_prefetch")
-    for source in (PACKAGE / "qwen4").rglob("*.py"):
-        if source.name == "compile_check.py":
-            continue
-        for _, _, imported in bindings(source):
-            assert imported.rpartition(".")[2] not in unchecked, (
-                f"{source.name} imports {imported}"
-            )
-        for node in ast.walk(parse(source)):
-            if isinstance(node, ast.Attribute) and node.attr in unchecked:
-                pytest.fail(f"{source.name}:{node.lineno} reads {ast.unparse(node)}")
-
-
 def test_qwen4_kernels_compile_from_kernel_modules_only():
     """The compile keys of the Qwen4 launches hash no Qwen4 host module: editing the runners,
     chat, speculative steps, prefill, MTP, benches or server recompiles nothing. The kernels that
-    read no oracle shape hash neither the oracle nor its operand checks (``compile_check`` is
-    their leaf), so editing the loader recompiles only the rest."""
+    read no oracle shape hash neither the oracle nor its operand checks, so editing the loader
+    recompiles only the rest."""
     package = PACKAGE / "qwen4"
     host = {"bench", "block", "chat", "fast", "fp8_experts", "mtp", "mtp_kernel", "mtp_repair"}
     host |= {"prefill", "prefill_attention", "prefill_gdn", "runner", "serve", "spec", "stages"}
@@ -102,8 +83,8 @@ def names_compiler(node: ast.AST, names: set[str], compilers: set[str]) -> bool:
     return getattr(node, "id", None) in names or getattr(node, "attr", None) in compilers
 
 
-def test_other_families_name_each_compiles_target():
-    """Outside Qwen4, each compile names ``gpu_arch=``, the architecture of its operands' GPU:
+def test_all_families_name_each_compiles_target():
+    """Each compile names ``gpu_arch=``, the architecture of its operands' GPU:
     given none, it compiles for CuTeDSL's default in process and for Warpdrive's target in its
     workers, neither of which need be that GPU's. The one call exempt is
     ``compile_with_prefetch``'s that forwards its own ``**kwargs``, its caller's target
@@ -112,8 +93,6 @@ def test_other_families_name_each_compiles_target():
     compilers = {"compile_tvm_ffi", "compile_with_prefetch"}
     forwarder = PACKAGE / "megakernel" / "code_prefetch.py"
     for source in PACKAGE.rglob("*.py"):
-        if source.relative_to(PACKAGE).parts[0] == "qwen4":
-            continue
         tree = parse(source)
         names = {
             name for name, full, _ in bindings(source) if full.rpartition(".")[2] in compilers

@@ -69,7 +69,7 @@ def test_moe_matches_eager_on_selected_experts(requires_sm100, experts, checked)
         )
         high = assert_projections(stage, w, token)
         assert_budget(out, ref.moe(config, w, token[None])[0], high)
-        counts = {fn: fn.cache_info() for fn, op in stage.kernels()}
+        counts = {fn: fn.cache_info() for fn, *_ in stage.kernels()}
         if previous is not None:
             for fn, info in counts.items():
                 assert info.currsize == previous[fn].currsize

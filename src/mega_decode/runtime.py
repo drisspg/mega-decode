@@ -1,6 +1,5 @@
 """Select a checkpoint, decode backend and matching chat/server driver for a conversation."""
 
-import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
@@ -114,8 +113,6 @@ def profile(
     device = current_device()
     hw = available_hardware(device)
     spark = hw is not None and hw.gb10
-    if spark:  # before Qwen4 checks the compile target this default names
-        os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
     if model != "inkling":
         for name, value in (
             ("--loops", loops),

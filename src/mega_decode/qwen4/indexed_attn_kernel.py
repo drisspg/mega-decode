@@ -19,12 +19,12 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkCursor, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import group_reduce, group_sum, load_vec
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
 
 DIM, HEADS, KV_HEADS = 256, 16, 2
@@ -199,7 +199,7 @@ class Gate(AttentionRows):
 
 
 @jit_cache
-def compile_attention(op: AttentionRows):
+def compile_attention(op: AttentionRows, gpu_arch: str):
     """max_len is runtime, compact, divisible by four; all device positions share this build."""
     pos = make_fake_compact_tensor(Int32, (1,), assumed_align=4)
     groups = make_fake_compact_tensor(Int32, (BUDGET,), assumed_align=4)
@@ -217,7 +217,7 @@ def compile_attention(op: AttentionRows):
         args = (partial, pos, vector, vector)
     else:
         raise TypeError(f"unknown attention phase: {type(op).__name__}")
-    return checked_compile_tvm_ffi(op, *args)
+    return compile_tvm_ffi(op, *args, gpu_arch=gpu_arch)
 
 
 class AttnBack:
@@ -239,6 +239,7 @@ class AttnBack:
             raise ValueError(
                 "indexed attention needs 512 four-token groups and a 2048-wide output"
             )
+        self.gpu_arch = hardware(device).gpu_arch
         self.score, self.softmax, self.values, self.gate = (
             phase.get_or_build(checked=checked, alias_check="strict")
             for phase in (Score, Softmax, Values, Gate)
@@ -250,12 +251,15 @@ class AttnBack:
 
     def kernels(self) -> list[tuple]:
         return [
-            (compile_attention, op) for op in (self.score, self.softmax, self.values, self.gate)
+            (compile_attention, op, self.gpu_arch)
+            for op in (self.score, self.softmax, self.values, self.gate)
         ] + self.project.kernels()
 
     def __call__(self, w, q, gate, k_cache, v_cache, groups, pos, out) -> None:
-        compile_attention(self.score)(q, k_cache, groups, pos, self.prob)
-        compile_attention(self.softmax)(self.prob, pos)
-        compile_attention(self.values)(v_cache, groups, pos, self.prob, self.partial)
-        compile_attention(self.gate)(self.partial, pos, gate, self.gated)
+        compile_attention(self.score, self.gpu_arch)(q, k_cache, groups, pos, self.prob)
+        compile_attention(self.softmax, self.gpu_arch)(self.prob, pos)
+        compile_attention(self.values, self.gpu_arch)(
+            v_cache, groups, pos, self.prob, self.partial
+        )
+        compile_attention(self.gate, self.gpu_arch)(self.partial, pos, gate, self.gated)
         self.project(w.o, self.gated, out)

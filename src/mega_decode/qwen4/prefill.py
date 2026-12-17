@@ -1,14 +1,17 @@
 """Token-batched Qwen4 prompt processing, shared by all decode backends."""
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
-from functools import partial
+from functools import cache, partial
 
 import torch
 import torch.nn.functional as F
+from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
 from torch._higher_order_ops.flex_gemm import flex_gemm
 
-from mega_decode.qwen4 import compile_check, fast, prefill_attention, prefill_gdn, ref
+from mega_decode.megakernel.device import hardware
+from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, ref
 
 # Bound the routed activations (eight rows per token) independently of the KV capacity.
 CHUNK = 16384
@@ -65,6 +68,25 @@ SPARK_KERNELS = replace(
 SPARK_CHUNK = 8192
 
 
+@cache
+def gdn_target(gpu_arch: str, *, device_type: str) -> CompileTarget:
+    """Only Attention Gym's GDN prefill still uses CuTeDSL's process default.
+
+    Check once at startup, including for direct prefill callers that skip the CLI.
+    Replace this check when causal_conv1d and chunk_gdn expose a compile target.
+    """
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    target = CuTeDSL._get_dsl().envar.arch
+    if target != gpu_arch:
+        raise ValueError(
+            f"Qwen4 GDN prefill targets {target}, but the selected GPU is {gpu_arch}; "
+            f"set CUTE_DSL_ARCH={gpu_arch} before importing CuTeDSL"
+        )
+    # Key Attention Gym's binaries by their actual target, not Warpdrive's first current GPU.
+    return CompileTarget(device_type, configured_arch=gpu_arch)
+
+
 @torch.no_grad()
 def prefill_prompt(
     weights: ref.Qwen4Weights,
@@ -81,20 +103,25 @@ def prefill_prompt(
     stores only its tip GDN state: decode can discard a replay and resume at that tip, not
     rewind to arbitrary rows inside a prefilled chunk. MTP, when present, sees every row.
     """
-    compile_check.check_compile_target()  # before Attention Gym compiles its prefill kernels
     end = start + len(ids)
     if not 0 <= start < end <= cache.max_len:
         raise ValueError(
             f"empty or out-of-bounds prefill [{start}, {end}) for capacity {cache.max_len}"
         )
-    tokens = torch.tensor(ids, device=weights.embed.device)
-    for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
-        end = start + chunk.numel()
-        rows = torch.arange(start, end, device=tokens.device)
-        # Choose per chunk: a long prompt can end in a one-row suffix.
-        ops = fast.FAST if kernels is SPARK_KERNELS and chunk.numel() < 32 else kernels
-        h = ref.hidden_states(weights, chunk, rows, start, cache, ops)
-        if commit is not None:
-            commit(h, rows)
-        start = end
+    device = weights.embed.device
+    scope = nullcontext()
+    if weights.config.linear_layers and kernels.linear_attention is prefill_gdn.linear_attention:
+        target = gdn_target(hardware(device).gpu_arch, device_type=device.type)
+        scope = compile_target_scope(target)
+    tokens = torch.tensor(ids, device=device)
+    with scope:
+        for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
+            end = start + chunk.numel()
+            rows = torch.arange(start, end, device=tokens.device)
+            # Choose per chunk: a long prompt can end in a one-row suffix.
+            ops = fast.FAST if kernels is SPARK_KERNELS and chunk.numel() < 32 else kernels
+            h = ref.hidden_states(weights, chunk, rows, start, cache, ops)
+            if commit is not None:
+                commit(h, rows)
+            start = end
     return ref.project_logits(weights, h[-1:])[0]

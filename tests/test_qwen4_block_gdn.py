@@ -55,8 +55,8 @@ def test_block_gdn_checks_every_intermediate_state_and_rewinds(tokens, checked):
     cache = ref.Qwen4Cache.empty(CONFIG, 36, device="cuda")
     conv, state = cache.conv[0], cache.state[0]
     half = BlockGdnHalf(CONFIG, tokens, checked=checked, device="cuda")
-    [(compile_half, op)] = half.kernels()
-    compile_half(op)
+    [(compile_half, op, *args)] = half.kernels()
+    compile_half(op, *args)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         half(hc, w, conv, state, h, pos, output)

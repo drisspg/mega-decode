@@ -55,7 +55,7 @@ def test_selected_cache_matches_dense_eager_and_reuses_compiles(checked):
         (4096, 4095, list(range(0, 1024, 2))),  # No tail; the just-closed 1023rd ID lost.
         (4100, 4098, list(range(0, 1024, 2))),  # All 512 slots plus tail (65th PV split).
     ]
-    compiles = {fn for fn, _ in stage.kernels()}
+    compiles = {fn for fn, *_ in stage.kernels()}
     for fn in compiles:
         fn.cache_clear()
     for i, case in enumerate(cases):
@@ -67,7 +67,7 @@ def test_selected_cache_matches_dense_eager_and_reuses_compiles(checked):
                 assert fn.cache_info().currsize == initial[fn].currsize
                 assert fn.cache_info().hits > initial[fn].hits
     if checked:
-        for fn, op in stage.kernels():
+        for _, op, *_ in stage.kernels():
             checks = op.checks()
             assert checks.liveness not in (None, "error", "possible deadlock"), op.describe()
             assert "potential hazard" not in checks.aliases.values(), op.describe()

@@ -1,8 +1,7 @@
 import json
 import os
+import re
 import socket
-import subprocess
-import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +16,7 @@ from typer.testing import CliRunner
 from mega_decode import cli
 from mega_decode.inkling import chat, ref
 from mega_decode.megakernel import chat as driver
-from mega_decode.qwen4 import block, geometry, head_kernel, mixer_kernel, mtp, mtp_kernel, prefill
+from mega_decode.qwen4 import block, head_kernel, mtp, mtp_kernel, prefill
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import EFFORTS
@@ -80,218 +79,78 @@ def no_hub(monkeypatch):
 
 @pytest.mark.usefixtures("no_hub")
 @pytest.mark.parametrize(
-    "backend, current, other, named",
+    "backend, capability, arch",
     [
-        ("megakernel", 1, (12, 1), "sm_100a and sm_121a"),
-        ("spark", 0, (12, 1), "sm_100a and sm_121a"),
-        ("reference", 0, (12, 1), "sm_100a and sm_121a"),
-        ("torch", 1, (12, 1), "sm_100a and sm_121a"),
-        ("megakernel", 1, (8, 0), "sm_100a and sm_80"),  # no arch-specific variant before SM90
+        ("megakernel-spec", (10, 0), "sm_100a"),
+        ("torch", (9, 0), "sm_90a"),
+        ("reference", (8, 0), "sm_80"),
     ],
 )
-def test_qwen4_refuses_gpus_of_two_architectures(
-    monkeypatch, gpus, backend, current, other, named
+def test_qwen4_gdn_prefill_requires_only_the_selected_gpu_to_match(
+    gpus, monkeypatch, backend, capability, arch
 ):
-    """Qwen4's kernels and its prefill compile for one architecture, whichever
-    GPU runs them: every backend refuses a mix before any download."""
-    gpus({0: other, 1: (10, 0)}, current)
-    with pytest.raises(typer.BadParameter, match=f"visible GPUs are {named};"):
+    """A mixed host is fine when Attention Gym can compile for the selected GPU."""
+    from cutlass.cutlass_dsl import CuTeDSL
+
+    gpus({0: (12, 1), 1: capability}, current=1)
+    device = torch.device("cuda", 1)
+    weights = SimpleNamespace(embed=SimpleNamespace(device=device), config=qwen4_ref.Qwen4Config())
+    # A late environment change does not change the target CuTeDSL already read.
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", "sm_121a")
+    monkeypatch.setenv("CUTE_DSL_ARCH", arch)
+    error = f"GDN prefill targets sm_121a, but the selected GPU is {arch};"
+    with pytest.raises(typer.BadParameter, match=error):
         profile("qwen4", backend=backend, temperature=0.0)
+    with pytest.raises(ValueError, match=error):
+        prefill.prefill_prompt(weights, SimpleNamespace(max_len=4), [1], 0)
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", arch)
+    assert profile("qwen4", backend=backend, temperature=0.0).device == device
 
 
-def compile_embed() -> None:
-    """Build Embed on GPU 1 and compile its kernel cold."""
-    stage = mixer_kernel.Embed(qwen4_ref.KERNEL_TEST_CONFIG, device=torch.device("cuda", 1))
-    ((compile_fn, op),) = stage.kernels()
-    compile_fn.__wrapped__(op)
-
-
-BOUNDARIES = {
-    "decoder": lambda: geometry.check_device(torch.device("cuda", 1)),
-    "embed": compile_embed,  # a stage
-    "gemv": lambda: head_kernel.compile_rows.__wrapped__(
-        head_kernel.RowKernel.get_or_build(256, 1, False, checked=False, alias_check="strict")
-    ),  # a kernel
-    "prefill": lambda: prefill.prefill_prompt(None, None, [1], 0),  # Attention Gym's kernels
-}
-
-
-@pytest.mark.parametrize("boundary", BOUNDARIES.values(), ids=BOUNDARIES.keys())
 @pytest.mark.usefixtures("cuda_on_cpu")
-def test_qwen4_compiles_refuse_gpus_of_two_architectures_without_a_profile(gpus, boundary):
-    """Benchmarks, examples and tests build decoders, stages and prefill directly."""
-    gpus({0: (12, 1), 1: (10, 0)})
-    with pytest.raises(ValueError, match="visible GPUs are sm_100a and sm_121a;"):
-        boundary()
-
-
-@pytest.mark.parametrize("boundary", BOUNDARIES.values(), ids=BOUNDARIES.keys())
-@pytest.mark.usefixtures("cuda_on_cpu")
-def test_qwen4_compiles_refuse_a_stale_target_without_a_profile(monkeypatch, gpus, boundary):
-    """CuTeDSL, imported for SM100, would compile a stage built on GPU 1 for it."""
-    from cutlass.cutlass_dsl import CuTeDSL
-
-    gpus({0: (12, 1), 1: (12, 1)})
-    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", "sm_100a")
-    with pytest.raises(ValueError, match="CuTeDSL compiles for sm_100a, but the visible GPUs"):
-        boundary()
-
-
-@pytest.mark.usefixtures("no_hub")
-@pytest.mark.parametrize(
-    "gpu, cute_dsl, cute_dsl_arch, warpdrive, named",
-    [
-        # CuTeDSL reads CUTE_DSL_ARCH once, as it is imported; a later one changes nothing.
-        ((10, 0), "sm_121a", "sm_100a", None, "CuTeDSL compiles for sm_121a"),
-        # Warpdrive reads it once, when first asked for its target.
-        ((10, 0), None, "sm_121a", None, "Warpdrive compiles for sm_121a"),
-        # Warpdrive keeps the target it first detected, here before the GPUs changed.
-        ((12, 1), None, None, (10, 0), "Warpdrive compiles for sm_100a"),
-    ],
-    ids=["cute-dsl", "cute-dsl-arch", "warpdrive"],
-)
-def test_qwen4_refuses_a_compile_target_other_than_its_gpus(
-    monkeypatch, gpus, gpu, cute_dsl, cute_dsl_arch, warpdrive, named
+def test_qwen4_prefill_keys_external_kernels_by_arch_without_changing_the_default(
+    gpus, monkeypatch
 ):
-    from attn_gym.warpdrive.cache import target
-    from cutlass.cutlass_dsl import CuTeDSL
+    from attn_gym.warpdrive.cache.target import (
+        CompileTarget,
+        compile_target_scope,
+        get_compile_target,
+    )
 
-    gpus({0: gpu, 1: gpu}, current=1)
-    if cute_dsl is not None:
-        monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", cute_dsl)
-    if cute_dsl_arch is not None:
-        monkeypatch.setenv("CUTE_DSL_ARCH", cute_dsl_arch)
-    if warpdrive is not None:
-        monkeypatch.setattr(target, "_target", target.CompileTarget("cuda", capability=warpdrive))
-    with pytest.raises(typer.BadParameter, match=f"{named}, but the visible GPUs are"):
-        profile("qwen4", temperature=0.0)
+    gpus({0: (10, 0), 1: (12, 1)})
+    device = torch.device("cuda", 0)
+    weights = SimpleNamespace(embed=SimpleNamespace(device=device), config=qwen4_ref.Qwen4Config())
+    targets = []
 
+    def hidden_states(*args):
+        targets.append(get_compile_target().gpu_arch)
+        return torch.zeros(1)
 
-# A process that imports CuTeDSL under CUTE_DSL_ARCH=argv[1], or without it if empty, then sets
-# CUTE_DSL_ARCH=argv[2] unless empty, sees the GPUs of capabilities argv[3] with argv[4] current,
-# profiles Qwen4 and compiles one of its kernels cold, unchecked: it prints the profile's
-# refusal, empty if admitted, and the compiled PTX's target.
-COLD_COMPILE = """
-import json, os, re, sys, tempfile
-from types import SimpleNamespace
-
-import torch
-import typer
-from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
-from cutlass.base_dsl import env_manager
-
-from mega_decode.qwen4 import compile_check
-from mega_decode.qwen4.head_kernel import RowKernel, compile_rows
-from mega_decode.runtime import profile
-
-later, capabilities, current = sys.argv[2], json.loads(sys.argv[3]), int(sys.argv[4])
-if later:
-    os.environ["CUTE_DSL_ARCH"] = later
-torch.cuda.is_available = lambda: True
-torch.cuda.device_count = lambda: len(capabilities)
-torch.cuda.current_device = lambda: current
+    monkeypatch.setattr(qwen4_ref, "hidden_states", hidden_states)
+    monkeypatch.setattr(qwen4_ref, "project_logits", lambda weights, h: h)
+    with compile_target_scope(CompileTarget("cuda", capability=(12, 1))):
+        prefill.prefill_prompt(weights, SimpleNamespace(max_len=4), [1], 0)
+        assert targets == ["sm_100a"]
+        assert get_compile_target().gpu_arch == "sm_121a"
 
 
-def capability(device=None):
-    if device is None:
-        return tuple(capabilities[current])
-    return tuple(capabilities[device if isinstance(device, int) else torch.device(device).index])
+def test_qwen4_cold_decode_targets_the_selected_gpu(gpus, tmp_path, monkeypatch):
+    """The same row kernel needs distinct binaries without changing either compiler default."""
+    from attn_gym.warpdrive.ptx_check import capture_ptx, read_ptx
 
-
-torch.cuda.get_device_capability = capability
-torch.cuda.get_device_properties = lambda device=None: SimpleNamespace(
-    major=capability(device)[0], minor=capability(device)[1], name="GPU", multi_processor_count=1,
-    shared_memory_per_block_optin=232448,
-)
-env_manager.get_compute_capability_major_minor = lambda device_id=0: tuple(capabilities[device_id])
-try:
-    profile("qwen4", temperature=0.0)
-    refusal = ""
-except typer.BadParameter as error:
-    refusal = str(error)
-compile_check.check_compile_target = lambda: None  # the compile refuses as the profile does
-op = RowKernel.get_or_build(256, 1, False, checked=False, alias_check="strict")
-with tempfile.TemporaryDirectory() as tmp, capture_ptx(tmp) as out:
-    compile_rows.__wrapped__(op)
-    (ptx,) = out.glob("*.ptx")
-    print(json.dumps([refusal, re.search(r"^\\.target\\s+(\\S+)", read_ptx(ptx), re.M)[1]]))
-"""
-
-
-@pytest.mark.parametrize(
-    "imported, later, capabilities, current",
-    [
-        ("sm_121a", "sm_100a", [(10, 0), (10, 0)], 1),
-        ("", "", [(10, 0), (10, 0)], 1),
-        ("", "", [(12, 1)], 0),
-    ],
-    ids=["imported-for-another", "sm100", "gb10"],
-)
-def test_qwen4_admits_only_gpus_its_cold_compiles_target(imported, later, capabilities, current):
-    """A kernel compiled in the process, as the first of a profile is when no compiler process
-    is warm, targets what CuTeDSL read on import: Qwen4 runs only on GPUs of that architecture
-    and refuses others by the target its kernels would get."""
-    env = {
-        **os.environ,
-        "CUDA_VISIBLE_DEVICES": "",
-        "HF_HUB_OFFLINE": "1",
-        "CUTE_DSL_ARCH": imported,
-    }
-    if not imported:
-        del env["CUTE_DSL_ARCH"]
-    run = subprocess.run(
-        [
-            sys.executable, "-c", COLD_COMPILE, imported, later, json.dumps(capabilities),
-            str(current),
-        ],
-        env=env, capture_output=True, text=True, check=False, timeout=300,
-    )  # fmt: skip
-    assert run.returncode == 0, run.stderr
-    refusal, compiled = json.loads(run.stdout.splitlines()[-1])
-    arch = "sm_{}{}a".format(*capabilities[current])
-    assert (refusal, compiled) in {
-        ("", arch),
-        (f"CuTeDSL compiles for {compiled}, but the visible GPUs are {arch}", compiled),
-    }
-    assert bool(refusal) == (compiled != arch)
-
-
-class ColdKernel:
-    """A disk-cached Warpdrive compile function with no call on disk yet."""
-
-    def __init__(self):
-        self.__qualname__ = "COLD_KERNEL"
-
-    def precompile(self):
-        pass
-
-    def disk_cache_enabled(self):
-        return True
-
-    def is_cached(self, *_):
-        return False
-
-
-COLD_KERNEL = ColdKernel()
-
-
-def test_qwen4_kernels_compile_for_the_architecture_of_its_gpus(monkeypatch, gpus):
-    """Warpdrive's compiler processes compile for its process target, detected from the GPU
-    first current: with one architecture visible, that is the profile's."""
-    from attn_gym.warpdrive.cache import compile as warpdrive_compile
-
-    gpus({0: (12, 1), 1: (12, 1)}, current=1)
-    selected = profile("qwen4", temperature=0.0)
-    requests = []
-
-    def run_driver(command, timeout, poll):
-        requests.append(json.loads(Path(command[2]).read_text()))
-        return 0, "", ""
-
-    monkeypatch.setattr(warpdrive_compile, "_run_driver", run_driver)
-    driver.compile_kernels([(COLD_KERNEL, 1), (COLD_KERNEL, 2)])
-    assert selected.device == torch.device("cuda", 1)
-    assert [request["gpu_arch"] for request in requests] == ["sm_121a"]
+    gpus({0: (10, 0), 1: (12, 1)})
+    monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")  # keep the in-memory Warpdrive cache
+    head_kernel.compile_rows.cache_clear()
+    try:
+        for index, arch in enumerate(("sm_100a", "sm_121a")):
+            stage = head_kernel.RowGemv(256, device=torch.device("cuda", index))
+            [(compile_fn, *args)] = stage.kernels()
+            with capture_ptx(tmp_path / arch) as out:
+                compile_fn(*args)
+            (ptx,) = out.glob("*.ptx")
+            assert re.search(r"^\.target\s+(\S+)", read_ptx(ptx), re.MULTILINE)[1] == arch
+    finally:
+        head_kernel.compile_rows.cache_clear()
 
 
 @pytest.mark.parametrize("model", ["inkling", "qwen4", "glimmer"])
@@ -324,7 +183,7 @@ def test_qwen4_spark_profile(fake_gpu, monkeypatch, tmp_path):
     def load(family, checkpoint, settings, *, device, revision):
         assert checkpoint == selected.checkpoint
         assert revision == "96ea0a8503cae69ab63ba4710bce595e50d2998e"
-        assert os.environ["CUTE_DSL_ARCH"] == "sm_121a"
+        assert "CUTE_DSL_ARCH" not in os.environ
 
     monkeypatch.setattr(driver, "load_chat", load)
     selected.load()

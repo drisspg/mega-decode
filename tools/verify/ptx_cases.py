@@ -146,7 +146,9 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 for call in backend.kernels():
                     yield call
                     if call[0] is compile_tma_block:
-                        yield call[:2]  # standalone halves own private, not leased, epochs
+                        # Standalone halves own private epochs. Before explicit GPU
+                        # targeting, compile_tma_block(op, leased=False) needed only the op.
+                        yield (*call[:-1], False) if len(call) == 4 else call[:2]
         if sm100:
             yield from qwen4_chat.Megakernel(dense, cache, layer_mode="staged").kernels()
         else:
@@ -250,7 +252,7 @@ def identity(call: tuple) -> str:
     name = op.get_name()
     if isinstance(op, InklingHeadKernel) and op.fp32_lm_head:
         return name + "_fp32"
-    if fn is compile_tma_block and args:
+    if fn is compile_tma_block and args and args[-1]:
         return name + "_leased"
     return name
 

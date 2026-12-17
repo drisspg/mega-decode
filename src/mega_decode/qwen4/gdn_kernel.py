@@ -11,13 +11,13 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkCursor, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.constants import ROWS
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import group_sum
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
 
 
@@ -81,14 +81,15 @@ class GdnConvKernel(WarpSpecialized):
 
 
 @jit_cache
-def compile_gdn_conv(op: GdnConvKernel):
+def compile_gdn_conv(op: GdnConvKernel, gpu_arch: str):
     channels = cute.sym_int(divisibility=32)
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (channels,), assumed_align=2),
         make_fake_compact_tensor(BFloat16, (channels, 4), assumed_align=2),
         make_fake_compact_tensor(BFloat16, (32, channels), assumed_align=2),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -155,11 +156,10 @@ class GdnNormKernel(WarpSpecialized):
 
 
 @jit_cache
-def compile_gdn_norm(op: GdnNormKernel):
+def compile_gdn_norm(op: GdnNormKernel, gpu_arch: str):
     vector = make_fake_compact_tensor(BFloat16, (cute.sym_int(divisibility=128),), assumed_align=2)
-    return checked_compile_tvm_ffi(
-        op, vector, vector, make_fake_compact_tensor(BFloat16, (128,), assumed_align=2), vector
-    )
+    weight = make_fake_compact_tensor(BFloat16, (128,), assumed_align=2)
+    return compile_tvm_ffi(op, vector, vector, weight, vector, gpu_arch=gpu_arch)
 
 
 class GdnFront:
@@ -173,16 +173,17 @@ class GdnFront:
         )
         if config.linear_conv != 4 or any(r <= 0 or r % ROWS for r in rows):
             raise ValueError("GdnFront needs a four-tap convolution and whole 32-row projections")
+        self.gpu_arch = hardware(device).gpu_arch
         self.project = RowGemv(config.hidden_size, device=device, checked=checked)
         self.conv = GdnConvKernel.get_or_build(checked=checked)
 
     def kernels(self) -> list[tuple]:
-        return [*self.project.kernels(), (compile_gdn_conv, self.conv)]
+        return [*self.project.kernels(), (compile_gdn_conv, self.conv, self.gpu_arch)]
 
     def __call__(self, w, x, conv_ring, pos, qkv, z, a, b) -> None:
         for weight, out in ((w.qkv, qkv), (w.z, z), (w.a, a), (w.b, b)):
             self.project(weight, x, out)
-        compile_gdn_conv(self.conv)(qkv, w.conv, conv_ring, pos)
+        compile_gdn_conv(self.conv, self.gpu_arch)(qkv, w.conv, conv_ring, pos)
 
 
 class GdnBack:
@@ -194,13 +195,14 @@ class GdnBack:
         if config.hidden_size <= 0 or config.hidden_size % ROWS:
             raise ValueError("GdnBack needs whole 32-row output projection tiles")
         width = config.linear_v_heads * config.linear_v_dim
+        self.gpu_arch = hardware(device).gpu_arch
         self.project = RowGemv(width, device=device, checked=checked)
         self.norm = GdnNormKernel.get_or_build(config.rms_eps, checked=checked)
         self.normed = torch.empty(width, device=device, dtype=torch.bfloat16)
 
     def kernels(self) -> list[tuple]:
-        return [(compile_gdn_norm, self.norm), *self.project.kernels()]
+        return [(compile_gdn_norm, self.norm, self.gpu_arch), *self.project.kernels()]
 
     def __call__(self, w, y, z, out) -> None:
-        compile_gdn_norm(self.norm)(y, z, w.norm, self.normed)
+        compile_gdn_norm(self.norm, self.gpu_arch)(y, z, w.norm, self.normed)
         self.project(w.out, self.normed, out)

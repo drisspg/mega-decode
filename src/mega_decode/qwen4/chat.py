@@ -40,7 +40,7 @@ from mega_decode.megakernel.device import (
     current_device,
     hardware,
 )
-from mega_decode.qwen4 import compile_check, fast, geometry, mtp, prefill, ref, spec
+from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
 
@@ -357,10 +357,6 @@ def check_options(
             )
         )
 
-    try:
-        compile_check.check_compile_target()
-    except ValueError as error:
-        raise typer.BadParameter(str(error)) from error
     if revision is None:
         revision = ref.checkpoint_revision(model)
     driver.check_room(max_len)
@@ -397,6 +393,11 @@ def check_options(
                 raise typer.BadParameter("the spark backend requires a GB10 GPU (SM121)")
         if max_len % group:
             raise typer.BadParameter(f"--max-len must be a multiple of {group}")
+    if hw := available_hardware(device):
+        try:
+            prefill.gdn_target(hw.gpu_arch, device_type=device.type)
+        except ValueError as error:
+            raise typer.BadParameter(str(error)) from error
     # Explicit greedy (or a complete sampling policy) needs no Hub lookup.
     if temperature is None or (temperature > 0 and (top_k is None or top_p is None)):
         sampling = with_overrides(checkpoint_sampling(model, revision))

@@ -60,7 +60,7 @@ def test_front_projects_and_updates_only_current_ring_row(weights, checked):
         before[now % ref.CONV_RING].copy_(raw)
         assert torch.equal(ring.view(torch.int16), before.view(torch.int16)), now
 
-        for fn, _op in front.kernels():
+        for fn, *_ in front.kernels():
             info = fn.cache_info()
             if now:
                 size, hits = counts[fn]

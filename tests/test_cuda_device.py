@@ -35,8 +35,7 @@ import pytest
 ROOT = Path(__file__).parents[1]
 SRC = ROOT / "src"
 DEVICE = SRC / "mega_decode" / "megakernel" / "device.py"  # the one reader of the current device
-# Its functions that read the current device or count the GPUs, which no other code may.
-READERS = {"current_device", "visible_capabilities"}
+READERS = {"current_device"}
 CUDA = re.compile(r"cuda(:\S*)?")  # with an index, or a placeholder for one
 # Functions that read torch's current or default device, wherever they are referenced: a
 # reference can be called later, as a default_factory is.

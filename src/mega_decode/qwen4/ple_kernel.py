@@ -12,18 +12,18 @@ from types import SimpleNamespace
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, cute
 
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import (
     bf16_round,
     cta_sum,
     fp32_reciprocal,
     red_layout,
 )
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS
 from mega_decode.qwen4.head_kernel import RowGemv
 
@@ -96,9 +96,9 @@ class NgramGather(WarpSpecialized):
 
 
 @jit_cache
-def compile_gather(op: NgramGather):
+def compile_gather(op: NgramGather, gpu_arch: str):
     fake = make_fake_compact_tensor
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         fake(
             Float8E4M3FN if op.fp8 else BFloat16,
@@ -114,6 +114,7 @@ def compile_gather(op: NgramGather):
         fake(Int64, (NGRAM_HEADS,), assumed_align=8),
         fake(BFloat16, (EMBED_WIDTH,), assumed_align=2),
         name="qwen4_ngram_gather",
+        gpu_arch=gpu_arch,
     )
 
 
@@ -210,13 +211,13 @@ class PleResidual(WarpSpecialized):
 
 
 @jit_cache
-def compile_residual(op: PleResidual):
+def compile_residual(op: PleResidual, gpu_arch: str):
     hc = STREAMS * HIDDEN
 
     def bf16(*shape):
         return make_fake_compact_tensor(BFloat16, shape, assumed_align=2)
 
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         bf16(hc),
         bf16(HIDDEN),
@@ -229,6 +230,7 @@ def compile_residual(op: PleResidual):
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
         bf16(hc),
         name="qwen4_ple_residual",
+        gpu_arch=gpu_arch,
     )
 
 
@@ -248,6 +250,7 @@ class Ple:
             raise ValueError(
                 "PLE requires 16 × 128 embedding heads, four 2048-wide streams and four taps"
             )
+        self.gpu_arch = hardware(device).gpu_arch
         self.gather = NgramGather.get_or_build(config.eos_token_id, fp8=fp8, checked=checked)
         self.rows = RowGemv(EMBED_WIDTH, device=device, checked=checked)
         self.residual = PleResidual.get_or_build(
@@ -260,13 +263,13 @@ class Ple:
 
     def kernels(self) -> list[tuple]:
         return [
-            (compile_gather, self.gather),
+            (compile_gather, self.gather, self.gpu_arch),
             *self.rows.kernels(),
-            (compile_residual, self.residual),
+            (compile_residual, self.residual, self.gpu_arch),
         ]
 
     def __call__(self, w, h, tokens, ple_ring, pos, h_out) -> None:
-        compile_gather(self.gather)(
+        compile_gather(self.gather, self.gpu_arch)(
             w.table,
             w.table_scale.view(1) if w.table_scale is not None else None,
             w.multipliers,
@@ -279,7 +282,7 @@ class Ple:
         )
         self.rows(w.key, self.embed, self.key)
         self.rows(w.value, self.embed, self.value)
-        compile_residual(self.residual)(
+        compile_residual(self.residual, self.gpu_arch)(
             self.key,
             self.value,
             h,

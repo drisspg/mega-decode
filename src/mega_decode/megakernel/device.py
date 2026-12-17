@@ -159,13 +159,6 @@ def load_safetensors_cuda(
     return result
 
 
-def visible_capabilities() -> set[tuple[int, int]]:
-    """The compute capabilities of all visible GPUs; empty without a GPU."""
-    if not torch.cuda.is_available():
-        return set()
-    return {hardware(torch.device("cuda", i)).capability for i in range(torch.cuda.device_count())}
-
-
 def refuse_capture(device: torch.device, message: str) -> None:
     """Reject a cold launch during capture on its operands' stream."""
     if device.type == "cuda":

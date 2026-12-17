@@ -10,10 +10,11 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, OneShot, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import (
     fp32_reciprocal,
     group_sum,
@@ -21,7 +22,6 @@ from mega_decode.megakernel.regmath import (
     store_vec,
     warp_transpose_reduce,
 )
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 
 K_HEADS, V_HEADS, DIM = 16, 32, 128
 STRIPE = 8
@@ -163,10 +163,10 @@ class GdnStateKernel(WarpSpecialized):
 
 
 @jit_cache
-def compile_state_kernel(op: GdnStateKernel):
+def compile_state_kernel(op: GdnStateKernel, gpu_arch: str):
     vec = make_fake_compact_tensor
     gates = vec(BFloat16, (V_HEADS,), assumed_align=2)
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         gates,
         gates,
@@ -176,6 +176,7 @@ def compile_state_kernel(op: GdnStateKernel):
         vec(Float32, (cute.sym_int(), V_HEADS, DIM, DIM)),
         vec(Int32, (1,), assumed_align=4),
         vec(BFloat16, (V_HEADS * DIM,), assumed_align=2),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -193,12 +194,15 @@ class GdnState:
             raise ValueError(
                 f"GdnState requires 16 Q/K and 32 V heads of dimension 128, got {dims}"
             )
+        self.gpu_arch = hardware(device).gpu_arch
         self.op = GdnStateKernel.get_or_build(checked=checked)
 
     def kernels(self) -> list[tuple]:
-        return [(compile_state_kernel, self.op)]
+        return [(compile_state_kernel, self.op, self.gpu_arch)]
 
     def __call__(self, w, qkv, a, b, state_ring, pos, y) -> None:
         if state_ring.shape[0] < 2:
             raise ValueError("GdnState needs distinct previous and destination slots")
-        compile_state_kernel(self.op)(w.A_log, w.dt_bias, qkv, a, b, state_ring, pos, y)
+        compile_state_kernel(self.op, self.gpu_arch)(
+            w.A_log, w.dt_bias, qkv, a, b, state_ring, pos, y
+        )

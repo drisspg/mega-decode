@@ -5,6 +5,7 @@ import contextlib
 import dataclasses
 import functools
 import importlib
+import sys
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
@@ -26,9 +27,7 @@ from mega_decode.glimmer import mlp as glimmer_mlp
 from mega_decode.glimmer import ref as glimmer_ref
 from mega_decode.inkling import act_quant, draft, dspark
 from mega_decode.inkling import chat as inkling_chat
-from mega_decode.inkling import head_kernel as inkling_head
 from mega_decode.inkling import megakernel as inkling_megakernel
-from mega_decode.inkling import msg_kernel as inkling_msg
 from mega_decode.inkling import ref as inkling_ref
 from mega_decode.megakernel import bench_support, code_prefetch
 from mega_decode.megakernel import chat as driver
@@ -36,7 +35,7 @@ from mega_decode.megakernel.chat import ChatOptions
 from mega_decode.megakernel.launch import LaunchEpochs, index_rows
 from mega_decode.megakernel.spec import SpecStep
 from mega_decode.qwen4 import bench as qwen4_bench
-from mega_decode.qwen4 import mtp_kernel, mtp_repair
+from mega_decode.qwen4 import common, mtp_kernel, mtp_repair
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.indexed_half import IndexedWorkspace
 
@@ -321,7 +320,7 @@ def test_eager_glimmer_heads_and_unpacking_launch_on_their_operands_gpu(launches
 
 @pytest.fixture
 def compiler(monkeypatch):
-    """``compiler(calls)`` runs the cold bodies of Glimmer's and Inkling's compile calls
+    """``compiler(calls)`` runs the cold bodies of the decoder's compile calls
     ``(fn, op, gpu_arch, ...)`` and returns each kernel and target that reaches Warpdrive's
     compiler. A compile that names no target records sm_90a, a sentinel for the omitted
     argument; real Warpdrive would compile for CuTeDSL's default in process and for Warpdrive's
@@ -341,19 +340,15 @@ def compiler(monkeypatch):
                 f"a compile bypassed the recorder, its target unchecked: {options}"
             )
 
-    for module in (
-        glimmer_layer,
-        glimmer_mlp,
-        head_sm100,
-        inkling_head,
-        inkling_msg,
-        code_prefetch,
-    ):
-        monkeypatch.setattr(module, "compile_tvm_ffi", compile_tvm_ffi)
     monkeypatch.setattr(cute, "compile", Unrecorded())
     monkeypatch.setenv("CUTE_DSL_NO_CACHE", "1")
 
     def compile_cold(calls):
+        # Prefetched kernels and Qwen4 halves delegate the final compile to a shared helper.
+        modules = {sys.modules[fn.__module__] for fn, *_ in calls}
+        for module in modules | {code_prefetch, common}:
+            if "compile_tvm_ffi" in vars(module):
+                monkeypatch.setattr(module, "compile_tvm_ffi", compile_tvm_ffi)
         for fn, *args in calls:
             fn.cache_clear()
             compilers.add(fn)
@@ -935,7 +930,7 @@ def test_the_dspark_drafter_allocates_launches_and_compiles_on_its_weights_gpu(
     [((10, 0), True, (8, 8, 8)), ((10, 3), True, (8, 8, 8)), ((12, 1), False, (6, 4, 4))],
 )
 def test_qwen4_compile_budgets(fake_gpu, capability, stream_fp8, stages):
-    from mega_decode.qwen4 import common, geometry, head_kernel, tma_block_common
+    from mega_decode.qwen4 import geometry, head_kernel, tma_block_common
 
     fake_gpu(capability)
     config = qwen4_ref.Qwen4Config()
@@ -947,20 +942,6 @@ def test_qwen4_compile_budgets(fake_gpu, capability, stream_fp8, stages):
         common.half_stages(config, GPU0, limit=8),
         tma_block_common.block_stages(GPU0, fixed),
     ) == stages
-
-
-@pytest.fixture
-def qwen4_targets(gpus_apart, monkeypatch):
-    """Both compilers' targets GPU 0's SM100, and GPU 0 the one visible GPU. Qwen4 names no
-    compile target, and its startup check compares both targets with every visible GPU's
-    architecture, so on any host, with any number of real GPUs, it checks them against GPU 0's.
-    test_app checks that it refuses a host whose GPUs differ, or another target than theirs."""
-    from attn_gym.warpdrive.cache import target
-    from cutlass.cutlass_dsl import CuTeDSL
-
-    monkeypatch.setattr(target, "_target", CompileTarget("cuda", capability=(10, 0)))
-    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", "sm_100a")
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
 
 
 def qwen4_on_gpu0(weights, monkeypatch):
@@ -976,12 +957,12 @@ def qwen4_on_gpu0(weights, monkeypatch):
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize(
     "layer_mode",
-    [None, ("attention", "mlp", "visit", "staged"), "visit"],
-    ids=["halves", "mixed", "visits"],
+    [None, ("attention", "mlp", "visit", "staged"), "visit", "staged"],
+    ids=["halves", "mixed", "visits", "staged"],
 )
-@pytest.mark.usefixtures("launches", "qwen4_targets")
+@pytest.mark.usefixtures("launches")
 def test_the_qwen4_runner_allocates_and_launches_on_its_weights_gpu(
-    gpus_apart, monkeypatch, layer_mode
+    gpus_apart, monkeypatch, layer_mode, compiler
 ):
     """With GPU 1 current, the stages, launches, selectors and buffers of a runner whose weights
     are on GPU 0 are there, in every layer schedule, linear and indexed visits included."""
@@ -992,20 +973,22 @@ def test_the_qwen4_runner_allocates_and_launches_on_its_weights_gpu(
         weights, cache = qwen4_on_gpu0(weights, monkeypatch)
         with on_gpu1():
             runner = Qwen4Megakernel(weights, cache, layer_mode=layer_mode)
+            compiled = compiler(runner.kernels())
+    assert compiled and {arch for _, arch in compiled} == {"sm_100a"}
     assert len(runner.stage_runners) > 5 and "logits" in held_tensors(runner)
     assert misplaced(runner) == {}
     assert gpus_apart and set(gpus_apart) == {GPU0}
 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+@pytest.mark.parametrize("primary, arch", [((10, 3), "sm_103a"), ((12, 1), "sm_121a")])
 @pytest.mark.parametrize("others", [(10, 0)])
-@pytest.mark.usefixtures("launches", "qwen4_targets")
+@pytest.mark.usefixtures("launches")
 def test_the_qwen4_spec_backend_keeps_its_verifier_and_drafter_on_its_weights_gpu(
-    gpus_apart, monkeypatch
+    gpus_apart, monkeypatch, compiler, primary, arch
 ):
-    """With GPU 1 current, of GPU 0's architecture as on a production host, the block target,
-    MTP drafter, its context and its repair of weights on GPU 0 hold their generations, caches,
-    buffers and draft-vocabulary shortlist there."""
+    """The verifier and MTP drafter compile for GPU 0 and keep their generations, caches,
+    buffers and shortlist there, even when the current GPU has a different architecture."""
     from mega_decode.qwen4 import mtp
     from mega_decode.qwen4.chat import MegakernelSpec
 
@@ -1022,6 +1005,8 @@ def test_the_qwen4_spec_backend_keeps_its_verifier_and_drafter_on_its_weights_gp
         weights, cache = qwen4_on_gpu0(weights, monkeypatch)
         with on_gpu1(), OnlyOnGpu0():
             backend = MegakernelSpec(weights, cache, draft, draft_token_ids=(2, 1, 3))
+            compiled = compiler(backend.kernels())
+    assert compiled and {target for _, target in compiled} == {arch}
     held = held_tensors(backend).keys()
     assert {"target.generations", "drafter.context.cache.k", "drafter.repair.h_in"} <= held
     assert "drafter.token_ids" in held  # the --draft-vocab shortlist

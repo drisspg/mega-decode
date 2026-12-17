@@ -168,8 +168,11 @@ def gpus(monkeypatch, isolated_hardware):
     from cutlass.base_dsl import env_manager
     from cutlass.cutlass_dsl import CuTeDSL
 
+    from mega_decode.qwen4.prefill import gdn_target
+
     def install(capabilities: dict[int, tuple[int, int]], current: int = 0) -> None:
         _indexed_hardware.cache_clear()
+        gdn_target.cache_clear()
 
         def capability(device=None):
             index = (
@@ -205,6 +208,7 @@ def gpus(monkeypatch, isolated_hardware):
 
     yield install
     target._query_compile_target.cache_clear()
+    gdn_target.cache_clear()
 
 
 class CudaOnCpu(TorchFunctionMode):

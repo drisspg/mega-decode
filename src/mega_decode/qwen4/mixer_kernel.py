@@ -11,13 +11,13 @@ from types import SimpleNamespace
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import bf16_round, cta_sum, red_layout
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
 from mega_decode.qwen4.head_kernel import (
     RowGemv,
@@ -85,8 +85,8 @@ class EmbedKernel(WarpSpecialized):
 
 
 @jit_cache
-def compile_embed(op: EmbedKernel):
-    return checked_compile_tvm_ffi(
+def compile_embed(op: EmbedKernel, gpu_arch: str):
+    return compile_tvm_ffi(
         op,
         bf16(cute.sym_int(), op.hidden),
         make_fake_compact_tensor(Int64, (1,), assumed_align=8),
@@ -94,6 +94,7 @@ def compile_embed(op: EmbedKernel):
         make_fake_compact_tensor(Int64, (cute.sym_int(),), assumed_align=8),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
         make_fake_compact_tensor(Int32, (cute.sym_int(),), assumed_align=4),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -102,19 +103,20 @@ class Embed:
 
     def __init__(self, config, *, device: torch.device, checked=False):
         check_streams(config)
+        self.gpu_arch = hardware(device).gpu_arch
         self.op = EmbedKernel.get_or_build(config.hidden_size, checked=checked)
         self.skip_history = torch.full((1,), -1, dtype=torch.int32, device=device)
 
         self.epochs = self.skip_history  # one word disables step-owned generations
 
     def kernels(self) -> list[tuple]:
-        return [(compile_embed, self.op)]
+        return [(compile_embed, self.op, self.gpu_arch)]
 
     def __call__(self, embed, token, h) -> None:
         self.step(embed, token, h, token, self.skip_history)
 
     def step(self, embed, token, h, tokens, pos) -> None:
-        compile_embed(self.op)(embed, token, h, tokens, pos, self.epochs)
+        compile_embed(self.op, self.gpu_arch)(embed, token, h, tokens, pos, self.epochs)
 
 
 class StreamReduction(WarpSpecialized):
@@ -169,12 +171,12 @@ class StreamReduction(WarpSpecialized):
 
 
 @jit_cache
-def compile_reduction(op: StreamReduction):
+def compile_reduction(op: StreamReduction, gpu_arch: str):
     if op.eps is None:
         args = bf16(op.width), bf16(STREAMS, op.width), bf16(STREAMS)
     else:
         args = tuple(bf16(STREAMS * op.width) for _ in range(3))
-    return checked_compile_tvm_ffi(op, *args)
+    return compile_tvm_ffi(op, *args, gpu_arch=gpu_arch)
 
 
 class MixerDown(RowKernel):
@@ -232,14 +234,14 @@ class StreamMix(WarpSpecialized):
 
 
 @jit_cache
-def compile_mix(op: StreamMix):
+def compile_mix(op: StreamMix, gpu_arch: str):
     h, hc = op.hidden, STREAMS * op.hidden
     args = (
         (bf16(hc), bf16(h), bf16(hc), bf16(STREAMS))
         if op.inject
         else (bf16(hc), bf16(hc), bf16(h), None)
     )
-    return checked_compile_tvm_ffi(op, *args)
+    return compile_tvm_ffi(op, *args, gpu_arch=gpu_arch)
 
 
 class Mixer:
@@ -248,6 +250,7 @@ class Mixer:
     def __init__(self, config, *, device: torch.device, checked=False):
         check_streams(config)
         h, hc, rank = config.hidden_size, config.hc_size, config.hc_lowrank
+        self.gpu_arch = hardware(device).gpu_arch
         self.rms = StreamReduction.get_or_build(h, config.rms_eps, checked=checked)
         self.gates = StreamReduction.get_or_build(hc, None, checked=checked)
         self.down = MixerDown.get_or_build(
@@ -262,22 +265,27 @@ class Mixer:
 
     def kernels(self, *, inject: bool = True) -> list[tuple]:
         calls = [
-            (compile_reduction, self.rms),
-            (compile_rows, self.down),
+            (compile_reduction, self.rms, self.gpu_arch),
+            (compile_rows, self.down, self.gpu_arch),
             *self.up.kernels(),
-            (compile_mix, self.mean),
+            (compile_mix, self.mean, self.gpu_arch),
         ]
         if inject:
-            calls.extend(((compile_reduction, self.gates), (compile_mix, self.add)))
+            calls.extend(
+                (
+                    (compile_reduction, self.gates, self.gpu_arch),
+                    (compile_mix, self.add, self.gpu_arch),
+                )
+            )
         return calls
 
     def pre(self, hc, h, mixed, inject) -> None:
-        compile_reduction(self.rms)(h, hc.norm, self.normed)
-        compile_rows(self.down)(hc.down, self.normed, self.down_act)
+        compile_reduction(self.rms, self.gpu_arch)(h, hc.norm, self.normed)
+        compile_rows(self.down, self.gpu_arch)(hc.down, self.normed, self.down_act)
         self.up(hc.up, self.down_act, self.up_logits)
-        compile_mix(self.mean)(self.normed, self.up_logits, mixed, None)
+        compile_mix(self.mean, self.gpu_arch)(self.normed, self.up_logits, mixed, None)
         if inject is not None:
-            compile_reduction(self.gates)(self.normed, hc.inject, inject)
+            compile_reduction(self.gates, self.gpu_arch)(self.normed, hc.inject, inject)
 
     def inject(self, h_in, out, inject, h_out) -> None:
-        compile_mix(self.add)(h_in, out, h_out, inject)
+        compile_mix(self.add, self.gpu_arch)(h_in, out, h_out, inject)

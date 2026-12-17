@@ -63,8 +63,8 @@ def run_blocks(x: cute.Tensor, values: cute.Tensor, codes: cute.Tensor, scales: 
     blocks_kernel(x, values, codes, scales).launch(grid=grid, block=(THREADS, 1, 1), stream=stream)
 
 
-@jit_cache
-def compile_blocks(rows: int, columns: int):
+@jit_cache(persistent=False)
+def compile_blocks(rows: int, columns: int, gpu_arch: str):
     chunks = rows * columns // 8
     return compile_tvm_ffi(
         run_blocks,
@@ -73,6 +73,7 @@ def compile_blocks(rows: int, columns: int):
         make_fake_compact_tensor(Int32, (chunks, 2)),
         make_fake_compact_tensor(Float32, (chunks // 16,)),
         name="fp8_blocks",
+        gpu_arch=gpu_arch,
     )
 
 
@@ -97,14 +98,15 @@ def activation_rows(columns: int) -> torch.Tensor:
     return torch.cat([random, x])
 
 
-def test_device_quantizer_matches_the_oracle():
+def test_device_quantizer_matches_the_oracle(gpu_hardware):
     x = activation_rows(512).cuda().bfloat16().contiguous()
     rows, columns = x.shape
     chunks = rows * columns // 8
     values = torch.empty(chunks, 4, device="cuda", dtype=torch.int32)
     codes = torch.empty(chunks, 2, device="cuda", dtype=torch.int32)
     scales = torch.empty(chunks // 16, device="cuda")
-    compile_blocks(rows, columns)(x, values, codes, scales)
+    quantize = compile_blocks(rows, columns, gpu_hardware.gpu_arch)
+    quantize(x, values, codes, scales)
     expected_codes, expected_scales = fp8_experts.quantize_rows(x)
     assert torch.equal(
         codes.view(torch.uint8).view(rows, -1), expected_codes.view(torch.uint8).flatten(-2)
@@ -118,7 +120,7 @@ def test_device_quantizer_matches_the_oracle():
     # remain nonfinite rather than silently becoming zero or poisoning its neighbours.
     x.fill_(1)
     x[0, 13] = torch.nan
-    compile_blocks(rows, columns)(x, values, codes, scales)
+    quantize(x, values, codes, scales)
     first = values.view(torch.bfloat16).view(rows, columns)[0, :BLOCK_K]
     assert torch.isfinite(scales[0]) and first.isnan().sum() == 1 and first[13].isnan()
 

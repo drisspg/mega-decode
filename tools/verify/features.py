@@ -47,11 +47,11 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_docs.py::test_every_pin_names_a_commit",
         "tests/test_docs.py::test_docs_link_the_pi_adapter_inkling_serves",
     ),
-    "qwen4 refuses mixed GPU architectures or another CUTE_DSL_ARCH": (
-        "tests/test_app.py::test_qwen4_refuses_gpus_of_two_architectures",
-        "tests/test_app.py::test_qwen4_compiles_refuse_gpus_of_two_architectures_without_a_profile",
-        "tests/test_app.py::test_qwen4_refuses_a_compile_target_other_than_its_gpus",
-        "tests/test_app.py::test_qwen4_admits_only_gpus_its_cold_compiles_target",
+    "qwen4 mixed GPU architectures and GDN prefill CUTE_DSL_ARCH": (
+        "tests/test_app.py::test_qwen4_gdn_prefill_requires_only_the_selected_gpu_to_match",
+        "tests/test_app.py::test_qwen4_cold_decode_targets_the_selected_gpu",
+        "tests/test_device_placement.py::test_the_qwen4_runner_allocates_and_launches_on_its_weights_gpu",
+        "tests/test_device_placement.py::test_the_qwen4_spec_backend_keeps_its_verifier_and_drafter_on_its_weights_gpu",
     ),
     "serve on the GPU current at launch": (
         "tests/test_app.py::test_profile_loads_on_the_gpu_it_chose_its_settings_for",

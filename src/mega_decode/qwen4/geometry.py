@@ -11,7 +11,6 @@ import torch
 from mega_decode.megakernel.constants import TILE_K
 from mega_decode.megakernel.device import available_hardware
 from mega_decode.qwen4 import ref
-from mega_decode.qwen4.compile_check import check_compile_target
 
 MAX_VERIFY_TOKENS = 4
 
@@ -91,7 +90,7 @@ def runs_on(device: torch.device) -> bool:
 
 
 def check_device(device: torch.device) -> None:
-    """The decode stages run on ``device``, and the kernels compile for its architecture."""
+    """The decode stages run on ``device``."""
     if not runs_on(device):
         if hw := available_hardware(device):
             major, minor = hw.capability
@@ -99,7 +98,6 @@ def check_device(device: torch.device) -> None:
         else:
             detected = "no CUDA GPU" if device.type == "cuda" else str(device)
         raise ValueError(f"Qwen4 megakernel requires SM100, SM103 or SM121, got {detected}")
-    check_compile_target()
 
 
 def check_tensor(

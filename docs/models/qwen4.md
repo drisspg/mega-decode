@@ -20,7 +20,7 @@ uv run --locked mega-decode --model qwen4 serve
 - **Thinking mode:** Pass `--thinking` after the command to enable reasoning. Pi starts at `high`; pass `pi --no-thinking` to disable it.
 - **MTP verification & cache:** The checkpoint's [multi-token predictor](../../src/mega_decode/qwen4/mtp_kernel.py) supports verification widths `2`, `3` (default), and `4`. Cache capacity must be a multiple of 4 because the attention index groups tokens in fours.
 - **DGX Spark:** Pass `--backend spark` to select single-token PyTorch decode instead of Warpdrive.
-- **GPU check:** Qwen4 refuses to start if `CUDA_VISIBLE_DEVICES` exposes mixed GPU architectures.
+- **Mixed GPUs:** Decode kernels target the selected GPU. Until Attention Gym accepts a compile target for its GDN prefill kernels, Qwen4 also requires CuTeDSL's default to match that GPU. If it differs, set `CUTE_DSL_ARCH` to `sm_100a`, `sm_103a` or `sm_121a` for the selected GPU before starting the process.
 
 ## Why Prompt Length Can Affect Results
 

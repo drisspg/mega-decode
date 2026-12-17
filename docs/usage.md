@@ -8,7 +8,7 @@ Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU**
 
 - All three families also accept **SM103** (GB300) and use the SM100 schedules with an `sm_103a` compile target. This dispatch is untested on real GB300 hardware.
 - All three models support text and tool calls, not images or video.
-- A model loads on the GPU current at launch, so pick one with `CUDA_VISIBLE_DEVICES`. Qwen4 refuses to start if the visible GPUs mix architectures.
+- A model loads on the GPU current at launch, so pick one with `CUDA_VISIBLE_DEVICES`. On mixed hosts, check [Qwen4's GDN prefill target](models/qwen4.md#options--behavior).
 - Weights, KV cache, and workspace must fit in GPU memory together. Use `--max-len` to save memory when you don't need the full default context.
 
 | Model | `--model` | HTTP model ID | Default cache outside Pi | Default cache in Pi |

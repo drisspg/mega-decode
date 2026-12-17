@@ -23,8 +23,8 @@ def test_two_layers_rewind_across_attention_split(tokens, checked):
     cfg = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), num_experts=8)
     capacity = 40
     half = BlockIndexedHalf(cfg, tokens, max_len=capacity, checked=checked, device="cuda")
-    ((compile_fn, op),) = half.kernels()
-    compile_fn(op)
+    ((compile_fn, op, *args),) = half.kernels()
+    compile_fn(op, *args)
     assert op.checks().channels["w"].tma == "verified"
     pos = torch.zeros(1, device="cuda", dtype=torch.int32)
     cases = []

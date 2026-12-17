@@ -11,14 +11,14 @@ from dataclasses import dataclass
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, WarpSpecialized, WorkStream, role
-from attn_gym.warpdrive.cache import jit_cache, make_fake_compact_tensor
+from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import bf16_round, fp32_reciprocal, group_sum
 from mega_decode.megakernel.rope import hf_bf16_angle, hf_bf16_rotate
 from mega_decode.qwen4 import geometry, ref
-from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
 from mega_decode.qwen4.select_kernel import GroupSelector
 
@@ -143,12 +143,12 @@ class AppendHeads(WarpSpecialized):
 
 
 @jit_cache
-def compile_append(op: AppendHeads):
+def compile_append(op: AppendHeads, gpu_arch: str):
     def bf(*shape):
         return make_fake_compact_tensor(BFloat16, shape, assumed_align=2)
 
     length, groups = cute.sym_int(divisibility=GROUP), cute.sym_int()
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         *(bf(width) for width in PROJ_WIDTHS),
         bf(DIM),
@@ -164,6 +164,7 @@ def compile_append(op: AppendHeads):
         bf(INDEX_HEADS, INDEX_DIM),
         make_fake_compact_tensor(Float32, (32,), assumed_align=4),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -226,15 +227,16 @@ class ScoreGroups(WarpSpecialized):
 
 
 @jit_cache
-def compile_scores(op: ScoreGroups):
+def compile_scores(op: ScoreGroups, gpu_arch: str):
     capacity = cute.sym_int()
-    return checked_compile_tvm_ffi(
+    return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (INDEX_HEADS, INDEX_DIM), assumed_align=2),
         make_fake_compact_tensor(BFloat16, (capacity, INDEX_DIM), assumed_align=2),
         make_fake_compact_tensor(Float32, (capacity,), assumed_align=4),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
         Int32(1),
+        gpu_arch=gpu_arch,
     )
 
 
@@ -258,6 +260,7 @@ class AttnFront:
         geometry.check_capacity(max_len, GROUP)
         if config.index_budget % GROUP or not 0 < config.index_budget <= 2048:
             raise ValueError("index_budget must be a positive multiple of 4 and at most 2048")
+        self.gpu_arch = hardware(device).gpu_arch
         self.budget = config.index_budget // GROUP
         self.gemv = RowGemv(config.hidden_size, device=device, checked=checked)
         self.select = GroupSelector(self.budget, max_len=max_len, device=device, checked=checked)
@@ -273,15 +276,15 @@ class AttnFront:
     def kernels(self) -> list[tuple]:
         return [
             *self.gemv.kernels(),
-            (compile_append, self.append),
-            (compile_scores, self.score),
+            (compile_append, self.append, self.gpu_arch),
+            (compile_scores, self.score, self.gpu_arch),
             *self.select.kernels(),
         ]
 
     def __call__(self, w, x, k_cache, v_cache, index_k, index_groups, pos, q, gate, groups):
         for matrix, out in zip((w.q, w.k, w.v, w.index_qk), self.rows):
             self.gemv(matrix, x, out)
-        compile_append(self.append)(
+        compile_append(self.append, self.gpu_arch)(
             *self.rows,
             w.q_norm,
             w.k_norm,
@@ -297,5 +300,7 @@ class AttnFront:
             self.inv_freq,
             pos,
         )
-        compile_scores(self.score)(self.index_q, index_groups, self.scores, pos, self.budget)
+        compile_scores(self.score, self.gpu_arch)(
+            self.index_q, index_groups, self.scores, pos, self.budget
+        )
         self.select(self.scores, pos, groups)
