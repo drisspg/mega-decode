@@ -205,14 +205,13 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 c, bf16(v, h), head, (block,) * c.num_hidden_layers, norm
             )
             if tokens == 1:
-                backend = runner.Target(weights, cache)
+                calls = runner.Target(weights, cache).kernels()
             else:
                 draft = dflash.DFlash(Path(), weights, 64, tokens)
                 if triton:
                     yield from capture(arch, glimmer_launches, draft, weights, tokens)
-                backend = glimmer_chat.Speculative(
-                    runner.Target(weights, cache, tokens, draft.taps), draft
-                )
+                target = runner.Target(weights, cache, tokens, draft.taps)
+                calls = target.kernels() + draft.kernels()
             if packed:
                 props = torch.cuda.get_device_properties(META)
                 for count in (148, 152):
@@ -221,7 +220,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 # Below 148 SMs DFlash uses the portable layer even at 16 rows.
                 with patch.object(props, "multi_processor_count", 132):
                     yield from dflash.DFlash(Path(), weights, 64, tokens).kernels()
-            for call in backend.kernels():
+            for call in calls:
                 yield call
                 if call[0] is not layer.compile_layer or call[1].draft:
                     continue

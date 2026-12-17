@@ -49,6 +49,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -76,13 +77,12 @@ from mega_decode.megakernel.chat import (
     SYNC_EVERY,
     ChatOptions,
     EpochLimitedBackend,
-    Sampling,
+    SpecBackend,
     check_room,
     check_sampling,
     download,
 )
 from mega_decode.megakernel.constants import BLOCK
-from mega_decode.megakernel.spec import SpecStep
 
 DEFAULT_EFFORT = "low"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -213,20 +213,10 @@ class Compile(Torch):
 SPEC_TOKENS = 4
 
 
-class Speculative(Backend):
-    """Speculative decoding (``chat.MultiTokenBackend``):
-    ``mega_decode.megakernel.spec.SpecStep`` over a target block of ``tokens_per_step`` tokens and the
-    checkpoint's DSpark drafter, captured by the chat's CUDA graphs. Subclasses build ``self.spec``
-    (the ``SpecStep``) and a prefill that also commits the prompt's drafter features."""
+class Speculative(SpecBackend, Backend):
+    """Inkling verify widths and cache sizing for the checkpoint's DSpark drafter."""
 
-    capturable = True
     verify_tokens = range(2, SYNC_EVERY + 1)  # the k it takes (a replay feeds SYNC_EVERY)
-
-    def __init__(
-        self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS
-    ):
-        super().__init__(weights, cache, checkpoint)
-        self.tokens_per_step = tokens_per_step
 
     @classmethod
     def from_options(cls, weights, cache: InklingCache, checkpoint: Path, options: ChatOptions):
@@ -237,15 +227,6 @@ class Speculative(Backend):
         drafter writes block_size positions from it."""
         return cache.max_len + draft.config.block_size
 
-    def decode(
-        self,
-        token: torch.Tensor,
-        pos: torch.Tensor,
-        out: torch.Tensor,
-        sampling: Sampling,
-    ) -> None:
-        self.spec(token, pos, out, sampling)
-
 
 class SpecTorch(Speculative):
     """``Speculative`` over a ``spec.TorchTargetBlock`` and the torch drafter (static:
@@ -254,13 +235,12 @@ class SpecTorch(Speculative):
     def __init__(
         self, weights, cache: InklingCache, checkpoint: Path, tokens_per_step: int = SPEC_TOKENS
     ):
-        super().__init__(weights, cache, checkpoint, tokens_per_step)
         draft = load_dspark_weights(weights, checkpoint)
         self.visits = draft.config.target_visits
         max_len = self.drafter_max_len(cache, draft)
-        self.drafter = DSparkDrafter(draft, max_len, self.tokens_per_step - 1, static=True)
-        target = TorchTargetBlock(weights, cache, self.tokens_per_step, self.visits)
-        self.spec = SpecStep(target, self.drafter)
+        drafter = DSparkDrafter(draft, max_len, tokens_per_step - 1, static=True)
+        target = TorchTargetBlock(weights, cache, tokens_per_step, self.visits)
+        super().__init__(target, drafter, weights=weights, cache=cache, checkpoint=checkpoint)
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """The oracle's prefill of ``ids`` at ``start ..``, also committing their drafter
@@ -298,35 +278,39 @@ class MegakernelSpec(Speculative):
         )
         from mega_decode.megakernel.launch import LaunchEpochs
 
-        super().__init__(weights, cache, checkpoint, tokens_per_step)
         draft = load_dspark_weights(weights, checkpoint)
         if draft.config.target_visits != (*FEATURE_VISITS, weights.config.num_visits):
             raise ValueError(
                 f"the decoder exports features of {FEATURE_VISITS} and the final state"
             )
-        k = self.tokens_per_step
-        decoder = InklingDecoder(weights, block_tokens=k)
-        self.target = DecoderTargetBlock(decoder, cache)
-        self.drafter = DSparkMegakernel(draft, self.drafter_max_len(cache, draft), k - 1)
-        self.spec = SpecStep(self.target, self.drafter, compile_accept=True)
+        decoder = InklingDecoder(weights, block_tokens=tokens_per_step)
+        drafter = DSparkMegakernel(draft, self.drafter_max_len(cache, draft), tokens_per_step - 1)
+        super().__init__(
+            DecoderTargetBlock(decoder, cache),
+            drafter,
+            compile_accept=True,
+            kernel_sources=(partial(decoder.kernels, block=True), drafter.kernels),
+            weights=weights,
+            cache=cache,
+            checkpoint=checkpoint,
+        )
         self.reserve_steps = LaunchEpochs(
             [
                 *decoder.block_runners.visit.launches.values(),
-                self.drafter.backbone,
-                self.drafter.head,
-                self.drafter.ctx,
+                drafter.backbone,
+                drafter.head,
+                drafter.ctx,
             ],
             weights.config.num_visits,
         ).reserve_steps
 
-    def kernels(self) -> list[tuple]:
-        calls = self.target.decoder.kernels(block=True) + self.drafter.kernels()
+    def prefill_kernels(self) -> list[tuple]:
         if self.parallel_prefill:
             from mega_decode.inkling.prefill import MIN_PREFILL, prefill_kernels
 
             if self.cache.max_len >= MIN_PREFILL:
-                calls += prefill_kernels(self.weights.embed.device)
-        return calls
+                return prefill_kernels(self.weights.embed.device)
+        return []
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         if not self.parallel_prefill:

@@ -48,10 +48,21 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
         taps = (0, 2)
 
         def __init__(self, checkpoint, weights, max_len, tokens):
+            self.num_drafts = tokens - 1
             drafters.append((max_len, tokens))
 
+        def kernels(self):
+            return [("shared-head",), ("draft",)]
+
     def target(weights, cache, tokens=1, taps=()):
-        return ("target", cache.max_len, tokens, taps)
+        return SimpleNamespace(
+            cache=cache,
+            tokens=tokens,
+            taps=taps,
+            fast_head=False,
+            vocab=None,
+            kernels=lambda: [("target",), ("shared-head",)],
+        )
 
     def load(family, model, options, *, device, revision=None):
         assert options.sampling == driver.Sampling(0.7, 5, 0.9)
@@ -67,7 +78,6 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
     monkeypatch.setattr(ref, "load_weights", lambda *_, **__: weights)
     monkeypatch.setattr(dflash, "DFlash", Drafter)
     monkeypatch.setattr(runner, "Target", target)
-    monkeypatch.setattr(chat, "Speculative", lambda target, drafter: (target, drafter))
     monkeypatch.setattr(serve, "prompt_ids", prompt_ids)
     args = ["--model", "glimmer", "--checkpoint", str(tmp_path), *backend]
     args += ["--temperature", "0.7", "--top-k", "5", "--top-p", "0.9"]
@@ -77,10 +87,14 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
     [model] = result.exception.args
     assert model.cache.max_len == 1024
     if drafted:
-        target_args, drafter = model.backend
-        assert target_args == ("target", 1024, 16, Drafter.taps) and drafter is model.drafter
+        loaded = model.backend.target
+        assert model.backend.drafter is model.drafter
+        assert model.backend.max_replay_steps == 1
+        assert model.backend.kernels() == [("target",), ("shared-head",), ("draft",)]
     else:
-        assert model.backend == ("target", 1024, 1, ())
+        loaded = model.backend
+    assert loaded.cache is model.cache
+    assert (loaded.tokens, loaded.taps) == ((16, Drafter.taps) if drafted else (1, ()))
     assert drafters == ([(1024, 16)] if drafted else [])
     model.prompt_ids([{"role": "user", "content": "Hi"}])
     assert efforts == ["medium"]
@@ -273,15 +287,16 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(ref, "load_weights", load_weights)
     monkeypatch.setattr(ref.Cache, "empty", empty)
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
-    monkeypatch.setattr(dflash, "DFlash", lambda *_: SimpleNamespace(taps=(0,)))
+    monkeypatch.setattr(
+        dflash, "DFlash", lambda *_: SimpleNamespace(taps=(0,), num_drafts=15, kernels=list)
+    )
     monkeypatch.setattr(
         runner,
         "Target",
         lambda weights, cache, *_: SimpleNamespace(
-            cache=cache, tokens=16, fast_head=False, vocab=None
+            cache=cache, tokens=16, fast_head=False, vocab=None, kernels=list
         ),
     )
-    monkeypatch.setattr(chat, "SpecStep", lambda target, drafter, **_: None)
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)
     model = chat.load_chat_model(tmp_path, options, device=device)
     assert model.device == device

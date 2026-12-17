@@ -466,7 +466,7 @@ def test_speculative_decode_hands_the_policy_to_its_step(monkeypatch, tmp_path):
     monkeypatch.setattr(chat, "DSparkDrafter", Mock())
     monkeypatch.setattr(chat, "TorchTargetBlock", Mock())
     step = Mock()
-    monkeypatch.setattr(chat, "SpecStep", lambda *_: step)
+    monkeypatch.setattr(driver, "SpecStep", lambda *_, **__: step)
     options = ChatOptions("spec-torch", sampling=driver.Sampling(0.7, 5, 0.9))
     model = resident_model(monkeypatch, tmp_path, options)
     token, pos, out = torch.zeros(1), torch.zeros(1), torch.zeros(1 + SPEC_TOKENS)
@@ -499,16 +499,21 @@ def test_parallel_prefill_requires_quantized_megakernel_spec(backend):
         check_options(ChatOptions(backend, parallel_prefill=True))
 
 
+def prefill_backend(monkeypatch, options):
+    def init(self, weights, cache, checkpoint, width):
+        self.weights, self.tokens_per_step = weights, width
+
+    monkeypatch.setattr(chat.MegakernelSpec, "__init__", init)
+    weights = SimpleNamespace(embed=torch.empty(0))
+    return chat.MegakernelSpec.from_options(weights, None, Path(), options)
+
+
 @pytest.mark.parametrize(
     "parallel, remaining", [(False, 512), (True, 4)], ids=["blocks", "parallel"]
 )
-def test_speculative_prefill_routes_the_final_block(tmp_path, monkeypatch, parallel, remaining):
+def test_speculative_prefill_routes_the_final_block(monkeypatch, parallel, remaining):
     options = ChatOptions("megakernel-spec", parallel_prefill=parallel)
-
-    # Exercise the real routing decision without loading the decoder or running GPU kernels.
-    monkeypatch.setattr(chat.MegakernelSpec, "__init__", chat.Speculative.__init__)
-    weights = SimpleNamespace(embed=torch.empty(0))
-    backend = chat.MegakernelSpec.from_options(weights, None, tmp_path, options)
+    backend = prefill_backend(monkeypatch, options)
     blocks = Mock()
     monkeypatch.setattr(backend, "prefill_blocks", blocks)
     if parallel:
@@ -527,12 +532,10 @@ def test_speculative_prefill_routes_the_final_block(tmp_path, monkeypatch, paral
     ids=["blocks", "short-cache", "parallel"],
 )
 def test_warm_prefill_warms_parallel_prefill_when_enabled_and_context_permits(
-    tmp_path, monkeypatch, parallel, max_len, warms
+    monkeypatch, parallel, max_len, warms
 ):
     options = ChatOptions("megakernel-spec", max_len=max_len, parallel_prefill=parallel)
-    monkeypatch.setattr(chat.MegakernelSpec, "__init__", chat.Speculative.__init__)
-    weights = SimpleNamespace(embed=torch.empty(0))
-    backend = chat.MegakernelSpec.from_options(weights, None, tmp_path, options)
+    backend = prefill_backend(monkeypatch, options)
     reserved = []
     backend.reserve_steps = reserved.append
     chunks = []

@@ -8,7 +8,6 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import available_hardware
-from mega_decode.megakernel.spec import SpecStep
 
 from . import serve
 
@@ -58,25 +57,6 @@ def checkpoint_dir(
     )
 
 
-class Speculative:
-    capturable = True
-    max_replay_steps = 1
-
-    def __init__(self, target, drafter):
-        self.tokens_per_step = target.tokens
-        self.decode = SpecStep(
-            target,
-            drafter,
-            compile_accept=target.fast_head,
-            greedy_target=partial(target, greedy=True) if target.vocab is not None else None,
-        )
-
-    def kernels(self) -> list[tuple]:
-        # The target and drafter share both NVFP4 vocabulary kernels.
-        calls = self.decode.target.kernels() + self.decode.drafter.kernels()
-        return list(dict.fromkeys(calls))
-
-
 class GlimmerChatModel:
     def __init__(self, checkpoint: Path, options: driver.ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
@@ -109,7 +89,14 @@ class GlimmerChatModel:
                 )
             self.drafter = DFlash(assistant, self.weights, self.max_len, options.verify_tokens)
             target = Target(self.weights, self.cache, options.verify_tokens, self.drafter.taps)
-            self.backend = Speculative(target, self.drafter)
+            self.backend = driver.SpecBackend(
+                target,
+                self.drafter,
+                max_replay_steps=1,
+                compile_accept=target.fast_head,
+                greedy_target=partial(target, greedy=True) if target.vocab is not None else None,
+                kernel_sources=(target.kernels, self.drafter.kernels),
+            )
         else:
             self.backend = Target(self.weights, self.cache)
 

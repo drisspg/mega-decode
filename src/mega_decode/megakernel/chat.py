@@ -52,6 +52,7 @@ from rich.text import Text
 
 from .device import capture_graph
 from .sampling import GREEDY, Sampling, sample_logits
+from .spec import DraftModel, GreedyTarget, SpecStep, TargetBlock
 
 SYNC_EVERY = 8  # Target readback interval; a wider verify block runs once per replay.
 
@@ -101,6 +102,41 @@ class MultiTokenBackend(Protocol):
         out: torch.Tensor,
         sampling: Sampling,
     ) -> None: ...
+
+
+class SpecBackend:
+    """Capturable multi-token backend. Query compile calls lazily: prefill policy and
+    the grid selected by the target can change after construction."""
+
+    capturable = True
+
+    def __init__(
+        self,
+        target: TargetBlock,
+        drafter: DraftModel,
+        *,
+        max_replay_steps: int = SYNC_EVERY,
+        compile_accept: bool = False,
+        greedy_target: GreedyTarget | None = None,
+        kernel_sources: tuple[Callable[[], list[tuple]], ...] = (),
+        **backend_kwargs,
+    ):
+        super().__init__(**backend_kwargs)
+        self.target, self.drafter = target, drafter
+        self.tokens_per_step = target.tokens
+        self.max_replay_steps = max_replay_steps
+        self.decode = SpecStep(
+            target, drafter, compile_accept=compile_accept, greedy_target=greedy_target
+        )
+        self._kernel_sources = kernel_sources
+
+    def prefill_kernels(self) -> list[tuple]:
+        return []
+
+    def kernels(self) -> list[tuple]:
+        # A target and drafter can share a vocabulary head.
+        calls = [call for source in self._kernel_sources for call in source()]
+        return list(dict.fromkeys(calls + self.prefill_kernels()))
 
 
 @runtime_checkable

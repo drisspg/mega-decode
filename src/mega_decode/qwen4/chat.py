@@ -40,7 +40,6 @@ from mega_decode.megakernel.device import (
     current_device,
     hardware,
 )
-from mega_decode.megakernel.spec import SpecStep
 from mega_decode.qwen4 import compile_check, fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
@@ -109,7 +108,7 @@ class Spark(Reference):
         )
 
 
-class SpecBackend:
+class SpecBackend(driver.SpecBackend):
     """Verify-block width selection shared by the speculative backends."""
 
     default_verify_tokens: int
@@ -133,14 +132,11 @@ class SpecTorch(SpecBackend, Torch):
         draft_weights: mtp.MTPWeights,
         tokens_per_step: int | None = None,
     ):
-        super().__init__(weights, cache)
-        self.tokens_per_step = self.verify_tokens(tokens_per_step)
-        target = fast.TorchTargetBlock(weights, cache, self.tokens_per_step)
-        self.drafter = mtp.MTPDrafter(
-            draft_weights, cache.tokens, self.tokens_per_step - 1, kernels=fast.FAST
-        )
-        self.prefill_context = self.drafter
-        self.decode = SpecStep(target, self.drafter)
+        width = self.verify_tokens(tokens_per_step)
+        target = fast.TorchTargetBlock(weights, cache, width)
+        drafter = mtp.MTPDrafter(draft_weights, cache.tokens, width - 1, kernels=fast.FAST)
+        super().__init__(target, drafter, weights=weights, cache=cache)
+        self.prefill_context = drafter
 
 
 class StepPrefill(Reference):
@@ -214,8 +210,6 @@ class Megakernel(StepPrefill):
 class MegakernelSpec(SpecBackend, StepPrefill):
     """Capture draft, block verify and device acceptance together; stream after every step."""
 
-    capturable = True
-    max_replay_steps = 1
     default_verify_tokens = 3  # Two drafts repay the sequential MTP head on the chat workload.
     BATCH_PREFILL_MIN_TOKENS = 96
 
@@ -232,23 +226,28 @@ class MegakernelSpec(SpecBackend, StepPrefill):
         from mega_decode.qwen4.block import BlockTarget
         from mega_decode.qwen4.mtp_kernel import MTPMegakernel
 
-        self.tokens_per_step = self.verify_tokens(tokens_per_step)
-        super().__init__(weights, cache, self.tokens_per_step)
-        self.target = BlockTarget(weights, cache, self.tokens_per_step)
-        self.drafter = MTPMegakernel(
-            draft_weights, cache.tokens, self.tokens_per_step - 1, draft_token_ids=draft_token_ids
+        width = self.verify_tokens(tokens_per_step)
+        target = BlockTarget(weights, cache, width)
+        drafter = MTPMegakernel(
+            draft_weights, cache.tokens, width - 1, draft_token_ids=draft_token_ids
         )
-        self.prefill_context = self.drafter.context
-        self.decode = SpecStep(self.target, self.drafter, compile_accept=True)
+        super().__init__(
+            target,
+            drafter,
+            max_replay_steps=1,
+            compile_accept=True,
+            kernel_sources=(target.kernels, drafter.kernels),
+            weights=weights,
+            cache=cache,
+            width=width,
+        )
+        self.prefill_context = drafter.context
         self.reserve_steps = LaunchEpochs(
-            (self.drafter.attention.launch, self.drafter.mlp.launch),
-            self.drafter.num_drafts,
-            generations=self.target.generations,
-            scratch=self.target.epoch_scratch(),
+            (drafter.attention.launch, drafter.mlp.launch),
+            drafter.num_drafts,
+            generations=target.generations,
+            scratch=target.epoch_scratch(),
         ).reserve_steps
-
-    def kernels(self) -> list[tuple]:
-        return list(dict.fromkeys(self.target.kernels() + self.drafter.kernels()))
 
     def _prompt_step(self) -> torch.Tensor:
         logits, features = self.target(self.prompt_tokens, self.prompt_pos)

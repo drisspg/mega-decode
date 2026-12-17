@@ -226,6 +226,9 @@ def accept_drafts(
     return last
 
 
+GreedyTarget = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+
+
 class SpecStep:
     """One speculative step over ``target`` and ``drafter`` (see the module docstring),
     with ``chat.MultiTokenBackend.decode``'s contract: ``step(token, pos, out)`` feeds the
@@ -246,8 +249,7 @@ class SpecStep:
         drafter: DraftModel,
         *,
         compile_accept: bool = False,
-        greedy_target: Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
-        | None = None,
+        greedy_target: GreedyTarget | None = None,
     ):
         if target.tokens < 2 or drafter.num_drafts != target.tokens - 1:
             raise ValueError(
