@@ -17,27 +17,32 @@ from attn_gym.warpdrive.ptx_check import capture_ptx
 import mega_decode
 
 
+def cute_ptx(name: str, call: tuple) -> bytes:
+    fn, *args = call
+    # Several specializations share one mangled filename. Each gets a private dump.
+    with (
+        tempfile.TemporaryDirectory(prefix=name.replace("/", "-") + "-") as scratch,
+        capture_ptx(scratch) as out,
+    ):
+        fn.__wrapped__(*args)  # bypass both levels of Warpdrive's jit_cache
+        (file,) = out.glob("*.ptx")
+        return file.read_bytes()
+
+
 def compile_one(name: str) -> tuple[str, str]:
-    fn, *args = calls[name]
+    call = calls[name]
     arch = name.split("/")[0]
     try:
-        # Several specializations share one mangled filename. Each gets a private dump.
-        with (
-            tempfile.TemporaryDirectory(prefix=name.replace("/", "-") + "-") as scratch,
-            capture_ptx(scratch) as out,
-        ):
-            fn.__wrapped__(*args)  # bypass both levels of Warpdrive's jit_cache
-            (file,) = out.glob("*.ptx")
-            ptx = file.read_bytes()
-            if f".target {arch}".encode() not in ptx or b".entry " not in ptx:
-                raise ValueError(f"expected a kernel for {arch} in {file}")
-            return name, hashlib.sha256(ptx).hexdigest()
+        ptx = call.ptx() if isinstance(call, TritonBuild) else cute_ptx(name, call)
+        if f".target {arch}".encode() not in ptx or b".entry " not in ptx:
+            raise ValueError(f"expected a kernel for {arch}")
+        return name, hashlib.sha256(ptx).hexdigest()
     except Exception as exc:
         raise RuntimeError(f"PTX compile failed: {name}") from exc
 
 
 if __name__ == "__main__":
-    output, workers, *families = sys.argv[1:]
+    output, workers, scope, *families = sys.argv[1:]
     # gate_environment puts the snapshot's src first. Don't fall back to the editable
     # install if the requested revision predates the package or lacks its __init__.py.
     source = Path(os.environ["PYTHONPATH"].split(os.pathsep)[0])
@@ -50,8 +55,9 @@ if __name__ == "__main__":
         compile_target_scope(CompileTarget("cuda", configured_arch=arch)),
     ):
         from tools.verify.ptx_cases import kernels
+        from tools.verify.ptx_triton import TritonBuild
 
-        calls = kernels(arch, families)
+        calls = kernels(arch, families, triton=scope == "all")
         if {name.split("/")[1] for name in calls} != set(families):
             raise RuntimeError(f"missing kernels for one of {families} on {arch}")
         # Like Warpdrive's precompiler, fork a CPU-only driver before any compilation. The

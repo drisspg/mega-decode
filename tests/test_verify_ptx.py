@@ -6,6 +6,7 @@ import torch
 from mega_decode.glimmer import layer
 from mega_decode.glimmer.head_sm100 import HeadKernel
 from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.inkling.draft_head_kernel import DraftHeadKernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel, compile_head_kernel
 from mega_decode.inkling.multi_tc_kernel import InklingMultiTcVisitKernel
 from mega_decode.inkling.visit_kernel import InklingVisitKernel
@@ -14,6 +15,7 @@ from mega_decode.qwen4.tma_mlp import TmaMlpKernel
 from mega_decode.qwen4.visit_kernel import IndexedVisitKernel
 from tools.verify.ptx import diff
 from tools.verify.ptx_cases import identity, kernels
+from tools.verify.ptx_triton import TritonBuild
 
 
 def test_diff_pairs_by_identity_not_digest_or_position():
@@ -43,13 +45,23 @@ def test_same_symbol_preserves_both_production_precisions_but_rejects_checked_bu
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_121a"])
 def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
     sm100 = arch == "sm_100a"
     calls = kernels(arch, ["inkling", "qwen4", "glimmer"])
     assert all(key.startswith(arch + "/") for key in calls)
-    ops = [call[1] for call in calls.values()]
+    triton = [call for call in calls.values() if isinstance(call, TritonBuild)]
+    # Both phases of MTP input normalization specialize for aligned and 8-byte-offset tokens.
+    assert sum(call.source.name == "_norm_rows" for call in triton) == 4
+    assert {call.options["num_stages"] for call in triton if call.source.name == "_commit_kv"} == (
+        {2, 6} if sm100 else {2}
+    )
+    ops = [call[1] for call in calls.values() if isinstance(call, tuple)]
     visits = [op for op in ops if isinstance(op, InklingVisitKernel)]
     assert {op.tokens for op in visits} == ({1, 2, 4, 8} if sm100 else {1, 2, 4})
     assert any(isinstance(op, InklingMultiTcVisitKernel) for op in visits) == sm100
+    assert {op.slots for op in ops if isinstance(op, DraftHeadKernel)} == (
+        {42, 43, 48} if sm100 else {131}
+    )
     assert any(isinstance(op, IndexedVisitKernel) for op in ops)
     assert {(op.tokens, op.fp8, op.stream_fp8) for op in ops if isinstance(op, TmaMlpKernel)} == {
         (t, fp8, fp8 and sm100) for t in (2, 3, 4) for fp8 in (True, False)

@@ -34,7 +34,11 @@ def diff(before: Manifest, after: Manifest) -> dict[str, list[str]]:
 
 
 def compile_manifest(
-    snapshot: Path, families: tuple[str, ...], architectures: tuple[str, ...], workers: int
+    snapshot: Path,
+    families: tuple[str, ...],
+    architectures: tuple[str, ...],
+    workers: int,
+    triton: bool,
 ) -> Manifest:
     hashes = {}
     for arch in architectures:
@@ -51,6 +55,10 @@ def compile_manifest(
                 CUTE_DSL_ARCH=arch,
                 CUTE_DSL_NO_CACHE="1",
                 CUTE_DSL_CACHE_DIR=str(Path(scratch) / "cute"),
+                TRITON_CACHE_DIR=str(Path(scratch) / "triton"),
+                TRITON_DISABLE_LINE_INFO="1",
+                TRITON_ALWAYS_COMPILE="1",
+                TRITON_DEFAULT_FP_FUSION="1",  # the pinned Triton 3.9 default
             )
             command = [
                 sys.executable,
@@ -58,6 +66,7 @@ def compile_manifest(
                 "tools.verify.ptx_worker",
                 str(results),
                 str(workers),
+                "all" if triton else "cute",
                 *families,
             ]
             with process_group(command, cwd=ROOT, env=env) as run:
@@ -81,9 +90,12 @@ def ptx(
     ] = None,
     family: Annotated[Family | None, typer.Option(help="Only this family (default: all).")] = None,
     arch: Annotated[
-        Arch | None, typer.Option(help="Only this architecture (default: both).")
+        Arch | None, typer.Option(help="Only this architecture (default: sm_100a and sm_121a).")
     ] = None,
     workers: Annotated[int, typer.Option(min=1, help="Parallel CPU compiler processes.")] = 16,
+    triton: Annotated[
+        bool, typer.Option(help="Include handwritten Triton launches alongside CuTeDSL.")
+    ] = True,
 ) -> None:
     """Compile the decode matrix offline and hash raw PTX. No GPU or checkpoints needed.
 
@@ -116,8 +128,9 @@ def ptx(
         hashes = compile_manifest(
             snapshot,
             (family,) if family else get_args(Family),
-            (arch,) if arch else get_args(Arch),
+            (arch,) if arch else ("sm_100a", "sm_121a"),
             workers,
+            triton,
         )
     output.parent.mkdir(parents=True, exist_ok=True)
     write_whole(output, json.dumps(hashes, sort_keys=True, indent=2) + "\n")

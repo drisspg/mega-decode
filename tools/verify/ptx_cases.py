@@ -1,8 +1,8 @@
 """Compile calls of tiny, checkpoint-free decoders at production tile widths.
 
 The HF parity fixtures have deliberately small heads that the decode kernels reject. Use the
-kernel tests' weight builders instead, with meta storage even for a full vocabulary. Only the
-host constructors run here; the actual compilers take CuTe fake tensors, not these weights.
+kernel tests' weight builders instead, with meta storage even for a full vocabulary. No kernel
+runs: the compilers get CuTe fake tensors or bound Triton signatures.
 """
 
 from collections.abc import Iterator
@@ -24,6 +24,7 @@ from mega_decode.glimmer.head_sm100 import VocabHead
 from mega_decode.inkling import chat as inkling_chat
 from mega_decode.inkling import dspark, megakernel
 from mega_decode.inkling import ref as inkling_ref
+from mega_decode.inkling.draft import DSparkMegakernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel
 from mega_decode.inkling.spec import BLOCK_TOKENS
 from mega_decode.megakernel.formats import BF16, MXFP8, NVFP4
@@ -35,6 +36,8 @@ from mega_decode.qwen4.tma_block_common import compile_tma_block
 from tests.qwen4_tiny import fp8_layer
 from tests.test_inkling_megakernel_visit import random_core_layer
 
+from .ptx_triton import TritonBuild, capture, glimmer_launches, mtp_launches
+
 META = torch.device("meta")
 
 
@@ -42,7 +45,7 @@ def bf16(*shape: int) -> torch.Tensor:
     return torch.empty(shape, dtype=torch.bfloat16, device=META)
 
 
-def inkling(arch: str, sms: int) -> Iterator[tuple]:
+def inkling(arch: str) -> Iterator[tuple]:
     c = inkling_ref.InklingConfig()
     h = c.hidden_size
     sliding, full = (random_core_layer(c, i, 0, device="cpu") for i in (1, c.full_layers[0]))
@@ -59,7 +62,7 @@ def inkling(arch: str, sms: int) -> Iterator[tuple]:
     )
     cache = inkling_ref.InklingCache.empty(c, 1024, device=META)
     draft = dspark.random_weights(dspark.DSparkConfig(), c.vocab_size, c.vocab_size, device=META)
-    smem = torch.cuda.get_device_properties(META).shared_memory_per_block_optin
+    props = torch.cuda.get_device_properties(META)
     with (
         patch.object(inkling_chat, "load_dspark_weights", return_value=draft),
         # The test builder constructs BF16-exact gate and router weights. Their equality
@@ -78,6 +81,11 @@ def inkling(arch: str, sms: int) -> Iterator[tuple]:
                 runners = backend.target.decoder.block_runners
                 msg = megakernel.InklingMsgMegakernel(c, runners.gates)
                 yield megakernel.compile_msg_kernel, msg.launch.op, arch
+                if arch != "sm_121a":
+                    # The draft head compiles a different number of vocabulary slots per CTA.
+                    for count in (132, 148, 152):
+                        with patch.object(props, "multi_processor_count", count):
+                            yield from DSparkMegakernel(draft, cache.max_len, tokens - 1).kernels()
             yield from backend.kernels()
             # The declared-precision head shares its symbol name with the BF16 head.
             op = runners.head.launch.op.with_settings(fp32_lm_head=True)
@@ -85,7 +93,7 @@ def inkling(arch: str, sms: int) -> Iterator[tuple]:
             for fmt, full, messages in product((NVFP4, MXFP8), (False, True), (False, True)):
                 # Both the dequantized and the packed checkpoints quantize activations.
                 for storage, native in ((BF16, False), (fmt, False), (fmt, True)):
-                    if native and (tokens == 1 or arch != "sm_100a"):
+                    if native and (tokens == 1 or arch == "sm_121a"):
                         continue
                     op = megakernel.visit_kernel_for(
                         c,
@@ -94,9 +102,9 @@ def inkling(arch: str, sms: int) -> Iterator[tuple]:
                         storage,
                         fmt,
                         tokens,
-                        smem_bytes=smem,
+                        smem_bytes=props.shared_memory_per_block_optin,
                         tcgen05=native,
-                        max_ctas=sms,
+                        max_ctas=props.multi_processor_count,
                     )
                     yield megakernel.compile_visit_kernel, op, arch
 
@@ -112,7 +120,7 @@ def to_meta(value):
     return value
 
 
-def qwen4(arch: str, sms: int) -> Iterator[tuple]:
+def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
     sm100 = arch == "sm_100a"
     c = qwen4_ref.Qwen4Config(layer_types=(qwen4_ref.LINEAR, qwen4_ref.INDEXED), ple_layers=(0,))
     length = 524288 if sm100 else 32768
@@ -133,6 +141,8 @@ def qwen4(arch: str, sms: int) -> Iterator[tuple]:
             draft = mtp.MTPWeights(decoder, bf16(h), bf16(c.hc_size), bf16(h, h), bf16(h, h))
             for tokens in range(2, geometry.MAX_VERIFY_TOKENS + 1):
                 backend = qwen4_chat.MegakernelSpec(weights, cache, draft, tokens)
+                if triton:
+                    yield from capture(arch, mtp_launches, backend.drafter, tokens)
                 for call in backend.kernels():
                     yield call
                     if call[0] is compile_tma_block:
@@ -162,11 +172,12 @@ GLIMMER_RECIPES = (
     "11112442",
     "22224444",
     "41112224",
+    "41112222",
     "11111444",
 )
 
 
-def glimmer(arch: str, sms: int) -> Iterator[tuple]:
+def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
     c = glimmer_ref.MuseGlimmerTextConfig()
     config = MuseGlimmerAssistantConfig()
     with torch.device(META):
@@ -197,14 +208,24 @@ def glimmer(arch: str, sms: int) -> Iterator[tuple]:
                 backend = runner.Target(weights, cache)
             else:
                 draft = dflash.DFlash(Path(), weights, 64, tokens)
+                if triton:
+                    yield from capture(arch, glimmer_launches, draft, weights, tokens)
                 backend = glimmer_chat.Speculative(
                     runner.Target(weights, cache, tokens, draft.taps), draft
                 )
+            if packed:
+                props = torch.cuda.get_device_properties(META)
+                for count in (148, 152):
+                    with patch.object(props, "multi_processor_count", count):
+                        yield from VocabHead(head, c).kernels()
+                # Below 148 SMs DFlash uses the portable layer even at 16 rows.
+                with patch.object(props, "multi_processor_count", 132):
+                    yield from dflash.DFlash(Path(), weights, 64, tokens).kernels()
             for call in backend.kernels():
                 yield call
-                fn, op, gpu_arch = call
-                if fn is not layer.compile_layer or op.draft:
+                if call[0] is not layer.compile_layer or call[1].draft:
                     continue
+                fn, op, gpu_arch = call
                 if packed:
                     yield fn, op.compact(), gpu_arch
                 for recipe in GLIMMER_RECIPES:
@@ -215,16 +236,6 @@ def glimmer(arch: str, sms: int) -> Iterator[tuple]:
                     else:
                         mixed = op.with_settings(packing=factors)
                     yield fn, mixed, gpu_arch
-        if arch == "sm_100a":
-            with patch.object(
-                torch.cuda.get_device_properties(META), "multi_processor_count", 148
-            ):
-                yield from VocabHead(head, c).kernels()
-            # On smaller SM100s DFlash uses the portable layer even at 16 rows.
-            with patch.object(
-                torch.cuda.get_device_properties(META), "multi_processor_count", 132
-            ):
-                yield from dflash.DFlash(Path(), weights, 64, tokens).kernels()
 
 
 def identity(call: tuple) -> str:
@@ -245,27 +256,39 @@ def identity(call: tuple) -> str:
     return name
 
 
-def kernels(arch: str, families: list[str]) -> dict[str, tuple]:
-    sm100 = arch == "sm_100a"
-    major, minor = (10, 0) if sm100 else (12, 1)
-    sms = 152 if sm100 else 48
+def kernels(
+    arch: str, families: list[str], *, triton: bool = True
+) -> dict[str, tuple | TritonBuild]:
+    major, minor, sms, smem = {
+        "sm_100a": (10, 0, 152, 232448),
+        "sm_121a": (12, 1, 48, 101376),
+    }[arch]
     props = SimpleNamespace(
         major=major,
         minor=minor,
         multi_processor_count=sms,
-        shared_memory_per_block_optin=232448 if sm100 else 101376,
+        shared_memory_per_block_optin=smem,
     )
-    builders = {"inkling": inkling, "qwen4": qwen4, "glimmer": glimmer}
+    builders = {
+        "inkling": inkling(arch),
+        "qwen4": qwen4(arch, triton),
+        "glimmer": glimmer(arch, triton),
+    }
     calls = {}
     with (
         patch.object(torch.cuda, "get_device_capability", return_value=(major, minor)),
         patch.object(torch.cuda, "get_device_properties", return_value=props),
-        patch.object(WorkStream, "launch_args", lambda self, device: (None, sms)),
+        patch.object(
+            WorkStream, "launch_args", lambda self, device: (None, props.multi_processor_count)
+        ),
         patch.object(torch, "randn", lambda *shape, **opts: torch.empty(*shape, device=META)),
         patch.object(torch, "rand", lambda *shape, **opts: torch.empty(*shape, device=META)),
     ):
         for family in families:
-            for call in builders[family](arch, sms):
+            for call in builders[family]:
+                if isinstance(call, TritonBuild):
+                    calls[f"{arch}/{family}/{call.name}"] = call
+                    continue
                 key = f"{arch}/{family}/{identity(call)}"
                 # Different specializations can share a symbol; don't silently drop one.
                 other = calls.setdefault(key, call)
