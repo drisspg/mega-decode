@@ -7,8 +7,9 @@ import torch
 from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import layer_attention, modelopt, ref, runner
+from mega_decode.glimmer.layer import _lookahead
 from mega_decode.glimmer.layer_sync import COHORT_SIZE
-from mega_decode.glimmer.target_sm100 import FULL_CTAS, QKVG_CTAS, GateWaves, I, K, M
+from mega_decode.glimmer.target_sm100 import FULL_CTAS, QKVG_CTAS, GateWaves, I, K, M, TargetKernel
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
 from mega_decode.megakernel.spec import greedy_prefix
@@ -29,6 +30,32 @@ def test_w4_target_fits_sm100_shared_memory(kernel, packing, ctas):
     rings = (op.raw, op.b, op.w) if op.direct else (op.raw, op.b)
     stages = sum(ring.n * ring.producer.tx_bytes for ring in rings)
     assert SMEM_HEADROOM + stages + 4 * layer_attention.SPLIT_FLOATS <= SMEM_BYTES
+
+
+def test_qkvg_lookahead_requires_matching_storage():
+    def target(kernel, packing):
+        return kernel.get_or_build(1e-6, 1e-6, 1.0, packing=packing, alias_check="strict")
+
+    fp8 = target(W4Target, (2,) * 5 + (4,) * 3)
+    direct = target(TargetKernel, (2,) * 8)
+    bf16 = target(TargetKernel, (1,) * 4 + (2,) * 4)
+    packed = target(TargetKernel, ())
+    w4 = target(W4Target, (4,) + (1,) * 3 + (2,) * 4)
+    assert fp8.lookahead == 4
+    assert w4.lookahead == 0
+
+    # Mixed BF16 and packed BF16 have equal factors but different layouts.
+    ops = (fp8, direct, bf16, packed, packed, bf16, fp8, w4, fp8)
+    matrices = [tuple(object() for _ in range(8)) for _ in ops]
+    layers = [((m, ()) if op.mixed else m,) for m, op in zip(matrices, ops, strict=True)]
+    for i, op in enumerate(ops):
+        weights = _lookahead(i, op, layers, ops)
+        if op is w4:
+            assert weights is layers[i][0]
+        elif i in (0, 3):
+            assert weights == (layers[i][0], matrices[i + 1][:4], 1)
+        else:
+            assert weights == (layers[i][0], matrices[i][:4], 0)
 
 
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
@@ -125,6 +152,17 @@ def mixed_weights(hf: MuseGlimmerTextModel, recipe: str) -> ref.Weights:
             else fp8(second.mlp.down_proj, 0.00061, 0.009)
         ),
     )
+    if recipe == "fp8-qkvg":
+        # Matching input formats allow the first layer to prefetch the second's
+        # weights even though their MLP recipes and TMA rings differ.
+        attn = second.self_attn
+        b = replace(
+            b,
+            q=fp8(attn.q_proj, 0.00031, 0.005),
+            k=fp8(attn.k_proj, 0.00042, 0.005),
+            v=fp8(attn.v_proj, 0.00053, 0.005),
+            gate=fp8(attn.gate_proj, 0.00064, 0.005),
+        )
     return replace(weights, layers=(a, b))
 
 
@@ -133,7 +171,14 @@ def mixed_weights(hf: MuseGlimmerTextModel, recipe: str) -> ref.Weights:
 )
 @pytest.mark.parametrize(
     "oversized,recipe",
-    [(False, "mixed"), (True, "mixed"), (False, "w4"), (False, "fp8-down")],
+    [
+        (False, "mixed"),
+        (True, "mixed"),
+        (False, "w4"),
+        (False, "fp8-down"),
+        (False, "fp8-qkvg"),
+        (True, "fp8-qkvg"),
+    ],
 )
 @torch.no_grad()
 def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):

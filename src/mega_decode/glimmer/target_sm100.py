@@ -188,7 +188,11 @@ class TargetKernel(WarpSpecialized):
         self.direct = tuple(i for i, factor in enumerate(self.factors) if factor != 4)
         if packing:
             self.shapes = SHAPES
-            self.lookahead = 0
+            # The direct ring can describe BF16 and FP8, not separate W4 codes and scales.
+            if 4 in packing[: self.lookahead]:
+                self.lookahead = 0
+        # Lookahead uses a common K extent for all four projections.
+        assert len(set(self.factors[: self.lookahead])) <= 1
         # Direct stages hold twice as many E4M3 columns in the same bytes.
         self.steps = tuple(
             cols // (2 * K if factor == 2 else K)
@@ -392,21 +396,24 @@ class TargetKernel(WarpSpecialized):
         # owners. CTAs without Down would issue these hints during
         # attention, long before the next layer can use them.
         if (p.has_next != 0) & (tile >= 0) & (tile < (Q + KV) // M):
-            # Two passes by warps 1..7, spread across the 52 K tiles.
+            # Two passes by warps 1..7 across 52 BF16 or 26 FP8 K tiles.
             count = 2 * (COMPUTE_WARPS - 1)
-            phase = (tile * 31) % (H // K)
+            steps = self.steps[0]
+            phase = (tile * 31) % steps
+            atoms = p.a.atoms[len(self.direct) :]
+            tiles = p.a.tiles[len(self.direct) :]
             with self.trace_region("prefetch.next"):
                 for j in cutlass.range(warp, count, COMPUTE_WARPS - 1, unroll=1):
-                    k = (j * (H // K) + phase) // count
+                    k = (j * steps + phase) // count
                     if tile < Q // M:
                         with cute.arch.elect_one():
-                            cute.prefetch(p.a.atoms[8], p.a.tiles[8][None, tile, k])
-                            cute.prefetch(p.a.atoms[11], p.a.tiles[11][None, tile, k])
+                            cute.prefetch(atoms[0], tiles[0][None, tile, k])
+                            cute.prefetch(atoms[3], tiles[3][None, tile, k])
                     else:
                         kv = tile - Q // M
                         with cute.arch.elect_one():
-                            cute.prefetch(p.a.atoms[9], p.a.tiles[9][None, kv, k])
-                            cute.prefetch(p.a.atoms[10], p.a.tiles[10][None, kv, k])
+                            cute.prefetch(atoms[1], tiles[1][None, kv, k])
+                            cute.prefetch(atoms[2], tiles[2][None, kv, k])
 
     @cute.jit
     def handoff(self, p: Params, me: Local, stage: cutlass.Constexpr):
@@ -451,6 +458,8 @@ class TargetKernel(WarpSpecialized):
                         wait_for_group(ptr + me.tid * COUNTER_STRIDE, goal)
                     cute.arch.sync_warp()
                     self.ready.sync()
+        elif cutlass.const_expr(stage == DOWN and self.lookahead != 0):
+            self.prefetch_next(p, me.warp - 1, t - T)
         elif cutlass.const_expr(not self.mixed):
             warp = me.warp - 1
             if cutlass.const_expr(stage == ATTENTION):
@@ -469,8 +478,6 @@ class TargetKernel(WarpSpecialized):
                             k = self.w.n + (j * 144 + (13 * t) % 144) // 18
                             with cute.arch.elect_one():
                                 cute.prefetch(p.a.atoms[7], p.a.tiles[7][None, t, k])
-            if cutlass.const_expr(stage == DOWN):
-                self.prefetch_next(p, warp, t - T)
         if cutlass.const_expr(not publish):
             # Both residuals read generic stores on all eight compute warps.
             self.sync.sync()
@@ -880,12 +887,14 @@ class TargetKernel(WarpSpecialized):
         ctas: Int32,
         stream: cuda.CUstream,
     ):
+        if cutlass.const_expr(self.lookahead != 0):
+            weights, lookahead, has_next = weights
+        else:
+            lookahead, has_next = (), Int32(0)
         if cutlass.const_expr(self.mixed):
             matrices, scales = weights
-            lookahead, has_next = (), Int32(0)
         else:
-            matrices, lookahead, has_next = weights
-            scales = ()
+            matrices, scales = weights, ()
         mma = cute.make_tiled_mma(
             tcgen05.MmaF16BF16Op(
                 BFloat16,

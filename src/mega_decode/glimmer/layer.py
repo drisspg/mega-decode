@@ -412,6 +412,23 @@ def _mixed_target(config: MuseGlimmerTextConfig, packing: tuple[int, ...]) -> Ta
     )
 
 
+def _lookahead(i: int, op: WarpSpecialized, layers: list, mixed_ops: tuple) -> tuple:
+    """Bind the next Q/K/V (and target gate) only when descriptor layouts match."""
+    weights = layers[i][0]
+    n = op.lookahead
+    if not n:
+        return weights
+    more = i + 1 < len(layers)
+    if more and mixed_ops:
+        nxt = mixed_ops[i + 1]
+        more = op.mixed == nxt.mixed and op.factors[:n] == nxt.factors[:n]
+    # TMA still needs valid descriptors at a format change or stack end.
+    lookahead = layers[i + 1][0] if more else weights
+    if isinstance(op, TargetKernel) and op.mixed:
+        lookahead = lookahead[0]
+    return weights, lookahead[:n], int(more)
+
+
 @jit_cache
 def compile_layer(op: WarpSpecialized, gpu_arch: str):
     tokens = op.fixed_tokens or cute.sym_int()
@@ -421,12 +438,14 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
         return make_fake_compact_tensor(BFloat16, shape)
 
     norm = 128 if op.draft else op.h
-    if isinstance(op, (LayerKernel, TargetKernel)) and op.mixed:
+    mixed = isinstance(op, (LayerKernel, TargetKernel)) and op.mixed
+    if mixed:
         weights = layer_quant.signature(op.shapes, op.factors)
     else:
         weights = tuple(bf(*shape) for shape in op.shapes)
     if op.lookahead:
-        weights = weights, weights[: op.lookahead], Int32(1)
+        matrices = weights[0] if mixed else weights
+        weights = weights, matrices[: op.lookahead], Int32(1)
     compile_fn = compile_with_prefetch if isinstance(op, TargetKernel) else compile_tvm_ffi
     return compile_fn(
         op,
@@ -621,18 +640,12 @@ class Layers:
             launches = {op: fn(op, arch) for fn, op, arch in self.kernels()}
         else:
             launch = compile_layer(self.op, self.gpu_arch)
-        for i, (matrices, norms, keys, values, window, rope, tap) in enumerate(self.layers):
+        for i, (_, norms, keys, values, window, rope, tap) in enumerate(self.layers):
+            op = self.mixed_ops[i] if self.mixed_ops else self.op
             if self.mixed_ops:
-                launch = launches[self.mixed_ops[i]]
-            weights = matrices
-            if self.op.lookahead:
-                # Prefetch the next layer's Q/K/V (plus gate for the target).
-                # The last layer needs valid but unused descriptors.
-                more = i + 1 < len(self.layers)
-                lookahead = self.layers[i + 1][0] if more else matrices
-                weights = matrices, lookahead[: self.op.lookahead], int(more)
+                launch = launches[op]
             args = (
-                weights,
+                _lookahead(i, op, self.layers, self.mixed_ops),
                 norms,
                 x,
                 self.scratch,
@@ -657,7 +670,6 @@ class Layers:
                     or not self._admitting
                 ):
                     raise
-                op = self.mixed_ops[i] if self.mixed_ops else self.op
                 compact = op.compact()
                 launch = compile_layer(compact, self.gpu_arch)
                 launch(*args, compact.ctas)
