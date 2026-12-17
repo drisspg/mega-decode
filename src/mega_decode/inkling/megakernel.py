@@ -884,12 +884,7 @@ class InklingVisitMegakernel:
             token.reshape(self.tokens),
             device_position(positions),
             out.view(size),
-            launch.trace_buffer,
-            launch.scratch,
-            launch.state,
-            launch.table,
-            launch.workspace,
-            launch.max_ctas,
+            *launch.kernel_args(),
         )
         return out
 
@@ -1002,9 +997,7 @@ class InklingMsgMegakernel:
             partial.reshape(-1),
             g.messages,
             g.mhalf,
-            launch.table,
-            launch.workspace,
-            launch.max_ctas,
+            *launch.table_args(),
         )
 
 
@@ -1075,9 +1068,7 @@ class InklingHeadMegakernel:
             len(blocks),
             self.logits.view(-1),
             self.normed.view(-1),
-            launch.table,
-            launch.workspace,
-            launch.max_ctas,
+            *launch.table_args(),
         )
         return self.logits
 

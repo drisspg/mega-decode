@@ -82,11 +82,8 @@ from mega_decode.inkling.multi_kernel import (
     InklingMultiVisitKernel,
     pick,
 )
-from mega_decode.inkling.visit_kernel import (
-    COMPUTE_REGS,
-    LOAD_REGS,
-    VisitParams,
-)
+from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
+from mega_decode.inkling.visit_kernel import VisitParams
 from mega_decode.megakernel.act_quant import (
     block_max,
     cta_max,

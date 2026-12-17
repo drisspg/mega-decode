@@ -683,15 +683,10 @@ def run_halves(compile_fn, launch, hcs, bodies, h, h_out, *, generation_slot=Non
         launch.leased = leased
     elif launch.leased != leased:
         raise ValueError("cannot switch generation protocol on live half scratch")
-    state = generation_slot if leased else launch.state
     compile_fn(launch.op)(
         tuple((hc.norm, hc.down, hc.up, hc.inject) for hc in hcs),
         bodies,
         h,
         h_out,
-        launch.scratch,
-        state,
-        launch.table,
-        launch.workspace,
-        launch.max_ctas,
+        *launch.kernel_args(trace=False, state=generation_slot),
     )

@@ -36,6 +36,7 @@ from mega_decode.inkling.draft_common import (
     check_draft_sizes,
     compile_draft,
 )
+from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -54,7 +55,6 @@ from mega_decode.megakernel.ring import load_boxes, swizzled_atom
 from mega_decode.megakernel.tagged import advance_epoch, fetch, publish
 
 KV, FRNN = 0, 1  # table ops: a K/V row tile (a = layer, b = tile), the Markov head's f_rnn
-COMPUTE_REGS, LOAD_REGS = 232, 40
 TENSOR_ARGS = (
     "trace_buffer", "features", "alpha", "dflare", "markov_norm", "k_norm", "rope", "k_cache", "v_cache",
     "f_rnn", "positions", "last", "state",

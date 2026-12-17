@@ -40,7 +40,7 @@ from mega_decode.inkling.multi_tc_kernel import (
     InklingMultiTcVisitKernel,
     TcVisitParams,
 )
-from mega_decode.inkling.visit_kernel import COMPUTE_REGS, LOAD_REGS
+from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
 from mega_decode.megakernel.constants import COMPUTE_WARPS
 from mega_decode.megakernel.formats import NVFP4
 from mega_decode.megakernel.tagged import load_vector

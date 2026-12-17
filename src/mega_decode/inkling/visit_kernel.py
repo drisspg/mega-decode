@@ -99,6 +99,7 @@ from mega_decode.inkling.mlp_half import (
     MlpHalf,
     fake_expert_args,
 )
+from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch, prefetch_code
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
@@ -122,9 +123,6 @@ from mega_decode.megakernel.tagged import (
     unpack_tagged,
 )
 
-# Register budgets (setmaxnreg per warpgroup; the launch pads to 12 warps, 168 registers each):
-# 9 warps would cap every warp at 168, 3 warps sharing a sub-partition's 16384 registers.
-COMPUTE_REGS, LOAD_REGS = 232, 40
 # VisitParams fields passed to the kernel as one tuple of argument tensors, in this order.
 TENSOR_ARGS = (
     "trace_buffer", "state", "pos", "token", "embed", "embed_norm", "h", "attn_query",

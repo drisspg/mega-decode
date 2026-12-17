@@ -68,6 +68,7 @@ from mega_decode.inkling.draft_common import (
     check_draft_sizes,
     compile_draft,
 )
+from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
 from mega_decode.megakernel.attention import EMPTY_MAX, split_scales
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
@@ -106,7 +107,6 @@ UNIT_BITS = 15  # a PREFETCH row's b: first tile << UNIT_BITS | end tile
 # encodes UBLKPF's size in 16-byte units in 16 bits and truncates a register size to them
 # (USHF.R 4, PRMT 0x5410): a larger prefetch silently covers only its size mod 1 MiB.
 BULK_PREFETCH_BYTES = 0xFFFF * 16
-COMPUTE_REGS, LOAD_REGS = 232, 40
 ATTN_ROWS = 32  # an ATTN item's (head, token) rows: two m16 tiles
 # Default split-K of the q/k/v projections: Inkling 2 Mini's 160 9-stage row tiles leave 8 of
 # 152 CTAs a second one; 480 3-stage items balance.

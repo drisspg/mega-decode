@@ -51,19 +51,6 @@ def draft_table(op, ctas: int) -> torch.Tensor:
     return table_of(op.lists(ctas), WORDS)
 
 
-def launch_args(launch: Launch) -> tuple:
-    """The arguments every draft launch takes last: its trace buffer, tagged scratch, state,
-    table, workspace and CTA bound (``draft_common.compile_draft``)."""
-    return (
-        launch.trace_buffer,
-        launch.scratch,
-        launch.state,
-        launch.table,
-        launch.workspace,
-        launch.max_ctas,
-    )
-
-
 def qkv_splits_for(hidden: int) -> int:
     """The backbone's q/k/v split-K for a ``hidden`` size: the most of ``QKV_SPLITS``, 2 and 1
     that cut it into whole ``TILE_K`` tiles."""
@@ -200,7 +187,7 @@ class DSparkMegakernel:
             self.f_rnn,
             positions,
             self.last_rows[rows - 1] if last is None else last.reshape(1),
-            *launch_args(launch),
+            *launch.kernel_args(),
         )
 
     def commit_rows(self, features: torch.Tensor, start: int):
@@ -233,7 +220,7 @@ class DSparkMegakernel:
             anchor.reshape(1),
             pos.reshape(1),
             self.hidden,
-            *launch_args(launch),
+            *launch.kernel_args(),
         )
         return self.hidden
 
@@ -252,7 +239,7 @@ class DSparkMegakernel:
             w.fold_bias,
             anchor.reshape(1),
             self.drafts,
-            *launch_args(launch),
+            *launch.kernel_args(),
         )
         return self.drafts
 

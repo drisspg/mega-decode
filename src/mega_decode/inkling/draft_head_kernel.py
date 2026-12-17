@@ -51,6 +51,7 @@ from mega_decode.inkling.draft_common import (
     compile_draft,
     engine_bytes,
 )
+from mega_decode.inkling.registers import COMPUTE_REGS, LOAD_REGS
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     BOX,
@@ -82,7 +83,6 @@ from mega_decode.megakernel.tagged import advance_epoch, fetch, publish
 
 CTXR, RNN, LMHEAD, FOLD, ARGMAX, FINAL = range(6)
 MAX_CTAS = COMPUTE_THREADS  # global_best polls one CTA per compute thread
-COMPUTE_REGS, LOAD_REGS = 232, 40
 ARG_FLOATS = 2 * COMPUTE_WARPS
 TENSOR_ARGS = (
     "trace_buffer", "hidden", "f_rnn", "rnn_bias", "markov_w1", "fold_bias", "token", "drafts", "state",

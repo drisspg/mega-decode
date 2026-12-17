@@ -75,6 +75,21 @@ class Launch:
         )
         self.trace_buffer = torch.zeros(1, device=device, dtype=torch.int64)
 
+    def table_args(self) -> tuple[torch.Tensor, torch.Tensor, int]:
+        """The argument tail shared even by kernels without tagged scratch."""
+        return self.table, self.workspace, self.max_ctas
+
+    def kernel_args(self, *, trace: bool = True, state: torch.Tensor | None = None) -> tuple:
+        """Tagged launch arguments, optionally using a leased generation slot.
+
+        ``trace`` names the kernel signature, not whether tracing is active. Read the
+        current buffer on every launch so a trace session can replace the placeholder.
+        """
+        state = self.state if state is None else state
+        if trace:
+            return self.trace_buffer, self.scratch, state, *self.table_args()
+        return self.scratch, state, *self.table_args()
+
     def values(self, name: str) -> torch.Tensor:
         """The fp32 values of tagged buffer ``name``."""
         offset = self.offsets[name]
