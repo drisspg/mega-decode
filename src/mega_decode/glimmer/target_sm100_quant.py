@@ -56,6 +56,10 @@ def code_layout(*modes):
 
 class W4Target(TargetKernel):
     direct_stages = 6
+    # Down needs two activation tiles per decoded stage. Keep enough in
+    # flight to recycle TMEM without waiting on the multicast round trip.
+    activation_stages = 8
+    activation_wait = "spin"
     warm = None
 
     def __init__(
@@ -83,7 +87,12 @@ class W4Target(TargetKernel):
             buffer={"Codes": codes, "Scales": scales},
         )
         self.decoded = Ring(
-            2, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
+            2,
+            Warps,
+            Umma,
+            producer_sharing=Sharing.ROUND_ROBIN,
+            commit_fence="tmem_store",
+            wait="spin",
         )
         self.tmem_plan.region("Decoded", K, self.decoded.n)
         self.indices = tuple(i for i, f in enumerate(packing) if f == 4)
@@ -205,7 +214,10 @@ class W4Target(TargetKernel):
         half = me.lane // 16
         count = self.stages_per_tile(i) * width
         for j in cutlass.range(count // 2, unroll=1):
-            with raw.consume() as packed, decoded.produce() as ready:
+            # Release the packed stage as soon as both panels are in registers.
+            # The previous MMA can still be reading our TMEM slot during decode.
+            panels = []
+            with raw.consume() as packed:
                 # Gate/up: the half-warp selects the projection and the store
                 # selects the K64 half. For K256 those roles swap.
                 for side in cutlass.range_constexpr(2):
@@ -221,17 +233,22 @@ class W4Target(TargetKernel):
                     # Each scale row spans two K128 steps. Gate/up visits all
                     # pairs at the same K before advancing to the next step.
                     k = ((2 * j + group) // width) % 2 if cutlass.const_expr(i == 5) else side
-                    sf = scales[2 * k + panel]
-                    regs = cute.make_rmem_tensor(shape, Int32)
-                    for u in cutlass.range_constexpr(4):
-                        scale = nvfp4_scale(sf, u)
-                        for v in cutlass.range_constexpr(2):
-                            values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
-                            for n in cutlass.range_constexpr(4):
-                                regs[u * 8 + v * 4 + n] = values[n]
-                    cols = K // 4 if i == 5 else K // 2
-                    dst = cute.make_tensor(target.iterator + ready.index * K + side * cols, layout)
-                    cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+                    panels.append((words, scales[2 * k + panel]))
+            for side in cutlass.range_constexpr(2):
+                words, sf = panels[side]
+                regs = cute.make_rmem_tensor(shape, Int32)
+                for u in cutlass.range_constexpr(4):
+                    scale = nvfp4_scale(sf, u)
+                    for v in cutlass.range_constexpr(2):
+                        values = nvfp4_bf16x8(words[u // 2][2 * (u % 2) + v], scale)
+                        for n in cutlass.range_constexpr(4):
+                            regs[u * 8 + v * 4 + n] = values[n]
+                if cutlass.const_expr(side == 0):
+                    ready = decoded.acquire()
+                cols = K // 4 if i == 5 else K // 2
+                dst = cute.make_tensor(target.iterator + ready.index * K + side * cols, layout)
+                cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+            ready.commit()
         return raw, decoded
 
     @cute.jit

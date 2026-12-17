@@ -3,7 +3,8 @@
 Warp 8 streams immutable weights across phase boundaries. Warp 9 can read
 activations only after the grid has published them. Warp 10 multiplies in
 ascending K order, accumulating BF16 or FP8 products in FP32 tensor memory. The first
-four compute warps read those tiles; all eight run the non-matrix phases.
+four compute warps read those tiles, joined by the other four for W4 gate/up.
+All eight run the non-matrix phases.
 While warp 0 hands results to warp 9, warps 1..7 can prefetch the next weights.
 Warp 11 warms the instruction stream on selected CTAs, or streams NVFP4
 weights to the decode warps when the checkpoint needs W4A16 (target_sm100_quant).
@@ -171,6 +172,8 @@ class TargetKernel(WarpSpecialized):
     state_words = writer_groups(FULL_CTAS) * COUNTER_STRIDE
 
     direct_stages = 10
+    activation_stages = 4
+    activation_wait = "suspend"
 
     def __init__(
         self,
@@ -208,7 +211,13 @@ class TargetKernel(WarpSpecialized):
             self.w = Ring(self.direct_stages, Tma(M * K * 2), Umma, buffer={"A": a})
         b = self.smem_plan.buffer("B", BFloat16, align=1024)
         self.smem_plan.buffer("DB", Float32, align=16)
-        self.b = Ring(4, Tma(T * K * 2, multicast="m"), Umma, buffer={"B": b})
+        self.b = Ring(
+            self.activation_stages,
+            Tma(T * K * 2, multicast="m"),
+            Umma,
+            buffer={"B": b},
+            wait=self.activation_wait,
+        )
         self.acc = Ring(2, Umma, Warps, release_fence="tmem_load")
         self.tmem_plan = TmemPlan()
         for name in ACC_NAMES:
@@ -485,16 +494,17 @@ class TargetKernel(WarpSpecialized):
         tile = self.first_tile(i)
         if tile < self.owners[i]:
             with self.trace_region("tile"), acc.consume() as h:
-                if me.warp < 4:
-                    for n in cutlass.range_constexpr(I // H if i == 5 else 1):
-                        if cutlass.const_expr(i == 5 and self.waves is not None):
-                            row = self.waves.tile(tile, n)
-                            owns = (n < 2) | self.waves.third(tile)
-                        else:
-                            row = tile + n * MLP_CTAS
-                            owns = True
-                        if owns:
+                if cutlass.const_expr(i == 5 and self.waves is not None):
+                    # Each warpgroup reads one gate/up pair. Group 0 also
+                    # takes the third pair on the tail CTAs.
+                    for n in cutlass.range_constexpr(I // H):
+                        row = self.waves.tile(tile, n)
+                        if (me.warp // 4 == n % 2) & ((n < 2) | self.waves.third(tile)):
                             self.store_tile(p, t2r, thr, transposed, accs, h.index, row, n, i)
+                elif me.warp < 4:
+                    for n in cutlass.range_constexpr(I // H if i == 5 else 1):
+                        row = tile + n * MLP_CTAS
+                        self.store_tile(p, t2r, thr, transposed, accs, h.index, row, n, i)
         return acc
 
     @cute.jit
