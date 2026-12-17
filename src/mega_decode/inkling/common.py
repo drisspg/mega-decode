@@ -519,7 +519,7 @@ class InklingKernel(WarpSpecialized):
             for r in cutlass.range_constexpr(per):
                 weights[s, r] = norms[s, r * COMPUTE_THREADS + tid]
         fetch(segments, vals, epoch, uniform=True, backoff=backoff)
-        rows = cute.make_tensor(vals.iterator, cute.make_layout((n, per), stride=(per, 1)))
+        rows = cute.composition(vals, cute.make_layout((n, per), stride=(per, 1)))
         self.store_norm_rows(p, rows, weights, token, tid, warp, lane)
         self.csync.sync()
 

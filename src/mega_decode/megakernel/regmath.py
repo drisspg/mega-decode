@@ -120,7 +120,7 @@ def group_sum(v, width: int):
 
 @cute.jit
 def warp_inv_rms(values: cute.Tensor, eps: cutlass.Constexpr) -> Float32:
-    """Inverse RMS of one row per warp. Sum FP32 squares in register order, then by lane."""
+    """One full warp holds a row of FP32 fragments. Sum squares in register order, then by lane."""
     parts = cute.size(values)
     squares = Float32(0)
     for i in cutlass.range_constexpr(parts):

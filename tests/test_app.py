@@ -5,6 +5,7 @@ import socket
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 import torch
@@ -20,7 +21,7 @@ from mega_decode.qwen4 import block, head_kernel, mtp, mtp_kernel, prefill
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import EFFORTS
-from mega_decode.runtime import profile
+from mega_decode.runtime import Model, profile
 from tools.verify import real
 
 from .test_megakernel_serve import ScriptedChat, post
@@ -153,12 +154,13 @@ def test_qwen4_cold_decode_targets_the_selected_gpu(gpus, tmp_path, monkeypatch)
         head_kernel.compile_rows.cache_clear()
 
 
-@pytest.mark.parametrize("model", ["inkling", "qwen4", "glimmer"])
+@pytest.mark.parametrize("model", get_args(Model))
 def test_profile_loads_on_the_gpu_it_chose_its_settings_for(monkeypatch, gpus, model):
     """A later change of the current GPU does not move the load away from the GPU the profile
     validated."""
     gpus({0: (10, 0), 1: (10, 0), 2: (10, 0)}, current=1)
     selected = profile(model, temperature=0.0)
+    assert selected.provider == model
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
     monkeypatch.setattr(driver, "load_chat", lambda *_, device, **__: device)
     assert selected.load() == torch.device("cuda", 1)

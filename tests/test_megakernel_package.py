@@ -4,11 +4,13 @@ import ast
 from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
+from typing import get_args
 
 from attn_gym.warpdrive.cache._key import module_closure
 
 import mega_decode
 from mega_decode.megakernel.chat import FAMILIES
+from mega_decode.runtime import Model
 
 PACKAGE = Path(mega_decode.__file__).parent
 
@@ -42,7 +44,7 @@ def test_model_import_boundaries():
     # The developer CLI's model_type dispatch is the one intended dynamic family import.
     for entry_point in FAMILIES.values():
         assert entry_point == "mega_decode.qwen4.chat", entry_point
-    families = {"qwen4", "inkling", "glimmer"}
+    families = set(get_args(Model))
     for source in PACKAGE.rglob("*.py"):
         owner = source.relative_to(PACKAGE).parts[0]
         for name in imports(source):

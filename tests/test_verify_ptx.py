@@ -1,5 +1,7 @@
 """The offline PTX gate's inventory and verdict, without running a compiler."""
 
+from typing import get_args
+
 import pytest
 import torch
 
@@ -13,7 +15,8 @@ from mega_decode.inkling.visit_kernel import InklingVisitKernel
 from mega_decode.megakernel.constants import SMEM_BYTES
 from mega_decode.qwen4.tma_mlp import TmaMlpKernel
 from mega_decode.qwen4.visit_kernel import IndexedVisitKernel
-from tools.verify.ptx import diff
+from mega_decode.runtime import Model
+from tools.verify.ptx import Arch, Family, diff
 from tools.verify.ptx_cases import identity, kernels
 from tools.verify.ptx_triton import TritonBuild
 
@@ -42,13 +45,13 @@ def test_same_symbol_preserves_both_production_precisions_but_rejects_checked_bu
         key(head.with_settings(checked=True))
 
 
-@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_121a"])
+@pytest.mark.parametrize("arch", get_args(Arch))
 def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
     sm100 = arch in ("sm_100a", "sm_103a")
-    calls = kernels(arch, ["inkling", "qwen4", "glimmer"])
-    assert all(key.startswith(arch + "/") for key in calls)
+    calls = kernels(arch, list(get_args(Family)))
+    assert {key.rsplit("/", 1)[0] for key in calls} == {f"{arch}/{m}" for m in get_args(Model)}
     triton = [call for call in calls.values() if isinstance(call, TritonBuild)]
     # Both phases of MTP input normalization specialize for aligned and 8-byte-offset tokens.
     assert sum(call.source.name == "_norm_rows" for call in triton) == 4
@@ -56,6 +59,11 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         {2, 6} if sm100 else {2}
     )
     ops = [call[1] for call in calls.values() if isinstance(call, tuple)]
+    for op in ops:
+        if isinstance(
+            op, (IndexedVisitKernel, TmaMlpKernel, layer.LayerKernel, TargetKernel, HeadKernel)
+        ):
+            assert op.alias_check == op.liveness_check == "strict", op.get_name()
     visits = [op for op in ops if isinstance(op, InklingVisitKernel)]
     assert {op.tokens for op in visits} == ({1, 2, 4, 8} if sm100 else {1, 2, 4})
     assert any(isinstance(op, InklingMultiTcVisitKernel) for op in visits) == sm100
