@@ -9,6 +9,7 @@ from functools import partial
 import torch
 
 from mega_decode.megakernel.constants import TILE_K
+from mega_decode.megakernel.device import available_hardware
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.compile_check import check_compile_target
 
@@ -78,33 +79,26 @@ def check_capacity(max_len: int, index_group: int) -> None:
 
 
 def streams_fp8(device: str | torch.device) -> bool:
-    """SM100 streams packed routed experts through TMA, including the compact MTP layer."""
-    device = torch.device(device)
-    return (
-        device.type == "cuda"
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device) == (10, 0)
-    )
+    """Datacenter Blackwell streams packed routed experts, including the compact MTP layer."""
+    hw = available_hardware(device)
+    return hw is not None and hw.tcgen05
 
 
 def runs_on(device: torch.device) -> bool:
-    """Whether the decode stages run on ``device``: SM100 or GB10."""
-    return (
-        device.type == "cuda"
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability(device) in {(10, 0), (12, 1)}
-    )
+    """Whether the decode stages run on ``device``: datacenter Blackwell or GB10."""
+    hw = available_hardware(device)
+    return hw is not None and (hw.tcgen05 or hw.gb10)
 
 
 def check_device(device: torch.device) -> None:
     """The decode stages run on ``device``, and the kernels compile for its architecture."""
     if not runs_on(device):
-        if device.type == "cuda" and torch.cuda.is_available():
-            major, minor = torch.cuda.get_device_capability(device)
+        if hw := available_hardware(device):
+            major, minor = hw.capability
             detected = f"SM{major}{minor}"
         else:
             detected = "no CUDA GPU" if device.type == "cuda" else str(device)
-        raise ValueError(f"Qwen4 megakernel requires SM100 or SM121, got {detected}")
+        raise ValueError(f"Qwen4 megakernel requires SM100, SM103 or SM121, got {detected}")
     check_compile_target()
 
 

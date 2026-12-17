@@ -45,10 +45,11 @@ from mega_decode.glimmer.layer_sync import (
     wait_for_group,
     writer_groups,
 )
-from mega_decode.glimmer.packing import B200_SMS, packed_shape
+from mega_decode.glimmer.packing import packed_shape
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.code_prefetch import prefetch_code
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST, HEAD_DIM
+from mega_decode.megakernel.device import B200_SMS
 from mega_decode.megakernel.regmath import swiglu
 
 M, T, K = 64, 16, 128
@@ -64,7 +65,7 @@ WIDTHS = (H, H, Q, KV, KV, Q, Q, I)
 # Gate and up share the same B fragment and take turns in the weight ring.
 PROJECTIONS = (0, 1, 2, 3, 4, 5, 7)
 QKVG_CTAS = (Q + KV) * 2 // M  # One 64-row Q/K/V/gate tile per CTA.
-FULL_CTAS = B200_SMS
+FULL_CTAS = B200_SMS  # One CTA per SM on a B200, the widest fixed Glimmer grid.
 # The direct (BF16/FP8) schedule assigns three gate/up pairs per owner.
 MLP_CTAS = H // M
 # O and Down use 0..103. Move the last 44 gate/up triplets onto 104..147

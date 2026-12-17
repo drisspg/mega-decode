@@ -14,7 +14,6 @@ from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer_attention, ref
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
-from mega_decode.megakernel.launch import device_gpu_arch
 
 
 class Probe(WarpSpecialized):
@@ -119,7 +118,7 @@ def oracle(args, start: int, rope: bool, window: int, draft: bool):
     return q.flatten(1), keys, values, low, result, magnitude
 
 
-@pytest.mark.usefixtures("requires_cuda", "fp32_bf16_matmul_reductions")
+@pytest.mark.usefixtures("fp32_bf16_matmul_reductions")
 @pytest.mark.parametrize(
     "nq,nkv,draft,split",
     [
@@ -132,11 +131,9 @@ def oracle(args, start: int, rope: bool, window: int, draft: bool):
         (24, 12, False, True),  # 192 tasks at width 16: four merges per CTA.
     ],
 )
-def test_attention_replay(nq, nkv, draft, split):
-    if torch.cuda.get_device_capability() not in ((10, 0), (12, 1)):
-        pytest.skip("Glimmer requires SM100 or SM121")
+def test_attention_replay(nq, nkv, draft, split, requires_sm100_or_sm121):
     op = Probe.get_or_build(nq, nkv, draft, split)
-    arch = device_gpu_arch("cuda")
+    arch = requires_sm100_or_sm121.gpu_arch
     gen = torch.Generator(device="cuda").manual_seed(607)
     freq = ref.inverse_frequency(MuseGlimmerTextConfig(), "cuda")
 

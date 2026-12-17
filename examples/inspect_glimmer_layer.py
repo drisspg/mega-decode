@@ -50,7 +50,6 @@ def capture_layer(root: Path) -> None:
     env = dict(
         os.environ,
         CUTE_DSL_NO_CACHE="1",
-        CUTE_DSL_ARCH="sm_100a",
         WARPDRIVE_CACHE_DIR=str(root.resolve() / "cache"),
     )
     probe = [

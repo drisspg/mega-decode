@@ -14,7 +14,7 @@ from .gpu import ROOT, gate_environment, owned, process_group, remove_bytecode
 from .real import git_or_raise, materialize, source_tree, write_whole
 
 Family = Literal["inkling", "qwen4", "glimmer"]
-Arch = Literal["sm_100a", "sm_121a"]
+Arch = Literal["sm_100a", "sm_103a", "sm_121a"]
 Manifest = dict[str, str]
 
 

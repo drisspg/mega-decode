@@ -53,6 +53,7 @@ from mega_decode.megakernel.constants import (
     TILE_K,
     X_PAD,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.multi_gemv import finish, gemv_bf16
 from mega_decode.megakernel.regmath import (
     bf16_round,
@@ -80,7 +81,7 @@ MIX_TILES = 2
 def block_stages(device: torch.device, fixed: int) -> int:
     """Keep the eight-stage ring when it fits alongside the half's local storage."""
     fixed += 4 * (DBUF_FLOATS + COMPUTE_WARPS * RED_VALUES)
-    return min(8, ring_stages(fixed, None, smem_bytes=launch.device_smem_bytes(device)))
+    return min(8, ring_stages(fixed, None, smem_bytes=hardware(device).smem_bytes))
 
 
 def input_bytes(tokens: int, hidden: int, aux_width: int) -> int:

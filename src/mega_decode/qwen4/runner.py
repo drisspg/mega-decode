@@ -6,6 +6,7 @@ from typing import Literal, get_args
 
 import torch
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.launch import LaunchEpochs
 from mega_decode.qwen4 import (
     gdn_half,
@@ -80,9 +81,7 @@ class Qwen4Megakernel:
             )
 
         fp8, modes = weights.fp8, set(self.layer_modes)
-        if torch.cuda.get_device_capability(device) == (12, 1) and (
-            modes != {"halves"} or kernel_stages is not None
-        ):
+        if hardware(device).gb10 and (modes != {"halves"} or kernel_stages is not None):
             raise ValueError("GB10 requires fused halves with all kernel stages")
         if fp8 and (not modes <= {"halves", "visit"} or kernel_stages is not None):
             raise ValueError("FP8 requires fused halves or visits with all kernel stages")

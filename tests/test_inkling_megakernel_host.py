@@ -329,21 +329,6 @@ def test_message_gate_weights_must_be_bf16_exact(weight):
         MessageGates((SimpleNamespace(gates=[gate] * 4),), torch.zeros(1, 4, 8))
 
 
-@pytest.mark.parametrize(
-    ("arch", "cutedsl", "native"),
-    [("sm_100a", "4.6.2", True), ("sm_103a", "4.7", True), ("sm_107a", "4.7", False),
-     ("sm_107a", "4.8rc1", True), ("sm_101a", "4.8", False), ("sm_121a", "4.8", False)],
-)  # fmt: skip
-def test_native_target_support(monkeypatch, arch, cutedsl, native):
-    from attn_gym.warpdrive import compat
-    from packaging.version import Version
-
-    from mega_decode.inkling import megakernel
-
-    monkeypatch.setattr(compat, "CUTEDSL_VERSION", Version(cutedsl))
-    assert megakernel.supports_tcgen05(arch) is native
-
-
 def small_inkling_weights() -> ref.InklingWeights:
     """A small verifier on the CPU. Its experts' 48 gate/up tiles fill at most 48 CTAs."""
     import torch
@@ -399,13 +384,17 @@ def host_inkling_weights(monkeypatch, cuda_on_cpu):
     )
     monkeypatch.setattr(chat, "load_dspark_weights", lambda *args: draft_weights)
     monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)  # acceptance is host-side here
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device: SimpleNamespace(
-            multi_processor_count=24, shared_memory_per_block_optin=99 * 1024
-        ),
-    )
+
+    def properties(device):
+        major, minor = torch.cuda.get_device_capability(device)
+        return SimpleNamespace(
+            major=major,
+            minor=minor,
+            multi_processor_count=24,
+            shared_memory_per_block_optin=99 * 1024,
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(
         WorkStream,
         "launch_args",
@@ -553,17 +542,6 @@ def test_speculative_decode_compiles_for_each_requested_device(host_inkling_weig
     finally:
         for fn in compilers:
             fn.cache_clear()
-
-
-def test_unknown_device_target_is_rejected(monkeypatch):
-    """The register-dequantized kernel is also CuTeDSL: it needs a compilable device target."""
-    import torch
-
-    from mega_decode.megakernel.launch import device_gpu_arch
-
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (99, 9))
-    with pytest.raises(ValueError, match=r"CuTeDSL .* cannot target sm_999a"):
-        device_gpu_arch("cuda:1")
 
 
 def test_tcgen05_selects_matching_quantized_block_formats():

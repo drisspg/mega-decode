@@ -42,11 +42,11 @@ def test_same_symbol_preserves_both_production_precisions_but_rejects_checked_bu
         key(head.with_settings(checked=True))
 
 
-@pytest.mark.parametrize("arch", ["sm_100a", "sm_121a"])
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a", "sm_121a"])
 def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
     monkeypatch.setenv("TRITON_DEFAULT_FP_FUSION", "1")
-    sm100 = arch == "sm_100a"
+    sm100 = arch in ("sm_100a", "sm_103a")
     calls = kernels(arch, ["inkling", "qwen4", "glimmer"])
     assert all(key.startswith(arch + "/") for key in calls)
     triton = [call for call in calls.values() if isinstance(call, TritonBuild)]

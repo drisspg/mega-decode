@@ -11,6 +11,7 @@ the L2-normalized queries and keys enter the rule in bf16.
 import torch
 import torch.nn.functional as F
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4.fast import compile_rows
 from mega_decode.qwen4.ref import (
     STATE_RING,
@@ -69,7 +70,7 @@ def gated_delta_rule(q, k, v, g, beta, state: torch.Tensor | None):
     # The dense Triton recurrence needs 160 KiB of shared memory for 128-wide heads.
     # GB10 has 99 KiB; one packed sequence uses the smaller tiled recurrence instead.
     offsets = None
-    if dim == 128 and torch.cuda.get_device_capability(q.device) == (12, 1):
+    if dim == 128 and hardware(q.device).gb10:
         offsets = torch.arange(2, device=q.device, dtype=torch.int32) * q.shape[0]
     # Fixed configurations: benchmarking candidates (Triton, off SM100) can change bits.
     out, final = chunk_gdn(

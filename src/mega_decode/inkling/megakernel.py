@@ -47,7 +47,6 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 import torch
-from attn_gym.warpdrive import compat
 from attn_gym.warpdrive.profiler.host import ProfileSession
 from attn_gym.warpdrive.tmem import TMEM_COLS
 from attn_gym.warpdrive.trace_session import trace_session
@@ -114,14 +113,9 @@ from mega_decode.inkling.visit_kernel import (
     visit_kernel_class,
 )
 from mega_decode.megakernel.constants import BLOCK, HEAD_DIM, ROWS
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import BF16, BLOCK_COLUMNS, MXFP8, NVFP4
-from mega_decode.megakernel.launch import (
-    Launch,
-    deal,
-    device_gpu_arch,
-    device_smem_bytes,
-    table_of,
-)
+from mega_decode.megakernel.launch import Launch, deal, table_of
 from mega_decode.megakernel.ring import InsufficientSharedMemory
 
 __all__ = [
@@ -147,13 +141,6 @@ SLIDING_SPLITS, FULL_SPLITS = 4, 8
 # Multi-token launches: an ATTN item scores a kv head's q heads for every token, so 18 splits
 # (144 items for 8 kv heads) keep one item per CTA with a sliding window's block or two each.
 BLOCK_SPLITS = 18
-
-
-def supports_tcgen05(gpu_arch: str) -> bool:
-    """Native block-scaled experts target the datacenter SM100 family; CuTeDSL 4.8 added Rubin."""
-    return gpu_arch in ("sm_100a", "sm_103a") or (
-        gpu_arch == "sm_107a" and compat.CUTEDSL_VERSION.release[:2] >= (4, 8)
-    )
 
 
 def tcgen05_operand_shapes_fit(
@@ -741,21 +728,19 @@ class InklingVisitMegakernel:
         self.config, self.tokens = config, tokens
         self.args = args or {id(w): VisitLayer.of(config, w) for w in layers}
         self.layers = layers  # keeps the ids of ``args`` valid
-        self.gpu_arch = device_gpu_arch(device)
-        native_target = supports_tcgen05(self.gpu_arch)
+        hw = hardware(device)
+        self.gpu_arch = hw.gpu_arch
+        # Inkling also targets Rubin's native experts with the pinned CuTeDSL 4.8.1.
+        native_target = hw.tcgen05 or hw.capability == (10, 7)
         if tcgen05 is True and not native_target:
-            raise ValueError(
-                f"tcgen05=True needs SM100, SM103 or SM107 with CuTeDSL 4.8+, got {self.gpu_arch}"
-            )
+            raise ValueError(f"tcgen05=True needs SM100, SM103 or SM107, got {self.gpu_arch}")
         want_tc = tokens > 1 and tcgen05 is not False and native_target
-        smem_bytes = device_smem_bytes(device)
-        # A visit occupies one CTA per SM (the single-CTA StaticPersistent launch grid).
-        max_ctas = torch.cuda.get_device_properties(device).multi_processor_count
 
         def select(a, messages, tc):
+            # A visit occupies one CTA per SM (the single-CTA StaticPersistent launch grid).
             return visit_kernel_for(
                 config, a.full, messages, a.experts_format, a.activation_format, tokens,
-                smem_bytes=smem_bytes, checked=checked, tcgen05=tc, max_ctas=max_ctas,
+                smem_bytes=hw.smem_bytes, checked=checked, tcgen05=tc, max_ctas=hw.sms,
             )  # fmt: skip
 
         self.launches = {}
@@ -989,10 +974,11 @@ class InklingMsgMegakernel:
 
     def __init__(self, config: InklingConfig, gates: MessageGates):
         device = gates.queries.device
+        hw = hardware(device)
         op = InklingMsgKernel.get_or_build(
             hidden=config.hidden_size,
             rms_eps=config.rms_eps,
-            smem_bytes=device_smem_bytes(device),
+            smem_bytes=hw.smem_bytes,
             tokens=gates.tokens,
         )
         tiles = gates.queries.shape[0] * GATE_TILES
@@ -1000,7 +986,7 @@ class InklingMsgMegakernel:
         def build(op, ctas):
             return table_of(deal([[MSG, t, 0] for t in range(tiles)], ctas), WORDS)
 
-        self.gpu_arch = device_gpu_arch(device)
+        self.gpu_arch = hw.gpu_arch
         self.launch = Launch(op, build, device)
         gates.allocate_standalone_outputs()
         self.gates = gates
@@ -1028,11 +1014,12 @@ class InklingHeadMegakernel:
 
     def __init__(self, weights: InklingWeights, *, tokens: int = 1):
         config, device = weights.config, weights.lm_head.device
+        hw = hardware(device)
         self.tokens = tokens
         op = InklingHeadKernel.get_or_build(
             hidden=config.hidden_size,
             vocab=config.vocab_size,
-            smem_bytes=device_smem_bytes(device),
+            smem_bytes=hw.smem_bytes,
             rms_eps=config.rms_eps,
             softcap=config.logit_softcap,
             tokens=tokens,
@@ -1042,7 +1029,7 @@ class InklingHeadMegakernel:
         def build(op, ctas):
             return table_of(deal([[LMHEAD, t, 0] for t in range(op.row_tiles)], ctas), WORDS)
 
-        self.gpu_arch = device_gpu_arch(device)
+        self.gpu_arch = hw.gpu_arch
         self.launch = Launch(op, build, device)
         self.weights = weights
         self.query = weights.final_query[None].contiguous()

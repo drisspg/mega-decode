@@ -14,6 +14,7 @@ import torch
 
 from mega_decode.inkling import quant, ref
 from mega_decode.inkling.prefill_attention import flex_attend
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import MXFP8, NVFP4
 
 if TYPE_CHECKING:
@@ -30,9 +31,8 @@ def prefill_kernels(device: torch.device | str) -> list[tuple]:
     from mega_decode.inkling.prefill_act_quant_kernel import compile_act_quant
     from mega_decode.inkling.prefill_attn_kernel import compile_attention
     from mega_decode.inkling.prefill_weight_kernel import compile_block_values
-    from mega_decode.megakernel.launch import device_gpu_arch
 
-    gpu_arch = device_gpu_arch(device)
+    gpu_arch = hardware(device).gpu_arch
     return [
         (compile_act_quant, NVFP4, gpu_arch),
         (compile_act_quant, MXFP8, gpu_arch),

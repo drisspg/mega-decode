@@ -6,6 +6,7 @@ from functools import cache, wraps
 import torch
 import torch.nn.functional as F
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.spec import check_rewind, verify_block
 
@@ -63,12 +64,7 @@ def grouped_moe(
     sorted_experts, order = experts.flatten().to(key_dtype).sort()
     eager_fp8 = w.gate_up_scale is not None and not torch.compiler.is_compiling()
     ids = None
-    if (
-        eager_fp8
-        and tokens * k < config.num_experts
-        and x.is_cuda
-        and torch.cuda.get_device_capability(x.device) == (12, 1)
-    ):
+    if eager_fp8 and tokens * k < config.num_experts and x.is_cuda and hardware(x.device).gb10:
         # GB10 short suffixes touch few experts. The dynamic count cannot run in a CUDA graph.
         active, counts = sorted_experts.unique_consecutive(return_counts=True)
         ids = active.long()

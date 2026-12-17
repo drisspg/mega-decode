@@ -2,7 +2,7 @@
 
 # Qwen4-35B-A3B
 
-The default [FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e) is a 60 GB download. For the [BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb) (about 106 GB), pass `--precision bf16` on SM100. Omit `--precision` when loading a local snapshot with `--checkpoint`.
+The default [FP8 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/96ea0a8503cae69ab63ba4710bce595e50d2998e) is a 60 GB download. For the [BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c06f0c19d9411aba77f8d5948f69ae825c7161cb) (about 106 GB), pass `--precision bf16` on SM100 or SM103. Omit `--precision` when loading a local snapshot with `--checkpoint`.
 
 ## Common Invocations
 
@@ -26,7 +26,7 @@ uv run --locked mega-decode --model qwen4 serve
 
 For short turns, the [chat driver](../../src/mega_decode/qwen4/chat.py) can replay known tokens through the decode kernels without drafting or sampling. Longer prompts, or blocks that can't be padded within the cache, use [batched prefill](../../src/mega_decode/qwen4/prefill.py).
 
-With FP8 weights, batched prefill and Spark decode use BF16 activations for routed experts, while SM100 decode quantizes those inputs to FP8 as well — so the two prefill paths can produce different logits from the same checkpoint.
+With FP8 weights, batched prefill and Spark decode use BF16 activations for routed experts, while SM100 and SM103 decode quantize those inputs to FP8 as well — so the two prefill paths can produce different logits from the same checkpoint.
 
 ## Optional Draft Vocabulary
 

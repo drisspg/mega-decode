@@ -9,7 +9,7 @@ from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import mlp
 from mega_decode.megakernel.constants import MMA_N
-from mega_decode.megakernel.launch import device_gpu_arch
+from mega_decode.megakernel.device import current_device, hardware
 
 
 class MLPProbe:
@@ -17,11 +17,12 @@ class MLPProbe:
 
     def __init__(self, config, tokens, device):
         h, i = config.hidden_size, config.intermediate_size
-        self.gpu_arch = device_gpu_arch(device)
+        hw = hardware(device)
+        self.gpu_arch = hw.gpu_arch
         groups = (tokens + MMA_N - 1) // MMA_N
         self.gate_up = mlp.Projection.get_or_build(i, h, groups, True, 2, alias_check="strict")
         self.down = mlp.Projection.get_or_build(h, i, groups, False, 2, alias_check="strict")
-        self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
+        self.ctas = hw.sms
         self.act = torch.empty((tokens, i), device=device, dtype=torch.bfloat16)
         self.out = torch.empty((tokens, h), device=device, dtype=torch.bfloat16)
 
@@ -36,10 +37,8 @@ class MLPProbe:
 
 
 @pytest.fixture
-def device(requires_cuda):
-    if torch.cuda.get_device_capability() not in ((10, 0), (12, 1)):
-        pytest.skip("Glimmer MLP requires SM100 or SM121")
-    return torch.device("cuda")
+def device(requires_sm100_or_sm121):
+    return current_device()
 
 
 def oracle(layer, x):

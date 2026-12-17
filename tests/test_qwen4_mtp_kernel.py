@@ -9,6 +9,7 @@ import triton
 from mega_decode.megakernel.sampling import Sampling
 from mega_decode.qwen4 import (
     fp8_experts,
+    geometry,
     head_kernel,
     indexed_half,
     mixer_kernel,
@@ -103,8 +104,8 @@ def test_draft_argmax_ties_and_partial_tiles_reuse_kernels(triton_compiles):
 def test_mtp_step_logits_and_recursive_state_against_oracle(draft, record_compiles, compact_fp8):
     oracle, kernels = draft, ref.REFERENCE
     if compact_fp8:
-        if torch.cuda.get_device_capability() != (10, 0):
-            pytest.skip("only SM100 keeps the draft layer packed")
+        if not geometry.streams_fp8(draft.decoder.embed.device):
+            pytest.skip("only datacenter Blackwell keeps the draft layer packed")
         layer = fp8_layer(draft.decoder.layers[0])
         draft = replace(draft, decoder=replace(draft.decoder, layers=(layer,)))
         # Model SM100's W8A8 draft experts, including in the FP32 control.

@@ -9,8 +9,9 @@ import triton
 import triton.language as tl
 from transformers import MuseGlimmerAssistantModel
 
+from mega_decode.megakernel.device import hardware
+
 from . import ref
-from .packing import b200_class
 
 
 @triton.jit
@@ -87,7 +88,7 @@ class CommitKV:
         # Only 80 CTAs for the full assistant: use the spare shared memory to
         # keep six K slices in flight on a B200-class GPU (221,200 bytes per CTA).
         full = (tokens, self.h, self.nkv, config.num_hidden_layers) == (16, 6656, 8, 5)
-        self.stages = 6 if b200_class(cache.k.device) and full else 2
+        self.stages = 6 if hardware(cache.k.device).b200_class and full else 2
         self.freq = model.rotary_emb.inv_freq.float()
         self.projections = tuple(
             projection.weight

@@ -86,9 +86,7 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
 
 
 @pytest.fixture
-def checkpoint(tmp_path, monkeypatch, seed_cpu, requires_cuda):
-    if torch.cuda.get_device_capability() not in {(10, 0), (12, 1)}:
-        pytest.skip("Glimmer target requires SM100 or SM121")
+def checkpoint(tmp_path, monkeypatch, seed_cpu, requires_sm100_or_sm121):
     rope = {"rope_type": "default", "rope_theta": 500000.0}
     config = MuseGlimmerConfig(
         text_config=MuseGlimmerTextConfig(
@@ -223,7 +221,9 @@ def test_profile_loads_the_pinned_target_on_the_current_gpu(gpus, monkeypatch, t
     assert session.model.device == torch.device("cuda", 1)
 
 
-def test_chat_model_builds_on_its_device_with_the_pinned_assistant(monkeypatch, tmp_path):
+def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
+    monkeypatch, tmp_path, isolated_hardware
+):
     """The model's device reaches the weights, the B200 packing check and the cache, and a
     checkpoint without assistant/ downloads the assistant at its pin."""
     hub = pytest.importorskip("huggingface_hub")
@@ -233,7 +233,9 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(monkeypatch, 
 
     def properties(device):
         placed["packing"] = device
-        return SimpleNamespace(major=10, minor=0, multi_processor_count=148)
+        return SimpleNamespace(
+            major=10, minor=0, multi_processor_count=148, shared_memory_per_block_optin=232448
+        )
 
     def load_weights(checkpoint, *, device, pack_if):
         placed["weights"] = device

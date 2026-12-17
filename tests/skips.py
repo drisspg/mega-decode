@@ -2,7 +2,7 @@
 command does not provide."""
 
 GB10_ONLY = "requires GB10"
-B200_ONLY = "requires a B200-class GPU (SM100 with 148+ SMs)"
+B200_ONLY = "requires a B200-class GPU (SM100 or SM103 with 148+ SMs)"
 # device reserves one GPU, so no gate runs the test that needs a second. Run it with:
 # gpu-run --gpus 2 auto -- .venv/bin/python -m pytest tests/test_glimmer_heads.py::test_triton_launches_follow_input_device
 TWO_GPUS = "requires a second GPU"

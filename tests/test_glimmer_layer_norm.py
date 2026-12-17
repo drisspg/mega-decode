@@ -12,7 +12,6 @@ from cutlass import BFloat16, Float32, cute
 
 from mega_decode.glimmer.layer_norm import normalize, residual
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, DBUF_FLOATS
-from mega_decode.megakernel.launch import device_gpu_arch
 
 EPS, POST_EPS = 1e-5, 1e-8
 
@@ -90,10 +89,8 @@ def check_norm(actual, x, weight, eps, centered, skip=None):
 
 @pytest.mark.parametrize("centered", [True, False], ids=["target", "assistant"])
 @pytest.mark.parametrize("h", [256, 6656])
-def test_residual_then_norm(requires_cuda, centered, h):
-    if torch.cuda.get_device_capability() not in ((10, 0), (12, 1)):
-        pytest.skip("Glimmer requires SM100 or SM121")
-    run = compile_probe(h, centered, device_gpu_arch("cuda"))
+def test_residual_then_norm(requires_sm100_or_sm121, centered, h):
+    run = compile_probe(h, centered, requires_sm100_or_sm121.gpu_arch)
     gen = torch.Generator(device="cuda").manual_seed(27)
 
     def rand(*shape):

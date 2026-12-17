@@ -12,11 +12,13 @@ For batch-1 decode, the GPU can spend much of each step reading model weights. `
 | --- | --- | --- | --- | --- |
 | **Inkling 2 Mini** | `inkling` *(default)* | DSpark (width 4) | 131,072 | [Inkling guide](docs/models/inkling.md) |
 | **Muse Glimmer 30B** | `glimmer` | DFlash (width 16) | 131,072 | [Glimmer guide](docs/models/glimmer.md) |
-| **Qwen4-35B-A3B** | `qwen4` | MTP (width 3) | 32,768 (Spark) / 524,288 (SM100) | [Qwen4 guide](docs/models/qwen4.md) |
+| **Qwen4-35B-A3B** | `qwen4` | MTP (width 3) | 32,768 (Spark) / 524,288 (SM100/103) | [Qwen4 guide](docs/models/qwen4.md) |
 
 Cache defaults apply to built-in Hub checkpoints; Pi defaults to 131,072 tokens for all three models.
 
 **Requirements:** Linux (x86-64 or Arm64) · **SM100** (B200 / GB200) or **DGX Spark** (GB10, SM121) · CUDA 13.2-compatible driver · Python 3.12–3.13 · Git, a C compiler, and [uv](https://docs.astral.sh/uv/). All three models support text and tool calls (no image or video) on one GPU (`CUDA_VISIBLE_DEVICES`).
+
+SM103 (GB300) selects the same schedules as SM100 and compiles for `sm_103a`. This dispatch is untested on real GB300 hardware.
 
 ## Quick Start
 

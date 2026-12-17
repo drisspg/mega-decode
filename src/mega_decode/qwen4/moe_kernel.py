@@ -35,8 +35,8 @@ from mega_decode.megakernel.constants import (
     STAGE_BYTES,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value
-from mega_decode.megakernel.launch import device_smem_bytes
 from mega_decode.megakernel.regmath import (
     as_bits,
     as_float,
@@ -420,7 +420,7 @@ class Moe:
         self.router = RowGemv(h, device=device, checked=checked)
         self.route = Route.get_or_build(h, e, k, checked=checked)
         self.reduce = Reduce.get_or_build(k, checked=checked)
-        stages = ring_stages(0, 2, smem_bytes=device_smem_bytes(device))
+        stages = ring_stages(0, 2, smem_bytes=hardware(device).smem_bytes)
         self.gate_up, self.down = (
             ExpertRows.get_or_build(h, i, k, gate, stages, checked=checked, alias_check="strict")
             for gate in (True, False)

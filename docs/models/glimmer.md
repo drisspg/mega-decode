@@ -18,8 +18,10 @@ uv run --locked mega-decode --model glimmer serve
 
 Glimmer processes prompts in chunks with FlashAttention. During decode, each [target](../../src/mega_decode/glimmer/target_sm100.py) and [assistant](../../src/mega_decode/glimmer/draft_sm100.py) layer runs in a single GPU launch, overlapping weight reads with computation.
 
-- On a **B200-class GPU (SM100 with 148+ SMs: a B200 or a 152-SM GB200) with 16-token verification**, the loader [packs target weights](../../src/mega_decode/glimmer/packing.py) in the order the decoder reads them so the decode kernel loads tiles directly. Prefill uses PyTorch dense linear layers, so each prompt chunk needs an extra read and write to unpack each matrix; unpacking one at a time avoids keeping another 50 GB of weights on the GPU.
+- On a **B200-class GPU (SM100 or SM103 with 148+ SMs) with 16-token verification**, the loader [packs target weights](../../src/mega_decode/glimmer/packing.py) in the order the decoder reads them so the decode kernel loads tiles directly. Prefill uses PyTorch dense linear layers, so each prompt chunk needs an extra read and write to unpack each matrix; unpacking one at a time avoids keeping another 50 GB of weights on the GPU.
 - **Other widths and GPUs** use the [row-major kernel](../../src/mega_decode/glimmer/layer.py). Both paths use BF16 weights, but differing reduction orders can change logits and replies.
+
+On SM103 (GB300), the packed target, mixed FP8/NVFP4 recipes, vocabulary head, DFlash and portable kernels compiled offline for `sm_103a` with CuTeDSL 4.8.1. This dispatch is untested on real GB300 hardware. The fixed target first requests 148 CTAs and can retry with 136 if the driver refuses the cooperative launch. GPUs with fewer than 148 SMs start on the portable path, which still uses six stages and split KV on SM100 and SM103 targets.
 
 To inspect the row-major and packed layer schedules with Warpdrive IKET traces, see [Inside a Glimmer layer](../glimmer-internals.md).
 

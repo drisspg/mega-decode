@@ -17,7 +17,7 @@ from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
-from .megakernel.device import current_device, device_capability
+from .megakernel.device import available_hardware, current_device
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
@@ -112,8 +112,9 @@ def profile(
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     device = current_device()
-    capability = device_capability(device)
-    if capability == (12, 1):  # before Qwen4 checks the compile target this default names
+    hw = available_hardware(device)
+    spark = hw is not None and hw.gb10
+    if spark:  # before Qwen4 checks the compile target this default names
         os.environ.setdefault("CUTE_DSL_ARCH", "sm_121a")
     if model != "inkling":
         for name, value in (
@@ -133,7 +134,6 @@ def profile(
             raise typer.BadParameter(
                 "--precision selects a Hub checkpoint; omit it with --checkpoint"
             )
-        spark = capability == (12, 1)
         if backend is None:
             backend = qwen4_chat.DEFAULT_BACKEND
         if max_len is None:
@@ -220,6 +220,6 @@ def profile(
         show_thinking=show_thinking,
     )
     inkling_chat.check_options(settings)
-    if settings.verify_tokens == 8 and capability == (12, 1):
+    if settings.verify_tokens == 8 and spark:
         raise typer.BadParameter("--verify-tokens 8 exceeds DGX Spark shared memory; use 2 or 4")
     return Inkling(str(checkpoint or inkling_ref.MODEL), settings, device)

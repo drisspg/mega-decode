@@ -22,7 +22,7 @@ from cutlass.memory import SmemAllocator
 
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.constants import HEAD_DIM, LOG2E
-from mega_decode.megakernel.launch import device_gpu_arch
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.multi_gemv import ldmatrix_x4, mma_bf16
 from mega_decode.megakernel.regmath import group_reduce, group_sum
 
@@ -227,6 +227,6 @@ def prefill_attend(
     # Return a view so ref.attention's transpose and flatten need no copy.
     result = q.new_empty((count, heads, dim))
     # compile_tvm_ffi passes the current PyTorch stream through the TVM-FFI environment.
-    kernel = compile_attention(device_gpu_arch(q.device))
+    kernel = compile_attention(hardware(q.device).gpu_arch)
     kernel(q, keys, values, rel_logits, sinks, int(full), result)
     return result.transpose(0, 1)

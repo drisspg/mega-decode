@@ -3,7 +3,6 @@
 import copy
 from dataclasses import replace
 from graphlib import TopologicalSorter
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,6 +11,7 @@ from transformers import MuseGlimmerForConditionalGeneration, MuseGlimmerTextMod
 from mega_decode.glimmer import chat, layer, layer_quant, mlp, ref, runner
 from mega_decode.glimmer.dflash import ReferenceDFlash
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.device import hardware
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_modelopt import save_mixed
@@ -29,19 +29,6 @@ def mixed_weights(checkpoint):  # noqa: F811
     mixed.mkdir()
     save_mixed(mixed, config, state)
     return ref.load_weights(mixed, device="cuda", mixed=True)
-
-
-@pytest.mark.parametrize("capability", [(10, 3), (12, 1)], ids=["SM103", "GB10"])
-def test_b200_kernels_stay_off_other_architectures_with_enough_sms(monkeypatch, capability):
-    """test_device_placement covers SM100 SM counts; another architecture never gets the B200
-    kernels, however many SMs it has."""
-    major, minor = capability
-    monkeypatch.setattr(
-        torch.cuda,
-        "get_device_properties",
-        lambda device: SimpleNamespace(major=major, minor=minor, multi_processor_count=152),
-    )
-    assert not layer.b200_block(ref.MuseGlimmerTextConfig(), 16, "cuda")
 
 
 def capture_layer_graph(stack: layer.Layers, x: torch.Tensor, pos: torch.Tensor):
@@ -196,13 +183,12 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
     )
     model = chat.load_chat_model(checkpoint, options, device=torch.device("cuda"))
     target = model.backend.decode.target if spec else model.backend
-    sm100 = torch.cuda.get_device_capability() == (10, 0)
-    sms = torch.cuda.get_device_properties(0).multi_processor_count
-    assert target.layers.op.split_kv == sm100
-    assert target.layers.ctas == (136 if sm100 and sms >= 148 else sms)
+    hw = hardware(model.weights.embed.device)
+    assert target.layers.op.split_kv == hw.tcgen05
+    assert target.layers.ctas == (136 if hw.b200_class else hw.sms)
     if spec:
         assert not model.drafter.layers.op.split_kv
-        assert model.drafter.layers.ctas == sms
+        assert model.drafter.layers.ctas == hw.sms
     hf = (
         MuseGlimmerForConditionalGeneration.from_pretrained(
             checkpoint, dtype=torch.bfloat16, attn_implementation="eager"

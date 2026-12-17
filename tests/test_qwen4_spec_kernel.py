@@ -34,7 +34,7 @@ def make_backends(
     draft = ref.random_weights(
         replace(cfg, layer_types=(ref.INDEXED,), ple_layers=()), seed=11, device="cuda"
     )
-    if fp8 and torch.cuda.get_device_capability() == (10, 0):
+    if fp8 and geometry.streams_fp8(draft.embed.device):
         draft = replace(draft, layers=tuple(map(fp8_layer, draft.layers)))
     h = cfg.hidden_size
     # Use nonzero checkpoint-shaped projections without another weight bank.

@@ -32,7 +32,6 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 from mega_decode.glimmer import layer_attention, layer_norm, layer_quant, ref
 from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
-from mega_decode.glimmer.packing import b200_class
 from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch
@@ -46,7 +45,7 @@ from mega_decode.megakernel.constants import (
     STAGE_BYTES,
     TILE_K,
 )
-from mega_decode.megakernel.launch import device_gpu_arch
+from mega_decode.megakernel.device import hardware, refuse_capture
 from mega_decode.megakernel.multi_gemv import dense_tile
 from mega_decode.megakernel.ring import (
     box_layout,
@@ -381,7 +380,7 @@ class LayerKernel(WarpSpecialized):
 
 def b200_block(config, tokens: int, device: torch.device | str) -> bool:
     """Dispatch only the measured 30B and assistant shapes, not smaller local checkpoints,
-    on a GPU that holds the B200 kernels' grids (``packing.b200_class``)."""
+    on a GPU that holds the B200 kernels' grids."""
     draft = isinstance(config, MuseGlimmerAssistantConfig)
     if not (
         tokens == 16
@@ -392,7 +391,7 @@ def b200_block(config, tokens: int, device: torch.device | str) -> bool:
         and config.num_key_value_heads == (8 if draft else 2)
     ):
         return False
-    return b200_class(device)
+    return hardware(device).b200_class
 
 
 def _mixed_target(config: MuseGlimmerTextConfig, packing: tuple[int, ...]) -> TargetKernel:
@@ -506,9 +505,10 @@ class Layers:
         if len(set(taps)) != len(taps) or any(not 0 <= i < len(layers) for i in taps):
             raise ValueError("Glimmer feature taps must be distinct layer indices")
         device = cache.k.device
-        self.gpu_arch = device_gpu_arch(device)
-        self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
-        split_kv = self.gpu_arch == "sm_100a" and not draft
+        hw = hardware(device)
+        self.gpu_arch = hw.gpu_arch
+        self.ctas = hw.sms
+        split_kv = hw.tcgen05 and not draft
         if self.ctas < tokens:
             raise ValueError("Glimmer requires at least one resident CTA per token")
         specialized = b200_block(config, tokens, device)
@@ -531,10 +531,10 @@ class Layers:
             )
         else:
             # Two 32-row Q/K/V/gate tiles per CTA on the large row-major target.
-            if split_kv and b200_class(device) and (nq, nkv) == (32, 2):
+            if split_kv and hw.b200_class and (nq, nkv) == (32, 2):
                 self.ctas = 136
             # GB10 has less shared memory per CTA for in-flight weight tiles.
-            stages, k_unroll = (6, 4) if self.gpu_arch == "sm_100a" else (2, 1)
+            stages, k_unroll = (6, 4) if hw.tcgen05 else (2, 1)
             self.op = LayerKernel.get_or_build(
                 h,
                 m,
@@ -632,9 +632,7 @@ class Layers:
 
     def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         if self._admitting:
-            with torch.cuda.device(x.device):
-                if torch.cuda.is_current_stream_capturing():
-                    raise RuntimeError("Warm the Glimmer target eagerly before graph capture")
+            refuse_capture(x.device, "Warm the Glimmer target eagerly before graph capture")
         features = x.new_empty((self.tokens, max(self.ntaps, 1), self.h))
         if self.mixed_ops:
             launches = {op: fn(op, arch) for fn, op, arch in self.kernels()}

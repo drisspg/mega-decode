@@ -50,6 +50,7 @@ from mega_decode.megakernel.constants import (
     STAGE_BYTES,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import reduce_tile
 from mega_decode.megakernel.regmath import (
     bf16_round,
@@ -95,7 +96,7 @@ def mixer_smem_bytes(hidden: int, rank: int) -> int:
 
 def half_stages(config, device: torch.device, limit: int, *, extra: int = 0) -> int:
     fixed = mixer_smem_bytes(config.hidden_size, config.hc_lowrank) + extra
-    return min(limit, ring_stages(fixed, None, smem_bytes=launch.device_smem_bytes(device)))
+    return min(limit, ring_stages(fixed, None, smem_bytes=hardware(device).smem_bytes))
 
 
 def half_rows(op, body_rows, *, half: int = 0) -> list[list[int]]:

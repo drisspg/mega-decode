@@ -14,9 +14,7 @@ from .test_glimmer_ref import assert_bf16_accuracy
 
 @pytest.mark.parametrize("h,taps,tokens", [(256, 2, 9), (512, 2, 2), (6656, 5, 16)])
 @torch.no_grad()
-def test_context_replay(h, taps, tokens, requires_cuda, fp32_bf16_matmul_reductions):
-    if torch.cuda.get_device_capability() not in {(10, 0), (12, 1)}:
-        pytest.skip("Glimmer requires SM100 or SM121")
+def test_context_replay(h, taps, tokens, requires_sm100_or_sm121, fp32_bf16_matmul_reductions):
     config = MuseGlimmerAssistantConfig(hidden_size=h, target_layer_ids=list(range(taps)))
     with torch.device("cuda"):
         encoder = MuseGlimmerAssistantContextProjection(config).bfloat16()

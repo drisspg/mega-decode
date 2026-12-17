@@ -28,8 +28,8 @@ from mega_decode.megakernel.act_quant import (
     nvfp4_globals,
 )
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import BLOCK_COLUMNS, NVFP4
-from mega_decode.megakernel.launch import device_gpu_arch
 from mega_decode.megakernel.regmath import bf16x8_to_f32, load_tile, red_layout
 
 
@@ -147,5 +147,5 @@ def quantize_dequantize(
     if x.data_ptr() % 16:  # contiguous views can start partway through a vector
         x = x.clone()
     # compile_tvm_ffi supplies the current PyTorch stream for x.device.
-    compile_act_quant(fmt, device_gpu_arch(x.device))(x, out, amax)
+    compile_act_quant(fmt, hardware(x.device).gpu_arch)(x, out, amax)
     return out, amax

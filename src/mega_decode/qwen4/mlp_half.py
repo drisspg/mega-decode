@@ -28,8 +28,8 @@ from mega_decode.megakernel.constants import (
     ROWS_PER_WARP,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value, reduce_tile
-from mega_decode.megakernel.launch import device_smem_bytes
 from mega_decode.megakernel.regmath import bf16_round, bf16x8_to_f32, load_tile, swiglu
 from mega_decode.megakernel.ring import load_tiles, ring_stages
 from mega_decode.megakernel.tagged import fetch, publish
@@ -447,14 +447,13 @@ class MlpHalf:
             raise ValueError("MLP half requires four streams and renormalized routing")
         if config.moe_intermediate_size != config.shared_intermediate_size:
             raise ValueError("shared and routed experts must have equal widths")
-        # Direct (GB10) FP8 routed weights bypass the ring; streamed (SM100) codes share it.
+        # Direct (GB10) FP8 routed weights bypass the ring; streamed codes share it.
         # Size the ring's stages for the device.
         fixed = common.mixer_smem_bytes(config.hidden_size, config.hc_lowrank)
         stream_fp8 = fp8 and geometry.streams_fp8(device)
         if stream_fp8:
             fixed += 4 * x_scale_count(config.hidden_size, config.moe_intermediate_size)
-        smem_bytes = device_smem_bytes(device)
-        fit = ring_stages(fixed, None, smem_bytes=smem_bytes, min_stages=1)
+        fit = ring_stages(fixed, None, smem_bytes=hardware(device).smem_bytes, min_stages=1)
         op = MlpKernel.get_or_build(
             config.hidden_size,
             config.hc_lowrank,

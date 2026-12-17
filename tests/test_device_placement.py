@@ -190,9 +190,14 @@ def test_eager_mtp_repair_launches_on_its_operands_gpu(launches):
 
 
 @pytest.fixture
+def primary() -> tuple[int, int]:
+    """Capability of GPU 0, where the tests put their operands."""
+    return (10, 0)
+
+
+@pytest.fixture
 def sms() -> int:
-    """The SM count of GPU 0, an SM100 GPU: a B200's; a test parametrizes a GB200's 152 and a smaller
-    SM100's 132."""
+    """SM count of GPU 0, a B200 by default."""
     return 148
 
 
@@ -209,12 +214,12 @@ PROCESS_TARGET = CompileTarget("cuda", configured_arch="sm_90a", capability=(9, 
 
 
 @pytest.fixture
-def gpus_apart(monkeypatch, sms, others):
-    """GPU 0, which holds the tests' operands, an SM100 GPU with ``sms`` SMs (a B200 by default),
+def gpus_apart(monkeypatch, primary, sms, others, isolated_hardware):
+    """GPU 0, which holds the tests' operands, with ``sms`` SMs (a B200 by default),
     and every other GPU, including the current one an index-less "cuda" names, of capability
     ``others``: a 24-SM GB10 (SM121) unless a test asks for SM100, so asking the wrong GPU
     changes a compile target, a launch grid and Glimmer's B200 dispatch. The CUDA queries and
-    Warpdrive's launch arguments are stubbed, so ``launch.device_gpu_arch`` and ``Launch`` run;
+    Warpdrive's launch arguments are stubbed, so ``hardware`` and ``Launch`` run;
     returns the devices asked about. Warpdrive's process target and CuTeDSL's target are SM90's,
     which no GPU here has, so code that compiles for either rather than for its operands'
     architecture shows."""
@@ -229,7 +234,7 @@ def gpus_apart(monkeypatch, sms, others):
         return torch.cuda.current_device() if device.index is None else device.index
 
     def capability(device):
-        return (10, 0) if ordinal(device) == 0 else others
+        return primary if ordinal(device) == 0 else others
 
     def properties(device):
         major, minor = capability(device)
@@ -318,7 +323,7 @@ def test_eager_glimmer_heads_and_unpacking_launch_on_their_operands_gpu(launches
 def compiler(monkeypatch):
     """``compiler(calls)`` runs the cold bodies of Glimmer's and Inkling's compile calls
     ``(fn, op, gpu_arch, ...)`` and returns each kernel and target that reaches Warpdrive's
-    compiler. A compile that names no target records sm_121a, a sentinel for the omitted
+    compiler. A compile that names no target records sm_90a, a sentinel for the omitted
     argument; real Warpdrive would compile for CuTeDSL's default in process and for Warpdrive's
     target in its workers, both ``gpus_apart``' SM90. A compile that reaches CuTeDSL without
     the recorder, through a compiler bound before the test (a parameter's default), fails."""
@@ -326,7 +331,7 @@ def compiler(monkeypatch):
 
     compiled, compilers = [], set()
 
-    def compile_tvm_ffi(op, *args, gpu_arch="sm_121a", **kwargs):
+    def compile_tvm_ffi(op, *args, gpu_arch="sm_90a", **kwargs):
         compiled.append((type(op).__name__, gpu_arch))
         return lambda *_: None
 
@@ -403,21 +408,22 @@ def glimmer_target_layer(packed: bool = True):
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize(
-    "sms, kernels, stages",
+    "primary, sms, arch, packed_grid, portable",
     [
-        (148, ["TargetKernel", "DraftKernel", "ContextKernel"], 6),
-        (152, ["TargetKernel", "DraftKernel", "ContextKernel"], 6),
-        (132, ["LayerKernel", "LayerKernel", "Projection"], 2),
+        ((10, 0), 148, "sm_100a", True, (136, 6, 4, True)),
+        ((10, 0), 152, "sm_100a", True, (136, 6, 4, True)),
+        ((10, 0), 147, "sm_100a", False, (147, 6, 4, True)),
+        ((10, 3), 152, "sm_103a", True, (136, 6, 4, True)),
+        ((10, 3), 136, "sm_103a", False, (136, 6, 4, True)),
+        ((12, 1), 24, "sm_121a", False, (24, 2, 1, False)),
     ],
-    ids=["B200", "GB200", "smaller-SM100"],
+    ids=["B200", "GB200", "smaller-SM100", "GB300", "smaller-SM103", "GB10"],
 )
 def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
-    launches, gpus_apart, sms, kernels, stages, compiler
+    launches, gpus_apart, primary, sms, arch, packed_grid, portable, compiler
 ):
-    """The target's packing, its layers, the assistant's layers, its context projection and its
-    K/V commit each check their cache's or weights' GPU for a B200 and allocate there, not on the
-    current GPU, and the kernels compile for that GPU's architecture. A 152-SM GB200 holds the
-    B200 kernels' grids too; an SM100 GPU with fewer than 148 SMs gets the portable kernels."""
+    """The full block needs the widest grid. Shorter blocks always use the portable layer,
+    whose pipeline and K/V split depend on the architecture even below that grid size."""
     assistant = MuseGlimmerAssistantConfig()
     with torch.device("meta"):
         model = MuseGlimmerAssistantModel._from_config(assistant, dtype=torch.bfloat16)
@@ -425,6 +431,7 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
         with on_gpu1():
             packed = glimmer_layer.b200_block(glimmer_ref.MuseGlimmerTextConfig(), 16, GPU0)
         target = glimmer_target_layer(packed)
+        row_major = glimmer_target_layer(False)
         model.to_empty(device=GPU0)
         draft_cache = glimmer_ref.Cache.empty(assistant, 64, device=GPU0)
         with on_gpu1():
@@ -432,10 +439,22 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
             draft = glimmer_layer.Layers(assistant, model.layers, draft_cache, 16)
             context = glimmer_mlp.CommitContext(model.encoder, 16)
             commit = commit_kv.CommitKV(model, draft_cache, 16)
-            compiled = compiler([*layers.kernels(), *draft.kernels(), *context.kernels()])
-    assert [type(op).__name__ for op in (layers.op, draft.op, context.op)] == kernels
-    assert compiled == [(kernel, "sm_100a") for kernel in kernels]
-    assert packed == (sms >= 148) and commit.stages == stages
+            short = glimmer_layer.Layers(*row_major, 1)
+            compiled = compiler(
+                [*layers.kernels(), *draft.kernels(), *context.kernels(), *short.kernels()]
+            )
+    assert packed == packed_grid
+    assert (short.ctas, short.op.w.n, short.op.k_unroll, short.op.split_kv) == portable
+    if packed_grid:
+        kernels = ["TargetKernel", "DraftKernel", "ContextKernel"]
+        grid, stages = (148, 144, sms), (10, 7, 6, 6)
+    else:
+        kernels = ["LayerKernel", "LayerKernel", "Projection"]
+        grid, stages = (sms, sms, sms), (short.op.w.n, short.op.w.n, 2, 2)
+    assert (layers.ctas, draft.ctas, context.ctas) == grid
+    assert (layers.op.w.n, draft.op.w.n, context.op.w.n, commit.stages) == stages
+    assert compiled == [(kernel, arch) for kernel in [*kernels, "LayerKernel"]]
+    assert not draft.op.split_kv
     assert gpus_apart and set(gpus_apart) == {GPU0}
     assert {"state", "freq", "scratch[0]"} <= held_tensors(layers).keys()
     assert {"state", "out"} <= held_tensors(context).keys()
@@ -794,7 +813,18 @@ def misplaced(*owners) -> dict[str, torch.device]:
 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
-def test_inkling_runners_allocate_and_compile_for_their_weights_gpu(launches, gpus_apart):
+@pytest.mark.parametrize(
+    "primary, sms, arch, native, stages",
+    [
+        ((10, 0), 148, "sm_100a", True, (12, 6)),
+        ((10, 3), 152, "sm_103a", True, (12, 6)),
+        ((10, 7), 160, "sm_107a", True, (12, 6)),
+        ((12, 1), 24, "sm_121a", False, (5, 4)),
+    ],
+)
+def test_inkling_runners_allocate_and_compile_for_their_weights_gpu(
+    launches, gpus_apart, primary, sms, arch, native, stages
+):
     """With GPU 1 current, the visit, message and head runners of weights on GPU 0 target GPU
     0's architecture and build their launches, buffers and placeholders there."""
     from .test_inkling_megakernel_visit import random_core_layer
@@ -817,11 +847,13 @@ def test_inkling_runners_allocate_and_compile_for_their_weights_gpu(launches, gp
         )
         with on_gpu1():
             visit = inkling_megakernel.InklingVisitMegakernel(
-                config, (layer,), args={id(layer): args}
+                config, (layer,), args={id(layer): args}, tcgen05=native
             )
             msg = inkling_megakernel.InklingMsgMegakernel(config, gates)
             head = inkling_megakernel.InklingHeadMegakernel(weights, tokens=4)
-    assert [runner.gpu_arch for runner in (visit, msg, head)] == ["sm_100a"] * 3
+    assert [runner.gpu_arch for runner in (visit, msg, head)] == [arch] * 3
+    assert {launch.max_ctas for launch in visit.launches.values()} == {sms}
+    assert (msg.launch.op.stages, head.launch.op.stages) == stages
     assert {"no_embed[0]", "no_gates[0]"} <= held_tensors(visit).keys()
     assert {"launch.table", "launch.scratch"} <= held_tensors(msg).keys()
     assert misplaced(visit, msg, head) == {}
@@ -896,6 +928,25 @@ def test_the_dspark_drafter_allocates_launches_and_compiles_on_its_weights_gpu(
     assert targets == ["sm_100a"] * 3
     assert operands == [{GPU0}] * 3  # commit's context launch, then the backbone and head
     assert gpus_apart and set(gpus_apart) == {GPU0}
+
+
+@pytest.mark.parametrize(
+    "capability, stream_fp8, stages",
+    [((10, 0), True, (8, 8, 8)), ((10, 3), True, (8, 8, 8)), ((12, 1), False, (6, 4, 4))],
+)
+def test_qwen4_compile_budgets(fake_gpu, capability, stream_fp8, stages):
+    from mega_decode.qwen4 import common, geometry, head_kernel, tma_block_common
+
+    fake_gpu(capability)
+    config = qwen4_ref.Qwen4Config()
+    geometry.check_device(GPU0)
+    assert geometry.streams_fp8(GPU0) == stream_fp8
+    fixed = tma_block_common.input_bytes(4, config.hidden_size, 512)
+    assert (
+        head_kernel.row_stages(config.hidden_size, GPU0),
+        common.half_stages(config, GPU0, limit=8),
+        tma_block_common.block_stages(GPU0, fixed),
+    ) == stages
 
 
 @pytest.fixture

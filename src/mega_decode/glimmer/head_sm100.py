@@ -39,7 +39,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from mega_decode.glimmer import ref
 from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
 from mega_decode.megakernel.constants import EVICT_FIRST
-from mega_decode.megakernel.launch import device_gpu_arch
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
@@ -350,8 +350,9 @@ class VocabHead:
 
     def __init__(self, head: NVFP4, config: ref.MuseGlimmerTextConfig | None = None):
         device = self.device = head.weight.device
-        self.arch = device_gpu_arch(device)
-        self.ctas = torch.cuda.get_device_properties(device).multi_processor_count
+        hw = hardware(device)
+        self.arch = hw.gpu_arch
+        self.ctas = hw.sms
         self.ops = tuple(
             HeadKernel.get_or_build(self.ctas, greedy, alias_check="strict")
             for greedy in (False, True)

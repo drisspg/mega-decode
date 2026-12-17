@@ -6,6 +6,8 @@ stage), and the head's drafts. The checkpoint's drafter runs in
 ``test_inkling_spec``'s ``megakernel-spec`` chat test.
 """
 
+from dataclasses import replace
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -217,13 +219,14 @@ def test_head_matches_torch(weights):
 
 
 @torch.no_grad()
-def test_spark_checkpoint_shape_drafts(monkeypatch):
+def test_spark_checkpoint_shape_drafts(monkeypatch, gpu_hardware):
     """Check production-shape backbone states and drafts under Spark's shared-memory limit."""
-    if torch.cuda.get_device_capability() != (12, 1):
+    if not gpu_hardware.gb10:
         # Also exercise the low-memory path in B200 CI; leave native Spark discovery intact.
         # Patch the imported module, not a dotted path: a test on the same worker that reimports
         # attn_gym.warpdrive leaves the fresh package without this subpackage attribute.
-        monkeypatch.setattr(draft, "device_smem_bytes", lambda device: 99 * 1024)
+        spark_budget = replace(gpu_hardware, smem_bytes=99 * 1024)
+        monkeypatch.setattr(draft, "hardware", lambda device: spark_budget)
         # B200 has more CTAs and therefore fewer vocabulary tiles per CTA. Reserve at
         # least Spark's 131 slots to exercise the global BASE path with the real B200 grid.
         build = DraftHeadKernel.get_or_build

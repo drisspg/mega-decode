@@ -24,8 +24,8 @@ from mega_decode.megakernel.constants import (
     ROWS_PER_WARP,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import BLOCK_COLUMNS, BLOCKS, LANE_WORDS, MXFP8
-from mega_decode.megakernel.launch import device_gpu_arch
 from mega_decode.megakernel.quant_gemv import (
     mx_scale,
     mxfp8_bf16x8,
@@ -141,6 +141,6 @@ def unpack_block_values(
     weight = _words(packed.weight, 4 * n).view(packed.experts, packed.rows, -1, n)
     scale = _words(packed.scale, 4).view(packed.scale.shape[:-1])
     # Warpdrive supplies the current PyTorch stream through the TVM-FFI environment.
-    compiled = compile_block_values(packed.format, device_gpu_arch(device))
+    compiled = compile_block_values(packed.format, hardware(device).gpu_arch)
     compiled(weight, scale, owners, out.view(torch.int32).unflatten(-1, (-1, 4)))
     return out

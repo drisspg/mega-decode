@@ -11,7 +11,6 @@ from cutlass import Int32, cute
 
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
-from mega_decode.megakernel.launch import device_gpu_arch
 
 CTAS = 48
 ROUNDS = 17
@@ -83,11 +82,9 @@ def compile_probe(gpu_arch: str, words: int = 1):
 
 
 @pytest.mark.parametrize("grouped", [False, True])
-def test_grid_sync_scratch_reuse_and_replay(requires_cuda, grouped):
-    if torch.cuda.get_device_capability() not in ((10, 0), (12, 1)):
-        pytest.skip("Glimmer requires SM100 or SM121")
+def test_grid_sync_scratch_reuse_and_replay(requires_sm100_or_sm121, grouped):
     words = CTAS // COHORT_SIZE * COUNTER_STRIDE if grouped else 1
-    kernel = compile_probe(device_gpu_arch("cuda"), words)
+    kernel = compile_probe(requires_sm100_or_sm121.gpu_arch, words)
     state = torch.zeros(words, device="cuda", dtype=torch.int32)
     if grouped:
         # Exercise wraparound while the two sides of a phase are polling.

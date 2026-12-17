@@ -4,25 +4,9 @@ dependency chain's state (``Launch``), and reading tagged scratch."""
 from collections.abc import Iterable
 
 import torch
-from attn_gym.warpdrive import compat
 
-from .constants import SMEM_BYTES
 from .table import layout_static
 from .tagged import scratch_offsets
-
-
-def device_gpu_arch(device: torch.device | str) -> str:
-    """CuTeDSL compile target of a TMA runner's device, not the ambient CUDA device."""
-    major, minor = torch.cuda.get_device_capability(device)
-    gpu_arch = f"sm_{major}{minor}a"
-    if gpu_arch not in compat.Arch.__members__:
-        raise ValueError(f"CuTeDSL {compat.CUTEDSL_VERSION} cannot target {gpu_arch} on {device}")
-    return gpu_arch
-
-
-def device_smem_bytes(device: torch.device | str) -> int:
-    """Per-block opt-in shared memory, capped at the budget used to size the kernels."""
-    return min(torch.cuda.get_device_properties(device).shared_memory_per_block_optin, SMEM_BYTES)
 
 
 def deal(rows: list[list[int]], ctas: int) -> list[list[list[int]]]:

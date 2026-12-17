@@ -121,7 +121,7 @@ def to_meta(value):
 
 
 def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
-    sm100 = arch == "sm_100a"
+    sm100 = arch in ("sm_100a", "sm_103a")
     c = qwen4_ref.Qwen4Config(layer_types=(qwen4_ref.LINEAR, qwen4_ref.INDEXED), ple_layers=(0,))
     length = 524288 if sm100 else 32768
     cache = qwen4_ref.Qwen4Cache.empty(c, length, device=META)
@@ -261,6 +261,7 @@ def kernels(
 ) -> dict[str, tuple | TritonBuild]:
     major, minor, sms, smem = {
         "sm_100a": (10, 0, 152, 232448),
+        "sm_103a": (10, 3, 148, 232448),
         "sm_121a": (12, 1, 48, 101376),
     }[arch]
     props = SimpleNamespace(

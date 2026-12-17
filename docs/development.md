@@ -19,7 +19,7 @@ uv run --locked python -m tools.verify host                            # lockfil
 uv run --locked python -m tools.verify device --transformers-src DIR   # all GPU tests on one reserved SM100 GPU
 ```
 
-- **Hardware:** Fused Qwen4 tests run on SM100 or GB10; some staged tests require SM100. Only skips for other hardware (GB10, a B200-class GPU with 148+ SMs, or a second GPU) are allowed under `device`.
+- **Hardware:** Fused Qwen4 tests run on SM100, SM103 or GB10; some staged tests require SM100. Only skips for other hardware (GB10, a B200-class GPU with 148+ SMs, or a second GPU) are allowed under `device`.
 - **Test prerequisites:** Full `host` and `device` runs require each family's tokenizer and chat template in the local Hugging Face cache. Qwen4 Hugging Face parity tests require Transformers `src` at revision `cff9901b` (`--transformers-src`; optional for `host`, required for a full `device` run). CLI tests need neither, nor real weights.
 - **Real-checkpoint smoke tests:** Run `uv run --locked python -m tools.verify real --model qwen4` (default) or `--model inkling`. For Glimmer, run `uv run --locked mega-decode --model glimmer pi --no-tools 'What is the capital of France?'`.
 
@@ -38,6 +38,8 @@ uv run --locked python -m tools.verify ptx agent_space/after.json --compare agen
 ```
 
 Each manifest maps `architecture/family/specialization` to SHA-256 of the raw PTX, including any trailing NULs. The comparison prints counts, names changed, added and removed kernels, and exits 1 on any difference. Use the same `--family`, `--arch` or `--no-triton` filters on both sides for a narrower check. `--workers` bounds parallel CPU compiles. Keep generated files outside version control.
+
+By default the tool compiles for `sm_100a` (152 SMs) and `sm_121a` (GB10). Pass `--arch sm_103a` to compile the same datacenter matrix as SM100 for SM103 (GB300, 148 SMs) instead. This checks compiler output, not execution on GB300.
 
 The [matrix](../tools/verify/ptx_cases.py) runs the backends' `kernels()` inventories on synthetic weights. It retains production widths because the HF parity fixtures' small head dimensions cannot run these kernels. Entries are distinct compiles, not launches: runtime-only grids and token counts share a hash. The current tool and fixtures drive both snapshots, so the selected revision must have compatible host APIs.
 

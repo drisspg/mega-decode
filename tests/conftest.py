@@ -37,6 +37,9 @@ for package, init in (
             f"tests import {package.__name__} from {package.__file__}, not {ROOT / init}"
         )
 
+# Import submodules only after checking which checkout supplied the package.
+from mega_decode.megakernel.device import Hardware, _indexed_hardware, current_device, hardware
+
 # Keep Hugging Face's reference models eager: Hub kernels would replace the layers the parity
 # tests compare against, and Transformers cff9901b loads no model without the kernels package.
 os.environ["USE_HUB_KERNELS"] = "0"
@@ -148,7 +151,15 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
 
 @pytest.fixture
-def gpus(monkeypatch):
+def isolated_hardware():
+    """Do not share cached properties between real and simulated GPUs at the same index."""
+    _indexed_hardware.cache_clear()
+    yield
+    _indexed_hardware.cache_clear()
+
+
+@pytest.fixture
+def gpus(monkeypatch, isolated_hardware):
     """``gpus(capabilities, current)`` reports GPUs of the given compute capabilities by
     ordinal, ``current`` selected, without CUDA, in a process started without CUTE_DSL_ARCH:
     CuTeDSL's target and Warpdrive's process target are detected from them, and forgotten
@@ -158,14 +169,23 @@ def gpus(monkeypatch):
     from cutlass.cutlass_dsl import CuTeDSL
 
     def install(capabilities: dict[int, tuple[int, int]], current: int = 0) -> None:
+        _indexed_hardware.cache_clear()
+
         def capability(device=None):
-            if device is None:
-                return capabilities[current]
-            return capabilities[device if isinstance(device, int) else torch.device(device).index]
+            index = (
+                device if device is None or isinstance(device, int) else torch.device(device).index
+            )
+            return capabilities[current if index is None else index]
 
         def properties(device):
             major, minor = capability(device)
-            return SimpleNamespace(major=major, minor=minor, name="GPU", multi_processor_count=1)
+            return SimpleNamespace(
+                major=major,
+                minor=minor,
+                name="GPU",
+                multi_processor_count=1,
+                shared_memory_per_block_optin=101376 if major == 12 else 232448,
+            )
 
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
         monkeypatch.setattr(torch.cuda, "device_count", lambda: len(capabilities))
@@ -281,27 +301,30 @@ def requires_cuda() -> None:
 def requires_qwen4_gpu(requires_cuda) -> None:
     from mega_decode.qwen4 import geometry
 
-    if not geometry.runs_on(torch.device("cuda")):
-        pytest.skip("Qwen4 kernels require SM100 or SM121")
+    if not geometry.runs_on(current_device()):
+        pytest.skip("Qwen4 kernels require SM100, SM103 or SM121")
 
 
 @pytest.fixture(scope="session")
-def requires_sm100(requires_cuda) -> None:
-    if torch.cuda.get_device_capability() != (10, 0):
+def gpu_hardware(requires_cuda) -> Hardware:
+    return hardware(current_device())
+
+
+@pytest.fixture(scope="session")
+def requires_sm100(gpu_hardware) -> None:
+    if gpu_hardware.capability != (10, 0):
         pytest.skip("requires an SM100 GPU")
 
 
 @pytest.fixture(scope="session")
-def requires_gb10(requires_cuda) -> None:
-    if torch.cuda.get_device_capability() != (12, 1):
+def requires_gb10(gpu_hardware) -> None:
+    if not gpu_hardware.gb10:
         pytest.skip(GB10_ONLY)
 
 
 @pytest.fixture(scope="session")
-def requires_b200(requires_sm100) -> None:
-    from mega_decode.glimmer.packing import b200_class
-
-    if not b200_class("cuda"):
+def requires_b200(gpu_hardware) -> None:
+    if not gpu_hardware.b200_class:
         pytest.skip(B200_ONLY)
 
 
@@ -311,23 +334,17 @@ def requires_two_gpus(requires_cuda) -> None:
         pytest.skip(TWO_GPUS)
 
 
-def native_expert_target() -> bool:
-    from mega_decode.inkling.megakernel import supports_tcgen05
-
-    major, minor = torch.cuda.get_device_capability()
-    return supports_tcgen05(f"sm_{major}{minor}a")
+@pytest.fixture(scope="session")
+def requires_blackwell(gpu_hardware) -> None:
+    if not gpu_hardware.tcgen05:
+        pytest.skip("requires datacenter Blackwell")
 
 
 @pytest.fixture(scope="session")
-def requires_blackwell(requires_cuda) -> None:
-    if not native_expert_target():
-        pytest.skip("needs an Inkling tcgen05 target")
-
-
-@pytest.fixture(scope="session")
-def requires_sm100_or_sm121(requires_cuda) -> None:
-    if torch.cuda.get_device_capability() != (12, 1) and not native_expert_target():
-        pytest.skip("needs an Inkling tcgen05 target or SM121")
+def requires_sm100_or_sm121(gpu_hardware) -> Hardware:
+    if not (gpu_hardware.tcgen05 or gpu_hardware.gb10):
+        pytest.skip("requires datacenter Blackwell or GB10")
+    return gpu_hardware
 
 
 @pytest.fixture(scope="module")
@@ -351,7 +368,7 @@ def tiny_drafter_dir(tmp_path_factory):
 
 
 @pytest.fixture
-def seed_torch(requires_sm100) -> None:
+def seed_torch(requires_blackwell) -> None:
     torch.manual_seed(0)
 
 

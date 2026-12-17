@@ -6,6 +6,7 @@
 
 Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU** (such as B200 or GB200). The fused kernels use hardware features specific to these GPUs, and even the reference backends require CUDA.
 
+- All three families also accept **SM103** (GB300) and use the SM100 schedules with an `sm_103a` compile target. This dispatch is untested on real GB300 hardware.
 - All three models support text and tool calls, not images or video.
 - A model loads on the GPU current at launch, so pick one with `CUDA_VISIBLE_DEVICES`. Qwen4 refuses to start if the visible GPUs mix architectures.
 - Weights, KV cache, and workspace must fit in GPU memory together. Use `--max-len` to save memory when you don't need the full default context.
@@ -14,7 +15,7 @@ Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU**
 | --- | --- | --- | --- | --- |
 | [Inkling 2 Mini](models/inkling.md) | `inkling` *(default)* | `inkling-2-mini` | 131,072 | 131,072 |
 | [Muse Glimmer 30B](models/glimmer.md) | `glimmer` | `muse-glimmer-30b` | 131,072 | 131,072 |
-| [Qwen4-35B-A3B](models/qwen4.md) | `qwen4` | `qwen4-35b-a3b` | 32,768 (Spark) / 524,288 (SM100) | 131,072 |
+| [Qwen4-35B-A3B](models/qwen4.md) | `qwen4` | `qwen4-35b-a3b` | 32,768 (Spark) / 524,288 (SM100/103) | 131,072 |
 
 These defaults apply to the built-in Hub checkpoints.
 

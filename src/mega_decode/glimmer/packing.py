@@ -4,14 +4,6 @@ import torch
 import triton
 import triton.language as tl
 
-B200_SMS = 148  # The packed target's grid, one CTA per SM, the widest B200 kernel grid
-
-
-def b200_class(device: torch.device | str) -> bool:
-    """An SM100 GPU that holds the B200 kernels' fixed grids: a B200, or a 152-SM GB200."""
-    props = torch.cuda.get_device_properties(device)
-    return (props.major, props.minor) == (10, 0) and props.multi_processor_count >= B200_SMS
-
 
 def packed_shape(rows: int, cols: int) -> tuple[int, int, int, int]:
     """Physical BF16 shape of a Glimmer B200 projection in 64-row, 256-column tiles."""

@@ -26,6 +26,7 @@ from typing import Protocol, runtime_checkable
 
 import torch
 
+from .device import refuse_capture
 from .sampling import (
     GREEDY,
     Sampling,
@@ -214,10 +215,7 @@ class SpecStep:
         sampling: Sampling = GREEDY,
     ) -> None:
         if self.offsets is None:
-            if pos.is_cuda:
-                with torch.cuda.device(pos.device):
-                    if torch.cuda.is_current_stream_capturing():
-                        raise RuntimeError("Run a speculative step eagerly before graph capture")
+            refuse_capture(pos.device, "Run a speculative step eagerly before graph capture")
             self.offsets = torch.arange(1, self.tokens_per_step + 1, device=pos.device)
         offsets = self.offsets
         positions = pos.reshape(1) + offsets

@@ -28,8 +28,8 @@ from mega_decode.megakernel.code_prefetch import (
 
 
 @pytest.fixture
-def prefetch_capability(requires_cuda) -> tuple[int, int]:
-    capability = torch.cuda.get_device_capability()
+def prefetch_capability(gpu_hardware) -> tuple[int, int]:
+    capability = gpu_hardware.capability
     if capability < (8, 0):
         pytest.skip("code prefetch requires SM80+")
     return capability

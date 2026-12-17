@@ -34,8 +34,8 @@ from mega_decode.megakernel.constants import (
     STAGE_BYTES,
     TILE_K,
 )
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
-from mega_decode.megakernel.launch import device_smem_bytes
 from mega_decode.megakernel.ring import (
     load_tiles,
     ring_stages,
@@ -135,7 +135,7 @@ def compile_rows(op: RowKernel):
 
 
 def row_stages(cols: int, device: torch.device) -> int:
-    fit = ring_stages(0, None, smem_bytes=device_smem_bytes(device), min_stages=1)
+    fit = ring_stages(0, None, smem_bytes=hardware(device).smem_bytes, min_stages=1)
     return min(fit, cols // TILE_K)
 
 

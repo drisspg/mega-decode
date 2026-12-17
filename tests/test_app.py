@@ -61,8 +61,14 @@ def test_qwen4_without_a_gpu_reports_it_before_loading(monkeypatch):
     monkeypatch.setattr(torch.cuda, "current_device", no_gpu)
     with pytest.raises(typer.BadParameter, match="no CUDA GPU"):
         profile("qwen4", temperature=0.0)
-    with pytest.raises(typer.BadParameter, match="Glimmer requires SM100 or SM121"):
+    with pytest.raises(typer.BadParameter, match="Glimmer requires SM100, SM103 or SM121"):
         profile("glimmer")
+
+
+@pytest.mark.parametrize("model", ["glimmer", "qwen4", "inkling"])
+def test_gb300_admits_the_speculative_backend(fake_gpu, model):
+    fake_gpu((10, 3))
+    assert profile(model, temperature=0.0).settings.backend == "megakernel-spec"
 
 
 @pytest.fixture
@@ -194,7 +200,8 @@ def capability(device=None):
 
 torch.cuda.get_device_capability = capability
 torch.cuda.get_device_properties = lambda device=None: SimpleNamespace(
-    major=capability(device)[0], minor=capability(device)[1], name="GPU", multi_processor_count=1
+    major=capability(device)[0], minor=capability(device)[1], name="GPU", multi_processor_count=1,
+    shared_memory_per_block_optin=232448,
 )
 env_manager.get_compute_capability_major_minor = lambda device_id=0: tuple(capabilities[device_id])
 try:

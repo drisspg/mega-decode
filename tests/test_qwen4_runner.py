@@ -30,12 +30,10 @@ pytestmark = pytest.mark.usefixtures("requires_qwen4_gpu")
     ],
     ids=["default", "staged", "torch-stages", "halves", "visit", "mixed-layers"],
 )
-def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compiles):
+def test_step_matches_greedy_and_rewinds(layer_mode, kernel_stages, record_compiles, gpu_hardware):
     config = ref.KERNEL_TEST_CONFIG
     weights = ref.random_weights(config, seed=0, device="cuda")
-    if torch.cuda.get_device_capability() == (12, 1) and (
-        layer_mode not in (None, "halves") or kernel_stages is not None
-    ):
+    if gpu_hardware.gb10 and (layer_mode not in (None, "halves") or kernel_stages is not None):
         pytest.skip("only fused halves run on GB10")
     baseline, eager, graphed = (ref.Qwen4Cache.empty(config, 64, device="cuda") for _ in range(3))
     decoder, replay_decoder = (

@@ -7,7 +7,7 @@ import torch
 import typer
 
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.device import device_capability
+from mega_decode.megakernel.device import available_hardware
 from mega_decode.megakernel.spec import SpecStep
 
 from . import serve
@@ -36,8 +36,9 @@ def check_options(options: driver.ChatOptions, *, device: torch.device) -> None:
         raise typer.BadParameter("Glimmer requires megakernel or megakernel-spec")
     elif options.verify_tokens is not None:
         raise typer.BadParameter("--verify-tokens requires megakernel-spec")
-    if device_capability(device) not in {(10, 0), (12, 1)}:
-        raise typer.BadParameter("Glimmer requires SM100 or SM121 (DGX Spark)")
+    hw = available_hardware(device)
+    if hw is None or not (hw.tcgen05 or hw.gb10):
+        raise typer.BadParameter("Glimmer requires SM100, SM103 or SM121 (DGX Spark)")
 
 
 def checkpoint_dir(

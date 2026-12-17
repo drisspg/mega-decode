@@ -726,14 +726,9 @@ def test_grouped_experts_keep_bf16_additions_in_expert_order(weights, grouped):
 
 
 @torch.no_grad()
-def test_fast_greedy_decode_matches_oracle_and_graph_replay(requires_cuda):
+def test_fast_greedy_decode_matches_oracle_and_graph_replay(requires_sm100_or_sm121):
     """Replay two steps at changing positions across a wrap of both persistent rings."""
-    if torch.cuda.get_device_capability() == (12, 1):
-        backend = chat.Spark
-    elif torch.cuda.get_device_capability() == (10, 0):
-        backend = chat.Torch
-    else:
-        pytest.skip("requires SM100 or SM121")
+    backend = chat.Spark if requires_sm100_or_sm121.gb10 else chat.Torch
     weights = tiny_weights()
     config = weights.config
     oracle, eager, captured = (ref.Qwen4Cache.empty(config, 64, device="cuda") for _ in range(3))

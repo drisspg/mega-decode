@@ -72,10 +72,12 @@ CASES = [
     ],
 )
 @torch.no_grad()
-def test_block_visit_random_weights(request, native, tokens, layer, blocks, positions, checked):
+def test_block_visit_random_weights(
+    request, native, tokens, layer, blocks, positions, checked, gpu_hardware
+):
     if native:
         request.getfixturevalue("requires_blackwell")
-    if tokens == 8 and CONFIG.is_full(layer) and torch.cuda.get_device_capability() == (12, 1):
+    if tokens == 8 and CONFIG.is_full(layer) and gpu_hardware.gb10:
         pytest.skip("8 tokens' input rows exceed GB10 shared memory on full layers")
     w = random_layer(CONFIG, layer, seed=layer)
     quantized, dense = with_quantized_experts(

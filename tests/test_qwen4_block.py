@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from mega_decode.qwen4 import fp8_experts, ref
+from mega_decode.qwen4 import fp8_experts, geometry, ref
 from mega_decode.qwen4.block import BlockTarget
 
 from .qwen4_tiny import compare_logits, fp8_layer, fp32_copy
@@ -23,8 +23,8 @@ def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, packed
     weights = ref.random_weights(c, seed=24, device="cuda")
     kernels = ref.REFERENCE
     if packed:
-        if torch.cuda.get_device_capability() != (10, 0):
-            pytest.skip("W8A8 verification is specific to SM100")
+        if not geometry.streams_fp8(weights.embed.device):
+            pytest.skip("W8A8 verification is specific to datacenter Blackwell")
         weights = replace(weights, layers=tuple(fp8_layer(layer) for layer in weights.layers))
         kernels = fp8_experts.KERNELS
     first = ref.CONV_RING - 1

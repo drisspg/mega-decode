@@ -1,7 +1,7 @@
 """Qwen4-35B-A3B text chat. The production megakernels replay short prompts; longer prompts
 and the developer backends use token-batched prefill. Decode backends:
 
-- ``megakernel`` (SM100 and GB10): cooperative layer fusion over the oracle's
+- ``megakernel`` (SM100, SM103 and GB10): cooperative layer fusion over the oracle's
   position-indexed caches in CUDA graphs. ``visit`` forces one cooperative launch per layer;
   ``staged`` runs the same model with stream-ordered stage kernels. Their GEMV reductions
   can produce different greedy tokens from torch on close logits;
@@ -11,8 +11,8 @@ and the developer backends use token-batched prefill. Decode backends:
 - ``spec-torch``: speculative decoding with the checkpoint's MTP head, a captured torch
   verify block (``--verify-tokens``) and device-side acceptance.
   Like ``torch`` it requires SM90–SM110. Near ties may round differently than in one-token decode;
-- ``megakernel-spec`` (default): sampled or greedy block verification on SM100 and GB10, one MTP
-  draft/verify/accept step per graph replay. ``--draft-vocab`` restricts MTP to a JSON array of IDs;
+- ``megakernel-spec`` (default): sampled or greedy block verification on SM100, SM103 and GB10,
+  one MTP draft/verify/accept step per graph replay. ``--draft-vocab`` restricts MTP to a JSON array of IDs;
   verification always uses the full vocabulary. Like ``spec-torch``, its greedy decisions
   are in block-forward rounding;
 - ``reference``: eager oracle steps (a host sync per step).
@@ -34,7 +34,12 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
-from mega_decode.megakernel.device import capture_graph, current_device, device_capability
+from mega_decode.megakernel.device import (
+    available_hardware,
+    capture_graph,
+    current_device,
+    hardware,
+)
 from mega_decode.megakernel.spec import SpecStep
 from mega_decode.qwen4 import compile_check, fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
@@ -48,9 +53,7 @@ class Reference:
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache):
         self.weights, self.cache = weights, cache
-        self.gb10 = weights.embed.is_cuda and torch.cuda.get_device_capability(
-            weights.embed.device
-        ) == (12, 1)
+        self.gb10 = weights.embed.is_cuda and hardware(weights.embed.device).gb10
 
     def kernels(self) -> list[tuple]:
         return []
@@ -77,11 +80,8 @@ class Reference:
 
 
 def check_grouped_mm(device: torch.device) -> None:
-    if not (
-        device.type == "cuda"
-        and torch.cuda.is_available()
-        and 9 <= torch.cuda.get_device_capability(device)[0] <= 11
-    ):
+    hw = available_hardware(device)
+    if hw is None or not 9 <= hw.capability[0] <= 11:
         raise ValueError("the torch backend's grouped_mm is capturable on SM90-SM110 only")
 
 
@@ -387,14 +387,17 @@ def check_options(
         try:
             geometry.check_capacity(max_len, group)
             geometry.check_device(device)
-            if backend in {"visit", "staged"} and device_capability(device) != (10, 0):
-                raise ValueError(f"{backend} requires SM100")
+            if backend in {"visit", "staged"} and not hardware(device).tcgen05:
+                raise ValueError(f"{backend} requires SM100 or SM103")
         except ValueError as error:
             raise typer.BadParameter(str(error)) from error
-    elif backend == "spark" and device_capability(device) != (12, 1):
-        raise typer.BadParameter("the spark backend requires a GB10 GPU (SM121)")
-    elif max_len % group:
-        raise typer.BadParameter(f"--max-len must be a multiple of {group}")
+    else:
+        if backend == "spark":
+            hw = available_hardware(device)
+            if hw is None or not hw.gb10:
+                raise typer.BadParameter("the spark backend requires a GB10 GPU (SM121)")
+        if max_len % group:
+            raise typer.BadParameter(f"--max-len must be a multiple of {group}")
     # Explicit greedy (or a complete sampling policy) needs no Hub lookup.
     if temperature is None or (temperature > 0 and (top_k is None or top_p is None)):
         sampling = with_overrides(checkpoint_sampling(model, revision))
@@ -420,7 +423,9 @@ class Qwen4ChatModel:
             "megakernel-spec",
             "visit",
         } and ref.is_fp8_checkpoint(json.loads((checkpoint / "config.json").read_text())):
-            raise ValueError("Qwen4 FP8 requires a fused megakernel, SM100 visit or GB10 spark")
+            raise ValueError(
+                "Qwen4 FP8 requires a fused megakernel, SM100/SM103 visit or GB10 spark"
+            )
         weights = ref.load_qwen4_weights(checkpoint, device=device)
         self.device, config = weights.embed.device, weights.config
         # After discarding a chat replay, prefill at L needs the conv inputs back to L - lookback

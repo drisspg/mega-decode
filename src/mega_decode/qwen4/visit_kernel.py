@@ -58,7 +58,7 @@ def compile_visit(op: VisitKernel):
 class Visit:
     """Private launch state for one layer kind. Calls must run on one stream, with disjoint
     input and output residuals. The table (not the binary) depends on indexed cache capacity.
-    FP8 experts run on SM100 only, streamed as in ``mlp_half.MlpHalf``.
+    FP8 experts run on SM100 and SM103, streamed as in ``mlp_half.MlpHalf``.
     """
 
     def __init__(
@@ -72,7 +72,7 @@ class Visit:
         fp8=False,
     ):
         if fp8 and not geometry.streams_fp8(device):
-            raise ValueError("FP8 visits require SM100")
+            raise ValueError("FP8 visits require SM100 or SM103")
         cls = GdnVisitKernel if linear else IndexedVisitKernel
         op = cls.get_or_build(
             config.hidden_size,
