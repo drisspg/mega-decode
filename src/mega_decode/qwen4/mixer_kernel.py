@@ -15,7 +15,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
-from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import bf16_round, cta_sum, red_layout
 from mega_decode.qwen4.hc import STREAMS, down_activation, gate, inject_residual, inject_scale
@@ -254,7 +254,7 @@ class Mixer:
         self.rms = StreamReduction.get_or_build(h, config.rms_eps, checked=checked)
         self.gates = StreamReduction.get_or_build(hc, None, checked=checked)
         self.down = MixerDown.get_or_build(
-            hc, row_stages(hc, device), False, checked=checked, alias_check="strict"
+            hc, row_stages(hc, device), False, checked=checked, **STRICT_CHECKS
         )
         self.up = RowGemv(rank, device=device, checked=checked)
         self.mean = StreamMix.get_or_build(h, inject=False, checked=checked)

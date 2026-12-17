@@ -21,6 +21,7 @@ from mega_decode.megakernel.constants import (
     COMPUTE_THREADS,
     MMA_N,
     ROWS,
+    STRICT_CHECKS,
     TILE_K,
 )
 from mega_decode.megakernel.regmath import (
@@ -338,7 +339,7 @@ class BlockGdnHalf:
             config.rms_eps,
             bc.block_stages(device, bc.input_bytes(tokens, config.hidden_size, VALUES)),
             checked=checked,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
         self.shell = bc.TmaBlockHalf(op, device=device, leased=leased)
 

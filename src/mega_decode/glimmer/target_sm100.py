@@ -49,7 +49,13 @@ from mega_decode.glimmer.packing import packed_shape
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.attention import window_first
 from mega_decode.megakernel.code_prefetch import prefetch_code
-from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST, HEAD_DIM
+from mega_decode.megakernel.constants import (
+    COMPUTE_THREADS,
+    COMPUTE_WARPS,
+    EVICT_FIRST,
+    HEAD_DIM,
+    STRICT_CHECKS,
+)
 from mega_decode.megakernel.device import B200_SMS
 from mega_decode.megakernel.regmath import swiglu
 
@@ -301,7 +307,7 @@ class TargetKernel(WarpSpecialized):
             QKVG_CTAS,
             packing=self.factors if self.mixed else (),
             full=self.full,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
 
     def get_name(self) -> str:

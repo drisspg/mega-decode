@@ -32,6 +32,7 @@ from mega_decode.megakernel.constants import (
     COMPUTE_WARPS,
     ROWS,
     ROWS_PER_WARP,
+    STRICT_CHECKS,
     TILE_K,
 )
 from mega_decode.megakernel.device import hardware
@@ -747,7 +748,7 @@ class IndexedHalf:
             config.rms_eps,
             stages=common.half_stages(config, device, 10, extra=8 * SELECT_WORDS),
             checked=checked,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
         self.gpu_arch = hardware(device).gpu_arch
         self.launch = common.launch_of(

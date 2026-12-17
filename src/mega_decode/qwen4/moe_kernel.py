@@ -26,7 +26,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
-from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, TILE_K
+from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, STRICT_CHECKS, TILE_K
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_pair, owns_row, pair_value
 from mega_decode.megakernel.regmath import (
@@ -403,7 +403,7 @@ class Moe:
         self.gpu_arch = hw.gpu_arch
         stages = ring_stages(0, 2, smem_bytes=hw.smem_bytes)
         self.gate_up, self.down = (
-            ExpertRows.get_or_build(h, i, k, gate, stages, checked=checked, alias_check="strict")
+            ExpertRows.get_or_build(h, i, k, gate, stages, checked=checked, **STRICT_CHECKS)
             for gate in (True, False)
         )
         self.logits = torch.empty(e, device=device, dtype=torch.bfloat16)

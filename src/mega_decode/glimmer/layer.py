@@ -43,6 +43,7 @@ from mega_decode.megakernel.constants import (
     MMA_N,
     ROWS,
     STAGE_BYTES,
+    STRICT_CHECKS,
     TILE_K,
 )
 from mega_decode.megakernel.device import hardware, refuse_capture
@@ -410,7 +411,7 @@ def _mixed_target(
         config.qk_scale_factor,
         packing=packing,
         full=full,
-        alias_check="strict",
+        **STRICT_CHECKS,
     )
 
 
@@ -525,7 +526,7 @@ class Layers:
         if specialized and draft and not taps:
             from .draft_sm100 import DraftKernel
 
-            self.op = DraftKernel.get_or_build(config.rms_norm_eps, alias_check="strict")
+            self.op = DraftKernel.get_or_build(config.rms_norm_eps, **STRICT_CHECKS)
         elif (
             specialized
             and not draft
@@ -537,7 +538,7 @@ class Layers:
                 config.rms_norm_eps,
                 config.post_norm_eps,
                 config.qk_scale_factor,
-                alias_check="strict",
+                **STRICT_CHECKS,
             )
         else:
             # Two 32-row Q/K/V/gate tiles per CTA on the large row-major target.
@@ -558,7 +559,7 @@ class Layers:
                 stages,
                 k_unroll,
                 split_kv,
-                alias_check="strict",
+                **STRICT_CHECKS,
             )
         self.freq = ref.inverse_frequency(config, device)
         self.tokens, self.h, self.ntaps = tokens, h, len(taps)

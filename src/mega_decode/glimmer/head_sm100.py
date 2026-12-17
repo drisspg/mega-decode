@@ -38,7 +38,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 from mega_decode.glimmer import ref
 from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
-from mega_decode.megakernel.constants import EVICT_FIRST
+from mega_decode.megakernel.constants import EVICT_FIRST, STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
@@ -356,8 +356,7 @@ class VocabHead:
         self.arch = hw.gpu_arch
         self.ctas = hw.sms
         self.ops = tuple(
-            HeadKernel.get_or_build(self.ctas, greedy, alias_check="strict")
-            for greedy in (False, True)
+            HeadKernel.get_or_build(self.ctas, greedy, **STRICT_CHECKS) for greedy in (False, True)
         )
         self.weights = (
             head.weight.view(torch.bfloat16),

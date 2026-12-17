@@ -42,6 +42,7 @@ from mega_decode.megakernel.constants import (
     MMA_N,
     ROWS,
     STAGE_BYTES,
+    STRICT_CHECKS,
     TILE_K,
 )
 from mega_decode.megakernel.device import hardware
@@ -200,7 +201,7 @@ class CommitContext:
             from .draft_sm100 import ContextKernel
 
             self.op = ContextKernel.get_or_build(
-                encoder.output_norm_enc.variance_epsilon, alias_check="strict"
+                encoder.output_norm_enc.variance_epsilon, **STRICT_CHECKS
             )
         else:
             self.op = Projection.get_or_build(
@@ -210,7 +211,7 @@ class CommitContext:
                 False,
                 2,
                 encoder.output_norm_enc.variance_epsilon,
-                alias_check="strict",
+                **STRICT_CHECKS,
             )
         self.state = torch.zeros(1, device=device, dtype=torch.int32)
         self.out = self.weight.new_empty((tokens, h))

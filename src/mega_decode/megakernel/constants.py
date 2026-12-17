@@ -1,5 +1,5 @@
-"""The tile geometry and shared-memory budget the megakernels share. Plain Python with no
-imports, so host code (loaders, schedulers) can read it without CuTeDSL."""
+"""Tile geometry, shared-memory budgets and compile settings shared by the megakernels.
+Plain Python so host code (loaders, schedulers) can read it without CuTeDSL."""
 
 # A weight stage is ROWS rows x TILE_K bf16 columns (16 KB), and a GEMV work item's tile is
 # ROWS rows; a KV stage is BLOCK positions of one HEAD_DIM head, also 16 KB.
@@ -26,3 +26,8 @@ BOX = 64  # bf16 columns per swizzled box (128 bytes)
 QBOX = 32  # packed 32-bit words per swizzled box (128 bytes)
 X_PAD = 8  # bf16 elements after each GEMV input row: rows 4 mod 32 words apart
 DBUF_FLOATS = 4 * 32 * MMA_N  # ``multi_gemv.finish``'s partial tiles: quarter, row, token
+
+# Pass both checks together. Warpdrive pickles explicit settings but reconstructs omitted
+# defaults in the worker. Splitting the two equal strings changes pickle's backreferences
+# in the disk key, so the launcher would recompile the worker's kernel.
+STRICT_CHECKS = {"alias_check": "strict", "liveness_check": "strict"}

@@ -23,6 +23,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
+from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import group_reduce, group_sum, load_vec
 from mega_decode.qwen4.head_kernel import RowGemv
@@ -241,7 +242,7 @@ class AttnBack:
             )
         self.gpu_arch = hardware(device).gpu_arch
         self.score, self.softmax, self.values, self.gate = (
-            phase.get_or_build(checked=checked, alias_check="strict")
+            phase.get_or_build(checked=checked, **STRICT_CHECKS)
             for phase in (Score, Softmax, Values, Gate)
         )
         self.prob = torch.empty((HEADS, SLOTS), device=device, dtype=torch.bfloat16)

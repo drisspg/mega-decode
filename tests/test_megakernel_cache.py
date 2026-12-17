@@ -1,11 +1,30 @@
 """A real Warpdrive compile key tracks device helpers, not unrelated model entry points."""
 
+import pickle
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+import torch
+from attn_gym.warpdrive.cache._key import make_key
+from attn_gym.warpdrive.cache.target import CompileTarget
+
 import mega_decode
+from tools.verify.ptx_cases import kernels
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 1)])
+def test_precompile_and_launch_share_disk_keys(capability, monkeypatch):
+    """Warpdrive ships the arguments, not the local op, to its compiler process."""
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    target = CompileTarget("cuda", capability=capability)
+    calls = kernels(target.gpu_arch, ["inkling", "qwen4", "glimmer"], triton=False)
+    for name, (fn, *args) in calls.items():
+        local = tuple(args)
+        worker = pickle.loads(pickle.dumps(local, protocol=pickle.HIGHEST_PROTOCOL))
+        assert make_key(fn, local, {}, target) == make_key(fn, worker, {}, target), name
 
 
 def test_transitive_model_edit_changes_compile_key(tmp_path: Path):

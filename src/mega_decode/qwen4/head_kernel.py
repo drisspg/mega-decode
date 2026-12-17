@@ -25,7 +25,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, cute
 
-from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, TILE_K
+from mega_decode.megakernel.constants import COMPUTE_WARPS, ROWS, STRICT_CHECKS, TILE_K
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.gemv import gemv_tile, owns_row
 from mega_decode.megakernel.ring import WeightRingPlan, ring_stages
@@ -130,7 +130,7 @@ class RowGemv:
     ):
         self.gpu_arch = hardware(device).gpu_arch
         self.op = RowKernel.get_or_build(
-            cols, row_stages(cols, device), fp32_output, checked=checked, alias_check="strict"
+            cols, row_stages(cols, device), fp32_output, checked=checked, **STRICT_CHECKS
         )
 
     def kernels(self) -> list[tuple]:

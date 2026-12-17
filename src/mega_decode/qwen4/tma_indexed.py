@@ -14,7 +14,7 @@ import torch
 from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from cutlass import BFloat16, Float32, Int32, Int64, cute
 
-from mega_decode.megakernel.constants import MMA_N, ROWS, TILE_K
+from mega_decode.megakernel.constants import MMA_N, ROWS, STRICT_CHECKS, TILE_K
 from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.qwen4 import common, geometry
@@ -291,7 +291,7 @@ class BlockIndexedHalf:
             config.rms_eps,
             bc.block_stages(device, fixed),
             checked=checked,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
         self.shell = bc.TmaBlockHalf(
             op, device=device, rows=body_rows(max_len, tokens), leased=leased

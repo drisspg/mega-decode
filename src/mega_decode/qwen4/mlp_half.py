@@ -26,6 +26,7 @@ from mega_decode.megakernel.constants import (
     COMPUTE_THREADS,
     ROWS,
     ROWS_PER_WARP,
+    STRICT_CHECKS,
     TILE_K,
 )
 from mega_decode.megakernel.device import hardware
@@ -467,7 +468,7 @@ class MlpHalf:
             fp8,
             stream_fp8,
             checked=checked,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
         self.launch = common.launch_of(
             op, lambda ctas: common.half_rows(op, op.body_rows()), device

@@ -16,7 +16,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, cute
 
-from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.regmath import (
     bf16_round,
@@ -253,9 +253,7 @@ class Ple:
         self.gpu_arch = hardware(device).gpu_arch
         self.gather = NgramGather.get_or_build(config.eos_token_id, fp8=fp8, checked=checked)
         self.rows = RowGemv(EMBED_WIDTH, device=device, checked=checked)
-        self.residual = PleResidual.get_or_build(
-            config.rms_eps, checked=checked, alias_check="strict"
-        )
+        self.residual = PleResidual.get_or_build(config.rms_eps, checked=checked, **STRICT_CHECKS)
         self.ids = torch.empty(NGRAM_HEADS, device=device, dtype=torch.int64)
         self.embed = torch.empty(EMBED_WIDTH, device=device, dtype=torch.bfloat16)
         self.key = torch.empty(STREAMS * HIDDEN, device=device, dtype=torch.bfloat16)

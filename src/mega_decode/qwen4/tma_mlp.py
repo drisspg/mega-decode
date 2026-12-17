@@ -26,6 +26,7 @@ from mega_decode.megakernel.constants import (
     COMPUTE_THREADS,
     MMA_N,
     ROWS,
+    STRICT_CHECKS,
     TILE_K,
 )
 from mega_decode.megakernel.multi_gemv import finish, lane_units, mma_unit, tile_rows
@@ -446,7 +447,7 @@ class BlockMlpHalf(TmaBlockHalf):
             fp8,
             stream_fp8,
             checked=checked,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
         super().__init__(op, device=device, leased=leased)
 

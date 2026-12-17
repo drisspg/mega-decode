@@ -9,6 +9,7 @@ grid barrier. PLE (when present) precedes this launch and the final mixer/head f
 import torch
 from attn_gym.warpdrive.cache import jit_cache
 
+from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4 import common, gdn_half, geometry, indexed_half, mlp_half
 
@@ -84,7 +85,7 @@ class Visit:
             config.experts_per_token,
             fp8,
             checked=checked,
-            alias_check="strict",
+            **STRICT_CHECKS,
         )
         if linear:
             attention_rows = gdn_half.GdnRows.body_rows(op)
