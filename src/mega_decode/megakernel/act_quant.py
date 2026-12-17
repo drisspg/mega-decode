@@ -240,11 +240,27 @@ def quantize_chunk(fmt: str, x, amax) -> list:
     of an MXFP8 one, the block's other parts in the neighbouring lanes of an aligned group, in
     column order; ``amax``: the row's maximum ``|x|`` (NVFP4). Every lane of the warp must call
     it: a fetch quantizes in registers, without storing and reloading the row."""
-    if fmt == NVFP4:
-        values, _, _ = nvfp4_block(x, nvfp4_globals(amax), lanes=2)
-    else:
+    return quantize_chunk_with_scales(x, nvfp4_globals(amax) if fmt == NVFP4 else None)
+
+
+def quantize_chunk_with_scales(x, scales) -> list:
+    """All lanes quantize eight values each. Pass NVFP4 globals once per row or None for MXFP8."""
+    if scales is None:
         values, _, _ = mxfp8_block(x, lanes=4)
+    else:
+        values, _, _ = nvfp4_block(x, scales, lanes=2)
     return values
+
+
+def store_block_values(dst, tile, values: list):
+    """Vector-store a lane's BF16 pairs as one contiguous activation tile."""
+    words = cute.make_rmem_tensor((len(values),), Int32)
+    for i, value in enumerate(values):
+        words[i] = value
+    cute.autovec_copy(
+        cute.recast_tensor(words, BFloat16),
+        cute.local_tile(dst, (2 * len(values),), (tile,)),
+    )
 
 
 @cute.jit
@@ -290,13 +306,7 @@ def quantize_rows(fmt: cutlass.Constexpr, xs, src, dst, rows: cutlass.Constexpr,
                 values, _, _ = nvfp4_block(x[i, None], nvfp4_globals(amax))
             else:
                 values, _, _ = mxfp8_block(x[i, None])
-            words = cute.make_rmem_tensor((n // 2,), Int32)
-            for j in cutlass.range_constexpr(n // 2):
-                words[j] = values[j]
-            cute.autovec_copy(
-                cute.recast_tensor(words, BFloat16),
-                cute.local_tile(xs[dst + r, None], (n,), (block - r * per_row,)),
-            )
+            store_block_values(xs[dst + r, None], block - r * per_row, values)
     return maxima
 
 

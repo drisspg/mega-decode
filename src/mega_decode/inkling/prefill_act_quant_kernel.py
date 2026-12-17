@@ -23,9 +23,9 @@ from mega_decode.megakernel.act_quant import (
     block_max,
     cta_max,
     f32_op,
-    mxfp8_block,
-    nvfp4_block,
     nvfp4_globals,
+    quantize_chunk_with_scales,
+    store_block_values,
 )
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
 from mega_decode.megakernel.device import hardware
@@ -40,16 +40,9 @@ def quantize_tile(src, dst, tile, live, scales):
     raw.fill(0.0)
     if live:
         cute.autovec_copy(cute.local_tile(src, (8,), (tile,)), raw)
-    x = bf16x8_to_f32(raw)
-    if cutlass.const_expr(scales is not None):
-        values, _, _ = nvfp4_block(x, scales, lanes=2)
-    else:
-        values, _, _ = mxfp8_block(x, lanes=4)
+    values = quantize_chunk_with_scales(bf16x8_to_f32(raw), scales)
     if live:
-        words = cute.make_rmem_tensor((4,), Int32)
-        for j in cutlass.range_constexpr(4):
-            words[j] = values[j]
-        cute.autovec_copy(cute.recast_tensor(words, BFloat16), cute.local_tile(dst, (8,), (tile,)))
+        store_block_values(dst, tile, values)
 
 
 class ActivationKernel(WarpSpecialized):

@@ -25,14 +25,8 @@ from mega_decode.megakernel.constants import (
     TILE_K,
 )
 from mega_decode.megakernel.device import hardware
-from mega_decode.megakernel.formats import BLOCK_COLUMNS, BLOCKS, LANE_WORDS, MXFP8
-from mega_decode.megakernel.quant_gemv import (
-    mx_scale,
-    mxfp8_bf16x8,
-    nvfp4_bf16x8,
-    nvfp4_scale,
-    scale_byte,
-)
+from mega_decode.megakernel.formats import BLOCK_COLUMNS, BLOCKS, LANE_WORDS
+from mega_decode.megakernel.quant_gemv import decode_weight_chunk
 
 
 @dataclass(frozen=True)
@@ -56,11 +50,7 @@ class BlockValuesKernel:
             # Issue all four loads before the first (potentially aliasing) store.
             rows = [weight[e, row + r, group, None].load() for r in range(ROWS_PER_WARP)]
             for r in cutlass.range_constexpr(ROWS_PER_WARP):
-                w = rows[r]
-                if cutlass.const_expr(self.fmt == MXFP8):
-                    words = mxfp8_bf16x8(w[0], w[1], mx_scale(scale_byte(scales, r)))
-                else:
-                    words = nvfp4_bf16x8(w[0], nvfp4_scale(scales, r))
+                words = decode_weight_chunk(self.fmt, rows[r], scales, r)
                 values = cute.make_rmem_tensor((4,), Int32)
                 for i in cutlass.range_constexpr(4):
                     values[i] = words[i]

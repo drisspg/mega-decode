@@ -69,6 +69,7 @@ from mega_decode.megakernel.act_quant import (
     quantize_chunk,
     quantize_rows,
     row_scale,
+    store_block_values,
 )
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
@@ -313,13 +314,7 @@ class MlpHalf:
                 p.amax[ACT_AMAX] = amax
         if warp < self.down_k_tiles:  # a warp per down stage, zeros past width
             values = quantize_chunk(self.activation_format, vals, amax)
-            words = cute.make_rmem_tensor((4,), Int32)
-            for j in cutlass.range_constexpr(4):
-                words[j] = values[j]
-            cute.autovec_copy(
-                cute.recast_tensor(words, BFloat16),
-                cute.local_tile(p.xs[abuf, None], (8,), (tid,)),
-            )
+            store_block_values(p.xs[abuf, None], tid, values)
 
     @cute.jit
     def epilogue(self, p, kind: cutlass.Constexpr, a, b, v, row, epoch, lane):

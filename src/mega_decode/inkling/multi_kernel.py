@@ -109,6 +109,7 @@ from mega_decode.megakernel.act_quant import (
     pack_bf16x2,
     quantize_chunk,
     quantize_rows,
+    store_block_values,
 )
 from mega_decode.megakernel.attention import split_blocks, split_of_block, window_first
 from mega_decode.megakernel.constants import (
@@ -1934,13 +1935,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 x = [vals[8 * r + e] for e in range(8)]
                 values = quantize_chunk(self.activation_format, x, pick(amax, i))
                 if i < count:
-                    words = cute.make_rmem_tensor((4,), Int32)
-                    for j in cutlass.range_constexpr(4):
-                        words[j] = values[j]
-                    cute.autovec_copy(
-                        cute.recast_tensor(words, BFloat16),
-                        cute.local_tile(p.xs[nt + i, None], (8,), (cc,)),
-                    )
+                    store_block_values(p.xs[nt + i, None], cc, values)
         return amax
 
     @cute.jit

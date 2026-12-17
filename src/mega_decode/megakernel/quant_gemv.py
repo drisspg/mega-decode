@@ -232,6 +232,13 @@ def mx_scale(byte) -> Int32:
     return byte * Int32(0x00800080)
 
 
+def decode_weight_chunk(fmt: str, packed, scales, row: int) -> list:
+    """Four BF16 pairs from eight packed weights and byte ``row`` of a four-row scale word."""
+    if fmt == MXFP8:
+        return mxfp8_bf16x8(packed[0], packed[1], mx_scale(scale_byte(scales, row)))
+    return nvfp4_bf16x8(packed[0], nvfp4_scale(scales, row))
+
+
 @cute.jit
 def accumulate_subtile(fmt: cutlass.Constexpr, acc, sW, row0, word0, xw, scales, lane):
     """Add one 256-column subtile to ``acc`` (``(ROWS_PER_WARP, 2)`` fp32: the even and odd
@@ -241,10 +248,7 @@ def accumulate_subtile(fmt: cutlass.Constexpr, acc, sW, row0, word0, xw, scales,
     n = LANE_WORDS[fmt]
     for r in cutlass.range_constexpr(ROWS_PER_WARP):
         wq = load_tile(sW[row0 + r, None], word0 // n + lane, n)
-        if cutlass.const_expr(fmt == MXFP8):
-            words = mxfp8_bf16x8(wq[0], wq[1], mx_scale(scale_byte(scales, r)))
-        else:
-            words = nvfp4_bf16x8(wq[0], nvfp4_scale(scales, r))
+        words = decode_weight_chunk(fmt, wq, scales, r)
         a0, a1 = acc[r, 0], acc[r, 1]
         for j in cutlass.range_constexpr(4):
             a0, a1 = fma_bf16x2(a0, a1, words[j], xw[j])
