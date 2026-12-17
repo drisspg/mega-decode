@@ -170,13 +170,14 @@ class _Tiles48(WarpSpecialized):
 
     fixed_tokens = TOKENS
     scratch_align = 32
+    weight_stages = 6
 
     def __init__(self, eps: float):
         self.norm_eps = eps
         self.counts = tuple((n + ROWS - 1) // ROWS for n, _ in self.shapes)
         self.smem_plan = SmemPlan()
         weights = self.smem_plan.buffer("WS", BFloat16, align=1024)
-        self.w = Ring(6, Tma(ROWS * TILE_K * 2), Warps, buffer={"WS": weights})
+        self.w = Ring(self.weight_stages, Tma(ROWS * TILE_K * 2), Warps, buffer={"WS": weights})
         self.smem_plan.buffer("DB", Float32, align=16)
         self.sync = NamedBarrier(threads=WARPS * 32)
         self.norm_sync = NamedBarrier(threads=COMPUTE_THREADS)
@@ -288,6 +289,9 @@ class DraftKernel(_Tiles48):
     h, m, nq, nkv = H, M, NQ, NKV
     draft, split_kv = True, False
     lookahead = 3  # Q, K and V from the next noise layer.
+    # Give the one-pass weights a seventh stage. The 16-row activations
+    # are shared by all CTAs and need only four stages to keep up.
+    weight_stages = 7
     ctas = CTAS
     state_words = ctas // COHORT_SIZE * COUNTER_STRIDE
     outputs = (NQ * HEAD_DIM, NKV * HEAD_DIM, NKV * HEAD_DIM)
@@ -299,7 +303,7 @@ class DraftKernel(_Tiles48):
         assert self.counts[GATE] == 3 * MLP_CTAS - 1
         assert self.counts[DOWN] == MLP_CTAS and sum(self.counts[:3]) == QKV_CTAS
         activations = self.smem_plan.buffer("B", BFloat16, align=1024)
-        self.b = Ring(6, Tma(TOKENS * TILE_K * 2), Warps, buffer={"B": activations})
+        self.b = Ring(4, Tma(TOKENS * TILE_K * 2), Warps, buffer={"B": activations})
         self.ready = NamedBarrier(threads=(WARPS + 1) * 32)
 
     def get_name(self) -> str:
@@ -390,22 +394,20 @@ class DraftKernel(_Tiles48):
                         dst.store((frag.load() * inv).to(BFloat16))
 
     @cute.jit
-    def prefetch_gu(self, p: LayerParams, me: Local, after_o: cutlass.Constexpr):
-        # W0..4 prepare Q/K/V; W0..7 normalize FFN inputs. Other warps
-        # can issue independent L2 hints before joining those writers.
-        wave = me.warp - (COMPUTE_WARPS if after_o else 5)
-        tile = cute.arch.block_idx()[0] + wave * self.ctas
-        if (wave >= 0) & (wave < 3) & (tile < self.counts[GATE]):
-            bias = 2 if after_o else 0
-            gate = (tile + wave * 3 + bias) % 4
-            up = (gate + 1) % 4
-            count = 3 if after_o else 4
-            for j in cutlass.range(count, unroll=1):
-                # The producer can already have the first three pairs in SMEM.
-                k = self.w.n // 2 + j * 4
-                with cute.arch.elect_one():
-                    cute.prefetch(p.atoms[GATE], p.tiles[GATE][None, tile, k + gate])
-                    cute.prefetch(p.atoms[UP], p.tiles[UP][None, tile, k + up])
+    def prefetch_kv(self, p: LayerParams, me: Local):
+        # Use the warps left over by prepare_block to warm the committed
+        # window. Each half-warp hints one 1024-channel row in 128-byte lines.
+        tasks = TOKENS * (NQ + NKV)
+        stride = 2 * (WARPS * CTAS - tasks)
+        stripe = me.warp * CTAS + cute.arch.block_idx()[0] - tasks
+        if stripe >= 0:
+            end = Int32(p.pos[0])
+            first = cutlass.max(Int32(0), end - p.window)
+            for row in cutlass.range(first + 2 * stripe, end, stride, unroll=1):
+                r = cutlass.min(end - 1, row + me.lane // 16)
+                col = me.lane % 16 * BOX
+                for cache in (p.keys, p.values):
+                    cute.arch.prefetch((cache[r, None].iterator + col).llvm_ptr, cache_level="L2")
 
     @cute.jit
     def prefetch_next(self, p, me):
@@ -475,11 +477,12 @@ class DraftKernel(_Tiles48):
             me, q, k, v, p.keys, p.values, p.pos, p.freq, q_norm, k_norm,
             NQ, NKV, TOKENS, self.norm_eps, 1.0, p.rope,
         )  # fmt: skip
-        self.prefetch_gu(p, me, False)
+        self.prefetch_kv(p, me)
         self.exchange(p, me, PREPARED)
         tile = t - TOKENS * NKV + me.warp * (CTAS - TOKENS * NKV)
         if (t >= TOKENS * NKV) & (tile < MLP_CTAS):
-            for j in cutlass.range(5, unroll=1):
+            remaining = NQ * HEAD_DIM // TILE_K - self.w.n
+            for j in cutlass.range(remaining // 2, unroll=1):
                 pos = self.w.n + j * 2 + tile % 2
                 with cute.arch.elect_one():
                     cute.prefetch(p.atoms[OUTPUT], p.tiles[OUTPUT][None, tile, pos])
@@ -487,14 +490,21 @@ class DraftKernel(_Tiles48):
         self.publish()
         w, b = self.project(p, w, b, me, p.x, OUTPUT)
         self.exchange(p, me, RESIDUAL)
-        self.prefetch_gu(p, me, True)
+        # Stagger one gate/up hint pair per tile alongside FFN normalization.
+        wave = me.warp - COMPUTE_WARPS
+        tile = t + wave * CTAS
+        if (wave >= 0) & (tile < self.counts[GATE]):
+            hint = self.w.n // 2 + (t + wave) % 4
+            with cute.arch.elect_one():
+                cute.prefetch(p.atoms[GATE], p.tiles[GATE][None, tile, hint])
+                cute.prefetch(p.atoms[UP], p.tiles[UP][None, tile, hint + 1])
         if t < TOKENS and me.warp < COMPUTE_WARPS:
             layer_norm.normalize(p.x, norm, ffn, self.norm_eps, False, t, db, self.norm_sync, me)
         self.publish()
         w, b = self.gate_up(w, b, me, act)
         self.publish()
-        if (t < MLP_CTAS) & (me.warp < 9):
-            pos = self.w.n + me.warp * 8 + t % 8
+        pos = self.w.n + me.warp * 8 + t % 8
+        if (t < MLP_CTAS) & (pos < M // TILE_K):
             with cute.arch.elect_one():
                 cute.prefetch(p.atoms[DOWN], p.tiles[DOWN][None, t, pos])
         w, b = self.project(p, w, b, me, p.x, DOWN)
