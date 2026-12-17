@@ -55,7 +55,8 @@ def configure(
     precision: Annotated[
         Precision | None,
         typer.Option(
-            help="Qwen4 Hub checkpoint: fp8 (default, the official FP8 release) or bf16."
+            help="Hub checkpoint. Qwen4: fp8 (default, the official FP8 release) or bf16. "
+            "Glimmer: bf16 (default) or nvfp4 (NVIDIA's ModelOpt NVFP4/FP8 release)."
         ),
     ] = None,
     temperature: Annotated[

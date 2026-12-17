@@ -2,13 +2,14 @@
 
 # Muse Glimmer 30B
 
-The BF16 [target](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/1297fd7dfeac4598948a5d15886968435c81c2b7) is a 59.6 GB download; the loader skips the vision tensors in the checkpoint. Speculative decoding also loads the 5.1 GB [DFlash assistant](https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant/tree/c676cce91658f9568aaf264a416211e2782735b7). With `--checkpoint DIR`, a local `DIR/assistant/` takes precedence over the Hub assistant. Use `--backend megakernel` to run without it.
+The default BF16 [target](https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/1297fd7dfeac4598948a5d15886968435c81c2b7) is a 59.6 GB download, and `--precision nvfp4` selects [NVIDIA's 24.7 GB NVFP4/FP8 checkpoint](#nvidia-nvfp4--fp8-checkpoint) instead. The loader skips either checkpoint's vision tensors. Speculative decoding also loads the 5.1 GB [DFlash assistant](https://huggingface.co/meta-models/Muse-Glimmer-30B-assistant/tree/c676cce91658f9568aaf264a416211e2782735b7). With `--checkpoint DIR`, a local `DIR/assistant/` takes precedence over the Hub assistant. Use `--backend megakernel` to run without it.
 
 ## Common Invocations
 
 ```bash
 uv run --locked mega-decode --model glimmer pi
 uv run --locked mega-decode --model glimmer serve
+uv run --locked mega-decode --model glimmer --precision nvfp4 serve
 ```
 
 - **Reasoning effort:** `--reasoning-effort` accepts `low`, `medium`, `high` (default), or `xhigh`. Glimmer has no reasoning-off mode.
@@ -25,9 +26,16 @@ On SM103 (GB300), the packed target, mixed FP8/NVFP4 recipes, vocabulary head, D
 
 To inspect the row-major and packed layer schedules with Warpdrive IKET traces, see [Inside a Glimmer layer](../glimmer-internals.md).
 
-## Mixed FP8 & NVFP4 Verification on Blackwell
+## NVIDIA NVFP4 & FP8 Checkpoint
 
-Load the [NVIDIA mixed checkpoint](https://huggingface.co/nvidia/Muse-Glimmer-30B-NVFP4/tree/47818374517751c48c55cde2621594926b1888b6) in Python with `ref.load_weights(checkpoint, device=device, mixed=True)` (the CLI still loads BF16).
+`--precision nvfp4` downloads the [NVIDIA mixed checkpoint](https://huggingface.co/nvidia/Muse-Glimmer-30B-NVFP4/tree/47818374517751c48c55cde2621594926b1888b6), and DFlash uses the same BF16 assistant. With `--checkpoint DIR`, the `quantization_config` in `DIR/config.json` selects the weights, as `ref.load_weights` does in Python. Glimmer accepts only ModelOpt `MIXED_PRECISION` recipes: FP8 weights with static input scales and W4A16 NVFP4 weights (group 16) with BF16 activations. Any other quantization fails at startup, including NVFP4 activations (W4A4) or a quantized KV cache. It never falls back to BF16 weights.
+
+```bash
+uv run --locked mega-decode --model glimmer --precision nvfp4 pi
+uv run --locked mega-decode --model glimmer --precision nvfp4 --temperature 0 chat
+```
+
+The checkpoint runs on the same GPUs as BF16. B200-class GPUs (SM100 or SM103 with 148+ SMs) at 16-token verification run the fixed SM100 target and NVFP4 vocabulary head described below. Other widths and GPUs, including GB10 and smaller SM100 parts, run the portable layer on the same weights: it is slower and rounds differently. The GB10 build compiles in the offline PTX checks, but this checkpoint has not run on a GB10.
 
 - The target and BF16 assistant share the packed vocabulary head; prefill uses separate projections and FlashAttention. With 16-token verification on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy selection into the projection instead of writing full logits. Greedy IDs match softcap-then-argmax of the head's own logits exactly. Its reduction rounds slightly differently from the Triton fallback: on random inputs on a GB200, 840 of 3.2 million logits differed, by at most 0.03125.
 - During decode, the [portable layer](../../src/mega_decode/glimmer/layer.py) reads packed weights directly. For 16-token verification on a B200-class GPU, it uses this [SM100 target schedule](../../src/mega_decode/glimmer/target_sm100.py):

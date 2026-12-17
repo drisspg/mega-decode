@@ -76,15 +76,23 @@ def save_mixed(tmp_path, config, state):
         save_file(dict(list(state.items())[i::2]), tmp_path / f"model-{i}.safetensors")
 
 
+def test_config_selects_modelopt_projections(mixed):
+    """config.json's quantization_config, not the caller, selects the projections, and ModelOpt
+    weights keep their checkpoint layout even where BF16 would be packed."""
+    weights = ref.load_weights(mixed, device="cpu", pack_if=lambda _: True)
+    assert isinstance(weights.lm_head, modelopt.NVFP4)
+    assert isinstance(weights.layers[0].down_proj, modelopt.NVFP4)
+    assert isinstance(weights.layers[1].q, modelopt.FP8)
+    assert weights.layers[0].q.shape == (128, 128)  # BF16, unpacked
+
+
 def test_requires_matching_recipe(mixed):
-    with pytest.raises(ValueError, match="expected BF16"):
-        ref.load_weights(mixed, device="cpu")
     path = mixed / "config.json"
     config = json.loads(path.read_text())
     config["quantization_config"]["quantized_layers"]["lm_head"]["group_size"] = 32
     path.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="lm_head: unsupported ModelOpt"):
-        ref.load_weights(mixed, device="cpu", mixed=True)
+        ref.load_weights(mixed, device="cpu")
 
 
 @pytest.mark.parametrize(
@@ -104,12 +112,12 @@ def test_invalid_calibration(mixed, suffix, bad):
             save_file(state, shard)
             break
     with pytest.raises(ValueError, match=key):
-        ref.load_weights(mixed, device="cpu", mixed=True)
+        ref.load_weights(mixed, device="cpu")
 
 
 @pytest.fixture
 def weights(requires_sm100_or_sm121, mixed):
-    return ref.load_weights(mixed, device="cuda", mixed=True)
+    return ref.load_weights(mixed, device="cuda")
 
 
 @pytest.mark.parametrize("invalid", ["shape", "stride", "device"])

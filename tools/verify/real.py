@@ -1,7 +1,8 @@
 """A scripted conversation with a real checkpoint's server on one reserved GPU, kept as evidence.
 
 The tiny-model tests fake the checkpoint, tokenizer and chat template; this session runs the
-public ``mega-decode serve`` for Inkling or Qwen4 at temperature 0 and checks:
+public ``mega-decode serve`` for Inkling, Qwen4 or Glimmer (BF16, or ``glimmer-nvfp4``: NVIDIA's
+ModelOpt NVFP4/FP8 checkpoint) at temperature 0 and checks:
 
 - fresh: a long prompt (the integers 1 to 600) on an empty cache stops with an answer.
 - resumed: that reply sent back unchanged, plus a question, reuses every cached token.
@@ -12,9 +13,6 @@ public ``mega-decode serve`` for Inkling or Qwen4 at temperature 0 and checks:
   answer both times, each prefilled from the start (0 cached tokens).
 - retry: after the client hangs up as the response starts, the same prompt gets exactly the
   fresh reply.
-
-Glimmer is not scripted yet: adding it to ``--model`` takes downloading its 65 GB target and
-assistant and one run of these checks passing on an SM100 GPU.
 
 Each check needs whole replies: a finish reason and final token usage before the first ``[DONE]``.
 The server and the checks run from a fresh copy of the tree recorded at launch, the checks in
@@ -80,6 +78,13 @@ CELSIUS_ANSWER = re.compile(
     re.IGNORECASE,
 )
 LISTENING = re.compile(rb"Listening on http://127\.0\.0\.1:(\d+)/")
+# Each --model choice's mega-decode startup options.
+MODELS = {
+    "qwen4": ["--model", "qwen4"],
+    "inkling": ["--model", "inkling"],
+    "glimmer": ["--model", "glimmer"],
+    "glimmer-nvfp4": ["--model", "glimmer", "--precision", "nvfp4"],
+}
 
 
 def user(text: str) -> dict:
@@ -518,7 +523,10 @@ def recording(root: Path, model: str, command: list[str]) -> Iterator[tuple[Path
 
 
 def real(
-    model: Annotated[Literal["qwen4", "inkling"], typer.Option(help="Model family.")] = "qwen4",
+    model: Annotated[
+        Literal["qwen4", "inkling", "glimmer", "glimmer-nvfp4"],
+        typer.Option(help="Model family; glimmer-nvfp4 serves NVIDIA's NVFP4/FP8 Glimmer."),
+    ] = "qwen4",
     reserve: Reserve = True,
     minutes: Annotated[int, typer.Option(help="Kill the server after this long.")] = 45,
 ) -> None:
@@ -528,7 +536,7 @@ def real(
     128+N on signal N. summary.json records the conversation's and the server's exit statuses as
     teardown reaped them, or null for a process that never started or a killed verify.
     """
-    serve = [str(Path(sys.executable).with_name("mega-decode")), "--model", model]
+    serve = [str(Path(sys.executable).with_name("mega-decode")), *MODELS[model]]
     serve += ["--temperature", "0", "serve", "--port", "0"]
     command = on_one_gpu(serve, minutes, reserve)
     with (

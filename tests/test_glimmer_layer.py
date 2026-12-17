@@ -28,7 +28,7 @@ def mixed_weights(checkpoint):  # noqa: F811
     mixed = checkpoint / "mixed"
     mixed.mkdir()
     save_mixed(mixed, config, state)
-    return ref.load_weights(mixed, device="cuda", mixed=True)
+    return ref.load_weights(mixed, device="cuda")
 
 
 def capture_layer_graph(stack: layer.Layers, x: torch.Tensor, pos: torch.Tensor):

@@ -11,7 +11,7 @@ For batch-1 decode, the GPU can spend much of each step reading model weights. `
 | Model | `--model` | Speculation | Default Cache (outside Pi) | Guide |
 | --- | --- | --- | --- | --- |
 | **Inkling 2 Mini** | `inkling` *(default)* | DSpark (width 4) | 131,072 | [Inkling guide](docs/models/inkling.md) |
-| **Muse Glimmer 30B** | `glimmer` | DFlash (width 16) | 131,072 | [Glimmer guide](docs/models/glimmer.md) |
+| **Muse Glimmer 30B** (BF16, or NVFP4/FP8 with `--precision nvfp4`) | `glimmer` | DFlash (width 16) | 131,072 | [Glimmer guide](docs/models/glimmer.md) |
 | **Qwen4-35B-A3B** | `qwen4` | MTP (width 3) | 32,768 (Spark) / 524,288 (SM100/103) | [Qwen4 guide](docs/models/qwen4.md) |
 
 Cache defaults apply to built-in Hub checkpoints; Pi defaults to 131,072 tokens for all three models.
@@ -38,6 +38,7 @@ The first run downloads weights from Hugging Face (allow tens of GB) and compile
 ```bash
 uv run --locked mega-decode chat
 uv run --locked mega-decode --model glimmer generate 'What is the capital of France?'
+uv run --locked mega-decode --model glimmer --precision nvfp4 chat
 uv run --locked mega-decode --model qwen4 --temperature 0 chat
 ```
 
@@ -74,7 +75,7 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 | --- | --- |
 | **[Usage, Pi & HTTP Server](docs/usage.md)** | CLI flags, sampling & speculation, `--max-len`, Pi launcher details, HTTP model IDs & caveats |
 | **[Inkling 2 Mini](docs/models/inkling.md)** | Default Pi adapter, reasoning effort, DSpark widths, parallel prefill, Varloop & GB200 replay |
-| **[Muse Glimmer 30B](docs/models/glimmer.md)** | BF16 target + DFlash, packed B200 schedule, mixed NVFP4/FP8 Blackwell verification & benchmark |
+| **[Muse Glimmer 30B](docs/models/glimmer.md)** | BF16 or NVIDIA NVFP4/FP8 target + DFlash, packed B200 schedule, mixed NVFP4/FP8 Blackwell verification & benchmark |
 | **[Qwen4-35B-A3B](docs/models/qwen4.md)** | FP8 / BF16 checkpoints, thinking mode, MTP widths, prefill vs. decode numerics, draft vocab & benchmarks |
 | **[Inside a Glimmer Layer](docs/glimmer-internals.md)** | Capturing and inspecting Warpdrive IKET traces (`waits.html`, `roles.html`, Perfetto timelines) |
 | **[Development](docs/development.md)** | Architecture, local verification (`tools.verify`), and [reusing CuTeDSL primitives](docs/development.md#reusing-decoder-primitives) |

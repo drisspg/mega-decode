@@ -672,6 +672,97 @@ def test_glimmer_launch(launch, command):
     assert options.reasoning_effort == "high"
 
 
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+def test_glimmer_nvfp4_reaches_every_command(launch, command):
+    family, checkpoint, options = launch(["--model", "glimmer", "--precision", "nvfp4", *command])
+    assert family.__name__ == "mega_decode.glimmer.chat"
+    assert checkpoint == "nvidia/Muse-Glimmer-30B-NVFP4"
+    assert options.backend == "megakernel-spec" and options.verify_tokens == 16
+
+
+@pytest.mark.parametrize(
+    "model, served",
+    [
+        ("qwen4", "Qwen/Qwen4-35B-A3B-FP8"),
+        ("inkling", ref.MODEL),
+        ("glimmer", "meta-models/Muse-Glimmer-30B"),
+        ("glimmer-nvfp4", "nvidia/Muse-Glimmer-30B-NVFP4"),
+    ],
+)
+def test_real_serves_each_model_it_offers(launch, model, served):
+    """Each `tools.verify real --model` choice starts the CLI's server on its checkpoint."""
+    args = [*real.MODELS[model], "--temperature", "0", "serve", "--port", "0"]
+    assert launch(args)[1] == served
+
+
+def modelopt_config(**quantization) -> dict:
+    layer = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+    return {
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {"lm_head": layer, "x.q_proj": {"quant_algo": "FP8"}},
+            **quantization,
+        }
+    }
+
+
+def test_glimmer_loads_a_local_modelopt_checkpoint(launch, tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(modelopt_config()))
+    _, checkpoint, options = launch(["--model", "glimmer", "--checkpoint", str(tmp_path), "chat"])
+    assert checkpoint == str(tmp_path) and options.verify_tokens == 16
+
+
+@pytest.mark.parametrize(
+    "config, error",
+    [
+        (modelopt_config(quant_method="fp8", quant_algo=None), "not fp8"),
+        (modelopt_config(quant_algo="NVFP4"), "MIXED_PRECISION"),
+        (
+            modelopt_config(
+                quantized_layers={"lm_head": {"quant_algo": "NVFP4", "group_size": 16}}
+            ),
+            "lm_head",
+        ),
+        (modelopt_config(quantized_layers={}), "per-layer recipes"),
+        (modelopt_config(kv_cache_scheme={"num_bits": 8}), "BF16 KV cache"),
+        ({"text_config": modelopt_config(quant_algo="NVFP4")}, "MIXED_PRECISION"),
+        ({"quantization_config": "x"}, "quantization_config"),
+        ([], "JSON object"),
+        ("{", "Expecting"),
+        (None, "Permission denied"),
+    ],
+    ids=[
+        "fp8",
+        "nvfp4-activations",
+        "nvfp4-recipe",
+        "no-recipes",
+        "kv-cache",
+        "nested",
+        "string",
+        "list",
+        "malformed",
+        "unreadable",
+    ],
+)
+def test_glimmer_rejects_unsupported_quantization_before_loading(
+    monkeypatch, sm100_host, tmp_path, config, error
+):
+    """A bad local config.json is a usage error, never a traceback. A string is the file's raw
+    text; None leaves the file unreadable."""
+    path = tmp_path / "config.json"
+    path.write_text(config if isinstance(config, str) else json.dumps(config))
+    if config is None:
+        path.chmod(0)
+        if os.access(path, os.R_OK):
+            pytest.skip("the superuser reads any file")
+    monkeypatch.setattr(driver, "load_chat", lambda *_, **__: pytest.fail("loaded"))
+    args = ["--model", "glimmer", "--checkpoint", str(tmp_path), "serve"]
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 2 and error in result.output, (result.output, result.exception)
+    assert "None" not in result.output
+
+
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
 def test_glimmer_pi_named_effort(sm100_host, effort):
     _, level = cli.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
@@ -760,6 +851,8 @@ def test_qwen4_launch_overrides_reach_resident_chat(launch, command):
         (["--model", "glimmer", "--backend", "spark", "chat"], "qwen4"),
         (["--model", "glimmer", "--loops", "2", "chat"], "--model inkling"),
         (["--model", "glimmer", "--reasoning-effort", "max", "chat"], "xhigh"),
+        (["--model", "glimmer", "--precision", "fp8", "chat"], "bf16 or nvfp4"),
+        (["--model", "qwen4", "--precision", "nvfp4", "chat"], "fp8 or bf16"),
         (["serve", "--show-thinking"], "No such option"),
     ],
 )
@@ -1024,6 +1117,8 @@ def test_public_commands_use_and_display_loaded_sampling(
         (["--backend", "spark"], "--model qwen4"),
         (["--precision", "bf16"], "--model qwen4"),
         (["--model", "qwen4", "--precision", "fp8", "--checkpoint"], "--precision"),
+        (["--model", "glimmer", "--precision", "nvfp4", "--checkpoint"], "--precision"),
+        (["--model", "glimmer", "--precision", "nvfp4"], "SM100, SM103 or SM121"),
     ],
 )
 def test_cli_rejects_before_downloading_weights(fake_gpu, tmp_path, monkeypatch, args, message):

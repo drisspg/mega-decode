@@ -29,6 +29,7 @@ These defaults apply to the built-in Hub checkpoints.
 uv run --locked mega-decode generate 'Explain speculative decoding in two sentences.'
 uv run --locked mega-decode chat
 uv run --locked mega-decode --model glimmer generate 'What is the capital of France?'
+uv run --locked mega-decode --model glimmer --precision nvfp4 chat
 uv run --locked mega-decode --model qwen4 --temperature 0 chat
 ```
 
@@ -42,7 +43,8 @@ uv run --locked mega-decode --model qwen4 --temperature 0 serve --max-len 8192 -
 
 | Option | Placement | Behavior |
 | --- | --- | --- |
-| `--checkpoint DIR` | before command | Load a local snapshot for the selected model. |
+| `--checkpoint DIR` | before command | Load a local snapshot for the selected model. A Glimmer snapshot's `config.json` declares BF16 or ModelOpt NVFP4/FP8 weights. |
+| `--precision P` | before command | Pick a Hub checkpoint: Qwen4 `fp8` (default) or `bf16`; Glimmer `bf16` (default) or `nvfp4` ([NVIDIA's NVFP4/FP8 release](models/glimmer.md#nvidia-nvfp4--fp8-checkpoint)). Omit it with `--checkpoint`. |
 | `--temperature T` | before command | `0` selects greedy decoding **without disabling speculation**. Inkling and Glimmer default to `1.0` with filters off; Qwen4 uses its checkpoint settings. |
 | `--top-k K`, `--top-p P` | before command | At positive temperatures, `--top-k` filters by logit rank, then `--top-p` keeps tokens until reaching probability mass `P`. `--top-k 0 --top-p 1` disables both. |
 | `--backend NAME` | before command | `megakernel` runs target-only decode (one token per step). The default `megakernel-spec` uses a drafter to propose candidate tokens. |

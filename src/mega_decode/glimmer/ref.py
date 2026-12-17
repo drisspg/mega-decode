@@ -147,24 +147,19 @@ def load_weights(
     *,
     device: str | torch.device,
     pack_if: Callable[[MuseGlimmerTextConfig], bool] | None = None,
-    mixed: bool = False,
 ) -> Weights:
     """Load one copy of each text weight, shared by prefill and decode.
 
-    The BF16 megakernel may reorder one projection at a time during transfer.
-    ModelOpt projections keep the checkpoint layout for both prefill and decode.
+    config.json's quantization_config selects BF16 or ModelOpt mixed weights
+    (`modelopt.checkpoint_recipes`). The BF16 megakernel may reorder one projection
+    at a time during transfer. ModelOpt projections keep the checkpoint layout for
+    both prefill and decode.
     """
     metadata = json.loads((checkpoint / "config.json").read_text())
     config = MuseGlimmerTextConfig.from_dict(metadata["text_config"])
     device = torch.device(device)
-    recipes = None
-    if mixed:
-        q = metadata.get("quantization_config", {})
-        if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
-            raise ValueError("expected a ModelOpt MIXED_PRECISION checkpoint")
-        recipes = q.get("quantized_layers")
-        if not isinstance(recipes, dict) or not recipes:
-            raise ValueError("ModelOpt requires per-layer recipes")
+    recipes = modelopt.checkpoint_recipes(metadata)
+    mixed = recipes is not None
     packed = not mixed and pack_if is not None and pack_if(config)
     # A local checkpoint may also contain adapters ending in _proj.weight.
     pack_keys = set()

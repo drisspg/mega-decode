@@ -101,6 +101,16 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_app.py::test_shortlist_must_fit_local_checkpoint_vocab",
         "tests/test_qwen4_chat.py::test_mtp_drafter_scores_and_samples_only_its_draft_vocabulary",
     ),
+    "glimmer --precision and --checkpoint quantization": (
+        "tests/test_app.py::test_glimmer_nvfp4_reaches_every_command",
+        "tests/test_app.py::test_glimmer_loads_a_local_modelopt_checkpoint",
+        "tests/test_app.py::test_glimmer_rejects_unsupported_quantization_before_loading",
+        "tests/test_app.py::test_invalid_launch_settings_do_not_load",
+        "tests/test_app.py::test_cli_rejects_before_downloading_weights",
+        "tests/test_app.py::test_real_serves_each_model_it_offers",
+        "tests/test_glimmer_chat.py::test_profile_loads_the_pinned_target_on_the_current_gpu",
+        "tests/test_glimmer_modelopt.py::test_config_selects_modelopt_projections",
+    ),
     "qwen4 --precision": (
         "tests/test_app.py::test_qwen4_precision_selects_pinned_checkpoint",
         "tests/test_app.py::test_qwen4_precision_reaches_every_command",
