@@ -21,7 +21,7 @@ uv run --locked python -m tools.verify device --transformers-src DIR   # all GPU
 
 - **Hardware:** Fused Qwen4 tests run on SM100, SM103 or GB10; some staged tests require SM100. Only skips for other hardware (GB10, a B200-class GPU with 148+ SMs, or a second GPU) are allowed under `device`.
 - **Test prerequisites:** Full `host` and `device` runs require each family's tokenizer and chat template in the local Hugging Face cache. Qwen4 Hugging Face parity tests require Transformers `src` at revision `cff9901b` (`--transformers-src`; optional for `host`, required for a full `device` run). CLI tests need neither, nor real weights.
-- **Real-checkpoint smoke tests:** Run `uv run --locked python -m tools.verify real --model qwen4` (default) or `--model inkling`. For Glimmer, run `uv run --locked mega-decode --model glimmer pi --no-tools 'What is the capital of France?'`.
+- **Real-checkpoint smoke tests:** Run `uv run --locked python -m tools.verify real --model qwen4` (default), `--model inkling`, `--model glimmer` (BF16) or `--model glimmer-nvfp4` (`--precision nvfp4`).
 
 For model-specific fixture replays and benchmarks, see:
 - [Inkling GB200 fixture replay](models/inkling.md#gb200-fixture-replay)

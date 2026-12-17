@@ -199,5 +199,7 @@ class GlimmerServer(serve.Server):
         return ReplyParser(self.tokenizer, body.get("tools"))
 
     def rewind(self, ids: list[int], prefilled: int) -> None:
-        # Both caches are position-indexed. Refeed one token to recover the prompt logits.
-        self.chat.cached = ids[:-1]
+        """Both caches are position-indexed and keep the prompt. Refeed its final prefill chunk:
+        the same chunk recomputes the prompt logits bit for bit, whereas one token alone takes
+        other matrix and attention kernels, whose rounding can change the reply."""
+        self.refeed_final_chunk(ids, prefilled, self.chat.model.prefill_chunk)

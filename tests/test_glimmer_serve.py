@@ -287,18 +287,31 @@ def test_loopback_tool_result_reuses_only_unchanged_generated_history(tokenizer,
         )
 
 
-def test_disconnect_replays_only_last_prompt_token(tokenizer):
+@pytest.mark.parametrize("chunk", [chat.CHUNK, 4])
+def test_disconnect_replays_the_final_prefill_chunk(tokenizer, chunk):
+    """The retry recomputes the prompt's last token in the chunk that first computed it, so its
+    reply can match the disconnected one exactly. Chunks start at the reused prefix."""
     server = endpoint(tokenizer, " to=user<|message|>ok")
-    ids = serve.prompt_ids(tokenizer, MESSAGES, "high")
+    server.chat.model.prefill_chunk = chunk
+    history = [
+        *MESSAGES,
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Go"},
+    ]
 
-    def disconnect(chunk):
-        if chunk == b"data: [DONE]\n\n":
+    def disconnect(event):
+        if event == b"data: [DONE]\n\n":
             raise BrokenPipeError
 
-    post(make_handler(server), disconnect, messages=MESSAGES)
     with listening(server) as port:
         stream(port, MESSAGES, tools=[])
-    assert server.chat.model.prefills == [(0, ids), (len(ids) - 1, ids[-1:])]
+        ids = server.prompt_ids({"messages": history, "tools": []})
+        post(make_handler(server), disconnect, messages=history, tools=[])
+        stream(port, history, tools=[])
+    _, (start, suffix), retry = server.chat.model.prefills
+    assert suffix == ids[start:] and start % chunk, "the reused prefix must end mid-chunk"
+    last = (len(suffix) - 1) % chunk + 1
+    assert retry == (len(ids) - last, ids[-last:])
 
 
 def test_invalid_request_rejected_before_prefill(tokenizer):

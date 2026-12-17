@@ -227,8 +227,19 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
     assert len(sampled.tokens) == 4 and all(0 <= t < 256 for t in sampled.tokens)
 
 
-def test_profile_loads_the_pinned_target_on_the_current_gpu(gpus, monkeypatch, tmp_path):
-    """The served profile downloads the target at its pin and loads it on the current GPU."""
+@pytest.mark.parametrize(
+    "precision, target",
+    [
+        (None, (serve.MODEL, chat.REVISION)),
+        ("bf16", (serve.MODEL, chat.REVISION)),
+        ("nvfp4", (chat.NVFP4_MODEL, chat.NVFP4_REVISION)),
+    ],
+)
+def test_profile_loads_the_pinned_target_on_the_current_gpu(
+    gpus, monkeypatch, tmp_path, precision, target
+):
+    """The served profile downloads the target --precision names at its pin and loads it on the
+    current GPU."""
     hub = pytest.importorskip("huggingface_hub")
     gpus({0: (10, 0), 1: (10, 0)}, current=1)
     downloads = []
@@ -244,8 +255,8 @@ def test_profile_loads_the_pinned_target_on_the_current_gpu(gpus, monkeypatch, t
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(driver, "Chat", lambda model: SimpleNamespace(model=model))
     monkeypatch.setattr(driver, "prepare", lambda session, sampling: None)
-    session = runtime.profile("glimmer").load()
-    assert downloads == [(serve.MODEL, chat.REVISION)]
+    session = runtime.profile("glimmer", precision=precision).load()
+    assert downloads == [target]
     assert session.model.device == torch.device("cuda", 1)
 
 

@@ -1,5 +1,6 @@
-"""Muse Glimmer BF16 chat with batched prefill and optional DFlash speculation."""
+"""Muse Glimmer BF16 or ModelOpt FP8/NVFP4 chat with batched prefill and optional DFlash speculation."""
 
+import json
 from functools import partial
 from pathlib import Path
 
@@ -12,6 +13,8 @@ from mega_decode.megakernel.device import available_hardware
 from . import serve
 
 REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
+NVFP4_MODEL = "nvidia/Muse-Glimmer-30B-NVFP4"
+NVFP4_REVISION = "47818374517751c48c55cde2621594926b1888b6"
 ASSISTANT = "meta-models/Muse-Glimmer-30B-assistant"
 ASSISTANT_REVISION = "c676cce91658f9568aaf264a416211e2782735b7"
 MAX_LEN = 131072
@@ -38,6 +41,20 @@ def check_options(options: driver.ChatOptions, *, device: torch.device) -> None:
     hw = available_hardware(device)
     if hw is None or not (hw.tcgen05 or hw.gb10):
         raise typer.BadParameter("Glimmer requires SM100, SM103 or SM121 (DGX Spark)")
+
+
+def check_checkpoint(checkpoint: Path) -> None:
+    """Reject a local checkpoint's unsupported quantization before loading anything."""
+    from .modelopt import checkpoint_recipes
+
+    try:
+        checkpoint_recipes(json.loads((checkpoint / "config.json").read_text()))
+    except (OSError, TypeError, ValueError) as error:  # unreadable, malformed or unsupported
+        raise typer.BadParameter(str(error), param_hint="--checkpoint") from None
+
+
+def checkpoint_revision(model: str) -> str:
+    return NVFP4_REVISION if model == NVFP4_MODEL else REVISION
 
 
 def checkpoint_dir(
@@ -109,6 +126,11 @@ class GlimmerChatModel:
 
     def use_long(self, long: bool) -> None:
         self.target.layers.split = long
+
+    @property
+    def prefill_chunk(self) -> int:
+        """``prefill`` feeds a prompt suffix in pieces of this many tokens from its start."""
+        return CHUNK
 
     @torch.no_grad()
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:

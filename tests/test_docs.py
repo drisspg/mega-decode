@@ -70,6 +70,7 @@ def pins() -> dict[str, str]:
         qwen4_ref.FP8_MODEL: qwen4_ref.FP8_REVISION,
         **inkling_ref.REVISIONS,
         GLIMMER_MODEL: glimmer_chat.REVISION,
+        glimmer_chat.NVFP4_MODEL: glimmer_chat.NVFP4_REVISION,
         glimmer_chat.ASSISTANT: glimmer_chat.ASSISTANT_REVISION,
     }
 

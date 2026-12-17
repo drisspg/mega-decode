@@ -115,8 +115,7 @@ class Server(serve.Server):
         """
         for ring, saved in zip(self.rings, self.saved):
             ring.copy_(saved)
-        last = (prefilled - 1) % self.chat.tokens_per_step() + 1
-        self.chat.cached = ids[:-last]
+        self.refeed_final_chunk(ids, prefilled, self.chat.tokens_per_step())
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort")

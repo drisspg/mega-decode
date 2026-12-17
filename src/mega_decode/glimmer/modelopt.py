@@ -142,6 +142,41 @@ class FP8:
 
 
 Projection = torch.Tensor | NVFP4 | FP8
+FP8_RECIPE = {"quant_algo": "FP8"}  # with a static per-tensor input scale
+W4A16_RECIPE = {"quant_algo": "W4A16_NVFP4", "group_size": 16}  # BF16 activations
+
+
+def checkpoint_recipes(metadata: object) -> dict[str, dict] | None:
+    """The per-projection recipes of a ModelOpt mixed checkpoint's config.json, or None for BF16.
+
+    Raise ValueError for any other quantization, such as NVFP4 activations (W4A4) or a
+    quantized KV cache, rather than run it with other numerics, and TypeError for a malformed
+    config.
+    """
+    if not isinstance(metadata, dict):
+        raise TypeError("config.json must hold a JSON object")
+    q = metadata.get("quantization_config")
+    if q is None and isinstance(text := metadata.get("text_config"), dict):
+        q = text.get("quantization_config")
+    if q is None:
+        return None
+    if not isinstance(q, dict):
+        raise TypeError("quantization_config must be a JSON object")
+    if q.get("quant_method") != "modelopt" or q.get("quant_algo") != "MIXED_PRECISION":
+        found = " ".join(str(q[key]) for key in ("quant_method", "quant_algo") if q.get(key))
+        raise ValueError(
+            "Glimmer supports BF16 or ModelOpt MIXED_PRECISION checkpoints, not "
+            + (found or "an unnamed quantization")
+        )
+    if q.get("kv_cache_quant_algo") or q.get("kv_cache_scheme"):
+        raise ValueError("Glimmer requires a BF16 KV cache")
+    recipes = q.get("quantized_layers")
+    if not isinstance(recipes, dict) or not recipes:
+        raise ValueError("ModelOpt requires per-layer recipes")
+    for name, recipe in recipes.items():
+        if recipe not in (FP8_RECIPE, W4A16_RECIPE):
+            raise ValueError(f"{name}: unsupported ModelOpt recipe {recipe}")
+    return recipes
 
 
 def projection(
@@ -156,13 +191,13 @@ def projection(
             raise ValueError(f"{key}: expected contiguous checkpoint storage")
         return tensor
 
-    if recipe == {"quant_algo": "FP8"}:
+    if recipe == FP8_RECIPE:
         return FP8(
             get("weight", torch.float8_e4m3fn, rows, cols),
             get("weight_scale", torch.float32),
             get("input_scale", torch.float32),
         )
-    if recipe == {"quant_algo": "W4A16_NVFP4", "group_size": 16}:
+    if recipe == W4A16_RECIPE:
         if cols % 2:
             raise ValueError(f"{name}: NVFP4 requires pairs of weights")
         return NVFP4(

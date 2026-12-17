@@ -24,7 +24,7 @@ from .qwen4.serve import Qwen4Server
 
 Model = Literal["inkling", "qwen4", "glimmer"]
 Backend = Literal["megakernel", "megakernel-spec", "spark"]
-Precision = Literal["fp8", "bf16"]
+Precision = Literal["fp8", "bf16", "nvfp4"]
 
 
 @dataclass(frozen=True)
@@ -85,8 +85,20 @@ class Glimmer(Profile):
             self.checkpoint,
             self.settings,
             device=self.device,
-            revision=glimmer_chat.REVISION,
+            revision=glimmer_chat.checkpoint_revision(self.checkpoint),
         )
+
+
+def check_precision(
+    checkpoint: Path | None, precision: Precision | None, choices: tuple[str, ...], model: Model
+) -> None:
+    """``--precision`` picks one of ``model``'s Hub checkpoints; a local one declares its own."""
+    if precision is None:
+        return
+    if checkpoint is not None:
+        raise typer.BadParameter("--precision selects a Hub checkpoint; omit it with --checkpoint")
+    if precision not in choices:
+        raise typer.BadParameter(f"--model {model} accepts --precision {' or '.join(choices)}")
 
 
 def profile(
@@ -127,10 +139,7 @@ def profile(
             raise typer.BadParameter(
                 "--reasoning-effort applies only to --model inkling or glimmer"
             )
-        if checkpoint is not None and precision is not None:
-            raise typer.BadParameter(
-                "--precision selects a Hub checkpoint; omit it with --checkpoint"
-            )
+        check_precision(checkpoint, precision, ("fp8", "bf16"), "qwen4")
         if backend is None:
             backend = qwen4_chat.DEFAULT_BACKEND
         if max_len is None:
@@ -151,13 +160,11 @@ def profile(
         )
         return Qwen4(model_id, settings, device)
 
-    for name, value in (
-        ("--draft-vocab", draft_vocab),
-        ("--thinking", thinking),
-        ("--precision", precision),
-    ):
+    for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
         if value is not None:
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
+    if model == "inkling" and precision is not None:
+        raise typer.BadParameter("--precision applies only to --model qwen4 or glimmer")
     if backend == "spark":
         raise typer.BadParameter("--backend spark applies only to --model qwen4")
     sampling = driver.check_sampling(
@@ -178,8 +185,12 @@ def profile(
             verify_tokens=verify_tokens,
             reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
         )
+        check_precision(checkpoint, precision, ("bf16", "nvfp4"), "glimmer")
+        if checkpoint is not None:
+            glimmer_chat.check_checkpoint(checkpoint)
         glimmer_chat.check_options(settings, device=device)
-        return Glimmer(str(checkpoint or glimmer_serve.MODEL), settings, device)
+        model_id = glimmer_chat.NVFP4_MODEL if precision == "nvfp4" else glimmer_serve.MODEL
+        return Glimmer(str(checkpoint or model_id), settings, device)
 
     available = "megakernel-spec"
     if checkpoint is not None:
