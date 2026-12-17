@@ -9,7 +9,16 @@ from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 from mega_decode.glimmer import layer_attention, modelopt, ref, runner
 from mega_decode.glimmer.layer import _lookahead
 from mega_decode.glimmer.layer_sync import COHORT_SIZE
-from mega_decode.glimmer.target_sm100 import FULL_CTAS, QKVG_CTAS, GateWaves, I, K, M, TargetKernel
+from mega_decode.glimmer.target_sm100 import (
+    DOWN_K,
+    FULL_CTAS,
+    QKVG_CTAS,
+    GateWaves,
+    I,
+    K,
+    M,
+    TargetKernel,
+)
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
 from mega_decode.megakernel.spec import greedy_prefix
@@ -19,17 +28,20 @@ from .test_glimmer_ref import assert_bf16_accuracy
 from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
 
 
+def w4_smem_budget(op: W4Target) -> int:
+    # SmemPlan binds layouts only at compile time and omits alignment padding
+    # from its report. Check this host budget against the captured launch below.
+    stages = sum(ring.n * ring.producer.tx_bytes for ring in (op.raw, op.b, op.w))
+    return SMEM_HEADROOM + stages + 4 * layer_attention.SPLIT_FLOATS
+
+
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
 @pytest.mark.parametrize(
     "kernel,packing", [(W4Target, (2,) * 5 + (4,) * 3), (W4OnlyTarget, (4,) * 8)]
 )
 def test_w4_target_fits_sm100_shared_memory(kernel, packing, ctas):
     op = kernel.get_or_build(1e-6, 1e-6, 1.0, ctas, packing=packing, alias_check="strict")
-    # Each TMA transfer fills one stage. The other allocations are FP32 attention
-    # partials and the aligned header for barriers and the TMEM pointer.
-    rings = (op.raw, op.b, op.w) if op.direct else (op.raw, op.b)
-    stages = sum(ring.n * ring.producer.tx_bytes for ring in rings)
-    assert SMEM_HEADROOM + stages + 4 * layer_attention.SPLIT_FLOATS <= SMEM_BYTES
+    assert w4_smem_budget(op) <= SMEM_BYTES
 
 
 def test_qkvg_lookahead_requires_matching_storage():
@@ -67,7 +79,7 @@ def test_gate_waves_publish_an_exact_down_prefix(ctas):
         assert waves.third(t) == waves.third(t ^ 1)  # multicast peers
         tiles = early if t < waves.early else late
         tiles.extend(waves.tile(t, n) for n in range(2 + waves.third(t)))
-    for columns in (K, 2 * K):
+    for columns in (K, 2 * K, DOWN_K):
         split = waves.down_split(I // columns)
         assert 0 < split < I // columns
         assert len(early) * M == split * columns
@@ -226,6 +238,12 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
     kernels = [op.get_name() for _, op, _ in target.kernels()]
     hits = [i for i, name in enumerate(names) if any(kernel in name for kernel in kernels)]
     assert len(hits) == 2 and hits[1] == hits[0] + 1
+    if torch.cuda.graph_annotations.is_available():
+        usage = {n["kernel_name"]: n["shared_mem_bytes"] for n in graph.get_graph_data()["nodes"]}
+        for i, op in zip(hits, target.layers.mixed_ops, strict=True):
+            # A driver without kernel names falls back to profiler names in _graph_names.
+            if isinstance(op, W4Target) and names[i] in usage:
+                assert 0 < usage[names[i]] <= w4_smem_budget(op) <= SMEM_BYTES
 
     # Accept everything, then reject a suffix across the window boundary and
     # overwrite it with a different anchor. Both oracles read the same accepted KV.

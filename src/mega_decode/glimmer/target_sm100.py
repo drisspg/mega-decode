@@ -1,11 +1,12 @@
 """B200 verification of a 16-token Glimmer block, one cooperative launch per layer.
 
-Warp 8 streams immutable weights across phase boundaries. Warp 9 can read
-activations only after the grid has published them. Warp 10 multiplies in
+Warp 8 streams direct weights across phase boundaries, then reuses that
+ring for W4 Down activations. Warp 9 multicasts all other activations.
+Both wait for the grid to publish their inputs. Warp 10 multiplies in
 ascending K order, accumulating BF16 or FP8 products in FP32 tensor memory. The first
 four compute warps read those tiles, joined by the other four for W4 gate/up.
 All eight run the non-matrix phases.
-While warp 0 hands results to warp 9, warps 1..7 can prefetch the next weights.
+While warp 0 hands results to the activation loader, warps 1..7 can prefetch weights.
 Warp 11 warms the instruction stream on selected CTAs, or streams NVFP4
 weights to the decode warps when the checkpoint needs W4A16 (target_sm100_quant).
 """
@@ -51,6 +52,11 @@ from mega_decode.megakernel.regmath import swiglu
 
 M, T, K = 64, 16, 128
 H, I, Q, KV = 6656, 19968, 4096, 256
+# One direct-weight slot holds a T x K512 BF16 activation, enough for two
+# consecutive K256 decoded slots. Both views use the same SW128 swizzle.
+DOWN_K = M * K // T
+assert DOWN_K == 4 * K and I % DOWN_K == 0
+DOWN_STEPS = I // DOWN_K
 SHAPES = ((Q, H), (KV, H), (KV, H), (Q, H), (H, Q), (I, H), (I, H), (H, I))
 WIDTHS = (H, H, Q, KV, KV, Q, Q, I)
 # Projections follow layer.Layers: Q, K, V, attention gate, O, gate, up, down.
@@ -115,8 +121,8 @@ class GateWaves:
         return (t >= self.early) & (t < self.early + self.extra)
 
     def down_split(self, steps: int) -> int:
-        # Each early CTA produces two M-row tiles. Down consumes K columns
-        # of BF16 or 2*K columns of FP8 at a time.
+        # Every early CTA produces two M-row tiles. The loader's K width
+        # must divide the published prefix, not just the complete activation.
         return 2 * self.early * M // (I // steps)
 
     def tile(self, t, pair: int):
@@ -135,6 +141,7 @@ class Operands:
 class Params:
     a: Operands | None
     b: Operands
+    down: Operands | None
     mma: cute.TiledMma
     acc_tile: cute.Tensor
     acc_layout: cute.Layout
@@ -172,6 +179,8 @@ class TargetKernel(WarpSpecialized):
     state_words = writer_groups(FULL_CTAS) * COUNTER_STRIDE
 
     direct_stages = 10
+    # This wait also covers warp 8 stalling on O during attention.
+    direct_wait = "suspend"
     activation_stages = 4
     activation_wait = "suspend"
 
@@ -204,15 +213,23 @@ class TargetKernel(WarpSpecialized):
         self.owners = tuple(
             ctas if self.waves and i in (5, 6) else n for i, n in enumerate(OWNERS)
         )
-        # Every projection has an even number of owners, so CTA pairs always
-        # consume identical activations, in the same order. Each issues half.
+        # Pairs consume identical activations in the same order. Each CTA
+        # issues half for B, but fetches all of W4 Down on its local ring.
         self.cluster = Cluster(2, 1)
         self.tile = (M, T, K)
         self.eps, self.post_eps, self.scale = eps, post_eps, scale
         self.smem_plan = SmemPlan()
-        if self.direct:
-            a = self.smem_plan.buffer("A", BFloat16, align=1024)
-            self.w = Ring(self.direct_stages, Tma(M * K * 2), Umma, buffer={"A": a})
+        self.w4_down = self.factors[7] == 4
+        self.down_tile = (M, T, DOWN_K)
+        a = self.smem_plan.buffer("A", BFloat16, align=1024)
+        buffers = {"A": a}
+        if self.w4_down:
+            # Keep one cursor: each empty barrier protects the last direct
+            # MMA's read before the first Down activation reuses that slot.
+            buffers["Down"] = self.smem_plan.buffer("Down", BFloat16, align=1024, overlaps=a)
+        self.w = Ring(
+            self.direct_stages, Tma(M * K * 2), Umma, buffer=buffers, wait=self.direct_wait
+        )
         b = self.smem_plan.buffer("B", BFloat16, align=1024)
         self.smem_plan.buffer("DB", Float32, align=16)
         self.b = Ring(
@@ -227,7 +244,10 @@ class TargetKernel(WarpSpecialized):
         for name in ACC_NAMES:
             self.tmem_plan.region(name, T, 2)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
-        self.ready = NamedBarrier(threads=64)  # compute warp 0 and the activation loader
+        self.ready = NamedBarrier(threads=64)  # compute warp 0 and warp 9
+        if self.w4_down:
+            # Warp 8 can reach Down before warp 9 has consumed earlier signals.
+            self.down_ready = NamedBarrier(threads=64)
 
     def compact(self):
         return type(self).get_or_build(
@@ -265,7 +285,8 @@ class TargetKernel(WarpSpecialized):
     @role(warps=8)
     @cute.jit
     def load_weights(self, p: Params, *, w: Producer):
-        w = w.views(A=p.a.dest)
+        if cutlass.const_expr(bool(self.direct)):
+            w = w.views(A=p.a.dest)
         for i in PROJECTIONS:
             if cutlass.const_expr(i in self.direct):
                 weight = self.direct.index(i)
@@ -280,38 +301,57 @@ class TargetKernel(WarpSpecialized):
                                         p.a.tiles[weight + j % 2][
                                             None, tile + j // 2 * MLP_CTAS, k
                                         ],
-                                        s.view("A"),
+                                        s.view("A", write=True, by="tma"),
                                         tma_bar_ptr=s.barrier,
                                         cache_policy=Int64(EVICT_FIRST),
                                     )
+        if cutlass.const_expr(self.w4_down):
+            w = self.load_input(p, w, 7)
         return w
 
     @role(warps=9)
     @cute.jit
     def load_activations(self, p: Params, *, b: Producer):
-        b = b.views(B=p.b.dest)
-        mask = self.cluster.multicast("m").mask
         for i in PROJECTIONS:
-            if cutlass.const_expr(i in (0, 4, 5, 7)):
-                self.ready.sync()
-            operand = 2 if i == 7 else int(i == 4)
-            tile = self.first_tile(i)
-            if tile < self.owners[i]:
-                with self.trace_region("tile"):
-                    for k in cutlass.range(self.steps[i], unroll=1):
-                        if cutlass.const_expr(i == 7 and self.waves is not None):
-                            tail = self.waves.down_split(self.steps[i])
-                            if k == tail:
-                                self.ready.sync()
-                        with b.produce() as s:
-                            cute.copy(
-                                p.b.atoms[operand],
-                                p.b.tiles[operand][None, 0, k],
-                                s.view("B"),
-                                tma_bar_ptr=s.barrier,
-                                mcast_mask=mask,
-                            )
+            if cutlass.const_expr(i != 7 or not self.w4_down):
+                b = self.load_input(p, b, i)
         return b
+
+    @cute.jit
+    def input_ready(self, down: cutlass.Constexpr):
+        if cutlass.const_expr(down and self.w4_down):
+            self.down_ready.sync()
+        else:
+            self.ready.sync()
+
+    @cute.jit
+    def load_input(self, p: Params, ring, i: cutlass.Constexpr):
+        if cutlass.const_expr(i == 7 and self.w4_down):
+            inputs, operand, steps = p.down, 0, DOWN_STEPS
+            ring = ring.views(Down=inputs.dest)
+            name, mask = "Down", None
+        else:
+            inputs, operand, steps = p.b, 2 if i == 7 else int(i == 4), self.steps[i]
+            ring = ring.views(B=inputs.dest)
+            name, mask = "B", self.cluster.multicast("m").mask
+        if cutlass.const_expr(i in (0, 4, 5, 7)):
+            self.input_ready(i == 7)
+        if self.first_tile(i) < self.owners[i]:
+            with self.trace_region("tile"):
+                for k in cutlass.range(steps, unroll=1):
+                    if cutlass.const_expr(i == 7 and self.waves is not None):
+                        tail = self.waves.down_split(steps)
+                        if k == tail:
+                            self.input_ready(True)
+                    with ring.produce() as s:
+                        cute.copy(
+                            inputs.atoms[operand],
+                            inputs.tiles[operand][None, 0, k],
+                            s.view(name, write=True, by="tma"),
+                            tma_bar_ptr=s.barrier,
+                            mcast_mask=mask,
+                        )
+        return ring
 
     @cute.jit
     def multiply(self, p: Params, w, b, acc, accs, i: cutlass.Constexpr):
@@ -353,7 +393,7 @@ class TargetKernel(WarpSpecialized):
                                     cute.gemm(
                                         issue,
                                         dst,
-                                        a.view("A", None, None, d),
+                                        a.view("A", None, None, d, read=True, by="umma"),
                                         x.view("B", None, None, d),
                                         dst,
                                     )
@@ -446,18 +486,16 @@ class TargetKernel(WarpSpecialized):
                 wait_for_group(ptr + group * COUNTER_STRIDE, goal)
             cute.arch.sync_warp()
             if cutlass.const_expr(publish):
-                # Only warp 9 reads these activations. The other compute warps
-                # cannot consume the next accumulator until that read and MMA.
-                self.ready.sync()
+                self.input_ready(stage == ACTIVATION)
             # Same publication epoch, second ready generation. Only the
-            # Down owners have a matching wait in load_activations.
+            # Down owners have a matching wait in load_input.
             if cutlass.const_expr(split):
                 last = writer_groups(self.ctas)
                 if t < readers:
                     if (me.tid >= groups) & (me.tid < last):
                         wait_for_group(ptr + me.tid * COUNTER_STRIDE, goal)
                     cute.arch.sync_warp()
-                    self.ready.sync()
+                    self.input_ready(True)
         elif cutlass.const_expr(stage == DOWN and self.lookahead != 0):
             self.prefetch_next(p, me.warp - 1, t - T)
         elif cutlass.const_expr(not self.mixed):
@@ -774,6 +812,7 @@ class TargetKernel(WarpSpecialized):
         a_sources,
         b_atoms,
         b_sources,
+        down,
         norms,
         x,
         scratch,
@@ -790,14 +829,15 @@ class TargetKernel(WarpSpecialized):
         scales,
         packed,
     ):
-        self.begin_roles(
-            layouts={
-                **({"A": a_layout} if self.direct else {}),
-                "B": b_layout,
-                "DB": cute.make_layout(layer_attention.SPLIT_FLOATS),
-                **self.extra_layouts(),
-            }
-        )
+        layouts = {
+            "A": a_layout,
+            "B": b_layout,
+            "DB": cute.make_layout(layer_attention.SPLIT_FLOATS),
+            **self.extra_layouts(),
+        }
+        if cutlass.const_expr(self.w4_down):
+            layouts["Down"] = down[2]
+        self.begin_roles(layouts=layouts)
         thr = mma.get_slice(0)
         a_operand = None
         if cutlass.const_expr(bool(self.direct)):
@@ -837,6 +877,20 @@ class TargetKernel(WarpSpecialized):
             )
             for atom, src in zip(b_atoms, b_sources)
         ]
+        down_operand = None
+        if cutlass.const_expr(self.w4_down):
+            da, ds, _ = down
+            db = self.buffer("Down")
+            dest, src = tma_partition_tiles(
+                da,
+                db,
+                thr.partition_B(
+                    cute.local_tile(ds, self.down_tile, (None, None, None), proj=(None, 1, 1))
+                ),
+            )
+            down_operand = Operands(
+                (da,), (src,), StageView(dest, axis=1), StageView(mma.make_fragment_B(db), axis=3)
+            )
         shape = mma.partition_shape_C(self.tile[:2])
         self.run_roles(
             Params(
@@ -847,6 +901,7 @@ class TargetKernel(WarpSpecialized):
                     StageView(b_parts[0][0], axis=1),
                     StageView(mma.make_fragment_B(b), axis=3),
                 ),
+                down_operand,
                 mma,
                 mma.make_fragment_C(shape),
                 self.accumulator_layout(mma, shape),
@@ -906,9 +961,7 @@ class TargetKernel(WarpSpecialized):
                 OperandMajorMode.K,
             )
         )
-        a = None
-        if cutlass.const_expr(bool(self.direct)):
-            a = sm100.make_smem_layout_a(mma, self.tile, BFloat16, self.w.n)
+        a = sm100.make_smem_layout_a(mma, self.tile, BFloat16, self.w.n)
         b = sm100.make_smem_layout_b(mma, self.tile, BFloat16, self.b.n)
         op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         a_parts = []
@@ -925,11 +978,20 @@ class TargetKernel(WarpSpecialized):
             )
         bop = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.ONE)
         vmnk = self.cluster.layout_vmnk().shape
+        down = None
+        activations = (scratch[0], scratch[-2], scratch[-1])
+        if cutlass.const_expr(self.w4_down):
+            activations = activations[:2]
+            layout = sm100.make_smem_layout_b(mma, self.down_tile, BFloat16, self.w.n)
+            da, ds = cute.nvgpu.make_tiled_tma_atom_B(
+                op, scratch[-1], cute.select(layout, mode=[0, 1, 2]), self.down_tile, mma
+            )
+            down = (da, ds, layout)
         b_parts = [
             cute.nvgpu.make_tiled_tma_atom_B(
                 bop, v, cute.select(b, mode=[0, 1, 2]), self.tile, mma, vmnk
             )
-            for v in (scratch[0], scratch[-2], scratch[-1])
+            for v in activations
         ]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
@@ -940,6 +1002,7 @@ class TargetKernel(WarpSpecialized):
             tuple(v for _, v in a_parts),
             tuple(c for c, _ in b_parts),
             tuple(v for _, v in b_parts),
+            down,
             norms,
             x,
             scratch,

@@ -7,7 +7,12 @@ BF16 activations in ascending K order. No decoded weight leaves the CTA.
 
 Gate and up share B, so one stage interleaves their rows in an M128 MMA.
 Other projections pair two consecutive K tiles of an M64 MMA instead.
+For Down, warp 8 fills a K512 activation stage independently of warp 9.
+Warp 10 waits once for that stage, issuing two K256 weight slots in order
+and releasing each as soon as its last MMA is issued.
 """
+
+from typing import ClassVar
 
 import cutlass
 from attn_gym.warpdrive import (
@@ -29,6 +34,7 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 from mega_decode.glimmer.target_sm100 import (
     ACC_NAMES,
+    DOWN_STEPS,
     FULL_CTAS,
     PROJECTIONS,
     K,
@@ -57,12 +63,16 @@ def code_layout(*modes):
 
 class W4Target(TargetKernel):
     direct_stages = 6
-    # Down needs two activation tiles per decoded stage. Keep enough in
-    # flight to recycle TMEM without waiting on the multicast round trip.
+    # Even with Down off B, four multicast stages slowed mixed T16 replay on GB200.
     activation_stages = 8
     activation_wait = "spin"
     decoded_wait = "spin"
     warm = None
+    roles: ClassVar[dict[str, RoleConfig]] = {
+        "compute": RoleConfig(range(8), regs=152),
+        "load_weights": RoleConfig(8, regs=64),
+        "load_activations": RoleConfig(9, regs=64),
+    }
 
     def __init__(
         self,
@@ -73,17 +83,6 @@ class W4Target(TargetKernel):
         packing: tuple[int, ...] = (),
     ):
         super().__init__(eps, post_eps, scale, ctas, packing)
-        self.roles = {
-            "compute": RoleConfig(range(8), regs=152),
-            "load_activations": RoleConfig(9, regs=64 if self.direct else 48),
-        }
-        if self.direct:
-            self.roles["load_weights"] = RoleConfig(8, regs=64)
-        else:
-            # Without direct weights the loader/MMA group can donate 16 registers per
-            # thread to keep both decode groups' panel addresses out of local memory.
-            self.roles["load_packed"] = RoleConfig(11, regs=48)
-            self.roles["decode"] = RoleConfig(DECODE_GROUPS, regs=64, shared_body=True)
         codes = self.smem_plan.buffer("Codes", BFloat16, align=512)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         self.raw = Ring(
@@ -252,7 +251,7 @@ class W4Target(TargetKernel):
         return raw, decoded
 
     @cute.jit
-    def multiply_packed(self, p: Params, w, b, acc, accs, i: cutlass.Constexpr, tmem):
+    def multiply_packed(self, p: Params, decoded, inputs, acc, accs, i: cutlass.Constexpr, tmem):
         rows = 2 * M if i == 5 else M
         mma = cute.make_tiled_mma(
             tcgen05.MmaF16BF16Op(
@@ -277,35 +276,52 @@ class W4Target(TargetKernel):
                 cute.append(mma.partition_shape_C((rows, T)), self.acc.n)
             ).layout
             accs = [cute.make_tensor(a.iterator, layout) for a in accs]
-        b = b.views(B=p.b.fragment)
+        if cutlass.const_expr(i == 7):
+            inputs = inputs.views(Down=p.down.fragment)
+        else:
+            inputs = inputs.views(B=p.b.fragment)
         tile = self.first_tile(i)
         for width in self.tile_counts(i):
             if self.owns(tile, i, width):
                 with self.trace_region("tile"), acc.produce() as h:
                     if cutlass.const_expr(i == 5):
                         for k in cutlass.range(self.stages_per_tile(i), unroll=1):
-                            with b.consume() as x:
+                            with inputs.consume() as x:
                                 for j in cutlass.range_constexpr(width):
-                                    with w.consume() as a:
+                                    with decoded.consume() as a:
                                         dst = accs[j][None, None, None, h.index]
-                                        self.issue(mma, dst, weights, 2 * a.index, x, k)
+                                        self.issue(mma, dst, weights, 2 * a.index, x.view("B"), k)
+                    elif cutlass.const_expr(i == 7):
+                        dst = accs[0][None, None, None, h.index]
+                        for k in cutlass.range(DOWN_STEPS, unroll=1):
+                            with inputs.consume() as x:
+                                down = x.view("Down", read=True, by="umma")
+                                for pair in cutlass.range_constexpr(2):
+                                    with decoded.consume() as a:
+                                        for j in cutlass.range_constexpr(2):
+                                            panel = 2 * pair + j
+                                            self.issue(
+                                                mma, dst, weights, 2 * a.index + j, down, k, panel
+                                            )
                     else:
                         dst = accs[0][None, None, None, h.index]
-                        for k in cutlass.range(self.stages_per_tile(i), unroll=2 if i == 7 else 1):
-                            with w.consume() as a:
+                        for k in cutlass.range(self.stages_per_tile(i), unroll=1):
+                            with decoded.consume() as a:
                                 for j in cutlass.range_constexpr(2):
-                                    with b.consume() as x:
+                                    with inputs.consume() as x:
+                                        index = 2 * a.index + j
                                         self.issue(
-                                            mma, dst, weights, 2 * a.index + j, x, 2 * k + j
+                                            mma, dst, weights, index, x.view("B"), 2 * k + j
                                         )
-        return w, b, acc
+        return decoded, inputs, acc
 
     @cute.jit
-    def issue(self, mma, dst, weights, index, x, k):
+    def issue(self, mma, dst, weights, index, x, k, panel: cutlass.Constexpr = 0):
         for d in cutlass.range_constexpr(K // 16):
             issue = mma.with_()
-            issue.set(tcgen05.Field.ACCUMULATE, (k != 0) | (d != 0))
-            cute.gemm(issue, dst, weights[None, None, d, index], x.view("B", None, None, d), dst)
+            col = panel * (K // 16) + d
+            issue.set(tcgen05.Field.ACCUMULATE, (k != 0) | (col != 0))
+            cute.gemm(issue, dst, weights[None, None, d, index], x[None, None, col], dst)
 
     @role(warps=10, regs=64)
     @cute.jit
@@ -314,7 +330,9 @@ class W4Target(TargetKernel):
     ):
         accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in ACC_NAMES]
         for i in PROJECTIONS:
-            if cutlass.const_expr(i in self.indices):
+            if cutlass.const_expr(i == 7 and self.w4_down):
+                decoded, w, acc = self.multiply_packed(p, decoded, w, acc, accs, i, tmem)
+            elif cutlass.const_expr(i in self.indices):
                 decoded, b, acc = self.multiply_packed(p, decoded, b, acc, accs, i, tmem)
             else:
                 w, b, acc = self.multiply(p, w, b, acc, accs, i)
@@ -322,15 +340,15 @@ class W4Target(TargetKernel):
 
 
 class W4OnlyTarget(W4Target):
-    """Layers with no direct weights need neither the TMA ring nor its endpoints."""
+    """Without direct weights, warp 8 streams only Down activations."""
 
-    direct_stages = 0
-    load_weights = None
-
-    @role(warps=10, regs=48)
-    @cute.jit
-    def mma(self, p: Params, *, decoded: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
-        accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in ACC_NAMES]
-        for i in PROJECTIONS:
-            decoded, b, acc = self.multiply_packed(p, decoded, b, acc, accs, i, tmem)
-        return decoded, b, acc
+    # The loader/MMA group can donate 16 registers per thread to keep both
+    # decode groups' panel addresses out of local memory.
+    roles: ClassVar[dict[str, RoleConfig]] = {
+        **W4Target.roles,
+        "load_weights": RoleConfig(8, regs=48),
+        "load_activations": RoleConfig(9, regs=48),
+        "mma": RoleConfig(10, regs=48),
+        "load_packed": RoleConfig(11, regs=48),
+        "decode": RoleConfig(DECODE_GROUPS, regs=64, shared_body=True),
+    }
