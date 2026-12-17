@@ -18,11 +18,20 @@ from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.attention import (
     EMPTY_MAX,
     combine2,
+    lane_scales,
     merge_partials,
     symmetric_window,
     window_first,
 )
-from mega_decode.megakernel.constants import COMPUTE_WARPS, HEAD_DIM, LOG2E
+from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, HEAD_DIM, LOG2E
+from mega_decode.megakernel.flash_tile import (
+    query_words,
+    softmax_row,
+    stage_rows,
+    tile_accumulate,
+    tile_layout,
+    tile_scores,
+)
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import (
     bf16_round,
@@ -250,6 +259,21 @@ class KVPair:
 
 
 @cute.jit
+def _gated_store(merged, den, gates, out, col, scale_out):
+    """Normalize four channels from ``col`` and multiply by the gate's sigmoid, in BF16."""
+    result = cute.make_rmem_tensor((4,), BFloat16)
+    for j in cutlass.range_constexpr(4):
+        value = BFloat16(merged[j] / den)
+        sigmoid = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gates[j]))))
+        result[j] = BFloat16(Float32(value) * Float32(sigmoid))
+    dst = cute.local_tile(out, (4,), (col // 4,))
+    if cutlass.const_expr(scale_out is None):
+        cute.autovec_copy(result, dst)
+    else:
+        layer_quant.store_fp8(dst, result.load(), scale_out)
+
+
+@cute.jit
 def _merge(
     me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, gate, out, scale_out, pair
 ):
@@ -291,16 +315,7 @@ def _merge(
         den, merged = pair.combine(me, sync, high, den, merged)
         writer = writer & (not pair.helper)
     if writer:
-        result = cute.make_rmem_tensor((4,), BFloat16)
-        for j in cutlass.range_constexpr(4):
-            value = BFloat16(merged[j] / den)
-            sigmoid = BFloat16(1.0 / (1.0 + cute.math.exp(-Float32(gates[j]))))
-            result[j] = BFloat16(Float32(value) * Float32(sigmoid))
-        dst = cute.local_tile(out, (4,), (col // 4,))
-        if cutlass.const_expr(scale_out is None):
-            cute.autovec_copy(result, dst)
-        else:
-            layer_quant.store_fp8(dst, result.load(), scale_out)
+        _gated_store(merged, den, gates, out, col, scale_out)
     # Another task on this CTA can reuse the partials before the next grid sync.
     sync()
 
@@ -398,3 +413,164 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
                             x = cute.local_tile(gate[t, None], (8,), (tile,)).load().to(Float32)
                             result = result * (1.0 / (1.0 + cute.math.exp(-x))).to(BFloat16)
                         cute.local_tile(out[t, None], (8,), (tile,)).store(result)
+
+
+# Split-KV verification. A unit is one KV head's GROUP query heads for UNIT_TOKENS
+# consecutive tokens. Two warps share each token, each accumulating half the head dims,
+# and each warp's MMA rows share a mask. Each split CTA streams one chunk of keys
+# through KV_STAGES (K, V) tiles of SPLIT_TILE keys and publishes per-row log2 states;
+# a warp per (token, head) merges them.
+GROUP = 16
+UNIT_TOKENS = COMPUTE_WARPS // 2
+UNIT_DIMS = HEAD_DIM // 2
+SPLIT_TILE = 32
+KV_STAGES = 2
+KV_STAGE_FLOATS = KV_STAGES * SPLIT_TILE * HEAD_DIM  # BF16 K and V tiles of every stage.
+MAX_SPLITS = 32  # One lane holds each split's state in the merge.
+MERGE_BATCH = 4  # Split rows in flight per merging lane.
+PARTIAL_ROW = HEAD_DIM + 4  # Numerator, max, denominator; 16-byte aligned rows.
+PARTIAL_FLOATS = UNIT_TOKENS * GROUP * PARTIAL_ROW  # One split CTA's partials.
+
+
+@cute.jit
+def unit_keys(start, part, window):
+    """Keys ``[lo, hi)`` visible to any token of the unit's part of the block."""
+    first_token = start + UNIT_TOKENS * part
+    lo = cutlass.max(Int32(0), window_first(first_token, window))
+    return lo, first_token + UNIT_TOKENS
+
+
+@cute.jit
+def split_count(start, window, parts: cutlass.Constexpr, limit: cutlass.Constexpr):
+    """Splits per unit: one per key tile of the widest unit, at most ``limit``."""
+    lo, hi = unit_keys(start, parts - 1, window)
+    return cutlass.min(Int32(limit), (hi - lo + SPLIT_TILE - 1) // SPLIT_TILE)
+
+
+@cute.jit
+def split_keys(start, part, window, split, splits):
+    """Whole tiles of the unit's keys for ``split``; trailing splits may be empty."""
+    lo, hi = unit_keys(start, part, window)
+    per = ((hi - lo + SPLIT_TILE - 1) // SPLIT_TILE + splits - 1) // splits * SPLIT_TILE
+    first = cutlass.min(lo + split * per, hi)
+    return first, cutlass.min(first + per, hi)
+
+
+@cute.jit
+def _stage_tile(kc, vc, ring, layout, first, end, tile, tid):
+    # One commit group per tile, empty past the chunk, so waits count tiles.
+    elems = cute.cosize(layout)
+    slot = (ring + (tile % KV_STAGES) * 2 * elems).align(16)
+    kb = first + tile * SPLIT_TILE
+    if kb < end:
+        dst = cute.make_tensor(slot, layout)
+        stage_rows(kc, dst, kb, end, tid, COMPUTE_THREADS)
+        dst = cute.make_tensor((slot + elems).align(16), layout)
+        stage_rows(vc, dst, kb, end, tid, COMPUTE_THREADS)
+    cute.arch.cp_async_commit_group()
+
+
+@cute.jit
+def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end, smem,
+                 partial, sync: cutlass.Constexpr):  # fmt: skip
+    """Publish this CTA's partial states of keys ``[first, end)`` into ``partial``.
+
+    ``partial`` is (PARTIAL_ROW, GROUP, UNIT_TOKENS) FP32. ``smem`` holds
+    KV_STAGE_FLOATS. Every compute warp enters; an empty chunk publishes empty states.
+    """
+    g, c = me.lane // 4, me.lane % 4
+    local, dims = me.warp % UNIT_TOKENS, me.warp // UNIT_TOKENS * UNIT_DIMS
+    token = UNIT_TOKENS * part + local
+    position = start + token
+    visible = cutlass.max(Int32(0), window_first(position, window))
+    row = q[token, None]
+    head = kv * GROUP + g
+    # Q stays in registers across tiles: each warp accumulates only UNIT_DIMS outputs.
+    qa = query_words(
+        cute.local_tile(row, (HEAD_DIM,), (head,)),
+        cute.local_tile(row, (HEAD_DIM,), (head + 8,)),
+        me.lane,
+    )
+    layout = tile_layout(SPLIT_TILE)
+    ring = cute.recast_ptr(smem.iterator, dtype=BFloat16)
+    tile_elems = cute.cosize(layout)
+    rows = cute.make_layout((keys.shape[0], HEAD_DIM), stride=(keys.layout.stride[0], 1))
+    kc = cute.make_tensor(keys.iterator + kv * HEAD_DIM, rows)
+    vc = cute.make_tensor(values.iterator + kv * HEAD_DIM, rows)
+
+    maximum = cute.make_rmem_tensor((2,), Float32)
+    total = cute.make_rmem_tensor((2,), Float32)
+    out = cute.make_rmem_tensor((UNIT_DIMS // 8, 4), Float32)
+    maximum.fill(EMPTY_MAX)
+    total.fill(0.0)
+    out.fill(0.0)
+    tiles = (end - first + SPLIT_TILE - 1) // SPLIT_TILE
+    # Iteration i stages tile i and scores tile i - KV_STAGES + 1, from one call site.
+    for i in cutlass.range(-(KV_STAGES - 1), tiles, unroll=1):
+        if i >= 0:
+            cute.arch.cp_async_wait_group(KV_STAGES - 2)
+            # Publishes tile i and retires every reader of the slot tile i + 1 reuses.
+            sync()
+        _stage_tile(kc, vc, ring, layout, first, end, i + KV_STAGES - 1, me.tid)
+        if i >= 0:
+            slot = (ring + (i % KV_STAGES) * 2 * tile_elems).align(16)
+            kb = first + i * SPLIT_TILE
+            scores = tile_scores(qa, cute.make_tensor(slot, layout), me.lane)
+            probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
+            for h in cutlass.range_constexpr(2):
+                logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
+                for n in cutlass.range_constexpr(SPLIT_TILE // 8):
+                    for j in cutlass.range_constexpr(2):
+                        key = kb + 8 * n + 2 * c + j
+                        x = scores[n][2 * h + j] * (LOG2E * HEAD_DIM**-0.5)
+                        logits[j, n] = x if (key >= visible) & (key <= position) else -Float32.inf
+                softmax_row(logits, h, maximum, total, out, probs)
+            values_tile = cute.make_tensor((slot + tile_elems).align(16), layout)
+            tile_accumulate(probs, values_tile, out, me.lane, dims)
+    # The next user of this shared memory may write it once every warp is done.
+    cute.arch.cp_async_wait_group(0)
+    sync()
+    for h in cutlass.range_constexpr(2):
+        dst = partial[None, g + 8 * h, local]
+        for n in cutlass.range_constexpr(UNIT_DIMS // 8):
+            pair = cute.make_rmem_tensor((2,), Float32)
+            pair[0], pair[1] = out[n, 2 * h], out[n, 2 * h + 1]
+            cute.autovec_copy(pair, cute.local_tile(dst, (2,), ((dims + 8 * n) // 2 + c,)))
+        if (c == 0) & (dims == 0):
+            dst[HEAD_DIM], dst[HEAD_DIM + 1] = maximum[h], total[h]
+
+
+@cute.jit
+def prefetch_split(keys, values, kv, first, end, tid):
+    """Warm the chunk's committed rows in L2: four threads cover a K and a V row."""
+    col = kv * HEAD_DIM + 64 * (tid % 2)
+    for row in cutlass.range(first + tid // 4, end, COMPUTE_THREADS // 4, unroll=1):
+        cache = keys if tid % 4 < 2 else values
+        cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L2")
+
+
+@cute.jit
+def merge_splits(lane, partials, splits, token, head, gate, out, scale_out):
+    """Merge one (token, head) row's split states in a warp, then gate and store it.
+
+    ``partials[None, head % GROUP, token % UNIT_TOKENS, split]`` is a split's row.
+    """
+    rows = partials[None, head % GROUP, token % UNIT_TOKENS, None]
+    col = head * HEAD_DIM + 4 * lane
+    mine = rows[None, cutlass.min(lane, splits - 1)]
+    m = cutlass.select_(lane < splits, mine[HEAD_DIM], Float32(EMPTY_MAX))
+    den = cutlass.select_(lane < splits, mine[HEAD_DIM + 1], Float32(0))
+    gates = load_frag(gate, col, 4)
+    scale, den = lane_scales(m, den)
+    merged = cute.make_rmem_tensor((4,), Float32)
+    merged.fill(0.0)
+    for s0 in cutlass.range(0, splits, MERGE_BATCH, unroll=1):
+        # Issue a batch of loads, clamped to the last split, before their first use.
+        vecs = [load_frag(rows[None, cutlass.min(s0 + j, splits - 1)], 4 * lane, 4)
+                for j in range(MERGE_BATCH)]  # fmt: skip
+        for j in cutlass.range_constexpr(MERGE_BATCH):
+            weight = cute.arch.shuffle_sync(scale, offset=(s0 + j) % 32)
+            weight = cutlass.select_(s0 + j < splits, weight, Float32(0))
+            for e in cutlass.range_constexpr(4):
+                merged[e] = merged[e] + vecs[j][e] * weight
+    _gated_store(merged, den, gates, out, col, scale_out)

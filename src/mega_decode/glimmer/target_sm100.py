@@ -75,6 +75,14 @@ SHIFT = FULL_CTAS - MLP_CTAS
 SHARED_CTAS = MLP_CTAS - SHIFT
 OWNERS = tuple(min(rows, H) // M for rows, _ in SHAPES)
 ACC_NAMES = ("gate0", "up0", "gate1", "up1", "gate2", "up2")
+# Split-KV attention units: 2 KV heads x 4 parts of the block. Units interleave over
+# the first UNITS * splits CTAs; their FP32 partials sit in a final scratch.
+PARTS = T // layer_attention.UNIT_TOKENS
+UNITS = KV // HEAD_DIM * PARTS
+SPLITS = min(layer_attention.MAX_SPLITS, QKVG_CTAS // UNITS)
+PARTIAL_WIDTH = UNITS * SPLITS * layer_attention.PARTIAL_FLOATS * 2 // T
+FULL_WIDTHS = (*WIDTHS, PARTIAL_WIDTH)
+assert layer_attention.KV_STAGE_FLOATS <= layer_attention.SPLIT_FLOATS  # Both share DB.
 
 # Q, KV and attention gate occupy groups 0..7, 8 and 9..16. Use the padding
 # between grid counters: each projection counter and KV_READY advances by
@@ -93,10 +101,16 @@ PAIR_FLAGS = writer_groups(FULL_CTAS) * COUNTER_STRIDE
 PAIR_MIN_KEYS = 8 * 16 * COMPUTE_WARPS
 assert FIRST_HELPER + ATTENTION_TASKS <= QKVG_CTAS
 assert 4 * COMPUTE_THREADS * 2 * ATTENTION_TASKS <= T * I // 2  # FP32 in BF16 act.
+# Cohorts preparing the Q of one part of the block.
+Q_GROUPS = ATTENTION_TASKS // PARTS // COHORT_SIZE
+assert Q_GROUPS * PARTS * COHORT_SIZE == ATTENTION_TASKS
+# Above this many visible keys the block splits them over UNITS * SPLITS CTAs.
+SPLIT_MIN_KEYS = 4096
 
 # Each edge uses a separate word in each cohort's cache line. All CTAs
 # arrive once per edge, but only consumers wait, and only for the producers.
-INPUT, ATTENTION, OUTPUT, FFN_INPUT, ACTIVATION, DOWN = range(6)
+# Q_READY and SPLIT_DONE advance only in split-KV layers.
+INPUT, ATTENTION, OUTPUT, FFN_INPUT, ACTIVATION, DOWN, Q_READY, SPLIT_DONE = range(8)
 HANDOFFS = (
     (T, QKVG_CTAS),  # input norm -> Q/K/V/gate
     (ATTENTION_TASKS, MLP_CTAS),  # 16 tokens x 4 attention tasks -> O
@@ -108,12 +122,17 @@ HANDOFFS = (
 assert QKVG_CTAS % COHORT_SIZE == MLP_CTAS % COHORT_SIZE == 0
 assert FULL_CTAS % COHORT_SIZE == COHORT_SIZE // 2
 assert all(count % 2 == 0 for count in OWNERS)  # Multicast pairs need two active CTAs.
-assert len(HANDOFFS) <= KV_READY < PROJECTED < COUNTER_STRIDE
+assert len(HANDOFFS) == Q_READY and SPLIT_DONE < KV_READY < PROJECTED < COUNTER_STRIDE
 
 
 def pairs(start, window):
     """Use one decision for the whole block, based on its committed prefix."""
     return cutlass.min(start, window) >= PAIR_MIN_KEYS
+
+
+def split_wide(start, window):
+    """Split the block's keys over many CTAs; one decision for the whole block."""
+    return cutlass.min(start, window) >= SPLIT_MIN_KEYS
 
 
 @dataclass(frozen=True)
@@ -210,7 +229,13 @@ class TargetKernel(WarpSpecialized):
         scale: float,
         ctas: int = FULL_CTAS,
         packing: tuple[int, ...] = (),
+        full: bool = False,
     ):
+        # Only full-attention layers carry the split-KV path: even untaken, its code
+        # slows the rest of the layer.
+        self.full = full
+        if full:
+            self.widths = FULL_WIDTHS
         self.mixed = bool(packing)
         self.factors = packing or (1,) * len(SHAPES)
         self.direct = tuple(i for i, factor in enumerate(self.factors) if factor != 4)
@@ -275,12 +300,14 @@ class TargetKernel(WarpSpecialized):
             self.scale,
             QKVG_CTAS,
             packing=self.factors if self.mixed else (),
+            full=self.full,
             alias_check="strict",
         )
 
     def get_name(self) -> str:
         storage = "mixed_" + "".join(map(str, self.factors)) if self.mixed else "packed"
-        return f"glimmer_layer_target_tc64_{storage}_pair_{self.ctas}_k{K}_w{self.direct_stages}_b{self.b.n}"
+        full = "_full" if self.full else ""
+        return f"glimmer_layer_target_tc64_{storage}_pair_{self.ctas}_k{K}_w{self.direct_stages}_b{self.b.n}{full}"
 
     @cute.jit
     def first_tile(self, i: cutlass.Constexpr):
@@ -686,6 +713,117 @@ class TargetKernel(WarpSpecialized):
             self.sync.sync()
             if me.tid == 0:
                 cute.arch.atomic_add(ready, Int32(2), sem="release", scope="gpu")
+        if cutlass.const_expr(not self.full):
+            return None
+        # Attention CTAs passed a barrier after writing Q; all CTAs arrive.
+        q_goal = Uint32(0)
+        if split_wide(start, p.window) & (me.tid < 32):
+            q_goal = arrive_group(p.state.iterator + Q_READY, me.tid, self.ctas)
+        return q_goal
+
+    @cute.jit
+    def attend_split(self, p: Params, me: Local, q_goal, start, out, scale_out):
+        """Score key chunks on UNITS * splits CTAs, then merge on the attention CTAs.
+
+        Attention CTAs acquired the gate and appended K/V in ``prepare``.
+        """
+        q, gate, partial = p.scratch[2], p.scratch[5], p.scratch[8]
+        t = cute.arch.block_idx()[0]
+        state = p.state.iterator
+        # Always SPLITS here: split_wide leaves at least 128 tiles. The runtime count
+        # serves smaller probes; folding it to a constant would change the PTX.
+        splits = layer_attention.split_count(start, p.window, PARTS, SPLITS)
+        partials = cute.make_tensor(
+            cute.recast_ptr(partial.iterator, dtype=Float32),
+            cute.make_layout(
+                (
+                    layer_attention.PARTIAL_ROW,
+                    layer_attention.GROUP,
+                    layer_attention.UNIT_TOKENS,
+                    SPLITS,
+                    UNITS,
+                )
+            ),
+        )
+        unit, split = t % UNITS, t // UNITS
+        if split < splits:
+            kv, part = unit // PARTS, unit % PARTS
+            first, end = layer_attention.split_keys(start, part, p.window, split, splits)
+            if me.tid < 32:
+                # The Q writers acquired the appended K/V before arriving.
+                if me.tid < Q_GROUPS:
+                    group = Q_GROUPS * part + me.tid
+                    wait_for_group(state + Q_READY + group * COUNTER_STRIDE, q_goal)
+                cute.arch.sync_warp()
+            self.sync.sync()
+            layer_attention.attend_split(
+                me, q, p.keys, p.values, start, p.window, kv, part, first, end,
+                self.buffer("DB"), partials[None, None, None, split, unit], self.sync.sync,
+            )  # fmt: skip
+        self.sync.sync()
+        if me.tid < 32:
+            goal = arrive_group(state + SPLIT_DONE, me.tid, self.ctas)
+            if (t < ATTENTION_TASKS) & (
+                me.tid < (UNITS * splits + COHORT_SIZE - 1) // COHORT_SIZE
+            ):
+                wait_for_group(state + SPLIT_DONE + me.tid * COUNTER_STRIDE, goal)
+            cute.arch.sync_warp()
+        self.sync.sync()
+        if t < ATTENTION_TASKS:
+            token, head = t // 4, (t % 4) * 8 + me.warp
+            unit = head // layer_attention.GROUP * PARTS + token // layer_attention.UNIT_TOKENS
+            layer_attention.merge_splits(
+                me.lane, partials[None, None, None, None, unit], splits, token, head,
+                gate[token, None], out[token, None], scale_out,
+            )  # fmt: skip
+
+    @cute.jit
+    def warm_window(self, p: Params, me: Local, t, token, start):
+        # Warm the first 16-row stripe of each split while QKV is in flight.
+        # Two tasks share a KV head; each pair of lanes covers one cache row.
+        first = cutlass.max(Int32(0), window_first(start + token, p.window)) + me.warp * 16
+        row = first + me.lane // 2
+        # Only committed history, never the pending append.
+        if (t < ATTENTION_TASKS) & (row < start):
+            col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
+            for cache in (p.keys, p.values):
+                cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L1")
+
+    @cute.jit
+    def attend_window(self, p: Params, me: Local, t, q, gate, attn, db, attn_scale, act, start,
+                      paired: cutlass.Constexpr):  # fmt: skip
+        """Attend over the window from the attention CTAs, with KVPair helpers if paired."""
+        if cutlass.const_expr(paired):
+            split = pairs(start, p.window)
+            helper = split & (t >= FIRST_HELPER) & (t < FIRST_HELPER + ATTENTION_TASKS)
+            task = cutlass.select_(helper, t - FIRST_HELPER, t)
+            partials = cute.make_tensor(
+                cute.recast_ptr(act.iterator, dtype=Float32),
+                cute.make_layout((4, COMPUTE_THREADS, 2, ATTENTION_TASKS)),
+            )
+            pair = layer_attention.KVPair(
+                task, split, helper, p.state.iterator + PAIR_FLAGS, partials
+            )
+        else:
+            pair = None
+        layer_attention.attend(
+            me,
+            q,
+            p.keys,
+            p.values,
+            p.pos,
+            gate,
+            attn,
+            32,
+            2,
+            T,
+            p.window,
+            False,
+            db,
+            self.sync.sync,
+            attn_scale,
+            pair,
+        )
 
     # Each token CTA holds its residual across both adds. Distinct reduction
     # slots keep the two consecutive post-O norms from overwriting live data.
@@ -710,7 +848,7 @@ class TargetKernel(WarpSpecialized):
         accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in ACC_NAMES]
         db = self.buffer("DB")
         t = cute.arch.block_idx()[0]
-        norm, proj, q, _, _, gate, attn, act = p.scratch
+        norm, proj, q, _, _, gate, attn, act = p.scratch[:8]
         before, ffn, after, final = p.norms
         shape = layer_norm.stripe(before, me).shape
         residual = cute.make_rmem_tensor(shape, BFloat16)
@@ -742,17 +880,23 @@ class TargetKernel(WarpSpecialized):
             # owners prepare one head per warp; the next four append K and V.
             token = cutlass.select_(t < ATTENTION_TASKS, t // 4, (t % 2) * 8 + me.warp)
             start = Int32(p.pos[0])
-            # Warm the first 16-row stripe of each split while QKV is in flight.
-            # Two tasks share a KV head; each pair of lanes covers one cache row.
-            first = cutlass.max(Int32(0), window_first(start + token, p.window)) + me.warp * 16
-            row = first + me.lane // 2
-            # Only committed history, never the pending append.
-            if (t < ATTENTION_TASKS) & (row < start):
-                col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
-                for cache in (p.keys, p.values):
-                    cute.arch.prefetch(
-                        (cache[row, None].iterator + col).llvm_ptr, cache_level="L1"
-                    )
+            # Nested: a sliding layer's kernel must not trace the split path at all.
+            if cutlass.const_expr(self.full):
+                if split_wide(start, p.window):
+                    # Warm each split's committed keys in L2 while QKV is in flight.
+                    splits = layer_attention.split_count(start, p.window, PARTS, SPLITS)
+                    if t < UNITS * splits:
+                        first, end = layer_attention.split_keys(
+                            start, t % PARTS, p.window, t // UNITS, splits
+                        )
+                        layer_attention.prefetch_split(
+                            p.keys, p.values, (t % UNITS) // PARTS, first, cutlass.min(end, start),
+                            me.tid,
+                        )  # fmt: skip
+                else:
+                    self.warm_window(p, me, t, token, start)
+            else:
+                self.warm_window(p, me, t, token, start)
             rotation = cute.make_rmem_tensor((2, 2), Float32)
             if (p.rope != 0) & (t < FIRST_HELPER):
                 for j in cutlass.range_constexpr(2):
@@ -761,44 +905,20 @@ class TargetKernel(WarpSpecialized):
             for i in cutlass.range_constexpr(4):
                 acc = self.store(p, me, acc, accs, p.scratch[i + 2], i)
         with self.trace_region("qkv.prepare"):
-            self.prepare(p, me, token, start, rotation)
+            q_goal = self.prepare(p, me, token, start, rotation)
         with self.trace_region("attention"):
             if cutlass.const_expr(self.factors[4] == 2):
                 attn = layer_quant.fp8_view(attn)
                 attn_scale = p.scales[4][0]
             else:
                 attn_scale = None
-            if cutlass.const_expr(paired):
-                split = pairs(start, p.window)
-                helper = split & (t >= FIRST_HELPER) & (t < FIRST_HELPER + ATTENTION_TASKS)
-                task = cutlass.select_(helper, t - FIRST_HELPER, t)
-                partials = cute.make_tensor(
-                    cute.recast_ptr(act.iterator, dtype=Float32),
-                    cute.make_layout((4, COMPUTE_THREADS, 2, ATTENTION_TASKS)),
-                )
-                pair = layer_attention.KVPair(
-                    task, split, helper, p.state.iterator + PAIR_FLAGS, partials
-                )
+            if cutlass.const_expr(self.full):
+                if split_wide(start, p.window):
+                    self.attend_split(p, me, q_goal, start, attn, attn_scale)
+                else:
+                    self.attend_window(p, me, t, q, gate, attn, db, attn_scale, act, start, paired)
             else:
-                pair = None
-            layer_attention.attend(
-                me,
-                q,
-                p.keys,
-                p.values,
-                p.pos,
-                gate,
-                attn,
-                32,
-                2,
-                T,
-                p.window,
-                False,
-                db,
-                self.sync.sync,
-                attn_scale,
-                pair,
-            )
+                self.attend_window(p, me, t, q, gate, attn, db, attn_scale, act, start, paired)
         with self.trace_region("handoff"):
             self.handoff(p, me, ATTENTION)
         if cutlass.const_expr(paired):
@@ -1029,12 +1149,12 @@ class TargetKernel(WarpSpecialized):
         bop = cpasync.CopyBulkTensorTileG2SMulticastOp(tcgen05.CtaGroup.ONE)
         vmnk = self.cluster.layout_vmnk().shape
         down = None
-        activations = (scratch[0], scratch[-2], scratch[-1])
+        activations = (scratch[0], scratch[6], scratch[7])
         if cutlass.const_expr(self.w4_down):
             activations = activations[:2]
             layout = sm100.make_smem_layout_b(mma, self.down_tile, BFloat16, self.w.n)
             da, ds = cute.nvgpu.make_tiled_tma_atom_B(
-                op, scratch[-1], cute.select(layout, mode=[0, 1, 2]), self.down_tile, mma
+                op, scratch[7], cute.select(layout, mode=[0, 1, 2]), self.down_tile, mma
             )
             down = (da, ds, layout)
         b_parts = [

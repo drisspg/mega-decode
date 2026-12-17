@@ -17,12 +17,14 @@ from mega_decode.glimmer.target_sm100 import (
     PAIR_FLAGS,
     PAIR_MIN_KEYS,
     QKVG_CTAS,
+    SPLIT_MIN_KEYS,
     GateWaves,
     I,
     K,
     M,
     TargetKernel,
     pairs,
+    split_wide,
 )
 from mega_decode.glimmer.target_sm100_quant import CODES, SCALES, W4OnlyTarget, W4Target
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
@@ -96,6 +98,18 @@ def test_qkvg_lookahead_requires_matching_storage():
 )
 def test_attention_pairs_by_prefix_and_window(start, window, expected):
     assert pairs(start, window) is expected
+
+
+@pytest.mark.parametrize(
+    "start,window,expected",
+    [
+        (SPLIT_MIN_KEYS - 1, 2 * SPLIT_MIN_KEYS, False),
+        (SPLIT_MIN_KEYS, 2 * SPLIT_MIN_KEYS, True),
+        (2 * SPLIT_MIN_KEYS, 2048, False),  # A sliding layer never splits.
+    ],
+)
+def test_attention_splits_by_prefix_and_window(start, window, expected):
+    assert split_wide(start, window) is expected
 
 
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
@@ -245,7 +259,7 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         ).eval()
     weights = mixed_weights(hf, recipe)
     promoted = replace(weights, lm_head=weights.lm_head.double())
-    capacity = 2 * PAIR_MIN_KEYS + 17 if recipe == "mixed" else 48
+    capacity = SPLIT_MIN_KEYS + 17 if recipe == "mixed" else 48
     cache = ref.Cache.empty(config, capacity, device=weights.embed.device)
     target = runner.Target(weights, cache, 16, TAPS)
     assert target.layers.op.fixed_tokens == 16 and target.layers.ctas == 148
@@ -311,12 +325,15 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
             torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
 
     if recipe == "mixed":
-        # Activate helpers on a captured graph, fill the final cache slot on an
-        # odd tail, then rewind. Poison every KV row outside all query windows.
+        # Activate helpers on a captured graph, then split full attention's keys
+        # over many CTAs on the final cache slot's odd tail, then rewind. Poison
+        # every KV row outside all query windows.
         ids.copy_(offsets)
         flags = target.layers.state[PAIR_FLAGS::COUNTER_STRIDE]
         assert flags.numel() == ATTENTION_TASKS
-        for start, split in ((1023, False), (1024, True), (capacity - 16, True), (31, False)):
+        for start in (1023, 1024, SPLIT_MIN_KEYS - 1, capacity - 16, 31):
+            windows = (config.sliding_window, capacity)
+            split = any(pairs(start, w) and not split_wide(start, w) for w in windows)
             pos.fill_(start)
             for kv in (cache.k, cache.v):
                 kv[:, :start].normal_()
@@ -343,7 +360,7 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         # Force both signs of SwiGLU past E4M3's finite range in the last layer.
         weights.layers[-1].down_proj.input_scale.fill_(2**-16)
         graph.replay()
-        act = target.layers.scratch[-1]
+        act = target.layers.scratch[7]
         codes = act.view(torch.float8_e4m3fn)[:, : act.shape[1]].float()
         assert codes.amin() == -448 and codes.amax() == 448
         check_fp8_values(config, weights.layers[0])

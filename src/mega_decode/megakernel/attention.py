@@ -9,7 +9,7 @@ import cutlass
 from cutlass import BFloat16, Float32, Int32, cute
 
 from .constants import BLOCK
-from .regmath import load_vec
+from .regmath import group_reduce, group_sum, load_vec
 
 # Empty partials have zero numerator and denominator. Their max must be finite so
 # even an all-empty merge has defined scales (exp2(EMPTY_MAX - EMPTY_MAX) = 1).
@@ -169,3 +169,15 @@ def split_scales(ml: cute.Tensor, splits: cutlass.Constexpr, sink=None):
     """
     scales, _peak, den = merge_partials(ml[0], ml[1], None, splits, sink=sink)
     return scales, den
+
+
+@cute.jit
+def lane_scales(maximum, denominator):
+    """Merge one split's log2 state per lane of a warp, for a runtime split count.
+
+    Idle lanes pass ``EMPTY_MAX`` and zero. Return this lane's split scale, to stream
+    its numerator with, and the merged denominator, summed as a butterfly.
+    """
+    peak = group_reduce(cute.arch.fmax, maximum, 32)
+    scale = cute.math.exp2(maximum - peak)
+    return scale, group_sum(denominator * scale, 32)

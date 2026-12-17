@@ -232,11 +232,12 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 for recipe in GLIMMER_RECIPES:
                     factors = tuple(map(int, recipe))
                     if packed:
-                        mixed = layer._mixed_target(c, factors)
-                        yield fn, mixed.compact(), gpu_arch
+                        for full in (False, True):
+                            mixed = layer._mixed_target(c, factors, full)
+                            yield fn, mixed.compact(), gpu_arch
+                            yield fn, mixed, gpu_arch
                     else:
-                        mixed = op.with_settings(packing=factors)
-                    yield fn, mixed, gpu_arch
+                        yield fn, op.with_settings(packing=factors), gpu_arch
 
 
 def identity(call: tuple) -> str:

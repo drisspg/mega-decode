@@ -1,5 +1,6 @@
 """Exercise the persistent layer's attention phases without its projections or grid sync."""
 
+import math
 from types import SimpleNamespace
 
 import cutlass
@@ -241,3 +242,160 @@ def test_attention_replay(nq, nkv, draft, split, requires_sm100_or_sm121):
             v[-1].fill_(torch.nan)
             graph.replay()
             assert torch.equal(out[:kept], saved[:kept])
+
+
+class SplitProbe(WarpSpecialized):
+    """Test only: three launches stand in for the target layer's Q_READY and SPLIT_DONE."""
+
+    tokens, nq, nkv = 16, 32, 2
+    parts = tokens // layer_attention.UNIT_TOKENS
+    units = nkv * parts
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.smem_plan = SmemPlan()
+        self.smem_plan.buffer("DB", Float32, align=16)
+        self.sync = NamedBarrier(threads=COMPUTE_THREADS)
+
+    def get_name(self) -> str:
+        return f"glimmer_split_attention_probe_{self.limit}"
+
+    @role(warps=range(COMPUTE_WARPS))
+    @cute.jit
+    def compute(self, p, *, me: Local):
+        q, k, v, keys, values, pos, freq, gate, out, partials = p.args
+        t = cute.arch.block_idx()[0]
+        start = Int32(pos[0])
+        parts = self.parts
+        splits = layer_attention.split_count(start, p.window, parts, self.limit)
+        if cutlass.const_expr(p.phase == 0):
+            layer_attention.prepare(
+                me, q, k, v, keys, values, pos, freq, None, None,
+                self.nq, self.nkv, self.tokens, 1e-5, 3.87, p.rope,
+            )  # fmt: skip
+        elif cutlass.const_expr(p.phase == 1):
+            unit, split = t % self.units, t // self.units
+            if split < splits:
+                kv, part = unit // parts, unit % parts
+                first, end = layer_attention.split_keys(start, part, p.window, split, splits)
+                layer_attention.attend_split(
+                    me, q, keys, values, start, p.window, kv, part, first, end,
+                    self.buffer("DB"), partials[None, None, None, split, unit], self.sync.sync,
+                )  # fmt: skip
+        else:
+            token, head = t // 4, (t % 4) * 8 + me.warp
+            unit = head // layer_attention.GROUP * parts + token // layer_attention.UNIT_TOKENS
+            layer_attention.merge_splits(
+                me.lane, partials[None, None, None, None, unit], splits, token, head,
+                gate[token, None], out[token, None], None,
+            )  # fmt: skip
+
+    @cute.kernel
+    def kernel(self, args, rope, window, phase: cutlass.Constexpr):
+        self.begin_roles(layouts={"DB": cute.make_layout(layer_attention.KV_STAGE_FLOATS)})
+        self.run_roles(SimpleNamespace(args=args, rope=rope, window=window, phase=phase))
+
+    @cute.jit
+    def __call__(self, args: tuple, rope: Int32, window: Int32, stream: cuda.CUstream):
+        grids = (48, self.units * self.limit, self.tokens * self.nq // 8)
+        for phase in cutlass.range_constexpr(3):
+            self.kernel.set_name_prefix(f"{self.get_name()}_{phase}")
+            self.kernel(args, rope, window, phase).launch(
+                **self.launch_config(grid=(grids[phase], 1, 1)), stream=stream
+            )
+
+
+@jit_cache(persistent=False)
+def compile_split_probe(op: SplitProbe, gpu_arch: str):
+    capacity = cute.sym_int()
+    q = make_fake_compact_tensor(BFloat16, (op.tokens, op.nq * 128))
+    k = make_fake_compact_tensor(BFloat16, (op.tokens, op.nkv * 128))
+    cache = make_fake_compact_tensor(BFloat16, (capacity, op.nkv * 128))
+    pos = make_fake_compact_tensor(Int64, (1,))
+    freq = make_fake_compact_tensor(Float32, (64,))
+    shape = (layer_attention.PARTIAL_ROW, layer_attention.GROUP, layer_attention.UNIT_TOKENS)
+    partials = make_fake_compact_tensor(
+        Float32, (*shape, op.limit, op.units), stride_order=(0, 1, 2, 3, 4)
+    )
+    args = (q, k, k, cache, cache, pos, freq, q, q, partials)
+    return compile_tvm_ffi(op, args, Int32(1), Int32(1), gpu_arch=gpu_arch)
+
+
+def split_edges(start: int, window: int, parts: int, limit: int) -> set[int]:
+    """Keys on either side of each boundary between ``layer_attention.split_keys`` ranges."""
+    tile = layer_attention.SPLIT_TILE
+
+    def unit_keys(part):
+        first_token = start + layer_attention.UNIT_TOKENS * part
+        return max(0, first_token + 1 - window), first_token + layer_attention.UNIT_TOKENS
+
+    lo, hi = unit_keys(parts - 1)
+    splits = min(limit, math.ceil((hi - lo) / tile))
+    edges = set()
+    for part in range(parts):
+        lo, hi = unit_keys(part)
+        per = math.ceil(math.ceil((hi - lo) / tile) / splits) * tile
+        for split in range(splits):
+            first = min(lo + split * per, hi)
+            end = min(first + per, hi)
+            if first < end:
+                edges |= {first - 1, first, end - 1, end}
+    return edges
+
+
+@pytest.mark.usefixtures("fp32_bf16_matmul_reductions")
+@pytest.mark.parametrize("limit", [32, 3])  # A single split per tile; many tiles per split.
+def test_split_attention_replay(limit, requires_sm100_or_sm121):
+    """Split-KV states merged across CTAs match the FP64 oracle within BF16 rounding."""
+    op = SplitProbe.get_or_build(limit)
+    arch = requires_sm100_or_sm121.gpu_arch
+    gen = torch.Generator(device="cuda").manual_seed(611)
+    freq = ref.inverse_frequency(MuseGlimmerTextConfig(), "cuda")
+    tokens, nq, nkv = op.tokens, op.nq, op.nkv
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    for capacity, window in [
+        (97, 13),  # One split per unit; tokens of one unit see different keys.
+        (2051, 2048),  # A sliding window that drops early keys at a later start.
+        (4133, 8192),  # Full attention: a partial last tile and trailing empty splits.
+    ]:
+        q, k, v = rand(tokens, nq * 128), rand(tokens, nkv * 128), rand(tokens, nkv * 128)
+        keys, values = rand(capacity, nkv * 128), rand(capacity, nkv * 128)
+        pos = torch.zeros(1, dtype=torch.long, device="cuda")
+        gate, out = rand(*q.shape), torch.empty_like(q)
+        shape = (op.units, limit, layer_attention.UNIT_TOKENS, layer_attention.GROUP)
+        partials = torch.full(
+            (*shape, layer_attention.PARTIAL_ROW), torch.nan, device="cuda"
+        ).permute(4, 3, 2, 1, 0)
+        args = (q, k, v, keys, values, pos, freq, gate, out, partials)
+        for start in (0, capacity - tokens, 24):
+            pos.fill_(start)
+            for x in (q, k):
+                x.random_(-128, 128, generator=gen).mul_(1 / 64)
+            v.normal_(generator=gen)
+            for x in (keys, values):
+                if start == 24:  # The rewind leaves rejected rows intact.
+                    x[:start].normal_(generator=gen)
+                else:
+                    x.normal_(generator=gen)[start:] = torch.nan
+            # Spiked values on cached keys at split boundaries: a key dropped or counted
+            # twice there moves the output far past the rounding budget.
+            edges = [r for r in split_edges(start, window, op.parts, limit) if 0 <= r < start]
+            values[edges] *= 100
+            query, expected_k, expected_v, low, high, magnitude = oracle(
+                args[:7] + ((gate,), out), start, True, window, False
+            )
+            # Poison rows outside every query's window.
+            first = max(0, start - window + 1)
+            for x in (keys, values, expected_k, expected_v):
+                x[:first] = torch.nan
+            compile_split_probe(op, arch)(args, 1, window)
+            torch.testing.assert_close(q, query, atol=0, rtol=0)
+            torch.testing.assert_close(keys, expected_k, equal_nan=True, atol=0, rtol=0)
+            torch.testing.assert_close(values, expected_v, equal_nan=True, atol=0, rtol=0)
+            eps = torch.finfo(q.dtype).eps
+            budget = (low - high).abs() + eps * (magnitude + 2 * high.abs())
+            excess = (out - high).abs() - budget
+            assert excess.max() <= 0, (capacity, start, excess.max())

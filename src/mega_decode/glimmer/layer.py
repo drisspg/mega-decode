@@ -394,7 +394,9 @@ def b200_block(config, tokens: int, device: torch.device | str) -> bool:
     return hardware(device).b200_class
 
 
-def _mixed_target(config: MuseGlimmerTextConfig, packing: tuple[int, ...]) -> TargetKernel:
+def _mixed_target(
+    config: MuseGlimmerTextConfig, packing: tuple[int, ...], full: bool = False
+) -> TargetKernel:
     # Warpdrive roles bind a fixed set of ring endpoints at compile time.
     if 4 not in packing:
         cls = TargetKernel
@@ -407,6 +409,7 @@ def _mixed_target(config: MuseGlimmerTextConfig, packing: tuple[int, ...]) -> Ta
         config.post_norm_eps,
         config.qk_scale_factor,
         packing=packing,
+        full=full,
         alias_check="strict",
     )
 
@@ -551,11 +554,6 @@ class Layers:
                 alias_check="strict",
             )
         self.freq = ref.inverse_frequency(config, device)
-        self.scratch = tuple(
-            torch.empty((tokens, n), device=device, dtype=torch.bfloat16) for n in self.op.widths
-        )
-        if any(t.data_ptr() % self.op.scratch_align for t in self.scratch):
-            raise ValueError("unaligned Glimmer layer scratch")
         self.tokens, self.h, self.ntaps = tokens, h, len(taps)
         self.layers = []
         recipes = {}
@@ -605,24 +603,33 @@ class Layers:
             keys, values = cache.k[i].flatten(1), cache.v[i].flatten(1)
             packing, matrices = layer_quant.bind(matrices, self.op.shapes, device)
             if packing:
-                recipes[i] = packing
+                recipes[i] = packing, not local
             self.layers.append((matrices, norms, keys, values, window, int(rope), tap))
 
         # A stack shares counters: row-major BF16 layers need the portable
         # protocol, so select the fixed grid only for a fully mixed stack.
         self.mixed_ops = ()
         if recipes:
-            formats = set(recipes.values())
+            kinds = set(recipes.values())
             if specialized and not draft and len(recipes) == len(layers):
-                variants = {fmt: _mixed_target(config, fmt) for fmt in formats}
+                # Full-attention layers get the kernel variant that can split keys.
+                variants = {kind: _mixed_target(config, *kind) for kind in kinds}
                 self.op = variants[recipes[0]]
             else:
-                variants = {fmt: self.op.with_settings(packing=fmt) for fmt in formats}
+                variants = {kind: self.op.with_settings(packing=kind[0]) for kind in kinds}
             self.mixed_ops = tuple(
                 variants[recipes[i]] if i in recipes else self.op for i in range(len(layers))
             )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
+        # Size the scratch for the final kernels: a mixed stack replaces the portable one,
+        # and each kernel takes a prefix of the widest kernel's scratch.
+        widths = max((op.widths for op in self.mixed_ops or (self.op,)), key=len)
+        self.scratch = tuple(
+            torch.empty((tokens, n), device=device, dtype=torch.bfloat16) for n in widths
+        )
+        if any(t.data_ptr() % self.op.scratch_align for t in self.scratch):
+            raise ValueError("unaligned Glimmer layer scratch")
         self._admitting = isinstance(self.op, TargetKernel)
         self.state = torch.zeros(self.op.state_words, device=device, dtype=torch.int32)
 
@@ -646,7 +653,7 @@ class Layers:
                 _lookahead(i, op, self.layers, self.mixed_ops),
                 norms,
                 x,
-                self.scratch,
+                self.scratch[: len(op.widths)],
                 keys,
                 values,
                 pos,
