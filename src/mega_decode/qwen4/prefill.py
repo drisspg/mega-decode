@@ -58,7 +58,7 @@ def quack_grouped_mm(x: torch.Tensor, w: torch.Tensor, *, offs: torch.Tensor) ->
         (x, w),
         lambda y: y,
         gemm_kwargs={"offs": offs},
-        kernel_options={"backend": "QUACK", "tuned": False},
+        kernel_options={"backend": "QUACK"},
     )
 
 

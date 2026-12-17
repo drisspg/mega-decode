@@ -11,7 +11,7 @@ requires-python = ">=3.12,<3.14"
 license = "BSD-3-Clause"
 dependencies = [
     "attn-gym[linear] @ git+https://github.com/meta-pytorch/attention-gym.git@0aa11a00b6d3043de92421610665f8720c5a2e04",
-    "torch==2.15.0",
+    "torch==2.16.0",
     "transformers==5.24.1",
     "safetensors>=0.7",
     "huggingface-hub>=1",
