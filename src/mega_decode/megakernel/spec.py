@@ -12,7 +12,7 @@ the last committed token, sits at ``pos + 1`` and is not fed yet):
    and feeds ``a + 1`` (the anchor and the accepted drafts); ``pos`` advances by ``a + 1``, and
    the drafter receives the block's features with ``a`` marking the most recent committed row.
 
-Nothing reads a device value on the host, so a CUDA graph can hold any number of steps; the
+``SpecStep`` reads no device value on the host, so a CUDA graph can hold any number of steps; the
 chat reads each step's count and tokens after a replay (``chat.MultiTokenBackend``). The output
 follows the target distribution in the rounding of a ``k``-token forward, whatever the drafts.
 
@@ -21,7 +21,8 @@ block rewrites them. A target with state that is not (short-convolution rings, r
 bounds ``k`` by how far that state can rewind (see ``mega_decode.qwen4.spec``).
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -131,6 +132,61 @@ def greedy_prefix(
     matches = drafts == verified[:-1]
     count = torch.where(matches, verified.shape[0], offsets[:-1]).amin()
     return count, matches
+
+
+@dataclass
+class SpecResult:
+    """Generated tokens, including a terminal stop if reached. Per untruncated verify step,
+    ``accepted`` counts the matching prefix and ``matches`` records all draft/target matches."""
+
+    tokens: list[int]
+    accepted: list[int] = field(default_factory=list)
+    matches: list[list[bool]] = field(default_factory=list)
+
+    @property
+    def tokens_per_step(self) -> float:
+        """Mean tokens a verify step commits (accepted drafts plus the bonus token), before
+        truncation at a stop token or ``max_new``."""
+        return 1 + sum(self.accepted) / max(len(self.accepted), 1)
+
+
+@torch.no_grad()
+def greedy_host_loop(
+    logits: torch.Tensor,
+    pos: int,
+    max_new: int,
+    *,
+    propose: Callable[[torch.Tensor, int], torch.Tensor],
+    verify: Callable[[torch.Tensor, int], tuple[torch.Tensor, torch.Tensor]],
+    commit: Callable[[torch.Tensor, torch.Tensor], None],
+    stops: Iterable[int] = (),
+) -> SpecResult:
+    """Greedy oracle from the prefilled prompt's final logits and next position.
+
+    ``propose`` takes a one-element anchor and its host position. ``verify`` returns the
+    block's greedy IDs and features, in the same rounding as the step under test. Unlike
+    ``SpecStep``, the host commits only the fed prefix, never any rejected rows.
+    """
+    stops = set(stops)
+    anchor = logits.argmax().reshape(1)
+    result = SpecResult(tokens=[int(anchor.item())])
+    while len(result.tokens) < max_new and result.tokens[-1] not in stops:
+        drafts = propose(anchor, pos)
+        block = torch.cat([anchor, drafts])
+        verified, features = verify(block, pos)
+        offsets = torch.arange(1, len(block) + 1, device=block.device)
+        count, matches = greedy_prefix(drafts, verified, offsets)
+        fed, *tokens = torch.cat([count.reshape(1), verified]).tolist()
+        result.matches.append(matches.tolist())
+        result.accepted.append(fed - 1)
+        commit(features[:fed], torch.arange(pos, pos + fed, device=block.device))
+        pos += fed
+        anchor = verified[fed - 1 : fed]
+        for token in tokens[:fed]:
+            result.tokens.append(token)
+            if token in stops or len(result.tokens) == max_new:
+                break
+    return result
 
 
 def split_argmax(logits: torch.Tensor) -> torch.Tensor:

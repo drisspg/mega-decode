@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 from mega_decode import cli, runtime
 from mega_decode.glimmer import chat, dflash, ref, runner, serve
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.spec import greedy_host_loop
 
 
 class Loaded(Exception):
@@ -133,6 +134,49 @@ def checkpoint(tmp_path, monkeypatch, seed_cpu, requires_sm100_or_sm121):
     return tmp_path
 
 
+@pytest.mark.parametrize("width", [2, 7, 16])
+@torch.no_grad()
+def test_spec_step_decodes_the_host_loop(checkpoint, width):
+    """Eager and captured DFlash steps agree with host decisions on the same verifier."""
+    options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=width)
+    model = chat.load_chat_model(checkpoint, options, device=torch.device("cuda"))
+    live = driver.Chat(model)
+    decode = model.backend.decode
+    ids = list(range(23))
+    positions = torch.arange(model.max_len, device=model.device)
+
+    def verify(block, pos):
+        scores, features = decode.target(block, positions[pos : pos + 1])
+        return scores.argmax(-1), features
+
+    run, token, rows = live.decoder(driver.GREEDY)
+    for replay in (False, True):
+        logits = model.prefill(ids, 0)
+        token.copy_(logits.argmax())
+        live.pos.fill_(len(ids) - 1)
+        generated, accepted = [token.item()], []
+        for _ in range(4):
+            if replay:
+                run()
+            else:
+                decode(token, live.pos, rows[0])
+            count, *committed = rows[0].tolist()
+            generated.extend(committed[:count])
+            accepted.append(count - 1)
+            assert live.pos.item() == len(ids) + len(generated) - 2
+            assert token.item() == generated[-1]
+        expected = greedy_host_loop(
+            model.prefill(ids, 0),
+            len(ids),
+            len(generated),
+            propose=lambda anchor, pos: model.drafter.propose(anchor, positions[pos : pos + 1]),
+            verify=verify,
+            commit=model.drafter.commit,
+        )
+        assert generated == expected.tokens
+        assert accepted == expected.accepted
+
+
 @pytest.mark.parametrize("width", [1, 2, 16])
 @torch.no_grad()
 def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
@@ -148,40 +192,10 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
     model.stops = set()
     driver.prepare(live, driver.GREEDY)
     ids = list(range(23))
-    # Compare each captured step with host verification of the same block arithmetic.
-    run, token, rows = live.decoder(driver.GREEDY)
-    first = live.prefill(ids)[0].argmax().reshape(1)
-    token.copy_(first)
-    live.pos.fill_(len(ids) - 1)
-    if spec:
-        from mega_decode.glimmer.dflash import DFlash
-        from mega_decode.glimmer.runner import Target
-
-        cache = ref.Cache.empty(model.weights.config, model.max_len, device=model.device)
-        other = DFlash(checkpoint / "assistant", model.weights, model.max_len, width)
-        target = Target(model.weights, cache, width, other.taps)
-        for start in range(0, len(ids), chat.CHUNK):
-            chunk = torch.tensor(ids[start : start + chat.CHUNK], device="cuda")
-            _, features = ref.forward_tokens(model.weights, cache, chunk, start, taps=other.taps)
-            other.commit(features, torch.arange(start, start + len(chunk), device="cuda"))
-        anchor, pos = first, len(ids)
-        for _ in range(4):
-            positions = torch.arange(pos, pos + width, device="cuda")
-            drafts = other.propose(anchor, positions[:1])
-            scores, hidden = target(torch.cat((anchor, drafts)), positions[:1])
-            expected = scores.argmax(-1)
-            accepted = next(
-                (i for i, ok in enumerate((drafts == expected[:-1]).tolist()) if not ok), width - 1
-            )
-            other.commit(hidden, positions, last=positions[accepted : accepted + 1] - pos)
-            run()
-            count, *committed = rows[0].tolist()
-            assert count == accepted + 1
-            assert committed[:count] == expected[:count].tolist()
-            pos += count
-            anchor = expected[accepted : accepted + 1]
-            assert live.pos.item() == pos - 1 and token.item() == anchor.item()
-    else:
+    if not spec:
+        run, token, rows = live.decoder(driver.GREEDY)
+        token.copy_(live.prefill(ids)[0].argmax())
+        live.pos.fill_(len(ids) - 1)
         run()
         assert live.pos.item() == len(ids) - 1 + driver.SYNC_EVERY
         assert rows[:, 0].eq(1).all()

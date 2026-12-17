@@ -916,10 +916,10 @@ def test_the_dspark_drafter_allocates_launches_and_compiles_on_its_weights_gpu(
         weights = dspark.random_weights(config, 32, 32, device=GPU0)
         rows = torch.zeros(1, len(config.target_visits), config.hidden_size, device=GPU0)
         with on_gpu1():
-            proposer = draft.MegakernelDrafter(weights, 128, num_drafts=1)
-            drafter = proposer.kernels
+            drafter = draft.DSparkMegakernel(weights, 128, num_drafts=1)
             drafter.commit_rows(rows.bfloat16(), 0)  # a host position is not fake: commit's work
-            proposer.propose(1, 0)
+            anchor, pos = torch.arange(2, device=GPU0).split(1)
+            drafter.propose(anchor, pos)
             eager = dspark.DSparkDrafter(weights, 128, static=True)
     held = held_tensors(drafter).keys()
     assert {"cache.k", "f_rnn", "rope", "wkv", "wqkv", "hidden", "drafts", "ctx.state"} <= held

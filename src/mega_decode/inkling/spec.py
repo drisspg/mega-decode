@@ -2,8 +2,8 @@
 ``TorchTargetBlock`` (the capturable torch step, ``fast.py``'s dataflow over ``k`` tokens) or
 ``DecoderTargetBlock`` (the multi-token megakernel decoder's block step), with the drafter
 ``dspark.DSparkDrafter(static=True)`` or the draft launches (``draft.DSparkMegakernel``). The
-step's output is ``dspark.speculative_generate``'s for the same verify forward and drafter (its
-host loop).
+greedy step matches ``megakernel.spec.greedy_host_loop`` with the same verify forward and
+drafter (``dspark.speculative_generate``).
 
 Torch only; no CuTeDSL. Rejected positions need no undo: caches are indexed by position, so the
 next block rewrites them, and the target's convolution rings, which keep ``CONV_RING``

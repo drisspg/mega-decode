@@ -10,24 +10,13 @@ without a replay of the accepted prefix.
 """
 
 from collections.abc import Iterable
-from dataclasses import dataclass, field
 from functools import partial
 
 import torch
 
-from mega_decode.megakernel.spec import DraftModel, greedy_prefix
+from mega_decode.megakernel.spec import DraftModel, SpecResult, greedy_host_loop
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.spec import check_rewind, verify_block
-
-
-@dataclass
-class SpecResult:
-    """Generated tokens, including a terminal stop if reached. Per untruncated verify step,
-    ``accepted`` counts the matching prefix and ``matches`` records all draft/target matches."""
-
-    tokens: list[int]
-    accepted: list[int] = field(default_factory=list)
-    matches: list[list[bool]] = field(default_factory=list)
 
 
 def spec_max_len(config: ref.Qwen4Config, prompt_len: int, max_new: int, num_drafts: int) -> int:
@@ -72,36 +61,28 @@ def speculative_generate(
             f"speculative decode needs {capacity} cache positions, got {cache.max_len}"
         )
     check_rewind(weights.config, drafter.num_drafts)
-    stops = set(stops)
     positions = torch.arange(capacity, device=prompt.device)
     pos = prompt.numel()  # next anchor's absolute position
-    offsets = torch.arange(1, k + 1, device=prompt.device)
     logits = ref.forward_tokens(
         weights, prompt, 0, cache, kernels=kernels,
         observe=partial(drafter.commit, positions=positions[:pos]),
     )  # fmt: skip
-    anchor = logits.argmax().reshape(1)
-    result = SpecResult(tokens=[int(anchor.item())])
 
-    while len(result.tokens) < max_new and result.tokens[-1] not in stops:
-        drafts = drafter.propose(anchor, positions[pos : pos + 1])
-        block = torch.cat([anchor, drafts])
+    def verify(block: torch.Tensor, pos: int) -> tuple[torch.Tensor, torch.Tensor]:
         features, predictions = [], []
         for offset in range(0, k, chunk):
             ids = block[offset : offset + chunk]
             logits, hidden = verify_block(weights, ids, pos + offset, cache, kernels)
             features.append(hidden)
             predictions.append(logits.argmax(-1))
-        verified = torch.cat(predictions)
-        count, matches = greedy_prefix(drafts, verified, offsets)
-        fed, *tokens = torch.cat([count.reshape(1), verified]).tolist()
-        result.matches.append(matches.tolist())
-        result.accepted.append(fed - 1)
-        drafter.commit(torch.cat(features)[:fed], positions[pos : pos + fed])
-        pos += fed
-        anchor = verified[fed - 1 : fed]
-        for token in tokens[:fed]:
-            result.tokens.append(token)
-            if token in stops or len(result.tokens) == max_new:
-                break
-    return result
+        return torch.cat(predictions), torch.cat(features)
+
+    return greedy_host_loop(
+        logits,
+        pos,
+        max_new,
+        propose=lambda anchor, start: drafter.propose(anchor, positions[start : start + 1]),
+        verify=verify,
+        commit=drafter.commit,
+        stops=stops,
+    )

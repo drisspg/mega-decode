@@ -34,14 +34,15 @@ through the target; positions ``< p`` are committed):
   (the anchor first) and ``f_rnn``, the mix (``fuse_weight[-1]``) of the last committed
   position's features (``inkling2/speculator.py:49-58,60-77``).
 
-Verification (``speculative_generate``): the target runs ``[anchor, d1 .. d7]`` at
-``p .. p + 7`` in one forward; the longest prefix of drafts equal to the target's argmax is
-accepted, plus the target's next token (the bonus, the next anchor). Caches stay indexed by
-position: rejected rows are rewritten by the next block, and the target's convolution rings
-(``ref.CONV_RING``) rewind past at most 7 rejected positions, within their bound of
-``CONV_RING - kernel + 1`` (13). The output is the target's greedy decode (in the rounding of an
-8-token forward) whatever the draft proposes; draft numerics only move the acceptance, so they
-follow vLLM's rounding points but not its kernels' summation orders.
+Verification (``speculative_generate`` via ``megakernel.spec.greedy_host_loop``): the target
+runs ``[anchor, d1 .. d7]`` at ``p .. p + 7`` in one forward; the longest prefix of drafts
+equal to the target's argmax is accepted, plus the target's next token (the bonus, the next
+anchor). Caches stay indexed by position: rejected rows are rewritten by the next block, and
+the target's convolution rings (``ref.CONV_RING``) rewind past at most 7 rejected positions,
+within their bound of ``CONV_RING - kernel + 1`` (13). The output is the target's greedy
+decode (in the rounding of an 8-token forward) whatever the draft proposes; draft numerics
+only move the acceptance, so they follow vLLM's rounding points but not its kernels' summation
+orders.
 """
 
 import json
@@ -49,7 +50,6 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import Protocol
 
 import torch
 import torch.nn.functional as F
@@ -69,6 +69,7 @@ from mega_decode.inkling.ref import (
 )
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
+from mega_decode.megakernel.spec import SpecResult, greedy_host_loop
 
 
 @dataclass(frozen=True)
@@ -435,19 +436,6 @@ def block_attention(
     return out.view(heads, count, d).transpose(0, 1).reshape(count, heads * d).to(torch.bfloat16)
 
 
-class Drafter(Protocol):
-    """What ``speculative_generate`` drafts with: ``commit`` records the target's features of
-    committed ``positions`` (consecutive, in order, the last one most recent); ``propose``
-    returns ``num_drafts`` tokens for the positions after ``anchor`` at ``pos``. ``DSparkDrafter``
-    also takes device tensors (``mega_decode.megakernel.spec.DraftModel``)."""
-
-    num_drafts: int
-
-    def commit(self, features: torch.Tensor, positions: torch.Tensor) -> None: ...
-
-    def propose(self, anchor: int, pos: int) -> torch.Tensor: ...
-
-
 class DSparkDrafter:
     """The DSpark drafter with its position-indexed cache (``max_len`` positions) and the
     Markov head's context ``f_rnn`` of the last committed position. It proposes the first
@@ -629,22 +617,6 @@ Verify = Callable[[torch.Tensor, int, InklingCache], tuple[torch.Tensor, torch.T
 Prefill = Callable[[torch.Tensor, int], tuple[InklingCache, torch.Tensor]]
 
 
-@dataclass
-class SpecResult:
-    """``tokens``: the generated tokens. Per verify step: ``accepted`` drafts and ``matches``,
-    whether each draft equals the target's argmax given the drafts before it."""
-
-    tokens: list[int]
-    accepted: list[int] = field(default_factory=list)
-    matches: list[list[bool]] = field(default_factory=list)
-
-    @property
-    def tokens_per_step(self) -> float:
-        """Mean tokens a verify step commits (accepted drafts plus the bonus token), before
-        truncation at a stop token or ``max_new``."""
-        return 1 + sum(self.accepted) / max(len(self.accepted), 1)
-
-
 def spec_max_len(prompt_len: int, max_new: int, block_tokens: int) -> int:
     """The positions a cache of ``speculative_generate`` needs when a step writes
     ``block_tokens`` positions from its anchor, the last anchor being at most the ``max_new -
@@ -656,7 +628,7 @@ def spec_max_len(prompt_len: int, max_new: int, block_tokens: int) -> int:
 @torch.no_grad()
 def speculative_generate(
     target: InklingWeights,
-    drafter: Drafter,
+    drafter: DSparkDrafter,
     prompt: torch.Tensor,
     max_new: int,
     stops: Iterable[int] = (),
@@ -679,7 +651,7 @@ def speculative_generate(
     into a cache of ``spec_max_len`` positions, its features committed to ``drafter``)."""
     if max_new < 1:
         raise ValueError(f"need max_new >= 1, got {max_new}")
-    stops, visits = set(stops), tuple(visits)
+    visits = tuple(visits)
     if verify is None:
 
         def verify(tokens: torch.Tensor, pos: int, cache: InklingCache):
@@ -695,28 +667,20 @@ def speculative_generate(
 
     prompt_len = prompt.numel()
     cache, logits = prefill(prompt, spec_max_len(prompt_len, max_new, drafter.num_drafts + 1))
-    anchor = int(logits.argmax())
-    result = SpecResult(tokens=[anchor])
-    pos = prompt_len  # the anchor's position
-    while len(result.tokens) < max_new and anchor not in stops:
-        drafts = drafter.propose(anchor, pos)
-        block = torch.cat([prompt.new_tensor([anchor]), drafts.to(prompt.dtype)])
-        logits, features = verify(block, pos, cache)
-        verified = logits.argmax(-1)
-        matches = (drafts == verified[:-1]).tolist()
-        accepted = next((i for i, match in enumerate(matches) if not match), len(matches))
-        result.accepted.append(accepted)
-        result.matches.append(matches)
-        drafter.commit(
-            features[: accepted + 1], torch.arange(pos, pos + accepted + 1, device=prompt.device)
-        )
-        for token in verified[: accepted + 1].tolist():  # accepted drafts, then the bonus
-            if len(result.tokens) == max_new or result.tokens[-1] in stops:
-                break
-            result.tokens.append(token)
-        pos += accepted + 1
-        anchor = result.tokens[-1]
-    return result
+
+    def predictions(block: torch.Tensor, pos: int) -> tuple[torch.Tensor, torch.Tensor]:
+        scores, features = verify(block.to(prompt.dtype), pos, cache)
+        return scores.argmax(-1), features
+
+    return greedy_host_loop(
+        logits,
+        prompt_len,
+        max_new,
+        propose=lambda anchor, pos: drafter.propose(int(anchor), pos),
+        verify=predictions,
+        commit=drafter.commit,
+        stops=stops,
+    )
 
 
 # Acceptance measurement ---------------------------------------------------------------------

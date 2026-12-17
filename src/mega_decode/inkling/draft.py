@@ -43,7 +43,7 @@ from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.launch import Launch, table_of
 from mega_decode.megakernel.sampling import Sampling
 
-__all__ = ["DSparkMegakernel", "MegakernelDrafter", "rope_table"]
+__all__ = ["DSparkMegakernel", "rope_table"]
 
 
 def draft_table(op, ctas: int) -> torch.Tensor:
@@ -290,28 +290,3 @@ class DSparkMegakernel:
         device tensor, so the step is CUDA-graph capturable."""
         self.commit(features, positions, last)
         return self.propose(anchor, pos)
-
-
-class MegakernelDrafter:
-    """``dspark.Drafter`` over ``DSparkMegakernel`` for host-driven loops
-    (``dspark.speculative_generate``): host positions and tokens become device tensors."""
-
-    def __init__(
-        self,
-        weights: DSparkWeights,
-        max_len: int,
-        num_drafts: int | None = None,
-    ):
-        self.kernels = DSparkMegakernel(weights, max_len, num_drafts)
-        self.num_drafts = self.kernels.num_drafts
-
-    def commit(self, features: torch.Tensor, positions: torch.Tensor) -> None:
-        self.kernels.commit_rows(features, int(positions[0]))
-
-    def propose(self, anchor: int, pos: int) -> torch.Tensor:
-        if pos + TOKENS > self.kernels.max_len:
-            raise ValueError(f"a block at {pos} exceeds max_len {self.kernels.max_len}")
-        device = self.kernels.cache.k.device
-        anchor_t = torch.tensor([anchor], device=device)
-        pos_t = torch.tensor([pos], device=device)
-        return self.kernels.propose(anchor_t, pos_t).clone()
