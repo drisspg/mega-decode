@@ -46,6 +46,7 @@ from mega_decode.glimmer.layer_sync import (
     writer_groups,
 )
 from mega_decode.glimmer.packing import B200_SMS, packed_shape
+from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.code_prefetch import prefetch_code
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST, HEAD_DIM
 from mega_decode.megakernel.regmath import swiglu
@@ -81,12 +82,24 @@ KV_READY = COUNTER_STRIDE // 4
 KV_GROUP = Q // M // COHORT_SIZE
 GATE_GROUP = KV_GROUP + 1
 
+# Each attention CTA handles eight heads. The four following CTAs append KV;
+# the next 64 can each take a second split on either resident grid.
+ATTENTION_TASKS = T * Q // (8 * HEAD_DIM)
+FIRST_HELPER = ATTENTION_TASKS + T * KV // (HEAD_DIM * COMPUTE_WARPS)
+PAIR_FLAGS = writer_groups(FULL_CTAS) * COUNTER_STRIDE
+# GB200 T16: the second CTA pays for its handoff at about eight 128-key stripes.
+PAIR_MIN_KEYS = 8 * 16 * COMPUTE_WARPS
+# The helper needs a visible key in its first stripe to avoid exp2(-inf - -inf).
+assert PAIR_MIN_KEYS > 16 * COMPUTE_WARPS
+assert FIRST_HELPER + ATTENTION_TASKS <= QKVG_CTAS
+assert 4 * COMPUTE_THREADS * 2 * ATTENTION_TASKS <= T * I // 2  # FP32 in BF16 act.
+
 # Each edge uses a separate word in each cohort's cache line. All CTAs
 # arrive once per edge, but only consumers wait, and only for the producers.
 INPUT, ATTENTION, OUTPUT, FFN_INPUT, ACTIVATION, DOWN = range(6)
 HANDOFFS = (
     (T, QKVG_CTAS),  # input norm -> Q/K/V/gate
-    (64, MLP_CTAS),  # 16 tokens x 4 attention tasks -> O
+    (ATTENTION_TASKS, MLP_CTAS),  # 16 tokens x 4 attention tasks -> O
     (MLP_CTAS, T),  # O -> residual
     (T, MLP_CTAS),  # pre-FFN norm -> gate/up
     (MLP_CTAS, MLP_CTAS),  # SwiGLU -> down
@@ -96,6 +109,11 @@ assert QKVG_CTAS % COHORT_SIZE == MLP_CTAS % COHORT_SIZE == 0
 assert FULL_CTAS % COHORT_SIZE == COHORT_SIZE // 2
 assert all(count % 2 == 0 for count in OWNERS)  # Multicast pairs need two active CTAs.
 assert len(HANDOFFS) <= KV_READY < PROJECTED < COUNTER_STRIDE
+
+
+def pairs(start, window):
+    """Use one decision for the whole block, based on its committed prefix."""
+    return cutlass.min(start, window) >= PAIR_MIN_KEYS
 
 
 @dataclass(frozen=True)
@@ -176,7 +194,8 @@ class TargetKernel(WarpSpecialized):
     scratch_align = 16
     shapes = tuple(packed_shape(*shape) for shape in SHAPES)
     widths = WIDTHS
-    state_words = writer_groups(FULL_CTAS) * COUNTER_STRIDE
+    # Poll independent pairs on separate cache lines, as for the cohort counters.
+    state_words = PAIR_FLAGS + ATTENTION_TASKS * COUNTER_STRIDE
 
     direct_stages = 10
     # This wait also covers warp 8 stalling on O during attention.
@@ -503,7 +522,7 @@ class TargetKernel(WarpSpecialized):
             if cutlass.const_expr(stage == ATTENTION):
                 # CTAs without attention start first. Attention producers cover
                 # a second, disjoint tranche only as their outputs retire.
-                self.prefetch_gate_up(p, warp, t - 68, 3, 2, 0)
+                self.prefetch_gate_up(p, warp, t - FIRST_HELPER, 3, 2, 0)
                 self.prefetch_gate_up(p, warp, t, 1, 34, 0)
             if cutlass.const_expr(stage == FFN_INPUT):
                 self.prefetch_gate_up(p, warp, t - T, 3, 2, 4)
@@ -613,14 +632,14 @@ class TargetKernel(WarpSpecialized):
         goal = Uint32(0)
         if me.tid < 32:
             goal = arrive_group(projected, me.tid, self.ctas)
-            if cta < 64:
+            if cta < ATTENTION_TASKS:
                 if me.tid < 2:
                     wait_for_group(projected + (first + me.tid) * COUNTER_STRIDE, goal)
-            elif (cta < 68) & (me.tid == 0):
+            elif (cta < FIRST_HELPER) & (me.tid == 0):
                 wait_for_group(projected + KV_GROUP * COUNTER_STRIDE, goal)
             cute.arch.sync_warp()
         self.sync.sync()
-        if cta < 64:
+        if cta < ATTENTION_TASKS:
             head = (cta % 4) * 8 + me.warp
             row = q[token, None]
             layer_attention._norm_rope(
@@ -647,8 +666,8 @@ class TargetKernel(WarpSpecialized):
                     wait_for_group(ready, goal)
                 cute.arch.sync_warp()
             self.sync.sync()
-        elif cta < 68:
-            head = (cta - 64) // 2
+        elif cta < FIRST_HELPER:
+            head = (cta - ATTENTION_TASKS) // 2
             layer_attention._append_kv(
                 me,
                 k,
@@ -697,30 +716,45 @@ class TargetKernel(WarpSpecialized):
         residual = cute.make_rmem_tensor(shape, BFloat16)
         post = cute.make_rmem_tensor(shape, BFloat16)
         pre = cute.make_rmem_tensor(shape, BFloat16)
+        # Keep the shorter kernel for packed BF16 and W4 Q: even when the runtime
+        # split is off, the larger body slows down short-prefix verification there.
+        paired = self.mixed and self.factors[0] != 4
+        if cutlass.const_expr(paired):
+            saved = cute.make_rmem_tensor(H // COMPUTE_THREADS // 2, Int32)
+        else:
+            saved = None
         with self.trace_region("input.norm"):
             if t < T:
                 residual.store(layer_norm.stripe(p.x[t, None], me).load())
                 pre.store(layer_norm.stripe(before, me).load())
                 self.normalize(p, residual, pre, norm, t, db, me, 0)
+                # Carry the same BF16 stripe in 13 registers instead of spilling
+                # scalar residuals across the paired attention loop.
+                if cutlass.const_expr(paired):
+                    for i in cutlass.range_constexpr(H // COMPUTE_THREADS // 2):
+                        saved[i] = pack_bf16x2(
+                            Float32(residual[2 * i]), Float32(residual[2 * i + 1])
+                        )
         with self.trace_region("handoff"):
             self.handoff(p, me, INPUT)
         with self.trace_region("qkv.gate"):
             # Compute the rotation while MMA is still producing QKV. The 64 Q
             # owners prepare one head per warp; the next four append K and V.
-            token = cutlass.select_(t < 64, t // 4, (t % 2) * 8 + me.warp)
+            token = cutlass.select_(t < ATTENTION_TASKS, t // 4, (t % 2) * 8 + me.warp)
             start = Int32(p.pos[0])
             # Warm the first 16-row stripe of each split while QKV is in flight.
             # Two tasks share a KV head; each pair of lanes covers one cache row.
             first = cutlass.max(Int32(0), start + token + 1 - p.window) + me.warp * 16
             row = first + me.lane // 2
-            if (t < 64) & (row < start):  # Only committed history, never the pending append.
+            # Only committed history, never the pending append.
+            if (t < ATTENTION_TASKS) & (row < start):
                 col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
                 for cache in (p.keys, p.values):
                     cute.arch.prefetch(
                         (cache[row, None].iterator + col).llvm_ptr, cache_level="L1"
                     )
             rotation = cute.make_rmem_tensor((2, 2), Float32)
-            if (p.rope != 0) & (t < 68):
+            if (p.rope != 0) & (t < FIRST_HELPER):
                 for j in cutlass.range_constexpr(2):
                     c, s = layer_attention.rope_pair(start + token, p.freq, me.lane, j)
                     rotation[j, 0], rotation[j, 1] = c, s
@@ -734,6 +768,19 @@ class TargetKernel(WarpSpecialized):
                 attn_scale = p.scales[4][0]
             else:
                 attn_scale = None
+            if cutlass.const_expr(paired):
+                split = pairs(start, p.window)
+                helper = split & (t >= FIRST_HELPER) & (t < FIRST_HELPER + ATTENTION_TASKS)
+                task = cutlass.select_(helper, t - FIRST_HELPER, t)
+                partials = cute.make_tensor(
+                    cute.recast_ptr(act.iterator, dtype=Float32),
+                    cute.make_layout((4, COMPUTE_THREADS, 2, ATTENTION_TASKS)),
+                )
+                pair = layer_attention.KVPair(
+                    task, split, helper, p.state.iterator + PAIR_FLAGS, partials
+                )
+            else:
+                pair = None
             layer_attention.attend(
                 me,
                 q,
@@ -750,9 +797,12 @@ class TargetKernel(WarpSpecialized):
                 db,
                 self.sync.sync,
                 attn_scale,
+                pair,
             )
         with self.trace_region("handoff"):
             self.handoff(p, me, ATTENTION)
+        if cutlass.const_expr(paired):
+            residual = cute.recast_tensor(saved, BFloat16)
         with self.trace_region("out.proj"):
             if t < T:
                 post.store(layer_norm.stripe(after, me).load())

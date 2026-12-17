@@ -8,16 +8,20 @@ from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import layer_attention, modelopt, ref, runner
 from mega_decode.glimmer.layer import _lookahead
-from mega_decode.glimmer.layer_sync import COHORT_SIZE
+from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE
 from mega_decode.glimmer.target_sm100 import (
+    ATTENTION_TASKS,
     DOWN_K,
     FULL_CTAS,
+    PAIR_FLAGS,
+    PAIR_MIN_KEYS,
     QKVG_CTAS,
     GateWaves,
     I,
     K,
     M,
     TargetKernel,
+    pairs,
 )
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
@@ -68,6 +72,21 @@ def test_qkvg_lookahead_requires_matching_storage():
             assert weights == (layers[i][0], matrices[i + 1][:4], 1)
         else:
             assert weights == (layers[i][0], matrices[i][:4], 0)
+
+
+@pytest.mark.parametrize(
+    "start,window,expected",
+    [
+        (1023, 2048, False),
+        (1024, 2048, True),
+        (1025, 2048, True),
+        (2049, 1023, False),
+        (2049, 1024, True),
+        (2049, 2065, True),  # Last T16 block; full attention uses max_len as its window.
+    ],
+)
+def test_attention_pairs_by_prefix_and_window(start, window, expected):
+    assert pairs(start, window) is expected
 
 
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
@@ -202,7 +221,9 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         num_key_value_heads=2,
         head_dim=128,
         layer_types=["sliding_attention", "full_attention"],
-        sliding_window=23,
+        # Exercise paired sliding attention on the compact grid, and a window
+        # shorter than a stripe alongside paired full attention on the full grid.
+        sliding_window=PAIR_MIN_KEYS + 5 if oversized else 23,
         layer_rope_theta=[500000.0, 0],
         rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
         vocab_size=128,
@@ -215,7 +236,8 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         ).eval()
     weights = mixed_weights(hf, recipe)
     promoted = replace(weights, lm_head=weights.lm_head.double())
-    cache = ref.Cache.empty(config, 48, device=weights.embed.device)
+    capacity = 2 * PAIR_MIN_KEYS + 17 if recipe == "mixed" else 48
+    cache = ref.Cache.empty(config, capacity, device=weights.embed.device)
     target = runner.Target(weights, cache, 16, TAPS)
     assert target.layers.op.fixed_tokens == 16 and target.layers.ctas == 148
     offsets = torch.arange(1, 17, device="cuda")
@@ -268,6 +290,35 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
             assert_bf16_accuracy(actual[:, rows], low[:, rows], exact)
             low[:, rows] = actual[:, rows]
             torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
+
+    if recipe == "mixed":
+        # Activate helpers on a captured graph, fill the final cache slot on an
+        # odd tail, then rewind. Poison every KV row outside all query windows.
+        ids.copy_(offsets)
+        flags = target.layers.state[PAIR_FLAGS::COUNTER_STRIDE]
+        assert flags.numel() == ATTENTION_TASKS
+        for start, split in ((1023, False), (1024, True), (capacity - 16, True), (31, False)):
+            pos.fill_(start)
+            for kv in (cache.k, cache.v):
+                kv[:, :start].normal_()
+                kv[:, start:].fill_(torch.nan)
+            eager = ref.Cache(cache.k.clone(), cache.v.clone())
+            _, taps = ref.forward_tokens(weights, eager, ids, start, taps=TAPS, eager=True)
+            x = ref.rms_norm(weights.embed[ids], config.rms_norm_eps)
+            high, _, _ = oracle(hf, x, cache, start)
+            first = max(0, start + 1 - config.sliding_window)
+            cache.k[0, :first] = cache.v[0, :first] = torch.nan
+            # Neither peer waits for -1. Only active helpers overwrite it with 0.
+            flags.fill_(-1)
+            graph.replay()
+            assert (flags == (0 if split else -1)).all()
+            flags.zero_()
+            assert_bf16_accuracy(features, taps, high)
+            saved = features.clone()
+            for scratch in target.layers.scratch:
+                scratch.fill_(torch.nan)
+            graph.replay()
+            assert torch.equal(features, saved)
 
     if recipe == "mixed" and not oversized:
         # Force both signs of SwiGLU past E4M3's finite range in the last layer.

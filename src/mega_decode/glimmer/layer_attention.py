@@ -6,11 +6,14 @@ query heads of a single token, so they have identical masks. Each step
 computes Q Kᵀ (8 x 16, reducing 128) and Vᵀ Pᵀ (128 x 8, reducing 16) in registers.
 """
 
+from dataclasses import dataclass
+
 import cutlass
 from attn_gym.warpdrive import Local
-from cutlass import BFloat16, Float32, Int32, cute
+from cutlass import BFloat16, Boolean, Float32, Int32, cute
 
 from mega_decode.glimmer import layer_quant
+from mega_decode.glimmer.layer_sync import COUNTER_STRIDE
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.constants import COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
@@ -175,9 +178,78 @@ def _accumulate(acc, values, probs, scale, c):
 SPLIT_FLOATS = COMPUTE_WARPS * 8 * (2 + HEAD_DIM)
 
 
+@dataclass(frozen=True)
+class KVPair:
+    """Two resident CTAs split one task, retaining the original CTA as its sole writer.
+
+    Only thread 0 of each CTA accesses the task's flag. The owner publishes prepared
+    Q/K/V and gate with 1; its helper publishes its partial with 0. Each exchange stays
+    inside one co-resident launch, and stream-ordered launches leave every flag at 0,
+    so no epoch is needed. This breaks if a launch aborts midway or two concurrent
+    grids share state.
+    """
+
+    task: Int32
+    enabled: Boolean
+    helper: Boolean
+    flags: cute.Pointer
+    storage: cute.Tensor
+
+    @property
+    def flag(self):
+        return self.flags + self.task * COUNTER_STRIDE
+
+    @cute.jit
+    def publish(self, value: cutlass.Constexpr):
+        cute.arch.store(self.flag, Int32(value), sem="release", scope="gpu")
+
+    @cute.jit
+    def wait(self, value: cutlass.Constexpr):
+        while cute.arch.load(self.flag, Int32, sem="acquire", scope="gpu") != value:
+            pass
+
+    @cute.jit
+    def prepare(self, me, sync: cutlass.Constexpr):
+        if self.enabled:
+            if self.helper:
+                if me.tid == 0:
+                    self.wait(1)
+                sync()
+            elif me.tid == 0:
+                self.publish(1)
+
+    @cute.jit
+    def combine(self, me, sync: cutlass.Constexpr, high, den, merged):
+        # The owner's four channels per lane have the same layout in both CTAs.
+        # The MLP cannot reuse this scratch until O has consumed all 64 outputs.
+        if self.enabled:
+            vec = cute.make_rmem_tensor((4,), Float32)
+            buf = self.storage[None, me.tid, None, self.task]
+            if self.helper:
+                for j in cutlass.range_constexpr(4):
+                    vec[j] = merged[j]
+                cute.autovec_copy(vec, buf[None, 0])
+                buf[0, 1], buf[1, 1] = high, den
+                sync()
+                if me.tid == 0:
+                    self.publish(0)
+            else:
+                if me.tid == 0:
+                    self.wait(0)
+                sync()
+                cute.autovec_copy(buf[None, 0], vec)
+                other = buf[0, 1]
+                peak = cute.arch.fmax(high, other)
+                a, b = cute.math.exp2(high - peak), cute.math.exp2(other - peak)
+                den = a * den + b * buf[1, 1]
+                for j in cutlass.range_constexpr(4):
+                    merged[j] = a * merged[j] + b * vec[j]
+        return den, merged
+
+
 @cute.jit
 def _merge(
-    me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, gate, out, scale_out
+    me, db, sync: cutlass.Constexpr, maximum, denom, acc, head0, stop, gate, out, scale_out, pair
 ):
     # Each lane (g,c) in a producing warp owns 8 channels in each half
     # of heads 2c and 2c+1. Transpose (half, head parity, 4-channel group)
@@ -219,7 +291,11 @@ def _merge(
         cute.autovec_copy(partial[None, me.lane, me.warp, s], vec)
         for j in cutlass.range_constexpr(4):
             merged[j] += scale * vec[j]
-    if head0 + h < stop:
+    writer = head0 + h < stop
+    if cutlass.const_expr(pair is not None):
+        den, merged = pair.combine(me, sync, high, den, merged)
+        writer = writer & (not pair.helper)
+    if writer:
         result = cute.make_rmem_tensor((4,), BFloat16)
         for j in cutlass.range_constexpr(4):
             value = BFloat16(merged[j] / den)
@@ -237,7 +313,7 @@ def _merge(
 @cute.jit
 def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
            nkv: cutlass.Constexpr, tokens, window, draft: cutlass.Constexpr, db,
-           sync: cutlass.Constexpr, scale_out=None):  # fmt: skip
+           sync: cutlass.Constexpr, scale_out=None, pair: KVPair | None = None):  # fmt: skip
     """Target counts the query in its window. Draft includes distance window on both sides."""
     # With split KV each CTA owns a task and all compute warps enter the
     # same barriers. Otherwise deal one task to each warp, CTA first.
@@ -245,6 +321,8 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
     if cutlass.const_expr(db is None):
         task += me.warp * stride
         stride *= me.warps
+    if cutlass.const_expr(pair is not None):
+        task = pair.task
     group = nq // nkv
     tiles = (group + 7) // 8
     start = Int32(pos[0])
@@ -261,6 +339,8 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             end = position + 1
             first = cutlass.max(Int32(0), end - window)
 
+        if cutlass.const_expr(pair is not None):
+            pair.prepare(me, sync)
         h = cutlass.min(head0 + g, stop - 1)
         query = [load_words16(q[t, None], h * HEAD_DIM + 32 * j + 8 * c) for j in range(4)]
         maximum = -Float32.inf
@@ -269,6 +349,10 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
         if cutlass.const_expr(db is not None):
             first += me.warp * 16
         step = 16 if cutlass.const_expr(db is None) else 16 * COMPUTE_WARPS
+        if cutlass.const_expr(pair is not None):
+            # Alternate complete stripes so the owner always has the first visible key.
+            first += cutlass.select_(pair.helper, step, 0)
+            step = cutlass.select_(pair.enabled, 2 * step, step)
         for base in cutlass.range(first, end, step, unroll=1):
             # Clamp both operands to the last visible row: zero probability
             # would not neutralize a NaN in a rejected suffix of V.
@@ -282,7 +366,7 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
                         [load_frag(value, kvh * HEAD_DIM + 64 * m + 8 * g, 8) for m in range(2)]
                     )
             # Prefetch the next stripe, or four tiles ahead on the single-warp path.
-            ahead = cutlass.min(end - 1, base + max(64, step) + me.lane // 2)
+            ahead = cutlass.min(end - 1, base + cutlass.max(Int32(64), step) + me.lane // 2)
             col = kvh * HEAD_DIM + 64 * (me.lane % 2)
             for cache in (keys, values):
                 cute.arch.prefetch((cache[ahead, None].iterator + col).llvm_ptr, cache_level="L2")
@@ -302,6 +386,7 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
                 gate[t, None],
                 out[t, None],
                 scale_out,
+                pair,
             )
         else:
             recip = 1.0 / group_sum(denom, 4)
