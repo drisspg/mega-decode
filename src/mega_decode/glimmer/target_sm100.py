@@ -535,15 +535,18 @@ class TargetKernel(WarpSpecialized):
             self.scale_result(value, p.scales[i], self.factors[i])
             if cutlass.const_expr(i == 5):
                 self.scale_result(other, p.scales[6], self.factors[6])
+        fp8_down = i == 5 and self.factors[7] == 2
+        if cutlass.const_expr(fp8_down):
+            results = cute.make_rmem_tensor(dst.shape, BFloat16)
+        else:
+            results = dst
         for j in cutlass.range_constexpr(cute.size(dst)):
             if cutlass.const_expr(i == 5):
-                result = swiglu(value[j], other[j])
-                if cutlass.const_expr(self.factors[7] == 2):
-                    dst[j] = layer_quant.fp8_value(result, p.scales[7][0])
-                else:
-                    dst[j] = result
+                results[j] = swiglu(value[j], other[j])
             else:
-                dst[j] = BFloat16(value[j])
+                results[j] = BFloat16(value[j])
+        if cutlass.const_expr(fp8_down):
+            layer_quant.store_fp8(dst, results.load(), p.scales[7][0])
 
     @cute.jit
     def scale_result(self, values, scales, factor: cutlass.Constexpr):

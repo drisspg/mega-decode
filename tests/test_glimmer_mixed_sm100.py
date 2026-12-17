@@ -207,4 +207,10 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
             torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
 
     if recipe == "mixed" and not oversized:
+        # Force both signs of SwiGLU past E4M3's finite range in the last layer.
+        weights.layers[-1].down_proj.input_scale.fill_(2**-16)
+        graph.replay()
+        act = target.layers.scratch[-1]
+        codes = act.view(torch.float8_e4m3fn)[:, : act.shape[1]].float()
+        assert codes.amin() == -448 and codes.amax() == 448
         check_fp8_values(config, weights.layers[0])

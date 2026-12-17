@@ -93,11 +93,6 @@ def fp8_view(x):
 
 
 @cute.jit
-def fp8_value(x, scale):
-    return Float8E4M3FN(f32_op("div.rn", Float32(x), scale[0]))
-
-
-@cute.jit
 def store_fp8(dst, values, scale):
     codes = cute.make_rmem_tensor(values.shape, Float32)
     for i in cutlass.range_constexpr(cute.size(values.shape)):
