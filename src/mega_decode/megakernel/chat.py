@@ -15,6 +15,8 @@ Each turn prefills the new prompt tokens, then decodes. A backend whose step is 
 capturable decodes inside one graph of steps feeding up to SYNC_EVERY positions or one wider block,
 sampling on the device; the host reads the tokens (and each step's count) once per replay and
 streams their text while the next replay decodes. Other backends run the same steps eagerly.
+A model with a long-prefix kernel variant (``LongPrefixModel``) gets one graph per variant,
+both captured before the first prefill; each run replays the one for the position it starts at.
 The conversation's caches carry over between turns; when the chat template re-renders an
 earlier turn differently, the caches are rebuilt from the start.
 """
@@ -144,6 +146,18 @@ class EpochLimitedBackend(Protocol):
     def reserve_steps(self, steps: int) -> None:
         """Reserve launch generations for at most this many model steps on the current stream."""
         ...
+
+
+@runtime_checkable
+class LongPrefixModel(Protocol):
+    """A model whose decode kernels have a variant that is faster for runs starting at
+    ``long_prefix`` or more fed positions (None: no such variant at this cache size).
+    ``use_long(long)`` selects the variant that later steps launch and graphs capture. Both are
+    correct at any position."""
+
+    long_prefix: int | None
+
+    def use_long(self, long: bool) -> None: ...
 
 
 class ChatModel(Protocol):
@@ -357,7 +371,7 @@ class Chat:
         self.messages: list[dict] = []
         self.cached: list[int] = []  # token ids whose cache entries are written
         self.pos = torch.zeros(1, device=model.device, dtype=torch.int32)
-        self.graphs: dict[Sampling, tuple] = {}  # policy -> (graph, token in, rows out)
+        self.graphs: dict[Sampling, tuple] = {}  # policy -> (run, token in, rows out)
 
     @torch.no_grad()
     def prefill(self, ids: list[int]) -> tuple[torch.Tensor, int]:
@@ -389,9 +403,11 @@ class Chat:
 
     @torch.no_grad()
     def decoder(self, sampling: Sampling):
-        """``(run, token in, rows out)``: ``run()`` feeds up to SYNC_EVERY positions or one block (and
-        at most the backend's ``max_replay_steps`` steps), replaying one CUDA graph when the
-        backend is capturable. Each output row is ``[count, tokens ...]``."""
+        """``(run, token in, rows out)``: ``run(start)`` feeds up to SYNC_EVERY positions or one
+        block (and at most the backend's ``max_replay_steps`` steps) from position ``start`` (the
+        host's count of fed tokens, which picks the kernel variant; ``self.pos`` on the device
+        still decides where the steps write), replaying a CUDA graph when the backend is
+        capturable. Each output row is ``[count, tokens ...]``."""
         sampling = check_sampling(sampling)
         if sampling in self.graphs:
             return self.graphs[sampling]
@@ -402,26 +418,41 @@ class Chat:
         )
         token = torch.zeros(1, device=self.pos.device, dtype=torch.long)
         out = torch.ones(steps, 1 + per_step, device=self.pos.device, dtype=torch.long)
-        run = partial(self.steps, token, out, sampling)
         reserve = backend.reserve_steps if isinstance(backend, EpochLimitedBackend) else None
-        if backend.capturable:
-            if reserve is not None:
-                reserve(2 * steps)  # warm-up and capture, before switching streams
-            # Warm-up writes real cache rows. Rebuild the next prefix from position 0.
-            self.cached = []
+        model = self.model
+        long_prefix = model.long_prefix if isinstance(model, LongPrefixModel) else None
 
-            def warm_up():
-                self.pos.fill_(0)
-                run()
-
-            graph, _ = capture_graph(self.pos.device, warm_up, run)
-            run = graph.replay
-        if reserve is not None:
-            launch = run
-
+        def variant(long: bool) -> Callable[[], None]:
             def run():
+                if long_prefix is not None:
+                    model.use_long(long)
+                self.steps(token, out, sampling)
+
+            if backend.capturable:
+                if reserve is not None:
+                    reserve(2 * steps)  # warm-up and capture, before switching streams
+                # Warm-up writes real cache rows. Rebuild the next prefix from position 0.
+                self.cached = []
+
+                def warm_up():
+                    self.pos.fill_(0)
+                    run()
+
+                graph, _ = capture_graph(self.pos.device, warm_up, run)
+                run = graph.replay
+            return run
+
+        longs = (False, True) if long_prefix is not None else (False,)
+        try:
+            runs = {long: variant(long) for long in longs}
+        finally:
+            if long_prefix is not None:
+                model.use_long(False)  # Eager calls outside the graphs keep the default.
+
+        def run(start: int):
+            if reserve is not None:
                 reserve(steps)
-                launch()
+            runs[long_prefix is not None and start >= long_prefix]()
 
         self.graphs[sampling] = (run, token, out)
         return self.graphs[sampling]
@@ -498,7 +529,7 @@ class Chat:
             # A callback may switch streams. Order the D2H copy with its producer on the
             # stream we synchronize before reading the pinned storage.
             with torch.cuda.stream(stream):
-                run()
+                run(len(cached) + fed_count)  # the in-flight run, if any, was read
                 host_rows.copy_(rows, non_blocking=True)
 
         # A failed callback must not leave a reusable prefix after decode wraps a cache ring.
@@ -508,9 +539,9 @@ class Chat:
             fed.copy_(token)
             self.pos.fill_(len(cached) - 1)  # each step feeds at pos + 1
             tokens = [int(fed.item())]  # the prefill's token leads
+        fed_count, done, stopped = 0, False, False  # tokens the runs fed
         start = time.perf_counter()
         enqueue_readback()
-        fed_count, done, stopped = 0, False, False  # tokens the runs fed
         while not done:
             stream.synchronize()
             for count, *committed in host_rows.tolist():

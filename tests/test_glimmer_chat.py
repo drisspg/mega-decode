@@ -171,7 +171,7 @@ def test_spec_step_decodes_the_host_loop(checkpoint, width):
         generated, accepted = [token.item()], []
         for _ in range(4):
             if replay:
-                run()
+                run(live.pos.item() + 1)
             else:
                 decode(token, live.pos, rows[0])
             count, *committed = rows[0].tolist()
@@ -210,7 +210,7 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width):
         run, token, rows = live.decoder(driver.GREEDY)
         token.copy_(live.prefill(ids)[0].argmax())
         live.pos.fill_(len(ids) - 1)
-        run()
+        run(len(ids))
         assert live.pos.item() == len(ids) - 1 + driver.SYNC_EVERY
         assert rows[:, 0].eq(1).all()
     # A capped answer leaves speculative rows past the live prefix. The next turn

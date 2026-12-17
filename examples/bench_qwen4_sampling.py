@@ -285,12 +285,12 @@ def replay(
     torch.manual_seed(int(seed))
     conversation.pos.fill_(position - 1)
     token.fill_(anchor)
-    run()
+    run(position)
     steps = [tokens[:n] for n, *tokens in rows.tolist()]
     yield from steps
     if len(steps) == 1 and len(steps[0]) == 1:
         # First draft rejected: the next step consumes the same RNG stream.
-        run()
+        run(position + 1)
         yield from (tokens[:n] for n, *tokens in rows.tolist())
 
 

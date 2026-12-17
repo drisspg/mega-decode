@@ -332,6 +332,55 @@ def test_multi_token_steps_commit_variable_counts():
     assert backend.sampling == Sampling(0.5, 3, 0.8)
 
 
+class VariantBackend(SpecCountingBackend):
+    """Logs each step's first fed position and whether it launched the long variant, one
+    step per run."""
+
+    max_replay_steps = 1
+    long = False
+
+    def __init__(self, stop_at: int, counts: list[int]):
+        super().__init__(stop_at, counts)
+        self.log = torch.zeros(2, 64, device="cuda", dtype=torch.long)  # (start, long) per call
+
+    def decode(self, token, pos, out, sampling):
+        entry = torch.cat((pos.long() + 1, torch.full((1,), int(self.long), device="cuda")))
+        self.log.index_copy_(1, self.calls.reshape(1), entry[:, None])
+        super().decode(token, pos, out, sampling)
+
+
+class LongPrefixFake(FakeModel):
+    long_prefix = 20
+
+    def __init__(self, capturable: bool):
+        super().__init__(stop_at=1000)
+        self.backend = VariantBackend(1000, [1, 3, 2])
+        self.backend.capturable = capturable
+
+    def use_long(self, long: bool) -> None:
+        self.backend.long = long
+
+
+@needs_cuda
+@pytest.mark.parametrize("capturable", [True, False], ids=["replay", "eager"])
+def test_runs_launch_the_long_variant_from_its_prefix(capturable):
+    """Each run launches the long variant exactly when it starts at ``long_prefix`` or later:
+    within a reply that crosses it, and from the first run of a turn that starts past it. The
+    replies decode the same tokens as without variants."""
+    model = LongPrefixFake(capturable)
+    chat = Chat(model)
+    chat.decoder(Sampling())  # warm-up and capture launch both variants
+    assert not model.backend.long  # later eager calls launch the default variant
+    model.backend.calls.zero_()
+    # Prompts of 3, 12 and 27 tokens: each reply counts on from its prompt's length.
+    for prompt, n, first in (("below", 6, 3), ("across", 12, 12), ("above", 3, 27)):
+        reply = chat.reply(prompt, n, Sampling(), lambda *_: None)
+        assert reply.tokens == list(range(first, first + n))
+    starts, longs = model.backend.log[:, : model.backend.calls.item()].tolist()
+    assert longs == [start >= model.long_prefix for start in starts]
+    assert min(starts) < model.long_prefix < max(starts)
+
+
 @pytest.mark.parametrize("capturable", [True, False], ids=["replay", "eager"])
 def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, capturable):
     # Model independent CUDA queues on the CPU. Waiting for one stream must not complete a
@@ -365,7 +414,7 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
         def tolist(self):
             return host.tolist()
 
-    def run():
+    def run(start):
         current.append(lambda: rows[0, 1].add_(1))
 
     lengths = []
@@ -442,7 +491,7 @@ def test_failed_callback_rebuilds_rolling_cache(monkeypatch, capturable):
     chat.pos, chat.cached = torch.zeros(1, dtype=torch.int32), []
     fed = torch.zeros(1, dtype=torch.long)
     rows = torch.ones(SYNC_EVERY, 2, dtype=torch.long)
-    chat.decoder = lambda t: (lambda: chat.steps(fed, rows, t), fed, rows)
+    chat.decoder = lambda t: (lambda start: chat.steps(fed, rows, t), fed, rows)
 
     def interrupt(tokens, elapsed):
         if len(tokens) > 1 + SYNC_EVERY:
@@ -519,6 +568,6 @@ def test_chat_retires_launch_epochs_before_generation_reuse(phase):
     if phase == "capture":
         chat.decoder(Sampling())
     else:
-        run()
+        run(0)
     assert not scratch.any()
     assert state[0].item() == 3 * SYNC_EVERY

@@ -263,6 +263,8 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
     cache = ref.Cache.empty(config, capacity, device=weights.embed.device)
     target = runner.Target(weights, cache, 16, TAPS)
     assert target.layers.op.fixed_tokens == 16 and target.layers.ctas == 148
+    # Only a cache holding a block at SPLIT_MIN_KEYS builds the split stack.
+    assert target.layers.split_from == (SPLIT_MIN_KEYS if recipe == "mixed" else None)
     offsets = torch.arange(1, 17, device="cuda")
     ids = offsets.clone()
     pos = torch.zeros(1, device="cuda", dtype=torch.long)
@@ -325,15 +327,32 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
             torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
 
     if recipe == "mixed":
+        # The split stack swaps only the full-attention layer's kernel.
+        target.layers.split = True
+        target(ids, pos)
+        split_graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(split_graph):
+            _, split_features = target(ids, pos)
+        split_graph.instantiate()
+        target.layers.split = False
+        for captured, ops in (
+            (names, target.layers.mixed_ops),
+            (_graph_names(split_graph), target.layers.split_ops),
+        ):
+            launched = [name for name in captured if "glimmer_layer_target" in name]
+            assert len(launched) == len(ops)
+            for name, op in zip(launched, ops):
+                assert op.get_name() in name and ("_full" in name) == op.full
+        assert [op.full for op in target.layers.split_ops] == [False, True]
         # Activate helpers on a captured graph, then split full attention's keys
         # over many CTAs on the final cache slot's odd tail, then rewind. Poison
-        # every KV row outside all query windows.
+        # every KV row outside all query windows. Below and above SPLIT_MIN_KEYS,
+        # both stacks agree with the oracle.
         ids.copy_(offsets)
         flags = target.layers.state[PAIR_FLAGS::COUNTER_STRIDE]
         assert flags.numel() == ATTENTION_TASKS
         for start in (1023, 1024, SPLIT_MIN_KEYS - 1, capacity - 16, 31):
             windows = (config.sliding_window, capacity)
-            split = any(pairs(start, w) and not split_wide(start, w) for w in windows)
             pos.fill_(start)
             for kv in (cache.k, cache.v):
                 kv[:, :start].normal_()
@@ -344,17 +363,24 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
             high, _, _ = oracle(hf, x, cache, start)
             first = max(0, start + 1 - config.sliding_window)
             cache.k[0, :first] = cache.v[0, :first] = torch.nan
-            # Neither peer waits for -1. Only active helpers overwrite it with 0.
-            flags.fill_(-1)
-            graph.replay()
-            assert (flags == (0 if split else -1)).all()
-            flags.zero_()
-            assert_bf16_accuracy(features, taps, high)
-            saved = features.clone()
-            for scratch in target.layers.scratch:
-                scratch.fill_(torch.nan)
-            graph.replay()
-            assert torch.equal(features, saved)
+            for replayed, out, splits in (
+                (graph, features, False),
+                (split_graph, split_features, True),
+            ):
+                helped = any(
+                    pairs(start, w) and not (splits and split_wide(start, w)) for w in windows
+                )
+                # Neither peer waits for -1. Only active helpers overwrite it with 0.
+                flags.fill_(-1)
+                replayed.replay()
+                assert (flags == (0 if helped else -1)).all()
+                flags.zero_()
+                assert_bf16_accuracy(out, taps, high)
+                saved = out.clone()
+                for scratch in target.layers.scratch:
+                    scratch.fill_(torch.nan)
+                replayed.replay()
+                assert torch.equal(out, saved)
 
     if recipe == "mixed" and not oversized:
         # Force both signs of SwiGLU past E4M3's finite range in the last layer.

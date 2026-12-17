@@ -63,8 +63,11 @@ def main() -> None:
     print(json.dumps(provenance(sources, arguments, device=model.device)))
     print(torch.cuda.get_device_properties(model.device))
     print(f"Useful BF16 matrix bytes/step: {MATRIX_BYTES:,} (not DRAM traffic)")
-    captured = None
+    graphs = {}
     for length in prefixes:
+        # Launch the variant the chat would for a run starting at this prefix.
+        long = model.long_prefix is not None and length >= model.long_prefix
+        model.use_long(long)
         prefix = (ids * ((length + len(ids) - 1) // len(ids)))[:length]
         anchor.copy_(model.prefill(prefix, 0).argmax().reshape(1))
         start.fill_(length - 1)
@@ -73,8 +76,9 @@ def main() -> None:
         out.fill_(-1)
         run()
         assert out.tolist()[: count + 1] == [count, *committed]
-        if captured is None:
-            captured = capture(run, reps=1, device=model.device, warmup=2)
+        if long not in graphs:
+            graphs[long] = capture(run, reps=1, device=model.device, warmup=2)
+        captured = graphs[long]
         out.fill_(-1)
         captured.graph.replay()
         assert out.tolist()[: count + 1] == [count, *committed]

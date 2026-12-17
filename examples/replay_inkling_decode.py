@@ -89,8 +89,8 @@ def check_replies(checkpoint: Path, cases: list[dict], width: int, device: torch
     replay, token, rows = session.decoder(options.sampling)
     counts: list[torch.Tensor] = []
 
-    def observe() -> None:
-        replay()
+    def observe(start: int) -> None:
+        replay(start)
         counts.append(rows[:, 0].clone())
 
     session.graphs[options.sampling] = observe, token, rows

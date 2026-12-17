@@ -684,7 +684,7 @@ def cpu_session(monkeypatch, prompt, rings, prefill, *, sampling=driver.GREEDY):
     session.cached = prompt[:6]
     rows = torch.tensor([[4, 1, 2, 3, 4]] * 2)
 
-    def replay():
+    def replay(start):
         positions = session.pos + torch.arange(1, 9)
         for ring in rings:
             ring[positions % len(ring)] = -1

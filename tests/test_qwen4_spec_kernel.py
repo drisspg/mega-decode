@@ -158,7 +158,7 @@ def test_spec_graph_matches_host_acceptance_after_batched_prefill(
             (i for i, ok in enumerate((drafts == target[:-1]).tolist()) if not ok), k - 1
         )
         host.drafter.commit(features, positions, last=positions.new_tensor([accepted]))
-        run()
+        run(pos)
         if step == 0:
             assert bank.tolist() == list(range(phases, 2 * phases))
             assert all(buf.ne(-1).all() for buf in stripes)
@@ -187,7 +187,7 @@ def test_sampled_chat_accepts_then_rejects_shortlist_drafts(monkeypatch):
     conversation.pos.fill_(2)
     anchor.fill_(4)
     for pos in (4, 6):
-        run()
+        run(pos - 1)
         count, first, replacement, _ = rows[0].tolist()
         assert count == 2 and first == 5  # compact draw 2 in sorted odd IDs
         assert replacement % 2 == 0  # residual has no mass on the shortlist

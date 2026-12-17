@@ -88,7 +88,9 @@ class GlimmerChatModel:
                     partial(checkpoint_dir, revision=ASSISTANT_REVISION, options=options),
                 )
             self.drafter = DFlash(assistant, self.weights, self.max_len, options.verify_tokens)
-            target = Target(self.weights, self.cache, options.verify_tokens, self.drafter.taps)
+            self.target = target = Target(
+                self.weights, self.cache, options.verify_tokens, self.drafter.taps
+            )
             self.backend = driver.SpecBackend(
                 target,
                 self.drafter,
@@ -98,7 +100,15 @@ class GlimmerChatModel:
                 kernel_sources=(target.kernels, self.drafter.kernels),
             )
         else:
-            self.backend = Target(self.weights, self.cache)
+            self.backend = self.target = Target(self.weights, self.cache)
+
+    @property
+    def long_prefix(self) -> int | None:
+        # A run's first fed position is its block's start, which the split decision tests.
+        return self.target.layers.split_from
+
+    def use_long(self, long: bool) -> None:
+        self.target.layers.split = long
 
     @torch.no_grad()
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:

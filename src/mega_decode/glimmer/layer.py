@@ -32,7 +32,7 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 from mega_decode.glimmer import layer_attention, layer_norm, layer_quant, ref
 from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
-from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch
 from mega_decode.megakernel.constants import (
@@ -479,6 +479,13 @@ class Layers:
     stacks with at least one quantized projection in each layer. Warm it
     eagerly before capture: the first pass selects the resident grid for
     all recipes sharing the counters. Other widths need row-major weights.
+
+    A fully quantized B200 target whose cache holds a block starting at
+    ``SPLIT_MIN_KEYS`` also builds ``split_ops``: full-attention layers on the
+    variant that splits keys over many CTAs. Setting ``split`` launches them
+    (graphs keep the setting they captured). Both stacks are correct at any
+    position; the split code slows a layer even when untaken, so callers set
+    ``split`` from ``split_from``, the block start where it pays off.
     """
 
     def __init__(
@@ -557,6 +564,7 @@ class Layers:
         self.tokens, self.h, self.ntaps = tokens, h, len(taps)
         self.layers = []
         recipes = {}
+        full = set()  # full-attention layer indices
         for i, layer in enumerate(layers):
             if draft:
                 a = layer.self_attn
@@ -603,28 +611,36 @@ class Layers:
             keys, values = cache.k[i].flatten(1), cache.v[i].flatten(1)
             packing, matrices = layer_quant.bind(matrices, self.op.shapes, device)
             if packing:
-                recipes[i] = packing, not local
+                recipes[i] = packing
+            if not local:
+                full.add(i)
             self.layers.append((matrices, norms, keys, values, window, int(rope), tap))
 
         # A stack shares counters: row-major BF16 layers need the portable
         # protocol, so select the fixed grid only for a fully mixed stack.
-        self.mixed_ops = ()
+        self.mixed_ops = self.split_ops = ()
+        self.split = False
         if recipes:
-            kinds = set(recipes.values())
-            if specialized and not draft and len(recipes) == len(layers):
-                # Full-attention layers get the kernel variant that can split keys.
-                variants = {kind: _mixed_target(config, *kind) for kind in kinds}
+            formats = set(recipes.values())
+            fixed = specialized and not draft and len(recipes) == len(layers)
+            if fixed:
+                variants = {fmt: _mixed_target(config, fmt) for fmt in formats}
                 self.op = variants[recipes[0]]
             else:
-                variants = {kind: self.op.with_settings(packing=kind[0]) for kind in kinds}
+                variants = {fmt: self.op.with_settings(packing=fmt) for fmt in formats}
             self.mixed_ops = tuple(
                 variants[recipes[i]] if i in recipes else self.op for i in range(len(layers))
             )
+            if fixed and full and cache.max_len - tokens >= SPLIT_MIN_KEYS:
+                split = {recipes[i]: _mixed_target(config, recipes[i], full=True) for i in full}
+                self.split_ops = tuple(
+                    split[recipes[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
+                )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
         # Size the scratch for the final kernels: a mixed stack replaces the portable one,
         # and each kernel takes a prefix of the widest kernel's scratch.
-        widths = max((op.widths for op in self.mixed_ops or (self.op,)), key=len)
+        widths = max((op.widths for op in self.mixed_ops + self.split_ops or (self.op,)), key=len)
         self.scratch = tuple(
             torch.empty((tokens, n), device=device, dtype=torch.bfloat16) for n in widths
         )
@@ -633,8 +649,13 @@ class Layers:
         self._admitting = isinstance(self.op, TargetKernel)
         self.state = torch.zeros(self.op.state_words, device=device, dtype=torch.int32)
 
+    @property
+    def split_from(self) -> int | None:
+        """The block start from which ``split`` pays off; None without ``split_ops``."""
+        return SPLIT_MIN_KEYS if self.split_ops else None
+
     def kernels(self):
-        ops = dict.fromkeys(self.mixed_ops or (self.op,))
+        ops = dict.fromkeys(self.mixed_ops + self.split_ops or (self.op,))
         return [(compile_layer, op, self.gpu_arch) for op in ops]
 
     def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
@@ -646,11 +667,12 @@ class Layers:
         else:
             launch = compile_layer(self.op, self.gpu_arch)
         for i, (_, norms, keys, values, window, rope, tap) in enumerate(self.layers):
-            op = self.mixed_ops[i] if self.mixed_ops else self.op
-            if self.mixed_ops:
+            ops = (self.split and self.split_ops) or self.mixed_ops
+            op = ops[i] if ops else self.op
+            if ops:
                 launch = launches[op]
             args = (
-                _lookahead(i, op, self.layers, self.mixed_ops),
+                _lookahead(i, op, self.layers, ops),
                 norms,
                 x,
                 self.scratch[: len(op.widths)],
@@ -681,6 +703,7 @@ class Layers:
                 self.ctas = compact.ctas
                 if self.mixed_ops:
                     self.mixed_ops = tuple(op.compact() for op in self.mixed_ops)
+                    self.split_ops = tuple(op.compact() for op in self.split_ops)
                     launches = {op: fn(op, arch) for fn, op, arch in self.kernels()}
                 self.op = self.mixed_ops[0] if self.mixed_ops else compact
                 self._admitting = False
