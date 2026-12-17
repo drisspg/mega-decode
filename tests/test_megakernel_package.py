@@ -86,12 +86,14 @@ def test_qwen4_kernels_compile_from_kernel_modules_only():
     oracle = {package / "ref.py", package / "geometry.py"}
     leaves = ("gdn_half", "gdn_kernel", "gdn_state_kernel", "head_kernel", "indexed_attn_kernel")
     leaves += ("mixer_kernel", "moe_kernel", "ple_kernel")
-    others = ("indexed_half", "indexer_kernel", "mlp_half", "select_kernel", "tma_block_common")
+    rotary = ("indexer_kernel", "indexed_half", "tma_indexed", "visit_kernel")
+    others = ("mlp_half", "select_kernel", "tma_block_common")
     roots = (("mega_decode", PACKAGE),)
-    for kernel in leaves + others + ("visit_kernel",):
+    for kernel in leaves + rotary + others:
         closure = set(module_closure(package / f"{kernel}.py", roots))
         assert not host & closure, kernel
         assert kernel not in leaves or not oracle & closure, kernel
+        assert (PACKAGE / "megakernel/rope.py" in closure) == (kernel in rotary), kernel
 
 
 def names_compiler(node: ast.AST, names: set[str], compilers: set[str]) -> bool:

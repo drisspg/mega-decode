@@ -52,6 +52,7 @@ from mega_decode.megakernel.regmath import (
     load_frag,
 )
 from mega_decode.megakernel.ring import load_boxes, swizzled_atom
+from mega_decode.megakernel.rope import fp32_rotate
 from mega_decode.megakernel.tagged import advance_epoch, fetch, publish
 
 KV, FRNN = 0, 1  # table ops: a K/V row tile (a = layer, b = tile), the Markov head's f_rnn
@@ -235,9 +236,11 @@ class DraftCtxKernel(DraftKernel):
             for i in cutlass.range_constexpr(2):
                 c = p.rope[position, lane + 32 * i]
                 s = p.rope[position, HEAD_DIM // 2 + lane + 32 * i]
-                x1, x2 = x[i], x[i + 2]
-                p.k_cache[cache_row, lane + 32 * i] = BFloat16(x1 * c - x2 * s)
-                p.k_cache[cache_row, lane + 32 * i + HEAD_DIM // 2] = BFloat16(x2 * c + x1 * s)
+                a, b = x[i], x[i + 2]
+                lo = fp32_rotate(a, b, c, s, upper=False)
+                p.k_cache[cache_row, lane + 32 * i] = BFloat16(lo)
+                hi = fp32_rotate(b, a, c, s, upper=True)
+                p.k_cache[cache_row, lane + 32 * i + HEAD_DIM // 2] = BFloat16(hi)
 
     @cute.jit
     def markov_context(self, p: CtxParams, last, tid, warp, lane):

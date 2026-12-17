@@ -86,3 +86,10 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     assert after_draft[2] != after_target[2]
     assert after_draft[3] != after_target[3]
     assert after_draft[:2] == after_attention[:2]
+    # Qwen4's indexed visit, Glimmer layers and both DSpark rotations, not Inkling's target.
+    with (package / "megakernel/rope.py").open("a") as helper:
+        helper.write("\n# New revision of the rotary rounding rules.\n")
+    qwen, inkling, glimmer, _, ctx, backbone, head = namespaces()
+    assert qwen != after_draft[0] and inkling == after_draft[1]
+    assert glimmer != after_draft[2]
+    assert ctx != after_draft[4] and backbone != after_draft[5] and head == after_draft[6]

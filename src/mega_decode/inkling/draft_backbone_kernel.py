@@ -99,6 +99,7 @@ from mega_decode.megakernel.ring import (
     swizzled_atom,
     tma_atom,
 )
+from mega_decode.megakernel.rope import fp32_rotate
 from mega_decode.megakernel.tagged import advance_epoch, fetch, publish
 
 QKV, ATTN, MERGE, OPROJ, GATEUP, DOWN, FINAL, PREFETCH = range(8)
@@ -619,8 +620,8 @@ class DraftBackboneKernel(DraftKernel):
         for e in cutlass.range_constexpr(4):
             other = cute.arch.shuffle_sync_bfly(x[e], offset=16)
             c, s = rope[0, e], rope[1, e]
-            lo = x[e] * c - other * s
-            hi = x[e] * c + other * s
+            lo = fp32_rotate(x[e], other, c, s, upper=False)
+            hi = fp32_rotate(x[e], other, c, s, upper=True)
             x[e] = bf16_round(cutlass.select_(first, lo, hi))
         return x
 

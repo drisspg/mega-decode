@@ -24,12 +24,12 @@ from mega_decode.megakernel.regmath import (
     load_frag,
     load_words16,
 )
+from mega_decode.megakernel.rope import hf_bf16_angle, hf_bf16_rotate
 
 
 @cute.jit
 def rope_pair(pos, freq, lane, i: cutlass.Constexpr):
-    angle = Float32(pos) * freq[lane + 32 * i]
-    return bf16_round(cute.math.cos(angle)), bf16_round(cute.math.sin(angle))
+    return hf_bf16_angle(Float32(pos), freq[lane + 32 * i])
 
 
 @cute.jit
@@ -57,8 +57,8 @@ def _norm_rope(src, dst, head, lane, pos, freq, weight, eps: cutlass.Constexpr,
             else:
                 c, s = rotation[i, 0], rotation[i, 1]
             a, b = x[i], x[i + 2]
-            x[i] = bf16_round(a * c) - bf16_round(b * s)
-            x[i + 2] = bf16_round(b * c) + bf16_round(a * s)
+            x[i] = hf_bf16_rotate(a, b, c, s, upper=False)
+            x[i + 2] = hf_bf16_rotate(b, a, c, s, upper=True)
     for i in cutlass.range_constexpr(4):
         dst[base + 32 * i] = BFloat16(x[i])
 

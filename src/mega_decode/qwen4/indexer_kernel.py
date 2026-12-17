@@ -16,6 +16,7 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.megakernel.regmath import bf16_round, fp32_reciprocal, group_sum
+from mega_decode.megakernel.rope import hf_bf16_angle, hf_bf16_rotate
 from mega_decode.qwen4 import geometry, ref
 from mega_decode.qwen4.compile_check import checked_compile_tvm_ffi
 from mega_decode.qwen4.head_kernel import RowGemv
@@ -45,12 +46,10 @@ def _write_norm_rope(frag, norm, dst, inv_freq, pos, lane, eps: cutlass.Constexp
     scale = cute.math.rsqrt(group_sum(ssq, 32) * (1.0 / (32 * parts)) + eps)
     for i in cutlass.range_constexpr(parts):
         frag[i] = bf16_round(frag[i] * scale * (1.0 + Float32(norm[lane + 32 * i])))
-    angle = Float32(pos) * inv_freq[lane]
-    c, s = bf16_round(cute.math.cos(angle)), bf16_round(cute.math.sin(angle))
+    c, s = hf_bf16_angle(Float32(pos), inv_freq[lane])
     a, b = frag[0], frag[1]
-    # HF multiplies two bf16 tensors twice, then adds their rounded products.
-    frag[0] = bf16_round(a * c) - bf16_round(b * s)
-    frag[1] = bf16_round(b * c) + bf16_round(a * s)
+    frag[0] = hf_bf16_rotate(a, b, c, s, upper=False)
+    frag[1] = hf_bf16_rotate(b, a, c, s, upper=True)
     for i in cutlass.range_constexpr(parts):
         dst[lane + 32 * i] = BFloat16(frag[i])
 
