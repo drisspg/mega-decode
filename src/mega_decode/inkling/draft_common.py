@@ -63,16 +63,16 @@ TOKEN_ROWS = tuple(range(TOKENS))  # the X rows of the GEMV's tokens
 GRED_FLOATS = 2 * DBUF_FLOATS  # two buffers of ``multi_gemv``'s quarter partial tiles
 
 
-def engine_bytes(x_width: int, reductions: int) -> int:
+def engine_bytes(x_width: int, reductions: int, x_rows: int = TOKENS) -> int:
     """Shared bytes for the draft engine's X, RED and GRED buffers, excluding the weight ring."""
-    return 2 * TOKENS * (x_width + X_PAD) + 4 * (
+    return 2 * x_rows * (x_width + X_PAD) + 4 * (
         reductions * COMPUTE_WARPS * RED_VALUES + GRED_FLOATS
     )
 
 
-def x_layout(width: int) -> cute.Layout:
-    """``X``: ``TOKENS`` bf16 input rows of ``width`` columns, padded by ``X_PAD``."""
-    return cute.make_layout((TOKENS, width), stride=(width + X_PAD, 1))
+def x_layout(width: int, rows: int = TOKENS) -> cute.Layout:
+    """``X``: bf16 input rows of ``width`` columns, padded by ``X_PAD``."""
+    return cute.make_layout((rows, width), stride=(width + X_PAD, 1))
 
 
 def check_draft_sizes(hidden: int):
@@ -115,6 +115,7 @@ class DraftKernel(WarpSpecialized):
         *,
         smem_bytes: int,
         min_stages: int = 2,
+        x_rows: int = TOKENS,
     ):
         """Declares the SMEM every draft launch has, in this order: the weight ring of
         ``stages`` 16 KB stages (default: as many as fit beside the other buffers and the
@@ -123,8 +124,8 @@ class DraftKernel(WarpSpecialized):
         the subclass lays out), then ``X`` (``x_layout(x_width)``), ``RED`` (``red_layout`` of
         ``reductions`` ``cta_sum`` slots, if any) and ``GRED``; and the ring, the compute warps'
         barrier ``csync`` and the table's work stream."""
-        self.x_width, self.reductions = x_width, reductions
-        fixed = engine_bytes(x_width, reductions) + other_bytes
+        self.x_width, self.x_rows, self.reductions = x_width, x_rows, reductions
+        fixed = engine_bytes(x_width, reductions, x_rows) + other_bytes
         self.stages = ring_stages(fixed, stages, smem_bytes=smem_bytes, min_stages=min_stages)
         self.smem_plan = SmemPlan()
         w = self.smem_plan.buffer("W", BFloat16, align=1024)
@@ -150,7 +151,7 @@ class DraftKernel(WarpSpecialized):
         engine = {
             "W": weight_stages(self.stages),
             "WS": box_layout(self.stages),
-            "X": x_layout(self.x_width),
+            "X": x_layout(self.x_width, self.x_rows),
             "GRED": cute.make_layout((DBUF_FLOATS, 2)),  # two buffers of partial tiles
         }
         if self.reductions:

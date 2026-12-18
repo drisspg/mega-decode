@@ -98,29 +98,36 @@ def rejection_sample(
     Accepting x with probability min(1, p(x)/q(x)) contributes min(p, q) to the output
     distribution. The first rejection supplies the rest by sampling from (p - q)+.
     """
-    index = drafts[:, None]
-    proposed = q.gather(1, index)
-    target = p[:-1].gather(1, index)
+    index = drafts.unsqueeze(-1)
+    proposed = q.gather(-1, index)
+    target = p[..., :-1, :].gather(-1, index)
     keep = torch.rand_like(proposed) < target / proposed
-    accepted = keep.long().cumprod(0).sum()
-    # Select just one vocabulary row on device. If all drafts matched, leave the bonus
-    # distribution unchanged rather than subtracting a proposal.
-    row = accepted.reshape(1)
-    residual = p.index_select(0, row)
-    proposal = q.index_select(0, row.clamp_max(drafts.numel() - 1))
-    residual.sub_(proposal * (accepted < drafts.numel())).clamp_min_(0)
+    accepted = keep.squeeze(-1).long().cumprod(-1).sum(-1)
+    # Select one vocabulary row per sequence. A fully accepted block draws from
+    # the bonus row without subtracting a proposal.
+    row = accepted.unsqueeze(-1)
+    choice = row.unsqueeze(-1)
+    residual = p.gather(-2, choice.expand(*row.shape, p.size(-1)))
+    proposal = q.gather(-2, choice.clamp_max(drafts.size(-1) - 1).expand_as(residual))
+    residual.sub_(proposal * (row < drafts.size(-1)).unsqueeze(-1)).clamp_min_(0)
     next_token = tiled_categorical(residual) if tiled else categorical(residual)
-    tokens = torch.cat([drafts, next_token]).scatter(0, row, next_token)
+    tokens = torch.cat([drafts, next_token], -1).scatter(-1, row, next_token)
     return accepted, tokens
+
+
+def commit_prefix(tokens, last, token, pos, out):
+    """Advance each stream by its accepted drafts plus one target token."""
+    count = last + 1
+    out[..., 0].copy_(count)
+    out[..., 1:].copy_(tokens)
+    token.copy_(tokens.gather(-1, last.unsqueeze(-1)).reshape_as(token))
+    pos.add_(count)
 
 
 def accept_sampled(logits, drafts, q, token, pos, out, sampling: Sampling):
     p = probabilities(logits, *sampling)
     accepted, tokens = rejection_sample(drafts, q, p, tiled=use_tiles(logits, sampling.top_k))
-    out[0].copy_(accepted + 1)
-    out[1:].copy_(tokens)
-    token.copy_(tokens.index_select(0, accepted.reshape(1)))
-    pos.add_(accepted + 1)
+    commit_prefix(tokens, accepted, token, pos, out)
     return accepted
 
 
@@ -129,8 +136,8 @@ def greedy_prefix(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the commit count (matching prefix plus one) and per-draft matches.
     ``verified`` includes the bonus prediction; ``offsets`` counts its rows from one."""
-    matches = drafts == verified[:-1]
-    count = torch.where(matches, verified.shape[0], offsets[:-1]).amin()
+    matches = drafts == verified[..., :-1]
+    count = torch.where(matches, verified.size(-1), offsets[:-1]).amin(-1)
     return count, matches
 
 
@@ -197,9 +204,9 @@ def split_argmax(logits: torch.Tensor) -> torch.Tensor:
     """
     chunk = 512
     padded = torch.nn.functional.pad(logits, (0, -logits.shape[-1] % chunk), value=-torch.inf)
-    scores, lanes = padded.reshape(logits.shape[0], -1, chunk).max(-1)
+    scores, lanes = padded.unflatten(-1, (-1, chunk)).max(-1)
     tiles = scores.argmax(-1, keepdim=True)
-    return (lanes.gather(1, tiles) + chunk * tiles).flatten()
+    return (lanes.gather(-1, tiles) + chunk * tiles).squeeze(-1)
 
 
 def accept_drafts(
@@ -219,10 +226,7 @@ def accept_drafts(
         verified = split_argmax(logits) if split else logits.argmax(-1)
     count, _ = greedy_prefix(drafts, verified, offsets)
     last = count - 1
-    out[0].copy_(count)
-    out[1:].copy_(verified)
-    token.copy_(verified.gather(0, last.reshape(1)))
-    pos.add_(count)
+    commit_prefix(verified, last, token, pos, out)
     return last
 
 

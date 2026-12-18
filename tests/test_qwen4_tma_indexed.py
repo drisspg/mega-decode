@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from mega_decode.megakernel.device import capture_graph, current_device
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.tma_indexed import BlockIndexedHalf
 
@@ -68,3 +69,53 @@ def test_two_layers_rewind_across_attention_split(tokens, checked):
             assert all(torch.isfinite(x[:, start:end]).all() for x in (k, v))
             assert torch.isfinite(raw[start:end]).all()
             assert torch.isfinite(pooled[: end // 4]).all()
+
+
+@pytest.mark.parametrize("sequences,steps", [(2, 1), (3, 1), (4, 1), (2, 2)])
+@torch.inference_mode()
+def test_disjoint_dense_and_sparse_histories(sequences, steps):
+    device = current_device()
+    rows, capacity = sequences * steps, 8216
+    cfg = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), num_experts=8)
+    layer = ref.random_weights(cfg, seed=45, device=device).layers[0]
+    hc, w = layer.attn_hc, layer.mixer
+    half = BlockIndexedHalf(cfg, rows, max_len=capacity, device=device, sequences=sequences)
+    solo = BlockIndexedHalf(cfg, 2, max_len=capacity, device=device)
+    rng = torch.Generator(device=device).manual_seed(7)
+    h = hc.norm.new_zeros(rows, cfg.hc_size)
+    out = torch.empty_like(h)
+    pos = torch.zeros(sequences, device=device, dtype=torch.int32)
+    k = h.new_zeros(sequences, cfg.num_kv_heads, capacity, cfg.head_dim)
+    v = torch.zeros_like(k)
+    raw = h.new_zeros(sequences, capacity, cfg.index_head_dim)
+    pool = h.new_zeros(sequences, capacity // cfg.index_group, cfg.index_head_dim)
+    caches = (k, v, raw, pool)
+
+    def run():
+        half(hc, w, *caches, h, pos, out)
+
+    graph, _ = capture_graph(device, run, run)
+    for starts in ((31, 8195, 0, 2051), (0, 8196, 1, 2052)):
+        pos.copy_(pos.new_tensor(starts[:sequences]))
+        h.normal_(generator=rng)
+        for x in caches:
+            x.normal_(generator=rng)
+        for i, start in enumerate(starts[:sequences]):
+            k[i, :, start:] = v[i, :, start:] = raw[i, start:] = pool[i, start // 4 :] = torch.nan
+        expected = [x.clone() for x in caches]
+        graph.replay()
+        for i, start in enumerate(starts[:sequences]):
+            batch_rows = slice(i * steps, (i + 1) * steps)
+            x = h[batch_rows]
+            if steps == 1:
+                x = x.repeat(2, 1)
+            y = torch.empty_like(x)
+            solo(hc, w, *(c[i] for c in expected), x, pos[i : i + 1], y)
+            assert torch.equal(out[batch_rows], y[:steps])
+            assert torch.equal(half.groups[batch_rows], solo.groups[:steps])
+            for got, want in zip(caches, expected, strict=True):
+                end = start + steps
+                if got is pool:
+                    end //= cfg.index_group
+                assert torch.equal(got[i, ..., :end, :], want[i, ..., :end, :])
+                assert torch.isnan(got[i, ..., end:, :]).all()

@@ -2,6 +2,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import partial
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import ClassVar, Literal
@@ -16,7 +17,9 @@ from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
+from .megakernel.batch import UnsupportedBatch
 from .megakernel.device import available_hardware, current_device
+from .megakernel.scheduler import AUTO_WIDTH, Scheduler
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
@@ -34,6 +37,7 @@ class Profile(ABC):
     checkpoint: str
     settings: driver.ChatOptions
     device: torch.device  # the GPU the settings were chosen for, which loading uses
+    batch_size: int | None = None
     provider: ClassVar[Model]
     server: ClassVar[type[serve.Server]]
 
@@ -52,6 +56,93 @@ class Profile(ABC):
 
     def handler(self, sessions: int | None = 1) -> type[BaseHTTPRequestHandler]:
         return serve.make_handler(self.server(self.load(), self.settings.sampling), sessions)
+
+    def batch_server(self) -> tuple[serve.Server, Scheduler]:
+        chat = self.load()
+        sampling = self.settings.sampling
+        server = self.server(chat, sampling)
+        target = chat.model.backend if self.provider == "qwen4" else chat.model
+        create = partial(batch_driver(self.provider), target.weights, sampling=sampling)
+        draft = chat.model.backend.drafter if self.settings.backend == "megakernel-spec" else None
+        draft_bytes = 0
+        if draft is not None:
+            draft_bytes = cache_bytes(
+                draft.context.cache if self.provider == "qwen4" else draft.cache
+            )
+        if self.provider == "inkling" and draft is not None:
+            # Two rows per agent fit a single paired Inkling visit on GB10. The
+            # solo verifier keeps its original length for prompt and solo work.
+            create = partial(create, prompt=chat.model.backend)
+            if self.batch_size is None:
+                create = partial(create, verify_tokens=2)
+        capacity = self.settings.max_len
+        slot_bytes = cache_bytes(target.cache)
+
+        def build(needed: int):
+            # GB10 shares RAM with the host. Overcommitting it can kill the process
+            # before CUDA reports OOM. Leave a quarter for scratch, prefill and the OS.
+            free, _ = torch.cuda.mem_get_info(self.device)
+            budget = free * 3 // 4
+            if self.provider == "glimmer":
+                width = min(AUTO_WIDTH, budget // (slot_bytes + draft_bytes))
+                if width >= 2:
+                    try:
+                        return create(width, capacity, draft=draft)
+                    except torch.OutOfMemoryError:
+                        pass
+
+            rows = AUTO_WIDTH
+            if self.provider == "qwen4":
+                rows = (
+                    qwen4_chat.geometry.MAX_ROUTED_PAIRS // target.weights.config.experts_per_token
+                )
+            width = min(AUTO_WIDTH, rows, budget // slot_bytes)
+            length = capacity
+            pair_bytes = 2 * draft_bytes if self.provider != "glimmer" and rows >= 4 else 0
+            if width < 2:
+                if self.provider != "inkling":
+                    raise UnsupportedBatch("Not enough free memory for two full contexts")
+                # Reserve both draft histories before sizing the shorter target arena.
+                size = inkling_slots(target.cache, budget - pair_bytes, needed)
+                if size is None:
+                    pair_bytes = 0
+                    size = inkling_slots(target.cache, budget, needed)
+                if size is None:
+                    return None
+                width, length = size
+            elif width * slot_bytes + pair_bytes > budget:
+                pair_bytes = 0
+
+            wide = None
+            if width > 2:
+                try:
+                    wide = create(width, length)
+                except torch.OutOfMemoryError:
+                    pass
+            if pair_bytes:
+                # When available, the wider graph shares both live target histories.
+                try:
+                    return create(2, length, draft=draft, wider=wide)
+                except torch.OutOfMemoryError:
+                    pass
+            if wide is not None:
+                return wide
+            return create(2, length)
+
+        if self.batch_size is None:
+            return server, Scheduler(build, chat.model.stops, sampling, solo=chat)
+        if draft is not None:
+            create = partial(create, draft=draft)
+        free, _ = torch.cuda.mem_get_info(self.device)
+        if self.batch_size * (slot_bytes + draft_bytes) > free:
+            raise typer.BadParameter(
+                "Not enough free memory for these caches; reduce --batch-size or --max-len"
+            )
+        try:
+            batch = create(self.batch_size, capacity)
+        except UnsupportedBatch as error:
+            raise typer.BadParameter(str(error), param_hint="--batch-size") from error
+        return server, Scheduler(batch, chat.model.stops, sampling)
 
 
 class Inkling(Profile):
@@ -89,6 +180,36 @@ class Glimmer(Profile):
         )
 
 
+def cache_bytes(cache) -> int:
+    """One full history, including recurrent rings and index tensors."""
+    return sum(t.nbytes for t in vars(cache).values())
+
+
+def inkling_slots(
+    cache: inkling_ref.InklingCache, budget: int, needed: int
+) -> tuple[int, int] | None:
+    """Fit whole KV blocks, accounting for each slot's fixed convolution rings."""
+    kv = cache.k.nbytes + cache.v.nbytes
+    fixed = cache_bytes(cache) - kv
+    block = inkling_chat.BLOCK
+    block_bytes = kv // (cache.max_len // block)
+    for width in range(AUTO_WIDTH, 1, -1):
+        capacity = (budget // width - fixed) // block_bytes * block
+        if capacity >= needed:
+            return width, capacity
+    return None  # Try another pair of prompts later.
+
+
+def batch_driver(model: Model):
+    if model == "qwen4":
+        from .qwen4.batch import DecodeBatch
+    elif model == "inkling":
+        from .inkling.batch import DecodeBatch
+    else:
+        from .glimmer.batch import DecodeBatch
+    return DecodeBatch
+
+
 def check_precision(
     checkpoint: Path | None, precision: Precision | None, choices: tuple[str, ...], model: Model
 ) -> None:
@@ -119,7 +240,29 @@ def profile(
     adapter: str | None = None,
     reasoning_effort: str | None = None,
     show_thinking: bool = False,
+    batch_size: int | None = None,
 ) -> Profile:
+    if batch_size is not None:
+        try:
+            batch_driver(model).check_width(batch_size)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--batch-size") from error
+        if backend == "megakernel-spec":
+            if verify_tokens is None:
+                verify_tokens = 2
+            if (
+                model == "qwen4"
+                and batch_size * verify_tokens > qwen4_chat.geometry.MAX_VERIFY_TOKENS
+            ):
+                raise typer.BadParameter(
+                    "Qwen4 needs at most 4 total rows: --batch-size × --verify-tokens"
+                )
+        elif backend in (None, "megakernel"):
+            backend = "megakernel"
+        else:
+            raise typer.BadParameter(
+                "--batch-size requires --backend megakernel or megakernel-spec"
+            )
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
     device = current_device()
@@ -158,7 +301,7 @@ def profile(
             revision=qwen4_ref.checkpoint_revision(model_id),
             device=device,
         )
-        return Qwen4(model_id, settings, device)
+        return Qwen4(model_id, settings, device, batch_size)
 
     for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
         if value is not None:
@@ -189,8 +332,15 @@ def profile(
         if checkpoint is not None:
             glimmer_chat.check_checkpoint(checkpoint)
         glimmer_chat.check_options(settings, device=device)
+        if batch_size is not None and selected == "megakernel-spec" and checkpoint is None:
+            from .glimmer.batch import check_spec_width
+
+            try:
+                check_spec_width(batch_size, glimmer_chat.BLOCK, hw.sms)
+            except ValueError as error:
+                raise typer.BadParameter(str(error), param_hint="--batch-size") from error
         model_id = glimmer_chat.NVFP4_MODEL if precision == "nvfp4" else glimmer_serve.MODEL
-        return Glimmer(str(checkpoint or model_id), settings, device)
+        return Glimmer(str(checkpoint or model_id), settings, device, batch_size)
 
     available = "megakernel-spec"
     if checkpoint is not None:
@@ -230,4 +380,4 @@ def profile(
     inkling_chat.check_options(settings)
     if settings.verify_tokens == 8 and spark:
         raise typer.BadParameter("--verify-tokens 8 exceeds DGX Spark shared memory; use 2 or 4")
-    return Inkling(str(checkpoint or inkling_ref.MODEL), settings, device)
+    return Inkling(str(checkpoint or inkling_ref.MODEL), settings, device, batch_size)

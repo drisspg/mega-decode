@@ -1,7 +1,7 @@
 """Causal T=2..4 indexed attention on the batched TMA hyper-connection shell.
 
 TMA accesses immutable projection weights only. A warp appends one head for one token,
-except that one warp owns the raw-to-pooled transitions of the block. QSA, QK and PV jobs use a
+except that one warp per sequence owns its raw-to-pooled transitions. QSA, QK and PV jobs use a
 separate selected list, causal length, probabilities and release/acquire epoch for each row.
 QK/PV read only selected, live KV rows, by generic vector loads after cache publication.
 Unlike a resident split cohort, no job waits for a job later in the work table.
@@ -81,15 +81,17 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
     body_names = ix.IndexedRows.body_names
     nbody_flags = ix.F_APPEND + ix.APPEND_HEADS
 
-    def __init__(self, tokens, hidden, rank, eps, stages):
-        super().__init__(tokens, hidden, rank, eps, stages, aux_width=HEADS * DIM)
+    def __init__(self, tokens, hidden, rank, eps, stages, sequences=1):
+        super().__init__(
+            tokens, hidden, rank, eps, stages, aux_width=HEADS * DIM, sequences=sequences
+        )
         self.init_indexed()
         # All QK/PV jobs precede OPROJ. copy_x joins all compute warps before
         # overwriting the 32-row KV tile with the (at least two) gated rows.
         self.smem_plan.buffer("itile", BFloat16, overlaps=self.smem_plan["A"])
 
     def get_name(self):
-        return f"qwen4_tma_indexed_t{self.tokens}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
+        return f"qwen4_tma_indexed_t{self.tokens}{self.sequence_key}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
 
     @property
     def csync(self):
@@ -102,7 +104,7 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
         f = make_fake_compact_tensor
         t = self.tokens
         capacity, nodes, stripes = cute.sym_int(), cute.sym_int(), cute.sym_int()
-        args = self.fake_body_args()[:15]  # weights, cache, position, RoPE
+        args = self.fake_body_args(self.sequences)[:15]  # weights, cache, position, RoPE
 
         def buf(dtype, *shape):
             return f(dtype, (t, *shape), assumed_align=dtype.width // 8)
@@ -149,8 +151,11 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
             self.wait(p, self.fbody + first, INDEX_DIM // ROWS, me)
         if head == ix.APPEND_HEADS - 1:
             # Pooling a completed group reads earlier tokens' raw keys.
-            if me.warp == 0:
-                for t in cutlass.range(self.tokens, unroll=1):
+            if me.warp < self.sequences:
+                for step in cutlass.range(self.steps, unroll=1):
+                    t = step
+                    if cutlass.const_expr(self.sequences > 1):
+                        t = me.warp * self.steps + step
                     self.append_token(p, head, t, me)
         elif me.warp < self.tokens:
             self.append_token(p, head, me.warp, me)
@@ -163,9 +168,26 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
             )
 
     @cute.jit
-    def append_token(self, p, head, t, me):
+    def sequence(self, p, t):
+        """The append and every consumer must select the same cache and absolute position."""
         pos = cute.make_rmem_tensor(1, Int32)
-        pos[0] = p.ipos[0] + t
+        if cutlass.const_expr(self.sequences == 1):
+            pos[0] = p.ipos[0] + t
+            cache = (p.ikcache, p.ivcache, p.iraw, p.ipool)
+        else:
+            seq = t // self.steps
+            pos[0] = p.ipos[seq] + t % self.steps
+            cache = (
+                p.ikcache[seq, None, None, None],
+                p.ivcache[seq, None, None, None],
+                p.iraw[seq, None, None],
+                p.ipool[seq, None, None],
+            )
+        return pos, cache
+
+    @cute.jit
+    def append_token(self, p, head, t, me):
+        pos, cache = self.sequence(p, t)
         rows = tuple(
             cute.make_tensor(p.irows[t, None].iterator + off, cute.make_layout(width))
             for off, width in zip(ix.PROJ_OFFSETS, PROJ_WIDTHS)
@@ -173,7 +195,7 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
         args = AppendParams(
             rows,
             (p.iqnorm, p.iknorm, p.iiqnorm, p.iiknorm),
-            (p.ikcache, p.ivcache, p.iraw, p.ipool),
+            cache,
             (p.iq[t, None, None], p.igate[t, None], p.iiq[t, None, None]),
             p.ifreq,
             pos,
@@ -182,16 +204,15 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
 
     @cute.jit
     def position_job(self, p, op, a, b, t, me):
-        pos = cute.make_rmem_tensor(1, Int32)
-        pos[0] = p.ipos[0] + t
+        pos, (k, v_cache, _, pool) = self.sequence(p, t)
         v = Position(
             ipos=pos,
             iq=p.iq[t, None, None],
             igate=p.igate[t, None],
             iiq=p.iiq[t, None, None],
-            ikcache=p.ikcache,
-            ivcache=p.ivcache,
-            ipool=p.ipool,
+            ikcache=k,
+            ivcache=v_cache,
+            ipool=pool,
             iflags=p.iflags[t, None],
             istripes=p.istripes[t, None],
             iscores=p.iscores[t, None],
@@ -212,9 +233,11 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
             self.select_node(v, a, b, count, p.epoch, me)
         elif op == ix.QK:
             if a * SPLIT < n:
-                # Groups are in physical order. Any new keys are among the last t+1
-                # selected rows, spanning at most two splits. score_tile waits for the last.
-                if (a == (n - 1 - t) // SPLIT) & (a != (n - 1) // SPLIT):
+                # A sequence's new keys span at most two splits; score_tile waits for the last.
+                step = t
+                if cutlass.const_expr(self.sequences > 1):
+                    step = t % self.steps
+                if (a == (n - 1 - step) // SPLIT) & (a != (n - 1) // SPLIT):
                     self.wait_for(v.iflags, ix.F_APPEND + HEADS + b, 1, p.epoch, me)
                 self.score_tile(v, a, b, n, count, p.epoch, me, False)
         elif op == ix.SOFTMAX:
@@ -252,7 +275,15 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
 
 class BlockIndexedHalf:
     def __init__(
-        self, config, tokens, *, max_len, device: torch.device, checked=False, leased=False
+        self,
+        config,
+        tokens,
+        *,
+        max_len,
+        device: torch.device,
+        checked=False,
+        leased=False,
+        sequences=1,
     ):
         geometry.check_config(config)
         geometry.check_capacity(max_len, GROUP)
@@ -263,6 +294,7 @@ class BlockIndexedHalf:
             config.hc_lowrank,
             config.rms_eps,
             bc.block_stages(device, fixed),
+            sequences=sequences,
             checked=checked,
             **STRICT_CHECKS,
         )

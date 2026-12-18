@@ -322,22 +322,30 @@ class InklingCache:
 
     @classmethod
     def empty(
-        cls, config: InklingConfig, max_len: int, *, device: torch.device | str
+        cls, config: InklingConfig, max_len: int, *, device: torch.device | str, sequences: int = 1
     ) -> "InklingCache":
+        """Pack independent histories inside each visit, contiguous for a single TMA map."""
         visits, kv, d = config.num_visits, config.num_kv_heads, config.head_dim
 
         def zeros(*shape):
             return torch.zeros(shape, device=device, dtype=torch.bfloat16)
 
-        k, v = kv_pair((visits, kv, max_len, d), device, axis=2)
+        k, v = kv_pair((visits, sequences * kv, max_len, d), device, axis=2)
+        rows = sequences * CONV_RING
         return cls(
             k=k,
             v=v,
-            conv_k=zeros(visits, CONV_RING, config.kv_dim),
-            conv_v=zeros(visits, CONV_RING, config.kv_dim),
-            conv_attn=zeros(visits, CONV_RING, config.hidden_size),
-            conv_mlp=zeros(visits, CONV_RING, config.hidden_size),
+            conv_k=zeros(visits, rows, config.kv_dim),
+            conv_v=zeros(visits, rows, config.kv_dim),
+            conv_attn=zeros(visits, rows, config.hidden_size),
+            conv_mlp=zeros(visits, rows, config.hidden_size),
         )
+
+    def slots(self) -> list["InklingCache"]:
+        """Single-sequence views for prompt prefill and replacement in place."""
+        sequences = self.conv_k.shape[1] // CONV_RING
+        parts = [tensor.chunk(sequences, dim=1) for tensor in vars(self).values()]
+        return [InklingCache(*slot) for slot in zip(*parts, strict=True)]
 
     @property
     def max_len(self) -> int:
@@ -677,7 +685,7 @@ def conv_history(ring: torch.Tensor, x: torch.Tensor, positions: torch.Tensor, k
     count = x.shape[0]
     start = positions[0]
     earlier = start - torch.arange(kernel - 1, 0, -1, device=x.device)
-    past = ring[earlier % CONV_RING] * (earlier >= 0)[:, None].to(ring.dtype)
+    past = ring[earlier % CONV_RING].masked_fill((earlier < 0)[:, None], 0)
     history = torch.cat([past, x], dim=0)  # positions start - kernel + 1 .. end
     ring[positions[-CONV_RING:] % CONV_RING] = x[-CONV_RING:]
     taps = torch.arange(kernel, device=x.device)

@@ -82,12 +82,29 @@ def _norm_rope(src, dst, head, lane, pos, freq, weight, eps: cutlass.Constexpr,
 
 
 @cute.jit
+def _blocks(keys, pos, tokens):
+    if cutlass.const_expr(cute.rank(keys) == 3):
+        return pos, tokens // keys.shape[0]
+    return Int32(pos[0]), tokens
+
+
+@cute.jit
+def _history(keys, values, start, token, steps):
+    """Map a flat row to its block start, local offset and private KV history."""
+    if cutlass.const_expr(cute.rank(keys) == 3):
+        slot = token // steps
+        return start[slot], token % steps, keys[slot, None, None], values[slot, None, None]
+    return start, token, keys, values
+
+
+@cute.jit
 def _append_kv(me, k, v, keys, values, start, freq, weight, eps: cutlass.Constexpr,
-               rope, token, head, rotation=None):  # fmt: skip
-    slot = start + token
+               rope, token, head, rotation=None, steps=None):  # fmt: skip
+    origin, offset, kc, vc = _history(keys, values, start, token, steps)
+    slot = origin + offset
     _norm_rope(
         k[token, None],
-        keys[slot, None],
+        kc[slot, None],
         head,
         me.lane,
         slot,
@@ -101,7 +118,7 @@ def _append_kv(me, k, v, keys, values, start, freq, weight, eps: cutlass.Constex
     tile = head * 32 + me.lane
     cute.autovec_copy(
         cute.local_tile(v[token, None], (4,), (tile,)),
-        cute.local_tile(values[slot, None], (4,), (tile,)),
+        cute.local_tile(vc[slot, None], (4,), (tile,)),
     )
 
 
@@ -125,16 +142,19 @@ def prepare_block(me: Local, q, k, v, keys, values, pos, freq, q_norm, k_norm,
 def prepare(me: Local, q, k, v, keys, values, pos, freq, q_norm, k_norm,
             nq: cutlass.Constexpr, nkv: cutlass.Constexpr, tokens,
             eps: cutlass.Constexpr, scale: cutlass.Constexpr, rope):  # fmt: skip
-    """Append consecutive rows starting at pos[0]. All head axes are flattened."""
+    """Append one consecutive block per sequence. All head axes are flattened."""
     warp = cute.arch.block_idx()[0] * me.warps + me.warp
     stride = cute.arch.grid_dim()[0] * me.warps
-    start = Int32(pos[0])
+    start, steps = _blocks(keys, pos, tokens)
     for i in cutlass.range(warp, tokens * nq, stride, unroll=1):
         t = i // nq
         row = q[t, None]
-        _norm_rope(row, row, i % nq, me.lane, start + t, freq, q_norm, eps, scale, rope)
+        origin, offset, _, _ = _history(keys, values, start, t, steps)
+        _norm_rope(row, row, i % nq, me.lane, origin + offset, freq, q_norm, eps, scale, rope)
     for i in cutlass.range(warp, tokens * nkv, stride, unroll=1):
-        _append_kv(me, k, v, keys, values, start, freq, k_norm, eps, rope, i // nkv, i % nkv)
+        _append_kv(
+            me, k, v, keys, values, start, freq, k_norm, eps, rope, i // nkv, i % nkv, steps=steps
+        )
 
 
 @cute.jit
@@ -330,16 +350,17 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
         task = pair.task
     group = nq // nkv
     tiles = (group + 7) // 8
-    start = Int32(pos[0])
+    start, steps = _blocks(keys, pos, tokens)
     g, c = me.lane // 4, me.lane % 4
     for i in cutlass.range(task, tokens * nkv * tiles, stride, unroll=1):
         t, kvh = i // (nkv * tiles), (i // tiles) % nkv
         head0 = kvh * group + (i % tiles) * 8
         stop = (kvh + 1) * group
+        origin, offset, kc, vc = _history(keys, values, start, t, steps)
         if cutlass.const_expr(draft):
-            first, end = symmetric_window(start, t, tokens, window)
+            first, end = symmetric_window(origin, offset, steps, window)
         else:
-            position = start + t
+            position = origin + offset
             end = position + 1
             first = cutlass.max(Int32(0), window_first(position, window))
 
@@ -362,17 +383,17 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             # would not neutralize a NaN in a rejected suffix of V.
             k, v = [], []
             for b in cutlass.range_constexpr(2):
-                key = keys[cutlass.min(base + 8 * b + g, end - 1), None]
+                key = kc[cutlass.min(base + 8 * b + g, end - 1), None]
                 k.append([load_words16(key, kvh * HEAD_DIM + 32 * j + 8 * c) for j in range(4)])
                 for e in cutlass.range_constexpr(2):
-                    value = values[cutlass.min(base + 8 * b + 2 * c + e, end - 1), None]
+                    value = vc[cutlass.min(base + 8 * b + 2 * c + e, end - 1), None]
                     v.append(
                         [load_frag(value, kvh * HEAD_DIM + 64 * m + 8 * g, 8) for m in range(2)]
                     )
             # Prefetch the next stripe, or four tiles ahead on the single-warp path.
             ahead = cutlass.min(end - 1, base + cutlass.max(Int32(64), step) + me.lane // 2)
             col = kvh * HEAD_DIM + 64 * (me.lane % 2)
-            for cache in (keys, values):
+            for cache in (kc, vc):
                 cute.arch.prefetch((cache[ahead, None].iterator + col).llvm_ptr, cache_level="L2")
             probs, maximum, denom, scale = _probabilities(query, k, base, end, c, maximum, denom)
             acc = accumulate_pv(acc, v, probs, scale, c)

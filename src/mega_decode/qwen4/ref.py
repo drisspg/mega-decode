@@ -822,7 +822,9 @@ def expert_matrix(
 @dataclass
 class Qwen4Cache:
     """Decode state by absolute position (module docstring). Zero-initialized: masked cache
-    rows meet zero probabilities, which must not meet NaN."""
+    rows meet zero probabilities, which must not meet NaN. A batch adds a sequence axis
+    after the layer axis (first for tokens), so an entire layer is compact and a single
+    sequence's prefill sees compact per-layer views of the same storage."""
 
     k: torch.Tensor  # (attention layers, kv_heads, max_len, head_dim) bf16, after norm + RoPE
     v: torch.Tensor
@@ -835,31 +837,49 @@ class Qwen4Cache:
 
     @classmethod
     def empty(
-        cls, config: Qwen4Config, max_len: int, *, device: torch.device | str
+        cls, config: Qwen4Config, max_len: int, *, device: torch.device | str, sequences: int = 1
     ) -> "Qwen4Cache":
         if max_len % config.index_group:
             raise ValueError(f"max_len {max_len} is not a multiple of {config.index_group}")
         attn, linear = len(config.attention_layers), len(config.linear_layers)
-        state = (linear, STATE_RING, config.linear_v_heads, config.linear_k_dim)
+        batch = () if sequences == 1 else (sequences,)
+        state = (linear, *batch, STATE_RING, config.linear_v_heads, config.linear_k_dim)
 
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
 
-        k, v = kv_pair((attn, config.num_kv_heads, max_len, config.head_dim), device, axis=2)
+        k, v = kv_pair(
+            (attn, *batch, config.num_kv_heads, max_len, config.head_dim),
+            device,
+            axis=2 + len(batch),
+        )
         return cls(
             k=k,
             v=v,
-            index_k=zeros(attn, max_len, config.index_head_dim),
-            index_groups=zeros(attn, max_len // config.index_group, config.index_head_dim),
-            conv=zeros(linear, CONV_RING, config.linear_conv_dim),
+            index_k=zeros(attn, *batch, max_len, config.index_head_dim),
+            index_groups=zeros(attn, *batch, max_len // config.index_group, config.index_head_dim),
+            conv=zeros(linear, *batch, CONV_RING, config.linear_conv_dim),
             state=zeros(*state, config.linear_v_dim, dtype=torch.float32),
-            ple_conv=zeros(len(config.ple_layers), CONV_RING, config.hc_size),
-            tokens=zeros(max_len, dtype=torch.long),
+            ple_conv=zeros(len(config.ple_layers), *batch, CONV_RING, config.hc_size),
+            tokens=zeros(*batch, max_len, dtype=torch.long),
+        )
+
+    def slot(self, index: int | slice) -> "Qwen4Cache":
+        """A view for a single prompt or a compact prefix of each layer's sequences."""
+        return Qwen4Cache(
+            self.k[:, index],
+            self.v[:, index],
+            self.index_k[:, index],
+            self.index_groups[:, index],
+            self.conv[:, index],
+            self.state[:, index],
+            self.ple_conv[:, index],
+            self.tokens[index],
         )
 
     @property
     def max_len(self) -> int:
-        return self.k.shape[2]
+        return self.k.shape[-2]
 
 
 # Building blocks ----------------------------------------------------------------------------

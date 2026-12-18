@@ -196,9 +196,9 @@ class DSparkCache:
 
     @classmethod
     def empty(
-        cls, config: DSparkConfig, max_len: int, *, device: torch.device | str
+        cls, config: DSparkConfig, max_len: int, *, device: torch.device | str, blocks: int = 1
     ) -> "DSparkCache":
-        shape = (config.num_layers, config.num_kv_heads, max_len, config.head_dim)
+        shape = (blocks * config.num_layers, config.num_kv_heads, max_len, config.head_dim)
         return cls(*kv_pair(shape, device, axis=2))
 
 

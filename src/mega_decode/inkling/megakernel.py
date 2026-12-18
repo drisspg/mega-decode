@@ -93,6 +93,7 @@ from mega_decode.inkling.multi_kernel import (
     REDUCE,
     UNION_EXPERTS,
     InklingMultiVisitKernel,
+    UnsupportedMultiVisit,
     multi_visit_kernel_class,
 )
 from mega_decode.inkling.multi_tc_kernel import (
@@ -219,13 +220,14 @@ def visit_kernel_for(
     *,
     smem_bytes: int,
     checked: bool = False,
+    sequences: int = 1,
     tcgen05: bool = False,
     max_ctas: int | None = None,
 ) -> InklingVisitKernel:
     """The visit kernel for ``config``'s full (``full``) or sliding layers, with message gates
     (``messages``) or without, streaming experts in ``experts_format`` and quantizing their
-    inputs to ``activation_format``, over ``tokens`` consecutive tokens (``multi_kernel`` when
-    more than one). ``tcgen05=True`` prefers native experts: the dynamic queue at T=8 NVFP4,
+    inputs to ``activation_format``, over ``tokens`` rows split into ``sequences`` independent
+    causal blocks. ``tcgen05=True`` prefers native experts: the dynamic queue at 8 rows NVFP4,
     the static schedule otherwise. If the native operands or launch resources do not fit,
     fall back to warp-MMA."""
     if config.conv_kernel > RING or ref.CONV_RING != RING:
@@ -245,7 +247,7 @@ def visit_kernel_for(
         "rms_eps": config.rms_eps,
         "qk_clip": config.qk_clip,
         "rel_clip": config.rel_clip,
-        "splits": (FULL_SPLITS if full else SLIDING_SPLITS) if tokens == 1 else BLOCK_SPLITS,
+        "splits": FULL_SPLITS if full else SLIDING_SPLITS,
         "full": full,
         "width": config.moe_intermediate_size,
         "experts": config.num_experts,
@@ -260,8 +262,12 @@ def visit_kernel_for(
         "experts_format": experts_format,
         "activation_format": activation_format,
     }
-    if tokens == 1:
-        return visit_kernel_class(experts_format).get_or_build(**kwargs)
+    if sequences == 1:
+        if tokens == 1:
+            return visit_kernel_class(experts_format).get_or_build(**kwargs)
+        kwargs["splits"] = BLOCK_SPLITS
+    else:
+        kwargs["sequences"] = sequences
     if tcgen05 and tcgen05_operand_shapes_fit(config, experts_format, activation_format, tokens):
         # The queue cost 40 us/step at T=4 (Inkling 2 Mini chat, ctx1001, GB200).
         # Both native schedules use the same SMEM budget and TMEM plan; the static grid
@@ -282,7 +288,7 @@ def visit_kernel_for(
                 return op
     op = multi_visit_kernel_class(experts_format).get_or_build(tokens=tokens, **kwargs)
     if max_ctas is not None and (error := multi_grid_error(op, max_ctas)):
-        raise ValueError(error)
+        raise UnsupportedMultiVisit(error)
     return op
 
 
@@ -417,7 +423,9 @@ def block_attention_lists(op: InklingMultiVisitKernel, ctas: int) -> list[list[l
     pre = [r for r in rows if r[0] != OPROJ]
     o_rows = [r for r in rows if r[0] == OPROJ]
     tiles = op.proj_tiles
-    native_block = isinstance(op, InklingMultiTcVisitKernel) and op.tokens in (4, 8)
+    native_block = (
+        isinstance(op, InklingMultiTcVisitKernel) and op.sequences == 1 and op.tokens in (4, 8)
+    )
     if (
         native_block
         and tiles[Q] + tiles[REL] <= ctas < tiles[Q] + tiles[K] + tiles[V] + tiles[REL]
@@ -625,9 +633,9 @@ class MessageGates:
         )
 
 
-def device_position(positions: torch.Tensor) -> torch.Tensor:
-    """The one-element int32 device position the kernels read (a view when already int32)."""
-    return positions.reshape(1).to(torch.int32)
+def device_position(positions: torch.Tensor, sequences: int) -> torch.Tensor:
+    """One int32 start position per sequence (a view when already int32)."""
+    return positions.reshape(sequences).to(torch.int32)
 
 
 @dataclass(frozen=True)
@@ -705,8 +713,8 @@ class InklingVisitMegakernel:
     grid cannot be resident at once (see the module docstring). ``trace``: compile with ranges
     for the work items and ``trace_region``s, recorded by ``"globaltimer"`` (``traced``) or
     ``"iket"``; ``trace_events``: per-role capacity (see ``Launch``; raise it for long contexts).
-    ``tokens``: consecutive tokens of one sequence per launch (``multi_kernel`` when more than
-    one); ``args``: another runner's kernel-form layer arguments to share (same layers).
+    ``tokens``: total rows across ``sequences`` equal-length causal blocks;
+    ``args``: another runner's kernel-form layer arguments to share (same layers).
     ``checked=True`` builds the visit kernels with bounds checks. ``tcgen05=None`` selects
     native block-scaled experts for eligible multi-token visits on supported targets; ``False``
     disables them. ``True`` requires a supported target, not native execution: single-token
@@ -722,10 +730,13 @@ class InklingVisitMegakernel:
         args: dict | None = None,
         *,
         checked: bool = False,
+        sequences: int = 1,
         tcgen05: bool | None = None,
+        tc_experts: dict[int, tuple[torch.Tensor, ...]] | None = None,
     ):
         device = layers[0].wq.device  # the runner's buffers sit beside its weights
         self.config, self.tokens = config, tokens
+        self.sequences = sequences
         self.args = args or {id(w): VisitLayer.of(config, w) for w in layers}
         self.layers = layers  # keeps the ids of ``args`` valid
         hw = hardware(device)
@@ -740,11 +751,12 @@ class InklingVisitMegakernel:
             # A visit occupies one CTA per SM (the single-CTA StaticPersistent launch grid).
             return visit_kernel_for(
                 config, a.full, messages, a.experts_format, a.activation_format, tokens,
-                smem_bytes=hw.smem_bytes, checked=checked, tcgen05=tc, max_ctas=hw.sms,
+                smem_bytes=hw.smem_bytes, checked=checked, sequences=sequences,
+                tcgen05=tc, max_ctas=hw.sms,
             )  # fmt: skip
 
         self.launches = {}
-        self.tc_experts = {}
+        self.tc_experts = {} if tc_experts is None else tc_experts
         shared = {}
         for w in layers:
             a = self.args[id(w)]
@@ -805,8 +817,9 @@ class InklingVisitMegakernel:
         ``ref.hidden_states``' normalized embedding of the token, and stores it into ``h``.
         Returns the bf16 ``(hidden,)`` visit output (into ``out`` if given); ``residual()``
         holds the post-attention residual. A ``tokens``-token runner takes ``(tokens, hidden)``
-        states (token t at position ``positions + t``) and returns ``(tokens, hidden)``; then
-        ``pos + tokens <= cache.max_len`` is the contract.
+        states and returns ``(tokens, hidden)``. For multiple sequences, pack rows and
+        cache heads in sequence order and supply one start position per sequence. Each
+        block needs ``pos + tokens // sequences <= cache.max_len``.
 
         The position must satisfy ``0 <= pos < cache.max_len``: the caller owns it and the
         launch reads it on the device, so it is not checked here. Only ``pos >= max_len`` is
@@ -815,6 +828,8 @@ class InklingVisitMegakernel:
         config, hidden = self.config, self.config.hidden_size
         if cache.max_len % BLOCK:
             raise ValueError(f"the cache capacity must be a multiple of {BLOCK}")
+        if cache.k.shape[1] != self.sequences * config.num_kv_heads:
+            raise ValueError(f"expected KV cache for {self.sequences} sequences")
         launch = self.launch_of(w, layer, gates is not None)
         args = self.args[id(w)]
         if embed is not None and (w.attn_query is not None or blocks):
@@ -882,7 +897,7 @@ class InklingVisitMegakernel:
             cache.conv_attn[visit],
             cache.conv_mlp[visit],
             token.reshape(self.tokens),
-            device_position(positions),
+            device_position(positions, self.sequences),
             out.view(size),
             *launch.kernel_args(),
         )
@@ -1079,17 +1094,13 @@ def check_block_tokens(block_tokens: int):
         raise ValueError(f"block_tokens must be one of {BLOCK_TOKENS}, got {block_tokens}")
 
 
-def check_feature_visits(config: InklingConfig):
-    """``InklingDecoder.decode_block``'s features read the input of each visit in
-    ``FEATURE_VISITS`` as the previous visit's output (``block_states``): the visits must exist,
-    and none may restart a core pass (whose input is the prelude's output)."""
-    if max(FEATURE_VISITS) >= config.num_visits:
-        raise ValueError(
-            f"feature visits {FEATURE_VISITS} need more than {config.num_visits} visits"
-        )
+def check_feature_visits(config: InklingConfig, visits: tuple[int, ...] = FEATURE_VISITS):
+    """Visit inputs come from the previous output, except at core-pass restarts."""
+    if any(v < 0 or v >= config.num_visits for v in visits):
+        raise ValueError(f"feature visits {visits} need more than {config.num_visits} visits")
     restarts = {v for v, layer, p in config.visits() if layer == config.loop_start and p}
-    if restarts & set(FEATURE_VISITS):
-        raise ValueError(f"feature visits {FEATURE_VISITS} must not restart a core pass")
+    if restarts.intersection(visits):
+        raise ValueError(f"feature visits {visits} must not restart a core pass")
 
 
 @dataclass
@@ -1107,25 +1118,28 @@ class StepRunners:
 
 
 class InklingDecoder:
-    """The batch-one decode step of ``weights`` as megakernel launches only: ``ref.hidden_states``
-    and ``ref.logits_of`` of one token at a device position, ``start=None``. With
+    """One decode step of ``weights`` as megakernel launches only: ``ref.hidden_states``
+    and ``ref.logits_of`` of one token per sequence at a device position, ``start=None``. With
     ``block_tokens``, ``decode_block`` runs the same step over that many consecutive tokens
-    (``multi_kernel``; the speculative-decoding verify block and a chunked prefill), with
+    per sequence (``multi_kernel``; the speculative verifier and a chunked prefill), with
     runners of its own sharing the layers' kernel-form arguments and gate weights. Calls must
     run one at a time in stream order (they share the runners' state and the step buffers).
     For the block runner, ``tcgen05=None`` auto-selects native experts per eligible visit,
     ``False`` disables them, and ``True`` additionally rejects unsupported targets (see
-    ``InklingVisitMegakernel``). The one-token step never uses native experts."""
+    ``InklingVisitMegakernel``). A single row never uses native experts."""
 
     def __init__(
         self,
         weights: InklingWeights,
         block_tokens: int | None = None,
         *,
+        sequences: int = 1,
         tcgen05: bool | None = None,
+        feature_visits: tuple[int, ...] = FEATURE_VISITS,
     ):
         if block_tokens is not None:
             check_block_tokens(block_tokens)
+        self.feature_visits = feature_visits
         config = weights.config
         blocks = config.block_layers
         # A pass's messages read two states (the core's second block input and its output), and
@@ -1140,6 +1154,9 @@ class InklingDecoder:
         def zeros(*shape) -> torch.Tensor:
             return torch.zeros(shape, device=weights.embed.device, dtype=torch.bfloat16)
 
+        # Both runners may use the same native block-scaled expert weights.
+        tc_experts = {}
+
         def runners(
             tokens: int,
             gates: MessageGates,
@@ -1153,7 +1170,9 @@ class InklingDecoder:
                     weights.layers,
                     tokens=tokens,
                     args=args,
+                    sequences=sequences,
                     tcgen05=use_tc,
+                    tc_experts=tc_experts,
                 ),
                 InklingMsgMegakernel(config, gates) if tokens == 1 else None,
                 InklingHeadMegakernel(weights, tokens=tokens),
@@ -1162,14 +1181,17 @@ class InklingDecoder:
             )
 
         core = weights.layers[config.loop_start : config.loop_end]
-        self.token_runners = runners(1, MessageGates(core, weights.message_queries))
+        self.token_runners = runners(
+            sequences,
+            MessageGates(core, weights.message_queries, sequences),
+            use_tc=tcgen05 if sequences > 1 else None,
+        )
         self.block_tokens = block_tokens
         if block_tokens is not None:
             gates, args = self.token_runners.gates, self.token_runners.visit.args
-            self.block_runners = runners(
-                block_tokens, gates.for_tokens(block_tokens), args, use_tc=tcgen05
-            )
-            self.block_features = zeros(block_tokens, len(FEATURE_VISITS) + 1, hidden)
+            rows = sequences * block_tokens
+            self.block_runners = runners(rows, gates.for_tokens(rows), args, use_tc=tcgen05)
+            self.block_features = zeros(rows, len(feature_visits) + 1, hidden)
 
     def kernels(self, block: bool = False) -> list[tuple]:
         """The compile calls ``(compile_fn, *args)`` of ``__call__`` or, with ``block``,
@@ -1196,11 +1218,12 @@ class InklingDecoder:
     def __call__(
         self, token: torch.Tensor, pos: torch.Tensor, cache: InklingCache
     ) -> torch.Tensor:
-        """One decode step of the one-element int64 ``token`` at the one-element device
-        position ``pos`` (int32 avoids a cast); writes the caches there and returns fp32 logits
-        ``(vocab,)`` (a buffer the next step overwrites). Syncs nothing, so ``pos`` is not
-        checked: the caller keeps ``0 <= pos < cache.max_len``."""
-        return self.step(self.token_runners, token.reshape(1), pos, cache)
+        """One int64 token and one device position per sequence (int32 avoids a cast).
+        Writes the caches there and returns fp32 logits, ``(vocab,)`` for one sequence or
+        ``(sequences, vocab)`` otherwise (a buffer the next step overwrites). Syncs nothing:
+        the caller keeps ``0 <= pos < cache.max_len``."""
+        runners = self.token_runners
+        return self.step(runners, token.reshape(runners.visit.sequences), pos, cache)
 
     def decode_block(
         self,
@@ -1211,28 +1234,25 @@ class InklingDecoder:
         *,
         project: bool = True,
     ):
-        """The step over ``block_tokens`` consecutive int64 ``tokens`` at positions ``pos ..
-        pos + block_tokens - 1`` (``pos`` a one-element device position): writes the caches
-        there and returns fp32 logits ``(block_tokens, vocab)``, token t's at row t (a buffer
-        the next call overwrites), as ``ref.forward_tokens(..., all_logits=True)`` with
-        ``start=None``. Syncs nothing: the caller keeps ``0 <= pos`` and ``pos +
-        block_tokens <= cache.max_len``. With ``features``, returns ``(logits, features)``:
-        bf16 ``(block_tokens, 4, hidden)`` of each token's inputs to visits ``FEATURE_VISITS``
-        and its final normalized state (the DSpark drafter's target features; a buffer the
-        next call overwrites), which needs ``check_feature_visits``' model shape. With
-        ``project=False`` return only the features, skipping the vocabulary projection."""
+        """Verify ``block_tokens`` consecutive tokens per sequence, flattened in sequence order.
+        Supply one device start position per sequence, with ``0 <= pos`` and ``pos +
+        block_tokens <= cache.max_len``. Returns fp32 ``(rows, vocab)`` logits; with
+        ``features``, returns ``(logits, features)``. The bf16 ``(rows, taps, hidden)``
+        features hold each token's inputs to ``feature_visits`` and its final normalized
+        state. Both buffers are overwritten by the next call. With ``project=False``
+        return only the features, skipping the vocabulary projection."""
         if self.block_tokens is None:
             raise ValueError("this decoder was built without block_tokens")
         if features or not project:
-            check_feature_visits(self.config)
-        tokens = tokens.reshape(-1)
-        if tokens.numel() != self.block_tokens:
-            raise ValueError(f"need {self.block_tokens} tokens, got {tokens.numel()}")
+            check_feature_visits(self.config, self.feature_visits)
         runners = self.block_runners
+        tokens = tokens.reshape(-1)
+        if tokens.numel() != runners.visit.tokens:
+            raise ValueError(f"need {runners.visit.tokens} tokens, got {tokens.numel()}")
         output = self.step(runners, tokens, pos, cache, project=project)
         if project and not features:
             return output
-        taps = [runners.states[visit] for visit in FEATURE_VISITS]
+        taps = [runners.states[visit] for visit in self.feature_visits]
         torch.stack([*taps, runners.head.normed], dim=1, out=self.block_features)
         return (output, self.block_features) if project else self.block_features
 
@@ -1260,7 +1280,7 @@ class InklingDecoder:
         """Run through the last visit. The completed blocks and partial alias runners.states
         until the next call, so independent slots must save them before reusing the runners."""
         config, weights = self.config, self.weights
-        positions = device_position(pos)
+        positions = pos.to(torch.int32)
         embed = EmbedArgs(weights.embed, weights.embed_norm, tokens)
         h = runners.states[0]
         blocks: list[torch.Tensor] = []

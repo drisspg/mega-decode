@@ -8,6 +8,7 @@ import torch
 from mega_decode.glimmer import layer
 from mega_decode.glimmer.head_sm100 import HeadKernel
 from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.inkling.draft_backbone_kernel import DraftBackboneKernel
 from mega_decode.inkling.draft_head_kernel import DraftHeadKernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel, compile_head_kernel
 from mega_decode.inkling.multi_tc_kernel import InklingMultiTcVisitKernel
@@ -55,6 +56,13 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     triton = [call for call in calls.values() if isinstance(call, TritonBuild)]
     # Both phases of MTP input normalization specialize for aligned and 8-byte-offset tokens.
     assert sum(call.source.name == "_norm_rows" for call in triton) == 4
+    # Solo MTP repair uses int64 positions. The second batched int32 pair starts 8 bytes in.
+    for name in ("_prepare", "_write_cache"):
+        assert {
+            (src.signature["Positions"], ["tt.divisibility", 16] in src.attrs.get((1,), ()))
+            for src in (call.source for call in triton)
+            if src.name == name
+        } == {("*i64", True), ("*i32", True), ("*i32", False)}
     assert {call.options["num_stages"] for call in triton if call.source.name == "_commit_kv"} == (
         {2, 6} if sm100 else {2}
     )
@@ -65,8 +73,15 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         ):
             assert op.alias_check == op.liveness_check == "strict", op.get_name()
     visits = [op for op in ops if isinstance(op, InklingVisitKernel)]
-    assert {op.tokens for op in visits} == ({1, 2, 4, 8} if sm100 else {1, 2, 4})
+    assert {op.tokens for op in visits if getattr(op, "sequences", 1) == 1} == (
+        {1, 2, 4, 8} if sm100 else {1, 2, 4}
+    )
+    assert {(op.sequences, op.tokens) for op in visits if getattr(op, "sequences", 1) > 1} == (
+        {(2, 2), (3, 3), (4, 4), (2, 4)} | ({(3, 6), (4, 8), (2, 8)} if sm100 else set())
+    )
+    assert any(call.source.name == "_commit_kv_batch" for call in triton)
     assert any(isinstance(op, InklingMultiTcVisitKernel) for op in visits) == sm100
+    assert {op.blocks for op in ops if isinstance(op, DraftBackboneKernel)} == {1, 2}
     assert {op.slots for op in ops if isinstance(op, DraftHeadKernel)} == (
         {42, 43, 48} if sm100 else {131}
     )
@@ -74,10 +89,15 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     assert {(op.tokens, op.fp8, op.stream_fp8) for op in ops if isinstance(op, TmaMlpKernel)} == {
         (t, fp8, fp8 and sm100) for t in (2, 3, 4) for fp8 in (True, False)
     }
-    assert {op.groups for op in ops if isinstance(op, layer.LayerKernel) and not op.draft} == {
-        1,
-        2,
-    }
+    portable = [op for op in ops if isinstance(op, layer.LayerKernel)]
+    assert {op.groups for op in portable if not op.draft and not op.independent} == {1, 2}
+    rows = {"sm_100a": 152, "sm_103a": 148, "sm_121a": 64}[arch]
+    assert {op.groups for op in portable if not op.draft and op.independent} == set(
+        range(1, (rows + 7) // 8 + 1)
+    )
+    assert {op.groups for op in portable if op.draft and op.independent} == set(
+        range(2, 2 * (rows // 16) + 1, 2)
+    )
     assert {(op.greedy, op.ctas) for op in ops if isinstance(op, HeadKernel)} == (
         {(greedy, ctas) for greedy in (False, True) for ctas in (148, 152)} if sm100 else set()
     )

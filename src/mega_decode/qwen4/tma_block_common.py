@@ -94,8 +94,10 @@ def acquire_payload(*, loc=None, ip=None):
 
 
 class TmaBlockKernel(WarpSpecialized):
-    def __init__(self, tokens, hidden, rank, eps, stages=8, aux_width=512):
-        geometry.check_verify_tokens(tokens)
+    def __init__(self, tokens, hidden, rank, eps, stages=8, aux_width=512, sequences=1):
+        self.sequences, self.steps = sequences, geometry.block_steps(tokens, sequences)
+        self.cache_prefix = () if sequences == 1 else (sequences,)
+        self.sequence_key = "" if sequences == 1 else f"_b{sequences}"
         if not 0 < rank <= hidden or hidden % TILE_K or rank % TILE_K:
             raise ValueError("TMA HC needs aligned hidden/rank rows, 0 < rank <= hidden")
         self.tokens, self.hidden, self.rank, self.eps = tokens, hidden, rank, eps

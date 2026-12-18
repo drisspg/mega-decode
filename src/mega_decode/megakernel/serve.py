@@ -1,4 +1,4 @@
-"""Serve one megakernel chat over OpenAI's streaming ``/v1/chat/completions`` API.
+"""Serve megakernel chat over OpenAI's streaming ``/v1/chat/completions`` API.
 
 A family renders OpenAI messages with its chat template and parses generated tokens into
 OpenAI deltas. One ``Chat`` keeps the conversation's caches on the GPU; ``EchoedReply`` restores
@@ -8,11 +8,14 @@ the actual generated tokens when the client echoes back the message those deltas
 import json
 import sys
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
+from itertools import count
 from queue import Empty, SimpleQueue
-from threading import Event, Thread
+from threading import Condition, Event, Thread
 from typing import BinaryIO
 
 import torch
@@ -21,6 +24,7 @@ from jinja2 import TemplateError
 from .chat import Chat, extends
 from .paging import PageTable, current_pool
 from .sampling import GREEDY, Sampling
+from .scheduler import AUTO_WIDTH, Scheduler
 
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
 COMMENT = b": \n\n"  # SSE comment, not a model delta
@@ -55,12 +59,19 @@ def template_messages(messages: list[dict]) -> list[dict]:
     return rendered
 
 
+def call_ids(messages: list[dict]) -> tuple[str, ...]:
+    return tuple(
+        call.get("id", "") for message in messages for call in message.get("tool_calls") or ()
+    )
+
+
 @dataclass
 class EchoedReply:
     """The same conversation through its last reply in the template's tokens and the model's."""
 
     rendered: list[int]
     generated: list[int]
+    call_ids: tuple[str, ...] = ()
 
     def matches(self, ids: list[int]) -> bool:
         return ids[: len(self.rendered)] == self.rendered
@@ -69,6 +80,28 @@ class EchoedReply:
         if not self.matches(ids):
             return ids  # the client changed the history
         return self.generated + ids[len(self.rendered) :]
+
+
+def retain_echo(recent: deque[EchoedReply], reply: EchoedReply) -> None:
+    """Keep one entry per lineage without mistaking a late sibling for its ancestor."""
+    # A continuation may already have displaced the shorter reply. Its prefix
+    # still witnesses a different tokenization of the same visible conversation.
+    if any(
+        reply.call_ids == e.call_ids[: len(reply.call_ids)]
+        and reply.matches(e.rendered)
+        and e.generated[: len(reply.generated)] != reply.generated
+        for e in recent
+    ):
+        reply.generated = reply.rendered
+    for previous in recent:
+        if previous.call_ids != reply.call_ids[: len(previous.call_ids)]:
+            continue
+        same = previous.rendered == reply.rendered and previous.call_ids == reply.call_ids
+        if not same and not extends(reply.generated, previous.generated):
+            continue
+        recent.remove(previous)
+        break
+    recent.appendleft(reply)
 
 
 @dataclass
@@ -224,43 +257,69 @@ class Server(ABC):
         ``chunk``-token pieces counted from the cached prefix, so the next prefill refeeds it."""
         self.chat.cached = ids[: -((prefilled - 1) % chunk + 1)]
 
-    def prompt_ids(self, body: dict) -> list[int]:
-        ids = self.render(body, template_messages(body["messages"]), generation_prompt=True)
-        if not self.parked:
-            return self.echo.restore(ids) if self.echo else ids
-        # An edited history may branch from a shorter conversation still in the cache.
-        candidates = [self.echo, *(s.echo for s in self.parked)]
-        echo = max(
-            (e for e in candidates if e and e.matches(ids)),
-            key=lambda e: len(e.rendered),
-            default=None,
-        )
-        return echo.restore(ids) if echo else ids
+    def prompt_ids(self, body: dict, recent: deque[EchoedReply] | None = None) -> list[int]:
+        messages = template_messages(body["messages"])
+        ids = self.render(body, messages, generation_prompt=True)
+        if recent is None:
+            candidates = [self.echo, *(s.echo for s in self.parked)]
+        else:
+            # Templates can omit tool IDs even when two callers generated different
+            # tokens for the same rendered call. Never guess between those histories.
+            calls = call_ids(messages)
+            candidates = [e for e in recent if e.call_ids == calls[: len(e.call_ids)]]
+        matches = [e for e in candidates if e and e.matches(ids)]
+        if not matches:
+            return ids
+        echo = max(matches, key=lambda e: len(e.rendered))
+        if recent is not None and any(
+            len(e.rendered) == len(echo.rendered) and e.generated != echo.generated
+            for e in matches
+        ):
+            return ids
+        return echo.restore(ids)
 
-    def remember(self, body: dict, ids: list[int], tokens: list[int], message: dict) -> None:
+    def remember(
+        self,
+        body: dict,
+        ids: list[int],
+        tokens: list[int],
+        message: dict,
+        *,
+        recent: deque[EchoedReply] | None = None,
+    ) -> None:
         messages = template_messages([*body["messages"], message])
         rendered = self.render(body, messages, generation_prompt=False)
         # Chat excludes the stop from its reply. Preserve the template's entire turn ending:
         # Inkling ends at the stop itself, Qwen follows it with a newline.
         for i in reversed(range(len(rendered))):
             if rendered[i] in self.chat.model.stops:
-                self.echo = EchoedReply(rendered, ids + tokens + rendered[i:])
+                reply = EchoedReply(rendered, ids + tokens + rendered[i:], call_ids(messages))
+                if recent is None:
+                    self.echo = reply
+                else:
+                    retain_echo(recent, reply)
                 return
             if self.tokenizer.decode([rendered[i]], skip_special_tokens=False).strip():
                 break  # a stop before the reply text is not its turn ending
-        # Without a turn ending we cannot restore this reply; render the next prompt as sent.
         print(
             "reply has no turn ending: the next turn prefills from its divergence", file=sys.stderr
         )
-        self.echo = None
+        if recent is None:
+            self.echo = None
 
 
-def write_events(output: BinaryIO, events: SimpleQueue[bytes | None], disconnected: Event) -> None:
+def write_events(
+    output: BinaryIO,
+    events: SimpleQueue[bytes | None],
+    disconnected: Event,
+    *,
+    keepalive: float = KEEPALIVE_S,
+) -> None:
     """One socket writer, independent of the GPU thread even during prefill."""
     try:
         while True:
             try:
-                chunk = events.get(timeout=KEEPALIVE_S)
+                chunk = events.get(timeout=keepalive)
             except Empty:
                 chunk = COMMENT
             if chunk is None:
@@ -281,13 +340,38 @@ def token_limit(body: dict) -> int | None:
     return next((limit for limit in limits.values() if limit is not None), None)
 
 
-def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    server: Server, sessions: int | None = 1, *, scheduler: Scheduler | None = None
+) -> type[BaseHTTPRequestHandler]:
     if sessions is not None and sessions < 1:
         raise ValueError("sessions must be positive")
     if sessions != 1 and server.chat.model.device.type == "cuda":
         # Leave half of post-warmup free memory for prefill and temporary allocations.
         free, _ = torch.cuda.mem_get_info(server.chat.model.device)
         server.snapshot_budget = free // 2
+
+    recent = None
+    if scheduler is not None:
+        capacity = len(scheduler.batch.tokens) if scheduler.batch is not None else AUTO_WIDTH
+        recent = deque(maxlen=capacity)
+
+    # A mutex alone lets later handlers overtake earlier waiters. Number complete
+    # bodies before parsing; even a rejected request must release the next ticket.
+    order = Condition()
+    tickets = count()
+    serving = 0
+
+    @contextmanager
+    def admission():
+        nonlocal serving
+        ticket = next(tickets)
+        with order:
+            order.wait_for(lambda: ticket == serving)
+            try:
+                yield
+            finally:
+                serving += 1
+                order.notify_all()
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 60  # a stalled socket must not hold the only conversation indefinitely
@@ -297,39 +381,9 @@ def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPReque
             pass
 
         def do_POST(self):
-            if server.fatal_error:
-                self.send_error(503, server.fatal_error)
+            if server.fatal_error or (scheduler is not None and scheduler.closed):
+                self.send_error(503, server.fatal_error or "Decode scheduler is closed")
                 return
-            try:
-                length = self.headers.get("Content-Length")
-                if length is None or not length.isascii() or not length.isdecimal():
-                    raise ValueError("a nonnegative Content-Length is required")
-                body = json.loads(self.rfile.read(int(length)))
-                if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
-                    raise TypeError("the request must be a JSON object with a messages array")
-                for message in body["messages"]:
-                    if not isinstance(message, dict):
-                        raise TypeError("each message must be an object")
-                    if not isinstance(message.get("role"), str):
-                        raise TypeError("each message's role must be a string")
-                limit = token_limit(body)
-                ids = server.prompt_ids(body)
-                room = server.chat.room(ids)
-                cap = room if limit is None else min(limit, room)
-                parser = server.parser(body)
-            except (ValueError, TypeError, KeyError, OverflowError, TemplateError) as error:
-                # User text belongs in the escaped response body, not the HTTP status line.
-                self.send_error(400, explain=str(error))
-                return
-            if cap <= 0:
-                self.send_error(
-                    400, f"the conversation would pass max_len = {server.chat.model.max_len}"
-                )
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.end_headers()
-
             events: SimpleQueue[bytes | None] = SimpleQueue()
             disconnected = Event()
 
@@ -344,7 +398,8 @@ def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPReque
                     send({"index": 0, "delta": delta}, usage=usage)
 
             def on_prefill() -> bool:
-                server.save_prompt()
+                if scheduler is None:
+                    server.save_prompt()
                 return not disconnected.is_set()
 
             def on_token(out: list[int], _elapsed: float) -> bool:
@@ -356,13 +411,70 @@ def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPReque
                     events.put(COMMENT)
                 return True
 
-            writer = Thread(target=write_events, args=(self.wfile, events, disconnected))
+            try:
+                length = self.headers.get("Content-Length")
+                if length is None or not length.isascii() or not length.isdecimal():
+                    raise ValueError("a nonnegative Content-Length is required")
+                size = int(length)
+                payload = self.rfile.read(size)
+                if len(payload) != size:
+                    raise ValueError("incomplete request body")
+                with admission():
+                    body = json.loads(payload)
+                    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+                        raise TypeError("the request must be a JSON object with a messages array")
+                    for message in body["messages"]:
+                        if not isinstance(message, dict):
+                            raise TypeError("each message must be an object")
+                        if not isinstance(message.get("role"), str):
+                            raise TypeError("each message's role must be a string")
+                    limit = token_limit(body)
+                    ids = server.prompt_ids(body, recent)
+                    room = server.chat.room(ids)
+                    cap = room if limit is None else min(limit, room)
+                    parser = server.parser(body)
+                    if cap > 0 and scheduler is not None:
+                        pending = scheduler.submit(
+                            ids, cap, on_token, on_prefill=on_prefill, disconnected=disconnected
+                        )
+            except (ValueError, TypeError, KeyError, OverflowError, TemplateError) as error:
+                # User text belongs in the escaped response body, not the HTTP status line.
+                self.send_error(400, explain=str(error))
+                return
+            except RuntimeError:
+                if scheduler is None or not scheduler.closed:
+                    raise
+                self.send_error(503, server.fatal_error or "Decode scheduler is closed")
+                return
+            if cap <= 0:
+                self.send_error(
+                    400, f"the conversation would pass max_len = {server.chat.model.max_len}"
+                )
+                return
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+            except OSError:
+                disconnected.set()
+                return
+
+            # Probe for a disconnected client during prefill, before another
+            # arrival promotes its abandoned turn onto the batch graph.
+            writer = Thread(
+                target=write_events,
+                args=(self.wfile, events, disconnected),
+                kwargs={"keepalive": 0.5 if scheduler is not None else KEEPALIVE_S},
+            )
             writer.start()
             try:
-                server.activate(ids, sessions)
-                reply = server.chat.generate(
-                    ids, cap, server.sampling, on_token, on_prefill=on_prefill
-                )
+                if scheduler is None:
+                    server.activate(ids, sessions)
+                    reply = server.chat.generate(
+                        ids, cap, server.sampling, on_token, on_prefill=on_prefill
+                    )
+                else:
+                    reply = pending.result()
                 cached = len(ids) - reply.prompt_tokens
                 send_deltas(parser.finish(), len(reply.tokens))
                 message = parser.message
@@ -376,15 +488,21 @@ def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPReque
                 )
                 usage = {"prompt_tokens": len(ids), "completion_tokens": len(reply.tokens)}
                 send(usage={**usage, "prompt_tokens_details": {"cached_tokens": cached}})
+                if scheduler is not None and reply.stopped and not disconnected.is_set():
+                    # Publish the exact generated prefix before the client can act
+                    # on DONE. No scheduled handler touches the live GPU caches.
+                    with admission():
+                        server.remember(body, ids, reply.tokens, message, recent=recent)
                 events.put(b"data: [DONE]\n\n")
-            except torch.OutOfMemoryError:
-                # A retry may need the memory held by inactive conversations.
-                server.parked.clear()
-                raise
-            except RuntimeError as error:
+            except Exception as error:
+                if isinstance(error, torch.OutOfMemoryError) and scheduler is None:
+                    # A retry may need the memory held by inactive conversations.
+                    server.parked.clear()
                 # Triton can report CUDA 715 as plain RuntimeError. The context cannot recover.
                 if "CUDA" in str(error) and "an illegal instruction was encountered" in str(error):
                     server.fatal_error = "CUDA 715: illegal instruction; restart mega-decode."
+                elif scheduler is not None and scheduler.closed:
+                    server.fatal_error = "Decode worker failed; restart mega-decode."
                 if server.fatal_error:
                     send(error={"message": server.fatal_error, "type": "server_error"})
                 raise
@@ -392,13 +510,14 @@ def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPReque
                 events.put(None)
                 writer.join()
 
-            # Even the final write may fail. Keep the previous complete echo on disconnect.
-            if disconnected.is_set():
-                server.rewind(ids, reply.prompt_tokens)
-            elif reply.stopped:
-                server.remember(body, ids, reply.tokens, message)
-            else:  # a cut reply may end inside a tool call the client will not run
-                server.echo = None
+            if scheduler is None:
+                # Even the final write may fail. Keep the previous complete echo on disconnect.
+                if disconnected.is_set():
+                    server.rewind(ids, reply.prompt_tokens)
+                elif reply.stopped:
+                    server.remember(body, ids, reply.tokens, message)
+                else:  # a cut reply may end inside a tool call the client will not run
+                    server.echo = None
             rate = (
                 f" ({len(reply.tokens) / reply.decode_s:.0f} tok/s)" if reply.decode_s > 0 else ""
             )

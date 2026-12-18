@@ -14,7 +14,7 @@ from torch.overrides import TorchFunctionMode
 from mega_decode.megakernel import chat as chat_module
 from mega_decode.megakernel.chat import SYNC_EVERY, CacheFull, Chat
 from mega_decode.megakernel.sampling import GREEDY, Sampling, categorical, probabilities
-from mega_decode.megakernel.spec import SpecStep, accept_drafts, rejection_sample
+from mega_decode.megakernel.spec import SpecStep, accept_drafts, accept_sampled, rejection_sample
 
 needs_cuda = pytest.mark.usefixtures("requires_cuda")
 
@@ -180,7 +180,8 @@ def test_rejection_sampling_preserves_target_distribution(top_k, top_p, target, 
     torch.testing.assert_close(frequencies, torch.tensor(target), atol=atol, rtol=0)
 
 
-def test_two_conditional_drafts_and_bonus_have_the_correct_joint_mass():
+@pytest.mark.parametrize("tiled", [True, False])
+def test_two_conditional_drafts_and_bonus_have_the_correct_joint_mass(tiled):
     # Each row depends on the last token. Enumerate the three possible commit lengths:
     # a common prefix contributes min(p, q), a replacement (p-q)+ and a bonus p.
     p = torch.tensor([[0.75, 0.25], [0.2, 0.8]])
@@ -194,7 +195,7 @@ def test_two_conditional_drafts_and_bonus_have_the_correct_joint_mass():
     ps = torch.stack([p[0].expand(n, -1), p[first], p[second]], 1)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(29)
-        accepted, tokens = torch.vmap(rejection_sample, randomness="different")(drafts, qs, ps)
+        accepted, tokens = rejection_sample(drafts, qs, ps, tiled=tiled)
     # Encode each emitted prefix followed by an end sentinel (2); ignore any unused rows.
     prefix = torch.where(torch.arange(3) <= accepted[:, None], tokens, 2)
     actual = (prefix @ torch.tensor([9, 3, 1])).bincount(minlength=27).view(3, 3, 3) / n
@@ -417,6 +418,28 @@ def test_fused_target_is_only_used_for_greedy(temperature):
     _, expected = reference_steps(11, 40, [2], 1)
     assert out[:4].tolist() == [3, *expected]
     assert (token.item(), pos.item(), drafter.last.item()) == (expected[-1], 43, 43)
+
+
+@pytest.mark.parametrize("sampled", [False, True])
+def test_independent_commit_lengths(sampled):
+    # One-hot draws pin every acceptance decision, including the all-accepted bonus.
+    verified = torch.tensor([[8, 9, 10], [2, 7, 6], [3, 4, 5]])
+    drafts = torch.tensor([[1, 7], [2, 5], [3, 4]])
+    logits = F.one_hot(verified, 11).float()
+    token = torch.zeros(3, dtype=torch.long)
+    pos = torch.tensor([4, 31, 19], dtype=torch.int32)
+    out = token.new_empty(3, 4)
+    if sampled:
+        q = F.one_hot(drafts, 11).float()
+        last = accept_sampled(logits, drafts, q, token, pos, out, Sampling(1, 1))
+    else:
+        last = accept_drafts(
+            drafts, token, pos, out, torch.arange(1, 4), logits=logits, split=True
+        )
+    assert last.tolist() == [0, 1, 2]
+    assert token.tolist() == [8, 7, 5]
+    assert pos.tolist() == [5, 33, 22]
+    assert [row[1 : 1 + row[0]] for row in out.tolist()] == [[8], [2, 7], [3, 4, 5]]
 
 
 @needs_cuda

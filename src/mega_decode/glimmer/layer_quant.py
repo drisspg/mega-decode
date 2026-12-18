@@ -104,8 +104,9 @@ def store_fp8(dst, values, scale):
 def round_input(x, scale, me):
     # Reuse the BF16 scratch in place. Each thread packs 16 values into the
     # first 16 bytes of its own 32-byte stripe, never another lane's input.
-    row = cute.arch.block_idx()[0]
-    if row < x.shape[0]:
+    for row in cutlass.range(
+        cute.arch.block_idx()[0], x.shape[0], cute.arch.grid_dim()[0], unroll=1
+    ):
         words = cute.recast_tensor(x[row, None], Int32)
         for i in cutlass.range(me.tid, x.shape[1] // 16, COMPUTE_THREADS, unroll=1):
             packed = cute.make_rmem_tensor(4, Int32)

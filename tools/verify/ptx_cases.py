@@ -27,6 +27,7 @@ from mega_decode.inkling import ref as inkling_ref
 from mega_decode.inkling.draft import DSparkMegakernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel
 from mega_decode.inkling.spec import BLOCK_TOKENS
+from mega_decode.megakernel.constants import MMA_N
 from mega_decode.megakernel.formats import BF16, MXFP8, NVFP4
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import geometry, mtp, ple_kernel, visit_kernel
@@ -78,6 +79,10 @@ def inkling(arch: str) -> Iterator[tuple]:
             else:
                 backend = inkling_chat.MegakernelSpec(weights, cache, Path(), tokens)
                 backend.parallel_prefill = True
+                if tokens == 2:
+                    fn, backbone, target = backend.drafter.kernels()[1]
+                    if hasattr(backbone, "blocks"):  # Older --revision snapshots only run solo.
+                        yield fn, backbone.with_settings(blocks=2), target
                 runners = backend.target.decoder.block_runners
                 msg = megakernel.InklingMsgMegakernel(c, runners.gates)
                 yield megakernel.compile_msg_kernel, msg.launch.op, arch
@@ -108,6 +113,34 @@ def inkling(arch: str) -> Iterator[tuple]:
                     )
                     yield megakernel.compile_visit_kernel, op, arch
 
+        # Older --revision snapshots predate independent histories.
+        if hasattr(cache, "slots"):
+            for width in (2, 3, 4):
+                for steps in (1, 2, 4):
+                    if width * steps > (4 if arch == "sm_121a" else 8):
+                        continue
+                    decoder = megakernel.InklingDecoder(
+                        weights, None if steps == 1 else steps, sequences=width
+                    )
+                    yield from decoder.kernels(block=steps > 1)
+                    for i, messages in product(range(c.num_layers), (False, True)):
+                        if messages and not c.is_loop(i):
+                            continue
+                        fmt = NVFP4 if i < 20 else MXFP8
+                        op = megakernel.visit_kernel_for(
+                            c,
+                            c.is_full(i),
+                            messages,
+                            fmt,
+                            fmt,
+                            width * steps,
+                            smem_bytes=props.shared_memory_per_block_optin,
+                            tcgen05=arch != "sm_121a",
+                            max_ctas=props.multi_processor_count,
+                            sequences=width,
+                        )
+                        yield megakernel.compile_visit_kernel, op, arch
+
 
 def to_meta(value):
     """Move the remaining small CPU fields (PLE offsets, GDN decay) beside the matrices."""
@@ -137,6 +170,13 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
             yield from qwen4_chat.Megakernel(weights, cache).kernels()
             if sm100:
                 yield from qwen4_chat.Megakernel(weights, cache, layer_mode="visit").kernels()
+            if hasattr(cache, "slot"):
+                from mega_decode.qwen4.block import BlockTarget
+
+                for width in (2, 3, 4):
+                    slots = qwen4_ref.Qwen4Cache.empty(c, length, device=META, sequences=width)
+                    for rows in range(width, geometry.MAX_VERIFY_TOKENS + 1, width):
+                        yield from BlockTarget(weights, slots, rows).kernels()
             decoder = replace(weights, config=indexed, layers=(weights.layers[-1],))
             draft = mtp.MTPWeights(decoder, bf16(h), bf16(c.hc_size), bf16(h, h), bf16(h, h))
             for tokens in range(2, geometry.MAX_VERIFY_TOKENS + 1):
@@ -208,6 +248,8 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
             )
             if tokens == 1:
                 calls = runner.Target(weights, cache).kernels()
+                if hasattr(cache, "slot"):
+                    yield from glimmer_batch(arch, weights, assistant, triton)
             else:
                 draft = dflash.DFlash(Path(), weights, 64, tokens)
                 if triton:
@@ -238,6 +280,36 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                             yield fn, mixed, gpu_arch
                     else:
                         yield fn, op.with_settings(packing=factors), gpu_arch
+
+
+def glimmer_batch(arch, weights, assistant, triton):
+    from mega_decode.glimmer.commit_kv import CommitKV
+    from mega_decode.glimmer.mlp import CommitContext
+
+    c = weights.config
+    draft = assistant.config
+    capacity = layer.row_capacity(torch.cuda.get_device_properties(META).multi_processor_count)
+    # One target row per slot spans every static MMA group count: the number
+    # of slots and the rows within a slot are dynamic in this ABI.
+    for rows in range(1, capacity + 1, MMA_N):
+        target_cache = glimmer_ref.Cache.empty(c, 64, device=META, sequences=rows)
+        target = layer.Layers(c, weights.layers, target_cache, rows)
+        for fn, op, gpu_arch in target.kernels():
+            yield fn, op, gpu_arch
+            for recipe in GLIMMER_RECIPES:
+                yield fn, op.with_settings(packing=tuple(map(int, recipe))), gpu_arch
+
+    for width in range(1, capacity // draft.block_size + 1):
+        cache = glimmer_ref.Cache.empty(draft, 64, device=META, sequences=width)
+        noise = layer.Layers(draft, assistant.layers, cache, width * draft.block_size)
+        yield from noise.kernels()
+        for steps in range(2, draft.block_size + 1):
+            context = CommitContext(assistant.encoder, steps, sequences=width)
+            yield from context.kernels()
+            # Triton specializes on steps; width changes only the launch grid.
+            if triton and width == 2:
+                positions = torch.arange(width * steps, device=META)
+                yield from capture(arch, CommitKV(assistant, cache, steps), context.out, positions)
 
 
 def identity(call: tuple) -> str:

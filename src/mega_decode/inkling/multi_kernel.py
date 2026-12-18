@@ -1,17 +1,17 @@
-"""One Inkling 2 Mini visit over ``tokens`` consecutive tokens of one sequence (2 to 8; 8 is
-the DSpark verify block) as one persistent warpdrive launch (``InklingMultiVisitKernel``):
-``visit_kernel``'s launch with a token block in place of the token, as a subclass that
-overrides its rows.
+"""One Inkling 2 Mini visit over ``tokens`` rows as one persistent warpdrive launch.
 
-Token t sits at position ``pos + t``. The launch implements ``ref.attention_block`` and
-``ref.mlp_block`` on ``(tokens, hidden)`` inputs (``start=None``), causal inside the block::
+Row ``s * block_tokens + t`` is position ``pos[s] + t`` of sequence ``s``. A solo verify
+has one sequence; target-only batching has one token per sequence. All rows share projections,
+message gates and the expert union. ATTN items instead cover one (sequence, KV head, split):
+``attention_views`` gives each sequence a private causal block of ``block_tokens`` rows.
+The launch implements ``ref.attention_block`` and ``ref.mlp_block`` (``start=None``)::
 
     CTA (q,t)   one query's block residual and RMSNorm for token t, published;
                 without messages every CTA copies all tokens' rows into xs
     [messages]  MSGDOWN, GATEMIX over the block's tokens; one owner per (stream, token)
                 normalizes the gated row, and a QKV CTA copies only its projection's stream
     QKV         32-row tiles x hidden x all tokens   -> bf16 projections per token (tagged)
-    ATTN        kv head x KV split, all tokens: splits with keys score the group's q heads
+    ATTN        sequence x kv head x KV split: splits with keys score the group's q heads
                 against cached keys on tensor cores (``attention_group``). Only the newest
                 split convolves the block's K/V, updates their rings, and scores its new keys
                 with the causal mask. Static owners merge flash partials per (q head, token)
@@ -44,9 +44,9 @@ MMA's N (``mega_decode.megakernel.multi_gemv``); quantized experts give the bf16
 results bit for bit. A slot past the union's size is skipped by both roles alike (the load warp
 reads the size and the slots' experts once). Each OPROJ row tile 0 item publishes its O partial
 (and the residual on the last split), then acquires the TMA reads of the KV block holding ``pos``
-(``acquire_pos_block``) before storing its heads' K/V rows. ``pos + tokens <= max_len`` is the
-caller's contract and rows at or past ``max_len`` are not stored. The rings must hold the block
-plus the convolution history (``tokens + conv_kernel - 1 <= RING``).
+(``acquire_pos_block``) before storing its heads' K/V rows. ``pos + block_tokens <= max_len``
+is the caller's contract for each sequence; rows at or past ``max_len`` are not stored. The
+rings must hold the block plus the convolution history (``block_tokens + conv_kernel - 1 <= RING``).
 
 xs (``x_rows`` rows, padded for ``mega_decode.megakernel.multi_gemv``) also holds, during ATTN rows,
 the items' bf16 head vectors and fp32 scores (``qkvs_view``, ``scores_view``);
@@ -56,6 +56,7 @@ rows ``tokens .. 2 tokens``.
 """
 
 import math
+from dataclasses import replace
 
 import cutlass
 from attn_gym.warpdrive import NamedBarrier
@@ -193,17 +194,25 @@ def pick(values: list, i):
     return out
 
 
+class UnsupportedMultiVisit(ValueError):
+    """A one-token visit may still fit when the multi-row geometry or grid does not."""
+
+
 class InklingMultiVisitKernel(InklingVisitKernel):
-    """A visit over ``tokens`` consecutive tokens (see the module docstring); the other
-    constructor arguments are ``InklingVisitKernel``'s."""
+    """One or more independent causal blocks (see the module docstring)."""
 
     union_reader_warps = 1  # load
 
-    def __init__(self, *, tokens: int, **kwargs):
+    def __init__(self, *, tokens: int, sequences: int = 1, **kwargs):
         if not 2 <= tokens <= MAX_TOKENS:
-            raise ValueError(f"tokens must be in [2, {MAX_TOKENS}], got {tokens}")
+            raise UnsupportedMultiVisit(f"tokens must be in [2, {MAX_TOKENS}], got {tokens}")
+        if sequences < 1 or tokens % sequences:
+            raise ValueError(f"cannot split {tokens} rows into {sequences} equal blocks")
         self.tokens = tokens
+        self.sequences = sequences
+        self.block_tokens = tokens // sequences
         super().__init__(**kwargs)
+        self.cache_heads = self.sequences * self.kv_heads
         # o_proj split-K: halves of the q heads up to 4 tokens (one OPROJ item per CTA; with 8
         # the fetched inputs would not fit the registers) if a half's inputs fit a row of xs
         # (``OIN``), else quarters (whose geometry ``init_attention`` checked).
@@ -213,29 +222,37 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         self.oproj_k_tiles = self.heads_per_split * HEAD_DIM // TILE_K
         # Compute warps arrive after building the union; each reader warp waits once.
         self.union_built = NamedBarrier(threads=COMPUTE_THREADS + 32 * self.union_reader_warps)
-        if tokens + self.conv_kernel - 1 > RING:
-            raise ValueError("the rings must hold the block and the convolution history")
+        if self.block_tokens + self.conv_kernel - 1 > RING:
+            raise UnsupportedMultiVisit(
+                "the rings must hold the block and the convolution history"
+            )
         if self.conv_kernel != 4:
-            raise ValueError("a lane loads a convolution's 4 taps of its 4 channels as vectors")
+            raise UnsupportedMultiVisit(
+                "a lane loads a convolution's 4 taps of its 4 channels as vectors"
+            )
         if (self.hidden // ROWS) % DOWN_TILES:
-            raise ValueError(f"DOWN items take {DOWN_TILES} row tiles of the hidden size")
+            raise UnsupportedMultiVisit(
+                f"DOWN items take {DOWN_TILES} row tiles of the hidden size"
+            )
         if self.queries * tokens > self.x_rows:
-            raise ValueError("the prologue's inputs exceed xs")
+            raise UnsupportedMultiVisit("the prologue's inputs exceed xs")
         if self.d_rel % 16:
-            raise ValueError("the relative bias runs on m16n8k16 MMAs: d_rel must be 16k")
-        if self.extent < tokens or (not self.full and self.window < tokens):
-            raise ValueError(
+            raise UnsupportedMultiVisit(
+                "the relative bias runs on m16n8k16 MMAs: d_rel must be 16k"
+            )
+        if self.extent < self.block_tokens or (not self.full and self.window < self.block_tokens):
+            raise UnsupportedMultiVisit(
                 "the block's new keys are scored at every distance below tokens: need a "
-                f"window and relative-bias extent of at least {tokens}"
+                f"window and relative-bias extent of at least {self.block_tokens}"
             )
         if self.experts > COMPUTE_THREADS:
-            raise ValueError(
+            raise UnsupportedMultiVisit(
                 f"the union counts one expert per compute thread and a lane's chosen experts "
                 f"in 8 bits: need at most {COMPUTE_THREADS} experts"
             )
         stride = self.hidden + self.x_pad
-        if self.tokens * self.group_words + 4 * self.score_floats > self.x_rows * stride:
-            raise ValueError("the ATTN items' head vectors and scores exceed xs")
+        if self.block_tokens * self.group_words + 4 * self.score_floats > self.x_rows * stride:
+            raise UnsupportedMultiVisit("the ATTN items' head vectors and scores exceed xs")
 
     # ------------------------------------------------------------------ sizes
 
@@ -325,14 +342,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         return MlpHalf.target_atom(self, name, src, box)
 
     def get_name(self) -> str:
-        return (
-            super()
-            .get_name()
-            .replace("warpdrive_inkling_visit_", f"warpdrive_inkling_t{self.tokens}_")
-        )
+        batch = f"b{self.sequences}" if self.sequences > 1 else ""
+        block = f"t{self.block_tokens}" if self.block_tokens > 1 else ""
+        return super().get_name().replace("inkling_visit_", f"inkling_{batch}{block}_")
 
     def attention_rows(self) -> list[list[int]]:
-        return self._attention_rows(self.kv_heads, self.o_splits)
+        return self._attention_rows(self.cache_heads, self.o_splits)
 
     def gate_rows(self, gates: range) -> list[list[int]]:
         """Multi-token message items: x-half MSGDOWN (splits ``0 .. GATE_SPLITS - 1``) of
@@ -351,11 +366,11 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     def attention_scratch_shapes(self) -> dict[str, int]:
         shapes = {k: self.tokens * size for k, size in super().attention_scratch_shapes().items()}
-        # The merged o_proj inputs and each q head's count of finished ATTN items.
+        # The merged o_proj inputs and finished ATTN counters, private to each sequence.
         nt, h = self.tokens, self.hidden
         return shapes | {
             "o_in": nt * self.q_heads * (HEAD_DIM // 2),  # bf16 pairs in tagged words
-            "count": self.q_heads,
+            "count": self.sequences * self.q_heads,
             # Shared attention and MLP input rows (bf16, 4 per word) and their ready flags.
             "xin": self.shared_layout(MLP_GATHER + 1)[0] * h // 4,
             "flags": self.flag_layout(MSG_PROLOGUE + 1)[0],
@@ -407,7 +422,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
     @cute.jit
     def load_rows(self, p, w, meta, work):
         w, meta = self.expert_load_views(p, w.views(KV=p.sKV, WS=p.sWS), meta)
-        pos = Int32(p.pos[0])
+        pos = self.positions(p)
         lane = cute.arch.lane_idx()
         union = Int32(-1)  # the union's size once polled
         slot_experts = cute.make_rmem_tensor((self.slot_words // 32,), Int32)
@@ -473,7 +488,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         cta = cute.arch.block_idx()[0]
         grid = cute.arch.grid_dim()[0]
         epoch = self.retire_cta_epoch(p, tid)
-        pos = Int32(p.pos[0])
+        pos = self.positions(p)
         with self.trace_region("normalize"):
             n_rows = self.queries * self.tokens
             idx = cta
@@ -940,11 +955,49 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     # --------------------------------------------------------------- attention
 
+    def positions(self, p):
+        return p.pos if self.sequences > 1 else Int32(p.pos[0])
+
+    def row_position(self, pos, t):
+        if self.sequences == 1:
+            return pos + t
+        return Int32(pos[t // self.block_tokens]) + t % self.block_tokens
+
+    def head_position(self, pos, head):
+        return Int32(pos[head // self.kv_heads]) if self.sequences > 1 else pos
+
+    def ring_view(self, ring, sequence):
+        return cute.local_tile(ring, (RING, ring.shape[1]), (sequence, 0))
+
+    def attention_views(self, p, head):
+        """Narrow the tagged intermediates and K/V rings to a single causal block.
+
+        The TMA map stays whole: its row tile index already includes the sequence.
+        """
+        if self.sequences == 1:
+            return p, head
+        sequence = head // self.kv_heads
+
+        def block(tensor):
+            return cute.local_tile(tensor, (tensor.shape[0] // self.sequences,), (sequence,))
+
+        views = replace(
+            p,
+            proj=block(p.proj),
+            kv_new=block(p.kv_new),
+            attn_o=block(p.attn_o),
+            attn_ml=block(p.attn_ml),
+            count=block(p.count),
+            o_in=block(p.o_in),
+            ring_k=self.ring_view(p.ring_k, sequence),
+            ring_v=self.ring_view(p.ring_v, sequence),
+        )
+        return views, head % self.kv_heads
+
     @property
     def group_rows(self) -> int:
-        """An ATTN item's query rows: its kv head's q heads for every token, row ``j * tokens
-        + t`` for q head ``j`` of the group and token ``t``."""
-        return self.group * self.tokens
+        """Query rows of one KV head: ``j * block_tokens + t`` within its sequence."""
+        return self.group * self.block_tokens
 
     @property
     def m_tiles(self) -> int:
@@ -964,7 +1017,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     def qkvs_view(self, p):
         """BF16 head vectors, one ``group_words`` row per token, at the start of xs."""
-        return cute.make_tensor(p.xs.iterator, cute.make_layout((self.tokens * self.group_words,)))
+        return cute.make_tensor(
+            p.xs.iterator, cute.make_layout((self.block_tokens * self.group_words,))
+        )
 
     def rows_of(self, first):
         """The MMA's input rows of the tokens' consecutive xs rows from ``first`` (the last
@@ -994,11 +1049,13 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 index = t * self.proj_size + self.proj_offset(b) + a * ROWS + row
                 publish(p.proj, index, bf16_round(v), epoch)
         elif op == ATTN:
-            blk0, blk1, newest = self.split_blocks(pos, b)
+            views, kvh = self.attention_views(p, a)
+            start = self.head_position(pos, a)
+            blk0, blk1, newest = self.split_blocks(start, b)
             if (blk0 < blk1) | (b == newest):
-                w = self.attention_group(p, w, a, b, pos, epoch, tid, warp, lane, item)
+                w = self.attention_group(views, w, kvh, b, start, epoch, tid, warp, lane, item)
             with self.trace_region("merge", payload=item):
-                self.merge_if_last(p, a, b, newest, epoch, tid, warp, lane)
+                self.merge_if_last(views, kvh, b, newest, epoch, tid, warp, lane)
         else:
             obuf = nt - obuf
             with self.trace_region("o.fetch", payload=item):
@@ -1024,14 +1081,15 @@ class InklingMultiVisitKernel(InklingVisitKernel):
     def load_attention(self, p, w, op, a, b, pos):
         """``AttentionHalf.load_attention`` with an ATTN item per kv head ``a``."""
         if op == ATTN:
-            max_len = p.k_cache.shape[0] // self.kv_heads
-            blk0, blk1, _newest = self.split_blocks(pos, b)
+            max_len = p.k_cache.shape[0] // self.cache_heads
+            start = self.head_position(pos, a)
+            blk0, blk1, _newest = self.split_blocks(start, b)
             row0 = a * (max_len // BLOCK)
             for blk in cutlass.range(blk0, blk1, unroll=1):
                 w = load_tiles(w, p.tma_kv[0], p.gmem_kv[0], row0 + blk, 0, 1, "KV")
                 w = load_tiles(w, p.tma_kv[1], p.gmem_kv[1], row0 + blk, 0, 1, "KV")
         else:
-            w = AttentionHalf.load_attention(self, p, w, op, a, b, pos)
+            w = AttentionHalf.load_attention(self, p, w, op, a, b, self.head_position(pos, 0))
         return w
 
     @cute.jit
@@ -1055,9 +1113,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         return rr, r < self.group_rows, j, t
 
     def head_token(self, r):
-        """``(j, t)`` of query row ``r = j * tokens + t`` (``group_rows``)."""
-        j = r // self.tokens
-        return j, r - j * self.tokens
+        """``(j, t)`` of query row ``r = j * block_tokens + t`` (``group_rows``)."""
+        j = r // self.block_tokens
+        return j, r - j * self.block_tokens
 
     @cute.jit
     def group_score(self, dot, bias):
@@ -1078,7 +1136,10 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     def scores_view(self, p):
         """``attention_group``'s two SCORES buffers, in xs after the head vectors."""
-        ptr = cute.recast_ptr(p.xs.iterator, dtype=Float32) + self.tokens * self.group_words // 2
+        ptr = (
+            cute.recast_ptr(p.xs.iterator, dtype=Float32)
+            + self.block_tokens * self.group_words // 2
+        )
         return cute.make_tensor(ptr, cute.make_layout((2 * self.score_floats,)))
 
     @cute.jit
@@ -1131,12 +1192,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         """Prepare one token per warp. Cached splits consume only query and relative vectors;
         the newest split also convolves the new K/V vectors and advances the two rings."""
         self.csync.sync()  # the last GEMV can still be reading xs, which overlaps qkvs
-        if warp < self.tokens:
+        if warp < self.block_tokens:
             self.prepare_queries(p, qkvs, kvh, pos, epoch, warp, lane)
         if writer:
-            for rnd in cutlass.range_constexpr(-(-2 * self.tokens // COMPUTE_WARPS)):
+            for rnd in cutlass.range_constexpr(-(-2 * self.block_tokens // COMPUTE_WARPS)):
                 u = rnd * COMPUTE_WARPS + warp
-                if u < 2 * self.tokens:
+                if u < 2 * self.block_tokens:
                     if u % 2 == 0:
                         self.prepare_conv(p, qkvs, kvh, pos, epoch, u // 2, lane, True)
                     else:
@@ -1275,7 +1336,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         suffices. In the newest split every warp also scores the block's new keys from
         ``qkvs`` (causal). Each warp publishes its dims of every row's partial; warp 0 the
         running max and sum."""
-        nt, words, rows = self.tokens, self.group_words, self.group_rows
+        nt, words, rows = self.block_tokens, self.group_words, self.group_rows
         mts, pitch, sc_stride = self.m_tiles, self.row_pitch, SCORE_STRIDE
         k_word, _, rel_word = self.group_offsets()
         g, c = lane // 4, lane % 4
@@ -1430,7 +1491,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         query row, causally (the bias at distances 0 .. 7 from ``bias_tiles``), folds them
         into its online softmax and accumulates their values for its dims (``o``, ``m`` and
         ``lsum`` update in place). ``rel``: ``rel_words`` of distances 0 .. 7."""
-        nt, words = self.tokens, self.group_words
+        nt, words = self.block_tokens, self.group_words
         k_word, v_word, _ = self.group_offsets()
         g, c = lane // 4, lane % 4
         zero = Int32(0)
@@ -1511,7 +1572,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         share a CTA, merging early could wait for an item queued on that same CTA. In that
         case only the head's last finisher merges; its count at epoch e is ``e * splits - 1``."""
         rows = self.group_rows
-        items = self.kv_heads * self.splits
+        items = self.cache_heads * self.splits
         rank, mergers = split, Int32(self.mergers)
         if cute.arch.grid_dim()[0] < items:
             # More than one ATTN item can be queued on a CTA. Only its head's last
@@ -1609,20 +1670,25 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         reads of the KV block holding ``pos`` (its rows from ``pos`` are stored over), which
         the ATTN items that read it released before publishing their running max."""
         heads = self.heads_per_split // self.group
-        if pos % BLOCK != 0:
-            reader = split_of_block(pos, self.splits, self.window)
-            if tid < heads:
-                hq = (split * heads + tid) * self.group
+        if cutlass.const_expr(self.sequences > 1):
+            sequence = cutlass.min(tid // heads, self.sequences - 1)
+            start, head = Int32(pos[sequence]), tid % heads
+        else:
+            sequence, start, head = 0, pos, tid
+        if start % BLOCK != 0:
+            reader = split_of_block(start, self.splits, self.window)
+            if tid < self.sequences * heads:
+                hq = (split * heads + head) * self.group
                 seen = cute.make_rmem_tensor((1,), Float32)
-                fetch([(p.attn_ml, 2 * self.attn_item(0, hq, reader), 1)], seen, epoch)
+                index = self.attn_item(sequence * self.block_tokens, hq, reader)
+                fetch([(p.attn_ml, 2 * index, 1)], seen, epoch)
                 cute.arch.fence_acq_rel_gpu()
 
     @cute.jit
     def store_kv_tokens(self, p, split, pos, epoch, tid):
-        """``store_kv_rows`` for every token of the block (rows ``pos + t``; rows at or past
-        ``max_len`` are not stored)."""
+        """Commit each token to its own sequence's cache, skipping rows past capacity."""
         heads = self.heads_per_split // self.group
-        max_len = p.k_cache.shape[0] // self.kv_heads
+        max_len = p.k_cache.shape[0] // self.cache_heads
         per_token = heads * HEAD_DIM
         total = self.tokens * per_token
         rounds = -(-total // COMPUTE_THREADS)
@@ -1637,23 +1703,28 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         for i in cutlass.range_constexpr(rounds):
             index = i * COMPUTE_THREADS + tid
             t = index // per_token
-            if (index < total) & (pos + t < max_len):
+            if cutlass.const_expr(self.sequences > 1):
+                t = cutlass.min(t, self.tokens - 1)
+            position = self.row_position(pos, t)
+            if (index < total) & (position < max_len):
                 kvh = split * heads + index % per_token // HEAD_DIM
-                row = kvh * max_len + pos + t
+                if cutlass.const_expr(self.sequences > 1):
+                    kvh = (t // self.block_tokens) * self.kv_heads + kvh
+                row = kvh * max_len + position
                 p.k_cache[row, index % HEAD_DIM] = BFloat16(vals[2 * i])
                 p.v_cache[row, index % HEAD_DIM] = BFloat16(vals[2 * i + 1])
 
     @cute.jit
     def block_conv(self, ring, taps, col, pos, t, active, y):
-        """``post_conv`` over the block: the ``active`` warps write their token's bf16 ``y``
-        to the ring row of position ``pos + t`` of column ``col``, then after a barrier each
-        warp's bf16 ``(conv + y) / sqrt(kernel + 1)`` at that position, every earlier input
-        read from the ring."""
+        """Post-convolve column ``col`` from each token's own sequence ring. A barrier
+        makes earlier rows of the same causal block visible before reading history."""
+        q = self.row_position(pos, t)
+        if cutlass.const_expr(self.sequences > 1):
+            ring = self.ring_view(ring, t // self.block_tokens)
         if active:
-            ring[(pos + t) % RING, col] = BFloat16(y)
+            ring[q % RING, col] = BFloat16(y)
         self.csync.sync()
         kernel = self.conv_kernel
-        q = pos + t
         conv = Float32(0.0)
         for j in cutlass.range_constexpr(kernel - 1):
             src = q - (kernel - 1) + j

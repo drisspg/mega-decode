@@ -24,6 +24,7 @@ from mega_decode.inkling.dspark import (
 )
 from mega_decode.inkling.ref import InklingConfig, rms_norm
 from mega_decode.megakernel import sampling
+from mega_decode.megakernel.device import capture_graph
 
 from .inkling_tiny import assert_relative_rms_within
 
@@ -250,3 +251,27 @@ def test_spark_checkpoint_shape_drafts(monkeypatch, gpu_hardware):
     assert_relative_rms_within(kernels.hidden[:7], states, "backbone states", max_eps=1)
     expected = reference.markov_drafts(kernels.hidden[:7], 17)[:3]
     assert torch.equal(actual, expected)
+
+    # Two checkpoint-width inputs need a chunked O projection on GB10. A stale
+    # KV tail must affect neither the slot itself nor its neighbor on replay.
+    pair = draft.PairedBackbone(kernels, 1152, 3)
+    anchors = rows.new_tensor([17, 23], dtype=torch.int64)
+    positions = anchors.new_zeros(2)
+
+    def project():
+        pair(anchors, positions)
+
+    graph, _ = capture_graph(rows.device, project, project)
+    for lengths in ((0, 63), (1025, 1091), (64, 0)):
+        anchors.add_(13)
+        positions.copy_(positions.new_tensor(lengths))
+        for i, slot in enumerate(pair.slots):
+            end = lengths[i]
+            for buf in (slot.cache.k, slot.cache.v):
+                buf[:, :, :end].copy_(torch.randn_like(buf[:, :, :end]))
+                buf[:, :, end:].fill_(torch.nan)
+            slot.block_states(anchors[i], positions[i])
+        expected_states = pair.hidden.clone()
+        pair.hidden.view(2, 8, -1)[:, :7].fill_(torch.nan)
+        graph.replay()
+        assert torch.equal(pair.hidden, expected_states)

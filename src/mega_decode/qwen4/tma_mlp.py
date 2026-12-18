@@ -66,7 +66,7 @@ class TmaMlpKernel(TmaBlockKernel):
         if (
             width < TILE_K
             or width % TILE_K
-            or tokens * k > 32
+            or tokens * k > geometry.MAX_ROUTED_PAIRS
             or not 1 <= k <= experts <= 256
             or 2 * experts * width * hidden >= 2**31
         ):

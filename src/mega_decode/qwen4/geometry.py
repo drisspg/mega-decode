@@ -13,11 +13,20 @@ from mega_decode.megakernel.device import available_hardware
 from mega_decode.qwen4 import ref
 
 MAX_VERIFY_TOKENS = 4
+MAX_ROUTED_PAIRS = 32  # one lane per (row, expert) in the block MLP router
 
 
 def check_verify_tokens(tokens: int) -> None:
     if type(tokens) is not int or not 2 <= tokens <= MAX_VERIFY_TOKENS:
         raise ValueError(f"verify tokens must be in 2 .. {MAX_VERIFY_TOKENS}, got {tokens}")
+
+
+def block_steps(tokens: int, sequences: int) -> int:
+    """Rows of consecutive history verified by each independent sequence."""
+    check_verify_tokens(tokens)
+    if type(sequences) is not int or sequences <= 0 or tokens % sequences:
+        raise ValueError("sequences must evenly divide the block rows")
+    return tokens // sequences
 
 
 def check_config(c: ref.Qwen4Config) -> None:
@@ -50,7 +59,7 @@ def check_config(c: ref.Qwen4Config) -> None:
     if c.linear_conv != 4 or c.output_gate != "sigmoid":
         raise ValueError("GDN requires a 4-tap convolution and sigmoid output gate")
     if not (
-        1 <= c.experts_per_token <= min(c.num_experts, 32)
+        1 <= c.experts_per_token <= min(c.num_experts, MAX_ROUTED_PAIRS)
         and c.num_experts <= 256
         and c.norm_topk_prob
     ):
@@ -121,7 +130,7 @@ def check_tensor(
         raise ValueError(f"{name}: expected a 16-byte aligned operand")
 
 
-def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache) -> None:
+def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, sequences=1) -> None:
     """Check decoder metadata. Hash table contents and vocabulary bounds belong to the loader."""
     c = weights.config
     check_config(c)
@@ -219,22 +228,25 @@ def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache) -> None:
             tensor(p + "ple.norm_conv", ple.norm_conv, (hc,))
             tensor(p + "ple.conv", ple.conv, (hc, c.ple_conv))
 
-    if cache.k.ndim != 4:
-        raise ValueError("cache.k must have axes (layer, kv_head, position, head_dim)")
+    batch = () if sequences == 1 else (sequences,)
+    if cache.k.ndim != 4 + len(batch):
+        raise ValueError("cache.k must have axes (layer, [sequence,] kv_head, position, head_dim)")
     length = cache.max_len
     check_capacity(length, c.index_group)
     lin, attn = len(c.linear_layers), len(c.attention_layers)
-    tensor("cache.k", cache.k, (attn, kv, length, d))
-    tensor("cache.v", cache.v, (attn, kv, length, d))
-    tensor("cache.index_k", cache.index_k, (attn, length, idx))
-    tensor("cache.index_groups", cache.index_groups, (attn, length // c.index_group, idx))
-    tensor("cache.conv", cache.conv, (lin, ref.CONV_RING, conv))
-    tensor("cache.state", cache.state, (lin, ref.STATE_RING, v_heads, kd, vd), torch.float32)
-    tensor("cache.ple_conv", cache.ple_conv, (len(c.ple_layers), ref.CONV_RING, hc))
-    tensor("cache.tokens", cache.tokens, (length,), torch.long)
+    tensor("cache.k", cache.k, (attn, *batch, kv, length, d))
+    tensor("cache.v", cache.v, (attn, *batch, kv, length, d))
+    tensor("cache.index_k", cache.index_k, (attn, *batch, length, idx))
+    tensor("cache.index_groups", cache.index_groups, (attn, *batch, length // c.index_group, idx))
+    tensor("cache.conv", cache.conv, (lin, *batch, ref.CONV_RING, conv))
+    tensor(
+        "cache.state", cache.state, (lin, *batch, ref.STATE_RING, v_heads, kd, vd), torch.float32
+    )
+    tensor("cache.ple_conv", cache.ple_conv, (len(c.ple_layers), *batch, ref.CONV_RING, hc))
+    tensor("cache.tokens", cache.tokens, (*batch, length), torch.long)
 
 
-def check_model(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache) -> None:
+def check_model(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, sequences=1) -> None:
     """Validate the runtime device and operands once, before allocating decode stages."""
     check_device(weights.embed.device)
-    check_geometry(weights, cache)
+    check_geometry(weights, cache, sequences=sequences)

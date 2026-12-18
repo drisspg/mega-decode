@@ -41,11 +41,15 @@ def test_declared_unembed_preserves_close_logits(tmp_path):
         assert ref.logits_of(weights, hidden).argmax().item() == winner
 
 
-@pytest.mark.parametrize("ctas", [132, 152])
-@pytest.mark.parametrize("tokens", [4, 8])
+@pytest.mark.parametrize(
+    "ctas,tokens,sequences",
+    [(ctas, tokens, 1) for ctas in (132, 152) for tokens in (4, 8)]
+    + [(48, 2, 2), (48, 3, 3), (48, 4, 4), (152, 2, 2), (152, 4, 4)]
+    + [(48, 4, 2), (152, 4, 2), (152, 8, 2), (152, 8, 4)],
+)
 @pytest.mark.parametrize("messages", [False, True], ids=["plain", "gated"])
 @pytest.mark.parametrize("full", [False, True], ids=["sliding", "full"])
-def test_block_visit_attention_table_can_drain(ctas, tokens, messages, full):
+def test_block_visit_attention_table_can_drain(ctas, tokens, sequences, messages, full):
     """Preserve every tile and never strand its producer behind a waiting consumer."""
     from mega_decode.inkling.attn_half import ATTN, OPROJ, QKV
     from mega_decode.inkling.megakernel import (
@@ -54,10 +58,11 @@ def test_block_visit_attention_table_can_drain(ctas, tokens, messages, full):
     )
 
     op = visit_kernel_for(
-        CONFIG, full, messages, "nvfp4", tokens=tokens, tcgen05=True, max_ctas=ctas,
-        smem_bytes=SMEM_BYTES,
+        CONFIG, full, messages, "nvfp4", tokens=tokens, sequences=sequences,
+        tcgen05=ctas != 48, max_ctas=ctas, smem_bytes=99 * 1024 if ctas == 48 else SMEM_BYTES,
     )  # fmt: skip
     table = build_visit_table(op, ctas).tolist()
+    heads = CONFIG.num_kv_heads * sequences
     packets = Counter()
     for c in range(ctas):
         work = [r[:3] for r in table[c::ctas] if r[0] in (QKV, ATTN, OPROJ)]
@@ -66,11 +71,17 @@ def test_block_visit_attention_table_can_drain(ctas, tokens, messages, full):
         # A merge cannot wait for a GATE still queued locally, and ATTN/OPROJ reuse the
         # projection input buffer.
         assert kinds == sorted(kinds)
-        if ctas >= op.kv_heads * op.splits:
+        if ctas >= heads * op.splits:
             assert kinds.count(ATTN) <= 1  # Distributed merge polls other CTAs' splits.
         reducers = [s == op.o_splits - 1 for k, _, s in work if k == OPROJ]
         assert reducers == sorted(reducers)  # All O partial producers can run before reducers.
     assert packets == Counter(map(tuple, op.attention_rows()))
+    assert sum(n for (kind, _, _), n in packets.items() if kind == QKV) == sum(
+        op.proj_tiles.values()
+    )
+    for head in range(heads):
+        for split in range(op.splits):
+            assert packets[ATTN, head, split] == 1
     if tokens == 8 and ctas == op.kv_heads * (op.splits + 1):
         # The measured T=8 placement is active: split-free CTAs hold each O tile 0 alone.
         free = [c for c in range(ctas) if not any(r[0] == ATTN for r in table[c::ctas])]

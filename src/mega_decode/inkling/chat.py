@@ -320,25 +320,7 @@ class MegakernelSpec(Speculative):
         return prefill_prompt(self, ids, start)
 
     def prefill_blocks(self, ids: list[int], start: int) -> torch.Tensor:
-        """Prefill causal verify blocks and return the last real row's logits.
-
-        Pad the final block as for rejected drafts: decode overwrites the padding before
-        use. Only this block needs logits; the earlier blocks just fill the two caches.
-        """
-        k = self.tokens_per_step
-        padding = -len(ids) % k
-        tokens = torch.tensor(ids + [ids[-1]] * padding, device=self.weights.embed.device)
-        positions = torch.arange(start, start + tokens.numel(), device=tokens.device)
-        last = tokens.numel() - k
-        for first in range(0, last, k):
-            block = positions[first : first + k]
-            self.drafter.commit(self.target.features(tokens[first : first + k], block[:1]), block)
-        block = positions[last:]
-        logits, features = self.target(tokens[last:], block[:1])
-        last_row = k - padding - 1
-        row = torch.arange(last_row, last_row + 1, device=tokens.device) if padding else None
-        self.drafter.commit(features, block, last=row)
-        return logits[last_row]
+        return self.target.prefill(ids, start, self.drafter)
 
 
 class MegakernelSpecBf16(MegakernelSpec):

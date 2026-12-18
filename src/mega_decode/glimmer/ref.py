@@ -232,14 +232,20 @@ def load_weights(
 
 @dataclass
 class Cache:
-    """BF16 rotated keys and raw values, [layer, absolute position, KV head, channel]."""
+    """BF16 rotated keys and raw values, [layer, (sequence), position, KV head, channel].
+
+    A batch keeps each layer compact. Prefill sees the same storage one sequence at a time.
+    """
 
     k: torch.Tensor
     v: torch.Tensor
 
     @property
     def max_len(self) -> int:
-        return self.k.shape[1]
+        return self.k.shape[-3]
+
+    def slot(self, index: int) -> "Cache":
+        return Cache(self.k[:, index], self.v[:, index])
 
     @classmethod
     def empty(
@@ -248,9 +254,17 @@ class Cache:
         max_len: int,
         *,
         device: str | torch.device,
+        sequences: int | None = None,
     ) -> "Cache":
-        shape = (config.num_hidden_layers, max_len, config.num_key_value_heads, config.head_dim)
-        return cls(*kv_pair(shape, device, axis=1, zero=False))
+        batch = () if sequences is None else (sequences,)
+        shape = (
+            config.num_hidden_layers,
+            *batch,
+            max_len,
+            config.num_key_value_heads,
+            config.head_dim,
+        )
+        return cls(*kv_pair(shape, device, axis=1 + len(batch), zero=False))
 
 
 def rms_norm(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:

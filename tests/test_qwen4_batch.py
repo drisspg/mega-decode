@@ -6,11 +6,16 @@ import pytest
 import torch
 
 from mega_decode.megakernel.device import current_device
-from mega_decode.qwen4 import ref
+from mega_decode.megakernel.sampling import GREEDY, Sampling
+from mega_decode.qwen4 import chat, ref
 from mega_decode.qwen4.batch import DecodeBatch
+from mega_decode.qwen4.mtp_kernel import MTPMegakernel
+
+from .qwen4_tiny import assert_mtp_prefix_close
+from .test_qwen4_spec_kernel import make_backends
 
 
-@pytest.mark.parametrize("width", [2, 4])
+@pytest.mark.parametrize("width", [2, 3, 4])
 @torch.no_grad()
 def test_replace_slot_during_replay(requires_qwen4_gpu, width):
     device = current_device()
@@ -34,7 +39,117 @@ def test_replace_slot_during_replay(requires_qwen4_gpu, width):
         for i in slots:
             assert torch.equal(batch.positions[i], fresh.positions[i])
             assert torch.equal(batch.tokens[i], fresh.tokens[i])
-            assert torch.equal(batch.slots[i].mixed, fresh.slots[i].mixed)
+            assert torch.equal(batch.features[i], fresh.features[i])
+
+
+@pytest.mark.parametrize("sampling", [GREEDY, Sampling(0.6, 1)])
+@torch.no_grad()
+def test_paired_mtp_unequal_rewinds_and_replacement(requires_qwen4_gpu, sampling):
+    (solo,) = make_backends(2, copies=1)
+    weights, draft = solo.weights, solo.drafter.context.weights
+    # The only draft id is the first sequence's next greedy token. This forces
+    # acceptance in one slot and rejection in the other, without patching the graph.
+    prompts = [list(range(3, 34)), [37, 52, 64]]
+    ids = torch.tensor([7, 8], device=weights.embed.device)
+    expected = []
+    for i, prompt in enumerate(prompts):
+        solo.batched_prefill(prompt, 0)
+        scores, _ = solo.target(ids, ids.new_tensor([len(prompt)]))
+        expected.append(int(scores[0].argmax()))
+    assert expected[0] != expected[1]
+    short = MTPMegakernel(draft, solo.cache.tokens, 1, draft_token_ids=(expected[0],))
+    wide = DecodeBatch(weights, 4, 64, sampling=sampling)
+    batch = DecodeBatch(weights, 2, 64, sampling=sampling, draft=short, wider=wide)
+    for i, prompt in enumerate(prompts):
+        batch.prefill(i, prompt)
+        batch.positions[i] = len(prompt)
+    batch.tokens.fill_(7)
+    batch.advance()
+    replies = batch.readout()
+    assert [len(r) for r in replies] == [2, 1]
+    assert [r[0] for r in replies] == expected
+    assert batch.positions.tolist() == [33, 4]
+    assert batch.tokens.tolist() == [r[-1] for r in replies]
+
+    # Refill only the second slot. Rebuild the first sequence independently and
+    # compare its next committed tokens to the uninterrupted captured graph.
+    batch.prefill(1, [99, 33, 27, 15])
+    batch.positions[1] = 4
+    batch.tokens[1] = 42
+    batch.epochs.remaining = batch.drafter.epochs.remaining = 0
+    batch.advance()
+    solo.batched_prefill(prompts[0], 0)
+    block = ids.new_tensor([7, expected[0]])
+    solo.target(block, ids.new_tensor([31]))
+    block[0] = replies[0][-1]
+    scores, _ = solo.target(block, ids.new_tensor([33]))
+    got = batch.readout()[0]
+    assert got == scores.argmax(-1).tolist()[: len(got)]
+
+    # A third arrival promotes the batch without copying or replaying live history.
+    before = batch.positions.tolist()
+    block[0] = got[-1]
+    expected, _ = solo.target(block, ids.new_tensor([before[0]]))
+    wide.prefill(2, [13, 11, 19, 103])
+    wide.positions[2] = 4
+    wide.tokens[2] = 5
+    wide.advance()
+    assert wide.positions.tolist() == [before[0] + 1, before[1] + 1, 5, 1]
+    assert wide.tokens[0] == expected[0].argmax()
+
+
+@torch.no_grad()
+def test_paired_mtp_draft_state_matches_isolated_histories(requires_qwen4_gpu, monkeypatch):
+    first, second, replacement = make_backends(2, copies=3, draft_token_ids=(51, 17, 43, 9, 35))
+    sampling = Sampling(1.0)
+    device = first.weights.embed.device
+    # The small shortlist makes each proposal much more likely under q than p.
+    # Control only the acceptance uniforms: keep the first draft, reject the second.
+    draws = torch.tensor([0.0, 0.99], device=device).view(2, 1, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "rand_like", lambda _: draws)
+        batch = DecodeBatch(first.weights, 2, 64, sampling=sampling, draft=first.drafter)
+
+    def feed(i: int, solo: chat.MegakernelSpec, prompt: list[int]) -> None:
+        solo.batched_prefill(prompt, 0)
+        batch.tokens[i] = batch.prefill(i, prompt).argmax()
+        batch.positions[i] = len(prompt)
+
+    def check_step(neighbor: chat.MegakernelSpec) -> None:
+        starts = batch.positions.tolist()
+        anchors = batch.tokens.tolist()
+        batch.advance()
+        replies = batch.readout()
+        assert [len(row) for row in replies] == [2, 1]
+        expected = []
+        for i, solo in enumerate((first, neighbor)):
+            # Re-prefilling generated tokens changes rounding. Teacher-force the same
+            # decode blocks, but commit only real rows (the second input can be padding).
+            reply = replies[i]
+            block = batch.tokens.new_tensor([anchors[i], reply[0]])
+            pos = block.new_tensor([starts[i]])
+            _, features = solo.target(block, pos)
+            count = len(reply)
+            oracle = solo.drafter.context
+            oracle.commit(features[:count], pos + solo.target.offsets[:count])
+            assert_mtp_prefix_close(batch.drafter.contexts[i], oracle, starts[i] + count)
+            _, q = solo.drafter.sample(block.new_tensor([reply[-1]]), pos + count, sampling)
+            expected.append(q)
+        _, actual = batch.drafter.propose(batch.tokens, batch.positions, sampling)
+        # The batched projections and solo GEMV round differently. Allow two BF16
+        # epsilons of relative probability error, keeping off-shortlist mass exactly zero.
+        torch.testing.assert_close(
+            actual, torch.stack(expected), atol=0, rtol=2 * torch.finfo(torch.bfloat16).eps
+        )
+
+    with torch.random.fork_rng(devices=[device]):
+        torch.cuda.manual_seed(17)
+        feed(0, first, list(range(7)))
+        feed(1, second, [37, 52, 64])
+        check_step(second)  # The first slot completes a group of four MTP pairs.
+        check_step(second)  # The second completes one by overwriting a rejected pair.
+        feed(1, replacement, [99, 33, 27, 15])
+        check_step(replacement)
 
 
 def test_mlp_route_limit(requires_qwen4_gpu):

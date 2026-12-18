@@ -3,6 +3,7 @@
 import pytest
 import torch
 
+from mega_decode.megakernel.device import capture_graph, current_device
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.tma_gdn import BlockGdnHalf
 
@@ -54,3 +55,54 @@ def test_two_layers_share_tma_workspace_across_rewind(tokens, checked):
             rows = (out, conv[idx % ref.CONV_RING], state[idx % ref.STATE_RING])
             for actual, eager, promoted in zip(rows, low, high):
                 check_rows(actual, eager, promoted)
+
+
+@pytest.mark.parametrize("sequences,steps", [(2, 1), (3, 1), (4, 1), (2, 2)])
+@torch.inference_mode()
+def test_independent_recurrences_and_rewind(sequences, steps):
+    device = current_device()
+    rows = sequences * steps
+    layer = ref.random_weights(CONFIG, seed=501, device=device).layers[0]
+    hc, w = layer.attn_hc, layer.mixer
+    half = BlockGdnHalf(CONFIG, rows, device=device, sequences=sequences)
+    solo = BlockGdnHalf(CONFIG, 2, device=device)
+    rng = torch.Generator(device=device).manual_seed(7)
+    h = w.qkv.new_empty(rows, CONFIG.hc_size)
+    out = torch.empty_like(h)
+    pos = torch.zeros(sequences, device=device, dtype=torch.int32)
+    conv = h.new_zeros(sequences, ref.CONV_RING, CONFIG.linear_conv_dim)
+    state = h.new_zeros(
+        sequences,
+        ref.STATE_RING,
+        CONFIG.linear_v_heads,
+        CONFIG.linear_k_dim,
+        CONFIG.linear_v_dim,
+        dtype=torch.float32,
+    )
+
+    def run():
+        half(hc, w, conv, state, h, pos, out)
+
+    h.zero_()
+    graph, _ = capture_graph(device, run, run)
+    conv.normal_(generator=rng)
+    state.normal_(generator=rng)
+    conv[0].fill_(torch.nan)
+    state[0].fill_(torch.nan)
+    # The second sequence crosses both rings, then reuses its slot. A two-row
+    # verifier may accept a different number of rows in each sequence.
+    for starts in ((0, 31, 1, 15), (1, 31 + steps, 2, 16), (2, 0, 3, 17)):
+        pos.copy_(pos.new_tensor(starts[:sequences]))
+        h.normal_(generator=rng)
+        expected_conv, expected_state = conv.clone(), state.clone()
+        graph.replay()
+        for i, start in enumerate(starts[:sequences]):
+            x = h[i * steps : (i + 1) * steps]
+            if steps == 1:
+                x = x.repeat(2, 1)
+            y = torch.empty_like(x)
+            solo(hc, w, expected_conv[i], expected_state[i], x, pos[i : i + 1], y)
+            assert torch.equal(out[i * steps : (i + 1) * steps], y[:steps])
+            for ring, expected in ((conv, expected_conv), (state, expected_state)):
+                idx = torch.arange(start, start + steps, device=device) % ring.shape[1]
+                assert torch.equal(ring[i, idx], expected[i, idx])

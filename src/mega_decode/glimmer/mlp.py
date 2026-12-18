@@ -187,7 +187,8 @@ def compile_projection(op: WarpSpecialized, gpu_arch: str):
 class CommitContext:
     """Project the verifier's [tokens, taps, hidden] into reusable normalized BF16 rows."""
 
-    def __init__(self, encoder, tokens: int):
+    def __init__(self, encoder, tokens: int, *, sequences: int = 1):
+        rows = sequences * tokens
         self.weight = encoder.fc.weight
         self.norm = encoder.output_norm_enc.weight
         h, k = self.weight.shape
@@ -197,7 +198,7 @@ class CommitContext:
         hw = hardware(device)
         self.gpu_arch = hw.gpu_arch
         self.ctas = hw.sms
-        if hw.b200_class and (tokens, h, k) == (16, 6656, 33280):
+        if hw.b200_class and (sequences, tokens, h, k) == (1, 16, 6656, 33280):
             from .draft_sm100 import ContextKernel
 
             self.op = ContextKernel.get_or_build(
@@ -207,14 +208,14 @@ class CommitContext:
             self.op = Projection.get_or_build(
                 h,
                 k,
-                (tokens + MMA_N - 1) // MMA_N,
+                (rows + MMA_N - 1) // MMA_N,
                 False,
                 2,
                 encoder.output_norm_enc.variance_epsilon,
                 **STRICT_CHECKS,
             )
         self.state = torch.zeros(1, device=device, dtype=torch.int32)
-        self.out = self.weight.new_empty((tokens, h))
+        self.out = self.weight.new_empty((rows, h))
 
     def kernels(self):
         return [(compile_projection, self.op, self.gpu_arch)]

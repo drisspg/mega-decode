@@ -1,9 +1,9 @@
-"""One Gated DeltaNet half over a speculative block, on the batched TMA/HC shell.
+"""One Gated DeltaNet half over equal-length sequences on the batched TMA/HC shell.
 
-Each projection tile streams one 32×K weight tile against all tokens. QKV tiles fetch the
-old convolution taps before the multiply, then exchange the new samples within each channel.
-One CTA owns a value head: it prepares every token in shared memory, walks the recurrence in
-token order (checkpointing every row for rejection), and normalizes its BF16 readouts. Output
+Each projection tile streams one 32×K weight tile against all rows. A row is (sequence,
+step) in sequence-major order. Convolution taps come from that sequence's ring or earlier
+steps of the same sequence. One CTA owns each (sequence, value head), walks its recurrence
+in order (checkpointing every row for rejection), and normalizes its BF16 readouts. Output
 tiles project the gated heads and inject the original streams.
 
 Projections and gated readouts cross CTAs as (value, epoch) words. No CTA reads another's
@@ -32,6 +32,7 @@ from mega_decode.megakernel.regmath import (
 )
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.megakernel.tagged import fetch, publish
+from mega_decode.qwen4 import ref
 from mega_decode.qwen4 import tma_block_common as bc
 from mega_decode.qwen4.gdn_half import (
     CHANNELS,
@@ -96,12 +97,12 @@ def gated_value(value, inv_rms, weight, gate):
 class TmaGdnKernel(bc.TmaBlockKernel):
     body_names = GdnRows.body_names
 
-    def __init__(self, tokens: int, hidden: int, rank: int, eps: float, stages: int):
-        super().__init__(tokens, hidden, rank, eps, stages, aux_width=VALUES)
+    def __init__(self, tokens: int, hidden: int, rank: int, eps: float, stages: int, sequences=1):
+        super().__init__(tokens, hidden, rank, eps, stages, aux_width=VALUES, sequences=sequences)
         self.nbody_flags = 0
 
     def get_name(self):
-        return f"qwen4_tma_gdn_t{self.tokens}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
+        return f"qwen4_tma_gdn_t{self.tokens}{self.sequence_key}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
 
     def body_matrices(self, body):
         return body[:5]
@@ -122,15 +123,15 @@ class TmaGdnKernel(bc.TmaBlockKernel):
             f(BFloat16, (V_HEADS,)),
             f(BFloat16, (V_HEADS,)),
             f(BFloat16, (DIM,)),
-            f(BFloat16, (32, CHANNELS)),
-            f(Float32, (16, V_HEADS, DIM, DIM)),
-            f(Int32, (1,), assumed_align=4),
+            f(BFloat16, (*self.cache_prefix, ref.CONV_RING, CHANNELS)),
+            f(Float32, (*self.cache_prefix, ref.STATE_RING, V_HEADS, DIM, DIM)),
+            f(Int32, (self.sequences,), assumed_align=4),
         )
 
     def body_rows(self):
         return (
             [[PROJ, tile, m] for m in (A, B, QKV, Z) for tile in range(PROJ_ROWS[m] // ROWS)]
-            + [[STATE, head, 0] for head in range(V_HEADS)]
+            + [[STATE, head, seq] for seq in range(self.sequences) for head in range(V_HEADS)]
             + [[OUT, tile, 0] for tile in range(self.hidden // ROWS)]
         )
 
@@ -147,10 +148,10 @@ class TmaGdnKernel(bc.TmaBlockKernel):
         return w, count
 
     @cute.jit
-    def prepare_head(self, p, a, head, me):
+    def prepare_head(self, p, a, head, first, me):
         """Two warps per token: one normalizes Q/K, the other prepares V and the gates."""
-        t = me.warp // 2
-        if t < self.tokens:
+        if me.warp // 2 < self.steps:
+            t = first + me.warp // 2
             if me.warp % 2 == 0:
                 qbase = t * CHANNELS + head // (V_HEADS // K_HEADS) * DIM
                 inputs = cute.make_rmem_tensor(2 * PER_LANE, Float32)
@@ -194,9 +195,9 @@ class TmaGdnKernel(bc.TmaBlockKernel):
         self.sync.sync()
 
     @cute.jit
-    def normalize_head(self, p, a, head, me):
-        t = me.warp
-        if t < self.tokens:
+    def normalize_head(self, p, a, head, first, me):
+        if me.warp < self.steps:
+            t = first + me.warp
             vals = cute.make_rmem_tensor(PER_LANE, Float32)
             squares = Float32(0)
             for r in cutlass.range_constexpr(PER_LANE):
@@ -211,12 +212,16 @@ class TmaGdnKernel(bc.TmaBlockKernel):
         self.sync.sync()
 
     @cute.jit
-    def head(self, p, head, me):
+    def head(self, p, head, seq, me):
         k_lanes = 32 // GROUPS
         klane = me.lane // GROUPS
         col = me.warp * STATE_COLS + me.lane % GROUPS * VEC
-        start = p.pos[0]
-        slots = p.state_ring.shape[0]
+        if cutlass.const_expr(self.sequences == 1):
+            ring, start, first = p.state_ring, p.pos[0], 0
+        else:
+            ring = p.state_ring[seq, None, None, None, None]
+            start, first = p.pos[seq], seq * self.steps
+        slots = ring.shape[0]
         # Each lane carries VEC adjacent V columns over its K rows for the entire block.
         state = cute.make_rmem_tensor((VEC, PER_LANE, GROUPS), Float32)
         state.fill(0.0)
@@ -224,15 +229,16 @@ class TmaGdnKernel(bc.TmaBlockKernel):
             for g in cutlass.range_constexpr(GROUPS):
                 for r in cutlass.range_constexpr(PER_LANE):
                     ki = r * 32 + g * k_lanes + klane
-                    row = p.state_ring[(start - 1) % slots, head, ki, None]
+                    row = ring[(start - 1) % slots, head, ki, None]
                     state[None, r, g].store(load_tile(row, col // VEC, VEC).load())
         # A holds at least VALUES BF16s per token and has no live GEMV input in a STATE row.
         a = cute.make_tensor(
             cute.recast_ptr(p.a.iterator, dtype=Float32),
             cute.make_layout((self.tokens, PREP_WIDTH), stride=(PREP_WIDTH, 1)),
         )
-        self.prepare_head(p, a, head, me)
-        for t in cutlass.range(self.tokens, unroll=1):
+        self.prepare_head(p, a, head, first, me)
+        for step in cutlass.range(self.steps, unroll=1):
+            t = first + step
             q = cute.make_rmem_tensor((PER_LANE, GROUPS), Float32)
             k = cute.make_rmem_tensor_like(q)
             for g in cutlass.range_constexpr(GROUPS):
@@ -256,7 +262,7 @@ class TmaGdnKernel(bc.TmaBlockKernel):
             for g in cutlass.range_constexpr(GROUPS):
                 for r in cutlass.range_constexpr(PER_LANE):
                     ki = r * 32 + g * k_lanes + klane
-                    row = p.state_ring[(start + t) % slots, head, ki, None]
+                    row = ring[(start + step) % slots, head, ki, None]
                     new = rounded_madd(state[None, r, g], delta, k[r, g])
                     store_vec(row, col, new, VEC)
                     state[None, r, g].store(new.load())
@@ -266,20 +272,52 @@ class TmaGdnKernel(bc.TmaBlockKernel):
                 for j in cutlass.range_constexpr(VEC):
                     a[t, RAW + col + j] = Float32(BFloat16(out[j]))
         self.sync.sync()
-        self.normalize_head(p, a, head, me)
+        self.normalize_head(p, a, head, first, me)
+
+    @cute.jit
+    def sequence_conv(self, p, t, col, dot, lane):
+        """Only a preceding step in the same sequence can supply an in-block tap."""
+        current = BFloat16(dot)
+        previous = Float32(0)
+        if cutlass.const_expr(self.steps == 2):
+            # Two steps by two sequences is the only multi-step batch within four rows.
+            previous = cute.arch.shuffle_sync(Float32(current), lane ^ 1)
+        y = BFloat16(0)
+        if t < self.tokens:
+            seq, step = t // self.steps, t % self.steps
+            now = p.pos[seq] + step
+            ring = p.conv_ring[seq, None, None]
+            acc = Float32(0)
+            for tap in cutlass.range_constexpr(3):
+                lag = 3 - tap
+                if step >= lag:
+                    acc += previous * Float32(p.conv_weights[col, tap])
+                elif now >= lag:
+                    acc += Float32(ring[(now - lag) % ref.CONV_RING, col]) * Float32(
+                        p.conv_weights[col, tap]
+                    )
+            ring[now % ref.CONV_RING, col] = current
+            y = conv_finish(acc, Float32(current), Float32(p.conv_weights[col, 3]))
+        return y
 
     @cute.jit
     def compute_body(self, p, w, op, tile, b, count, me):
         col = tile * ROWS + me.tid // MMA_N
         t = me.tid % MMA_N
         if op == PROJ:
-            start = p.pos[0]
-            prev, weight = Float32(0), Float32(0)
-            if b == QKV:
-                prev, weight = conv_taps(p, start, col, me.lane)
+            start, prev, weight = Int32(0), Float32(0), Float32(0)
+            if cutlass.const_expr(self.sequences == 1):
+                start = p.pos[0]
+                if b == QKV:
+                    prev, weight = conv_taps(p, start, col, me.lane)
             v, w = self.multiply(p, w, p.x, self.hidden // TILE_K, me)
             if b == QKV:
-                y = block_conv(p.conv_ring, prev, weight, start, col, t, me.lane, v, self.tokens)
+                if cutlass.const_expr(self.sequences == 1):
+                    y = block_conv(
+                        p.conv_ring, prev, weight, start, col, t, me.lane, v, self.tokens
+                    )
+                else:
+                    y = self.sequence_conv(p, t, col, v, me.lane)
                 if t < self.tokens:
                     publish(p.qkv, t * CHANNELS + col, y, p.epoch)
             elif t < self.tokens:
@@ -290,7 +328,7 @@ class TmaGdnKernel(bc.TmaBlockKernel):
                 else:
                     publish(p.bb, t * V_HEADS + col, BFloat16(v), p.epoch)
         elif op == STATE:
-            self.head(p, tile, me)
+            self.head(p, tile, b, me)
         elif op == OUT:
             for j in cutlass.range_constexpr(self.tokens * VALUES // (8 * COMPUTE_THREADS)):
                 idx = me.tid + j * COMPUTE_THREADS
@@ -309,7 +347,16 @@ class TmaGdnKernel(bc.TmaBlockKernel):
 class BlockGdnHalf:
     """One stream's TMA GDN block half. Keeps every intermediate conv and recurrent row."""
 
-    def __init__(self, config, tokens: int, *, device: torch.device, checked=False, leased=False):
+    def __init__(
+        self,
+        config,
+        tokens: int,
+        *,
+        device: torch.device,
+        checked=False,
+        leased=False,
+        sequences=1,
+    ):
         if (
             config.linear_k_heads,
             config.linear_v_heads,
@@ -336,6 +383,7 @@ class BlockGdnHalf:
             config.hc_lowrank,
             config.rms_eps,
             bc.block_stages(device, bc.input_bytes(tokens, config.hidden_size, VALUES)),
+            sequences=sequences,
             checked=checked,
             **STRICT_CHECKS,
         )

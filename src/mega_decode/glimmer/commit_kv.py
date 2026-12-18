@@ -71,8 +71,45 @@ def _commit_kv(
         tl.store(dst + 64, hi * c + lo * s, t[:, None] < tokens)
 
 
+@triton.jit(do_not_specialize=["tokens", "capacity"])
+def _commit_kv_batch(
+    Context,
+    Positions,
+    Projections,
+    Norms,
+    Freq,
+    Keys,
+    Values,
+    tokens,
+    capacity,
+    position_stride,
+    H: tl.constexpr,
+    NKV: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    # Local positions drive RoPE. Offset only the storage base and the layer stride.
+    slot = tl.program_id(2)
+    row = slot * tokens
+    base = slot * capacity * (NKV * 128)
+    _commit_kv(
+        Context + row * H,
+        Positions + row * position_stride,
+        Projections,
+        Norms,
+        Freq,
+        Keys + base,
+        Values + base,
+        tokens,
+        capacity * tl.num_programs(2),
+        position_stride,
+        H,
+        NKV,
+        EPS,
+    )
+
+
 class CommitKV:
-    """Project the shared, normalized BF16 context into a position-indexed draft cache."""
+    """Project ``tokens`` normalized BF16 context rows per sequence into its draft cache."""
 
     def __init__(self, model: MuseGlimmerAssistantModel, cache: ref.Cache, tokens: int):
         config = model.config
@@ -85,6 +122,7 @@ class CommitKV:
         if config.rope_parameters["rope_type"] != "default":
             raise ValueError("DFlash commit requires default RoPE")
         self.cache, self.tokens = cache, tokens
+        self.sequences = cache.k.shape[1] if cache.k.ndim == 5 else 1
         # Only 80 CTAs for the full assistant: use the spare shared memory to
         # keep six K slices in flight on a B200-class GPU (221,200 bytes per CTA).
         full = (tokens, self.h, self.nkv, config.num_hidden_layers) == (16, 6656, 8, 5)
@@ -102,21 +140,23 @@ class CommitKV:
 
     def __call__(self, context: torch.Tensor, positions: torch.Tensor) -> None:
         """Write all rows, including rejected ones, at distinct in-bounds positions."""
+        rows = self.sequences * self.tokens
         if (
-            context.shape != (self.tokens, self.h)
+            context.shape != (rows, self.h)
             or context.dtype != torch.bfloat16
             or not context.is_contiguous()
             or context.device != self.cache.k.device
         ):
-            raise ValueError(f"expected contiguous BF16 context [{self.tokens}, {self.h}]")
+            raise ValueError(f"expected contiguous BF16 context [{rows}, {self.h}]")
         if (
-            positions.shape != (self.tokens,)
+            positions.shape != (rows,)
             or positions.dtype != torch.long
             or positions.device != context.device
         ):
-            raise ValueError(f"expected device int64 positions [{self.tokens}]")
+            raise ValueError(f"expected device int64 positions [{rows}]")
+        kernel = _commit_kv_batch if self.sequences > 1 else _commit_kv
         with torch.cuda.device(context.device):
-            _commit_kv[(self.nkv, len(self.projections))](
+            kernel[(self.nkv, len(self.projections), self.sequences)](
                 context,
                 positions,
                 self.projections,

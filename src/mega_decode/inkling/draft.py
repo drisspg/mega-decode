@@ -15,6 +15,8 @@ partials. Drafts only move the verify's acceptance, so they need not match the t
 bit for bit (``tests/test_inkling_draft_kernel.py`` checks each stage within rounding).
 """
 
+from copy import copy
+
 import torch
 
 from mega_decode.inkling.draft_backbone_kernel import (
@@ -88,17 +90,13 @@ class DSparkMegakernel:
         self.num_drafts = c.checked_drafts(num_drafts)
         hw = hardware(device)
         self.gpu_arch = hw.gpu_arch
-        max_len = -(-max_len // BLOCK) * BLOCK  # the backbone reads 64-position KV blocks
-        self.weights, self.config, self.max_len = weights, c, max_len
+        self.weights, self.config = weights, c
         self.taps = len(c.target_visits)
         layers = weights.layers
-        self.cache = DSparkCache.empty(c, max_len, device=device)
         self.wkv = torch.cat([torch.cat([w.wk_ctx, w.wv_ctx]) for w in layers])
         self.alpha = weights.fuse_alpha.contiguous()
         self.dflare = torch.stack([w.dflare_norm for w in layers])
         self.k_norm_ctx = torch.stack([w.k_norm_ctx for w in layers])
-        self.rope = rope_table(c, max_len, device)
-        self.f_rnn = torch.zeros(c.hidden_size, device=device, dtype=torch.bfloat16)
         ctx = DraftCtxKernel.get_or_build(
             hidden=c.hidden_size,
             layers=c.num_layers,
@@ -107,7 +105,6 @@ class DSparkMegakernel:
             smem_bytes=hw.smem_bytes,
             rms_eps=c.rms_eps,
         )
-        self.ctx = Launch(ctx, draft_table, device, trace)
         # The block's layers: [wq; wk; wv], wo, gate/up interleaved by 16 rows, w_down.
         self.wqkv = torch.cat([torch.cat([w.wq, w.wk, w.wv]) for w in layers])
         self.wo = torch.cat([w.wo for w in layers])
@@ -133,7 +130,6 @@ class DSparkMegakernel:
             window=c.sliding_window,
             qkv_splits=qkv_splits_for(c.hidden_size),
         )
-        self.backbone = Launch(backbone, draft_table, device, trace)
         vocab = weights.lm_head.shape[0]
         head = DraftHeadKernel.get_or_build(
             hidden=c.hidden_size,
@@ -144,12 +140,62 @@ class DSparkMegakernel:
             smem_bytes=hw.smem_bytes,
             slots=-(-vocab // ROWS // hw.sms),
         )
-        self.head = Launch(head, draft_table, device, trace)
-        # The mask rows' final states (row TOKENS - 1 stays zero) and the drafts.
-        self.hidden = torch.zeros(TOKENS, c.hidden_size, device=device, dtype=torch.bfloat16)
-        self.drafts = torch.zeros(self.num_drafts, device=device, dtype=torch.int64)
+        self._allocate(max_len, ctx, backbone, head, trace)
+        self.rope = rope_table(c, self.max_len, device)
         # commit's default ``last`` for each row count, made before any capture.
         self.last_rows = torch.arange(TOKENS, device=device).view(TOKENS, 1)
+
+    def _allocate(
+        self,
+        max_len: int,
+        ctx: DraftCtxKernel,
+        backbone: DraftBackboneKernel,
+        head: DraftHeadKernel,
+        trace: str | None = None,
+        slot: tuple[DSparkCache, torch.Tensor] | None = None,
+    ) -> None:
+        """Allocate mutable state; a paired slot views its backbone's cache and output."""
+        c, device = self.config, self.weights.lm_head.device
+        self.max_len = -(-max_len // BLOCK) * BLOCK  # backbone reads whole KV blocks
+        self.ctx = Launch(ctx, draft_table, device, trace)
+        self.head = Launch(head, draft_table, device, trace)
+        self.f_rnn = torch.zeros(c.hidden_size, device=device, dtype=torch.bfloat16)
+        self.drafts = torch.zeros(self.num_drafts, device=device, dtype=torch.int64)
+        self._backbone_op = backbone
+        if slot is None:
+            self.cache = DSparkCache.empty(c, self.max_len, device=device)
+            self.hidden = torch.zeros(TOKENS, c.hidden_size, device=device, dtype=torch.bfloat16)
+            self._backbone = Launch(backbone, draft_table, device, trace)
+        else:
+            self.cache, self.hidden = slot
+            self._backbone = None
+
+    @property
+    def backbone(self) -> Launch:
+        # A paired slot needs no private tagged scratch unless run separately.
+        if self._backbone is None:
+            self._backbone = Launch(self._backbone_op, draft_table, self.hidden.device)
+        return self._backbone
+
+    def fork(
+        self,
+        max_len: int,
+        *,
+        num_drafts: int | None = None,
+        _slot: tuple[DSparkCache, torch.Tensor] | None = None,
+    ) -> "DSparkMegakernel":
+        """A fresh draft history sharing the checkpoint and the packed launch weights."""
+        other = copy(self)
+        head = self.head.op
+        if num_drafts is not None and num_drafts != self.num_drafts:
+            other.num_drafts = self.config.checked_drafts(num_drafts)
+            head = head.with_settings(drafts=other.num_drafts)
+        other._allocate(max_len, self.ctx.op, self._backbone_op, head, slot=_slot)
+        if other.max_len > self.max_len:
+            other.rope = rope_table(self.config, other.max_len, self.rope.device)
+        else:
+            other.rope = self.rope[: other.max_len]
+        return other
 
     def kernels(self) -> list[tuple]:
         """The compile calls ``(compile_fn, kernel, gpu_arch)`` of the three draft launches
@@ -200,14 +246,24 @@ class DSparkMegakernel:
     def block_states(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """The mask rows' final normalized states of the block of the one-element int64 device
         ``anchor`` at the one-element int64 device ``pos``, in ``hidden`` (rows 0 .. 6)."""
-        launch = self.backbone
+        self._block_states(self.backbone, self.cache, self.hidden, anchor, pos)
+        return self.hidden
+
+    def _block_states(
+        self,
+        launch: Launch,
+        cache: DSparkCache,
+        hidden: torch.Tensor,
+        anchor: torch.Tensor,
+        pos: torch.Tensor,
+    ) -> None:
         compile_draft_backbone_kernel(launch.op, self.gpu_arch)(
             self.wqkv,
             self.wo,
             self.wgu,
             self.wd,
-            self.cache.k.view(-1, self.config.head_dim),
-            self.cache.v.view(-1, self.config.head_dim),
+            cache.k.view(-1, self.config.head_dim),
+            cache.v.view(-1, self.config.head_dim),
             self.weights.embed,
             self.weights.embed_norm,
             self.weights.mask_embed,
@@ -217,12 +273,11 @@ class DSparkMegakernel:
             self.k_norm,
             self.weights.norm,
             self.rope,
-            anchor.reshape(1),
-            pos.reshape(1),
-            self.hidden,
+            anchor.reshape(launch.op.blocks),
+            pos.reshape(launch.op.blocks),
+            hidden,
             *launch.kernel_args(),
         )
-        return self.hidden
 
     def markov(self, anchor: torch.Tensor) -> torch.Tensor:
         """Greedy drafts (num_drafts,) int64 (a buffer the next call overwrites) from the mask
@@ -259,7 +314,13 @@ class DSparkMegakernel:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # The fused greedy head returns only argmaxes. Reuse the backbone's mask states
         # (already stripped of the anchor) with the torch head for rejection sampling.
-        hidden = self.block_states(anchor, pos)[: self.num_drafts]
+        self.block_states(anchor, pos)
+        return self.sample_markov(anchor, sampling)
+
+    def sample_markov(
+        self, anchor: torch.Tensor, sampling: Sampling
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        hidden = self.hidden[: self.num_drafts]
         drafts, probabilities = markov_proposal(self.weights, self.f_rnn, hidden, anchor, sampling)
         return drafts, torch.stack(probabilities)
 
@@ -277,3 +338,25 @@ class DSparkMegakernel:
         device tensor, so the step is CUDA-graph capturable."""
         self.commit(features, positions, last)
         return self.propose(anchor, pos)
+
+
+class PairedBackbone:
+    """One backbone launch over two contiguous but independently committed histories."""
+
+    def __init__(self, draft: DSparkMegakernel, max_len: int, num_drafts: int):
+        op = draft._backbone_op.with_settings(blocks=2)
+        device = draft.hidden.device
+        self.launch = Launch(op, draft_table, device)
+        self.cache = DSparkCache.empty(
+            draft.config, -(-max_len // BLOCK) * BLOCK, device=device, blocks=2
+        )
+        self.hidden = draft.hidden.new_zeros((2 * TOKENS, draft.config.hidden_size))
+        self.slots = []
+        for k, v, hidden in zip(
+            self.cache.k.chunk(2), self.cache.v.chunk(2), self.hidden.chunk(2), strict=True
+        ):
+            slot = draft.fork(max_len, num_drafts=num_drafts, _slot=(DSparkCache(k, v), hidden))
+            self.slots.append(slot)
+
+    def __call__(self, anchors: torch.Tensor, positions: torch.Tensor) -> None:
+        self.slots[0]._block_states(self.launch, self.cache, self.hidden, anchors, positions)

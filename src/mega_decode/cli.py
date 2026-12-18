@@ -13,7 +13,7 @@ import subprocess
 import sys
 from contextlib import nullcontext, redirect_stderr
 from functools import partial
-from http.server import HTTPServer
+from http.server import HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
@@ -22,6 +22,7 @@ import typer
 
 from .inkling.chat import parse_effort
 from .megakernel.paging import paged_kv
+from .megakernel.serve import make_handler
 from .runtime import Backend, Model, Precision, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
@@ -31,11 +32,13 @@ PagedKV = Annotated[
     bool,
     typer.Option("--paged-kv", help="Experimentally remap CUDA KV pages between conversations."),
 ]
+BatchSize = Annotated[
+    int | None,
+    typer.Option(help="Set concurrent decode slots. Pi batches automatically by default."),
+]
 Sessions = Annotated[
     int | None,
-    typer.Option(
-        min=1, help="Limit resident conversations. Pi defaults to the GPU memory budget."
-    ),
+    typer.Option(min=1, help="Use serial decode with up to this many resident conversations."),
 ]
 MaxLen = Annotated[int | None, typer.Option(help="Cache capacity in tokens.")]
 VerifyTokens = Annotated[
@@ -185,9 +188,32 @@ def chat(
     selected.chat(max_tokens)
 
 
+class BatchHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address: tuple[str, int], selected: Profile):
+        server, scheduler = selected.batch_server()
+        self.scheduler = None  # TCPServer also calls server_close if binding fails.
+        try:
+            super().__init__(address, make_handler(server, scheduler=scheduler))
+        except BaseException:
+            scheduler.close()
+            raise
+        self.scheduler = scheduler
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.scheduler is not None:
+            self.scheduler.close()
+            self.scheduler = None
+
+
 def endpoint(
     selected: Profile, port: int, sessions: int | None = 1, paged: bool = False
 ) -> HTTPServer:
+    auto = sessions is None and not paged and selected.settings.backend == "megakernel-spec"
+    if selected.batch_size is not None or auto:
+        if sessions not in (None, 1) or paged:
+            raise typer.BadParameter("--batch-size cannot use multiple --sessions or --paged-kv")
+        return BatchHTTPServer(("127.0.0.1", port), selected)
     if paged and sessions == 1:
         raise typer.BadParameter("--paged-kv needs multiple sessions; use --sessions 2 or more")
     with paged_kv(selected.device) if paged else nullcontext():
@@ -204,9 +230,12 @@ def serve(
     thinking: Thinking = None,
     sessions: Sessions = 1,
     paged: PagedKV = False,
+    batch_size: BatchSize = None,
 ):
-    """Serve requests serially on loopback. Requests cannot override the startup sampling options."""
-    selected = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
+    """Serve on loopback. Requests cannot override the startup sampling options."""
+    selected = ctx.obj(
+        max_len=max_len, verify_tokens=verify_tokens, thinking=thinking, batch_size=batch_size
+    )
     with endpoint(selected, port, sessions, paged) as httpd:
         url = f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions"
         typer.echo(f"Listening on {url}", err=True)
@@ -414,11 +443,14 @@ def pi(
     thinking: Thinking = None,
     sessions: Sessions = None,
     paged: PagedKV = False,
+    batch_size: BatchSize = None,
 ):
     """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""
     if thinking is None and ctx.parent.params["model"] == "qwen4":
         thinking = True
-    selected: Profile = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
+    selected: Profile = ctx.obj(
+        max_len=max_len, verify_tokens=verify_tokens, thinking=thinking, batch_size=batch_size
+    )
     command = pi_command()
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "mega-decode"
     state.mkdir(mode=0o700, parents=True, exist_ok=True)

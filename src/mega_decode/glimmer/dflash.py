@@ -22,6 +22,35 @@ def _argmax(raw: torch.Tensor) -> torch.Tensor:
     return raw.float().argmax(-1)
 
 
+def _write_kv(
+    model: MuseGlimmerAssistantModel,
+    cache: ref.Cache,
+    i: int,
+    x: torch.Tensor,
+    positions: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> None:
+    attn = model.layers[i].self_attn
+    shape = (len(x), attn.num_key_value_heads, attn.head_dim)
+    k = attn.k_norm(attn.k_proj(x).view(shape))
+    cache.k[i].index_copy_(0, positions, ref.rotate(k, cos, sin))
+    cache.v[i].index_copy_(0, positions, attn.v_proj(x).view(shape))
+
+
+def prefill_context(
+    model: MuseGlimmerAssistantModel,
+    cache: ref.Cache,
+    features: torch.Tensor,
+    positions: torch.Tensor,
+) -> None:
+    """Commit a variable-length prompt chunk to one sequence's cache."""
+    context = model.encoder(features.flatten(1))
+    cos, sin = model.rotary_emb(context, positions[:, None])
+    for i in range(len(model.layers)):
+        _write_kv(model, cache, i, context, positions, cos, sin)
+
+
 class ReferenceDFlash:
     """Propose a prefix of the full diffusion block, sharing the raw target embed and head.
 
@@ -88,20 +117,6 @@ class ReferenceDFlash:
     def _init_layers(self, config, device):
         self.cu_q = torch.tensor([0, config.block_size], dtype=torch.int32, device=device)
 
-    def _write_kv(
-        self,
-        i: int,
-        x: torch.Tensor,
-        positions: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-    ) -> None:
-        attn = self.model.layers[i].self_attn
-        shape = (len(x), attn.num_key_value_heads, attn.head_dim)
-        k = attn.k_norm(attn.k_proj(x).view(shape))
-        self.cache.k[i].index_copy_(0, positions, ref.rotate(k, cos, sin))
-        self.cache.v[i].index_copy_(0, positions, attn.v_proj(x).view(shape))
-
     @torch.no_grad()
     def commit(
         self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None
@@ -111,10 +126,7 @@ class ReferenceDFlash:
         No frontier to rewind: the next proposal writes its own noise KV starting just
         after ``last``, and its attention interval ends at the end of that noise block.
         """
-        context = self.model.encoder(features.flatten(1))
-        cos, sin = self.model.rotary_emb(context, positions[:, None])
-        for i in range(len(self.model.layers)):
-            self._write_kv(i, context, positions, cos, sin)
+        prefill_context(self.model, self.cache, features, positions)
 
     def _attention(self, i: int, q: torch.Tensor, cu_k: torch.Tensor) -> torch.Tensor:
         k, v = self.cache.k[i], self.cache.v[i]
@@ -152,7 +164,7 @@ class ReferenceDFlash:
         for i, layer in enumerate(model.layers):
             attn = layer.self_attn
             y = layer.input_layernorm(x)
-            self._write_kv(i, y, positions, cos, sin)
+            _write_kv(model, self.cache, i, y, positions, cos, sin)
             q = attn.q_norm(attn.q_proj(y).view(len(x), -1, attn.head_dim))
             out = self._attention(i, ref.rotate(q, cos, sin), cu_k)
             x = x + attn.o_proj(out.flatten(1))

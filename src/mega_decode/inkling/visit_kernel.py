@@ -169,8 +169,8 @@ class VisitParams:
     gate: GateParams | None  # message gates (``messages`` kernels)
     state: cute.Tensor  # one 32-bit generation per CTA in this fixed grid
     epoch: Int32
-    pos: cute.Tensor  # int32 (1,) position of the token
-    token: cute.Tensor  # int64 (1,) the token (read when ``embed_input``)
+    pos: cute.Tensor  # int32 (sequences,) first position of each sequence
+    token: cute.Tensor  # int64 (tokens,) the tokens (read when ``embed_input``)
     embed: cute.Tensor  # (vocab rows, hidden) bf16 embedding table
     embed_norm: cute.Tensor  # (hidden,) bf16
     h: cute.Tensor  # (hidden,) bf16 visit input; written by CTA 0 when ``embed_input``
@@ -190,10 +190,10 @@ class VisitParams:
     k_taps: cute.Tensor  # sliding: (kv_dim, kernel) fp32; full: (kernel, kv_dim) bf16 static
     v_taps: cute.Tensor
     attn_conv: cute.Tensor  # (hidden, kernel) fp32 post-attention taps
-    ring_k: cute.Tensor  # (RING, kv_dim) bf16 the visit's convolution input rings
+    ring_k: cute.Tensor  # (sequences * RING, kv_dim) bf16 the visit's convolution input rings
     ring_v: cute.Tensor
-    ring_attn: cute.Tensor  # (RING, hidden) bf16
-    k_cache: cute.Tensor  # (kv_heads * max_len, HEAD_DIM) bf16 the visit's keys
+    ring_attn: cute.Tensor  # (sequences * RING, hidden) bf16
+    k_cache: cute.Tensor  # (sequences * kv_heads * max_len, HEAD_DIM) bf16 the visit's keys
     v_cache: cute.Tensor
     mlp_query: cute.Tensor  # (1, hidden) fp32 MLP block-residual query
     post_norm: cute.Tensor  # (1, hidden) bf16 post-attention RMSNorm weight
@@ -202,7 +202,7 @@ class VisitParams:
     # (2, experts + 1) fp32: per matrix (w13, w2) the experts' NVFP4 weight amax, then
     # rcp(1536 * weight denominator) (``megakernel.expert_scales``)
     expert_scales: cute.Tensor
-    ring_mlp: cute.Tensor  # (RING, hidden) bf16
+    ring_mlp: cute.Tensor  # (sequences * RING, hidden) bf16
     mhalf: cute.Tensor  # (GATES * GATE_RANK,) fp32 message halves (T=1, read when ``messages``)
     messages: cute.Tensor  # (GATES, hidden) fp32 messages (T=1) or message queries (T>1)
     msg_block: cute.Tensor  # (tokens * hidden,) bf16 previous pass's in12 (T>1)
@@ -227,6 +227,7 @@ class InklingVisitKernel(AttentionHalf, MlpHalf, InklingKernel):
     quantization of their inputs (``mlp_half``); ``stages``: weight
     ring depth in 16 KB stages."""
 
+    sequences = 1  # independent histories; a verify block still has only one
     quantized_roles = False  # whether the roles take quantized expert weights
     uses_meta_ring = False  # only the warp-MMA quantized roles stream scales through ``meta``
     x_align = 16  # SMEM alignment of X (1024 when overlapped with SW128 operands)
@@ -797,6 +798,7 @@ def compile_visit_kernel(op: InklingVisitKernel, gpu_arch: str):
         tap_shape, tap_dtype = (kv_dim, op.conv_kernel), f32
     # Multi-token launches: tokens rows of every per-token vector, token-major.
     nt = op.tokens
+    ring_rows = op.sequences * RING
     # Multi-token launches load 4 taps or ring channels in one vector (``load_conv_vectors``),
     # which TVM-FFI checks the alignment of at the call.
     tap_align, ring_align = (2, 2) if nt == 1 else (4 * tap_dtype.width // 8, 8)
@@ -840,12 +842,12 @@ def compile_visit_kernel(op: InklingVisitKernel, gpu_arch: str):
         Int32(1),
         Int32(0),
         Int32(0),
-        make_fake_compact_tensor(bf16, (RING, kv_dim), assumed_align=ring_align),
-        make_fake_compact_tensor(bf16, (RING, kv_dim), assumed_align=ring_align),
-        make_fake_compact_tensor(bf16, (RING, h), assumed_align=2),
-        make_fake_compact_tensor(bf16, (RING, h), assumed_align=2),
+        make_fake_compact_tensor(bf16, (ring_rows, kv_dim), assumed_align=ring_align),
+        make_fake_compact_tensor(bf16, (ring_rows, kv_dim), assumed_align=ring_align),
+        make_fake_compact_tensor(bf16, (ring_rows, h), assumed_align=2),
+        make_fake_compact_tensor(bf16, (ring_rows, h), assumed_align=2),
         make_fake_compact_tensor(Int64, (nt,), assumed_align=8),  # token(s)
-        make_fake_compact_tensor(Int32, (1,), assumed_align=4),  # pos (of the first token)
+        make_fake_compact_tensor(Int32, (op.sequences,), assumed_align=4),  # start positions
         make_fake_compact_tensor(bf16, (nt * h,), assumed_align=2),  # out
         make_fake_compact_tensor(Int64, (cute.sym_int(),)),  # trace buffer (globaltimer only)
         make_fake_compact_tensor(Int64, (scratch_offsets(op.scratch_shapes)[1],)),

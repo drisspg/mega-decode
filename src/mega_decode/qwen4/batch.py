@@ -1,65 +1,137 @@
-"""Independent attention histories, shared row-parallel expert and vocabulary projections."""
+"""One fused block for independent decode rows or paired draft verification."""
 
 import torch
-import torch.nn.functional as F
 
 from mega_decode.megakernel import batch
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.launch import LaunchEpochs
+from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
+from mega_decode.qwen4 import mtp, prefill
+from mega_decode.qwen4.block import BlockTarget, block_logits
+from mega_decode.qwen4.geometry import check_verify_tokens
+from mega_decode.qwen4.mtp_kernel import MTPMegakernel
+from mega_decode.qwen4.mtp_repair import MTPRepair
 from mega_decode.qwen4.ref import Qwen4Cache, Qwen4Weights
-from mega_decode.qwen4.runner import Qwen4Megakernel
-from mega_decode.qwen4.tma_mlp import BlockMlpHalf
 
 
-class DecodeBatch(batch.DecodeBatch[Qwen4Megakernel]):
+class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
     """The verification MLP supports at most 32 slot/expert pairs per layer.
 
     Its MMA reductions can change greedy tokens relative to solo GEMV.
     """
 
-    def __init__(self, weights: Qwen4Weights, width: int, max_len: int):
-        c, device = weights.config, weights.embed.device
-        self.weights = weights
+    check_width = staticmethod(check_verify_tokens)
 
-        def build_slot():
-            return Qwen4Megakernel(weights, Qwen4Cache.empty(c, max_len, device=device))
-
-        super().__init__(device, width, build_slot)
-        self.mlp = BlockMlpHalf(c, width, device=device, fp8=weights.fp8)
-        self.epochs = LaunchEpochs((), c.num_layers, scratch=(*self.mlp.scratch, self.mlp.state))
-        self.h = weights.embed.new_empty((width, c.hc_size))
-        self.other = torch.empty_like(self.h)
-        self.capture()
+    def __init__(
+        self,
+        weights: Qwen4Weights,
+        width: int,
+        max_len: int,
+        *,
+        sampling: Sampling = GREEDY,
+        draft: MTPMegakernel | None = None,
+        wider: "DecodeBatch | None" = None,
+    ):
+        device = weights.embed.device
+        super().__init__(device, width)
+        steps = 2 if draft is not None else 1
+        check_verify_tokens(width * steps)
+        self.prefill_chunk = prefill.SPARK_CHUNK if hardware(device).gb10 else prefill.CHUNK
+        if wider is None:
+            cache = Qwen4Cache.empty(weights.config, max_len, device=device, sequences=width)
+        else:
+            self.wider = wider
+            self.tokens = wider.tokens[:width]
+            self.positions = wider.positions[:width]
+            cache = wider.target.cache
+        self.target = BlockTarget(weights, cache, width * steps, sequences=width)
+        self.slots = [self.target.cache.slot(i) for i in range(width)]
+        self.epochs = LaunchEpochs(
+            (), 1, generations=self.target.generations, scratch=self.target.epoch_scratch()
+        )
+        self.drafter = None
+        if draft is not None:
+            self.drafter = BatchMTP(draft, self.target.cache.tokens)
+        self.capture(sampling)
 
     def reserve_steps(self, steps: int) -> None:
         self.epochs.reserve_steps(steps)
-        for slot in self.slots:
-            slot.epochs.reserve_steps(steps)
+        if self.drafter is not None:
+            self.drafter.epochs.reserve_steps(steps)
+
+    def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
+        from .chat import Reference
+
+        prompt = Reference(self.target.weights, self.slots[index])
+        if self.drafter is not None:
+            prompt.prefill_context = self.drafter.contexts[index]
+        return prompt.batched_prefill(ids, start)
 
     def project(self) -> torch.Tensor:
-        w = self.weights
-        h, other = self.h, self.other
-        positions = self.positions.split(1)
-        for j, slot in enumerate(self.slots):
-            slot.embed.step(w.embed, self.tokens[j : j + 1], h[j], slot.cache.tokens, positions[j])
-        for i, layer in enumerate(w.layers):
-            if layer.ple is not None:
-                for j, slot in enumerate(self.slots):
-                    slot.ple(
-                        layer.ple,
-                        h[j],
-                        slot.cache.tokens,
-                        slot.ple_rings[i],
-                        positions[j],
-                        other[j],
-                    )
-                h, other = other, h
-            for j, slot in enumerate(self.slots):
-                caches = slot.linear[i] if i in slot.linear else slot.indexed[i]
-                slot.attention_halves[i](
-                    layer.attn_hc, layer.mixer, *caches, h[j], positions[j], other[j]
+        logits, self.features = self.target(self.tokens, self.positions)
+        return logits
+
+    def step(self, sampling: Sampling) -> torch.Tensor | None:
+        if self.drafter is None:
+            return super().step(sampling)
+        # The first draft consumes the predecessor feature. Idle rows are reset to zero
+        # by the scheduler and must never address MTP position -1.
+        start = self.positions.clamp_min(1)
+        proposals, q = self.drafter.propose(self.tokens, start, sampling)
+        ids = torch.cat((self.tokens[:, None], proposals), dim=1)
+        logits, self.features = self.target(ids.flatten(), start)
+        logits = logits.view(*ids.shape, -1)
+        out, _ = self.accept(logits, proposals, q, sampling)
+        positions = start[:, None] + self.target.offsets
+        for repair, features, pos in zip(
+            self.drafter.repairs, self.features.split(self.target.steps), positions, strict=True
+        ):
+            repair(features, pos)
+        return out
+
+
+class BatchMTP:
+    """One draft per sequence. Each verified pair repairs only its own rewindable KV."""
+
+    def __init__(self, draft: MTPMegakernel, tokens: torch.Tensor):
+        weights = draft.context.weights
+        width, capacity = tokens.shape
+        decoder, device = weights.decoder, tokens.device
+        self.weights = weights
+        cache = Qwen4Cache.empty(decoder.config, capacity, sequences=width, device=device)
+        self.contexts = [
+            mtp.MTPDrafter(weights, tokens[i], 1, cache=cache.slot(i)) for i in range(width)
+        ]
+        self.repairs = [MTPRepair(ctx) for ctx in self.contexts]
+        self.layer = BlockTarget(decoder, cache, width)
+        self.epochs = LaunchEpochs(
+            (), 1, generations=self.layer.generations, scratch=self.layer.epoch_scratch()
+        )
+        self.token_ids, self.head = draft.token_ids, draft.head_weight
+
+    def propose(
+        self, anchors: torch.Tensor, start: torch.Tensor, sampling: Sampling
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        pos = start - 1
+        features = torch.cat(
+            [
+                ctx.features.index_select(0, index % ctx.features.size(0))
+                for ctx, index in zip(self.contexts, pos.split(1), strict=True)
+            ]
+        )
+        h = mtp.fuse_inputs(self.weights, features, anchors)
+        h = self.layer.layers(h, pos, pos)
+        logits = block_logits(self.weights.decoder, h, head=self.head)
+        q = None
+        if sampling.temperature > 0:
+            draw, q = sample_logits(logits, sampling)
+            if self.token_ids is not None:
+                q = q.new_zeros(len(draw), self.weights.decoder.config.vocab_size).index_copy_(
+                    1, self.token_ids, q
                 )
-            # Unlike a speculative block, only the MLP can treat independent slots as adjacent tokens.
-            self.mlp(layer.mlp_hc, layer.moe, other, h)
-        for j, slot in enumerate(self.slots):
-            slot.mixer.pre(w.final_mixer, h[j], slot.mixed, None)
-        return F.linear(torch.stack([slot.mixed for slot in self.slots]), w.lm_head)
+            q = q[:, None, :]
+        else:
+            draw = logits.argmax(dim=-1)
+        if self.token_ids is not None:
+            draw = self.token_ids.index_select(0, draw)
+        return draw[:, None], q

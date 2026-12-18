@@ -77,7 +77,9 @@ class LayerKernel(WarpSpecialized):
         k_unroll: int,
         split_kv: bool,
         packing: tuple[int, ...] = (),
+        independent: bool = False,
     ):
+        self.independent = independent
         self.h, self.m, self.nq, self.nkv = h, m, nq, nkv
         self.groups, self.draft = groups, draft
         self.eps, self.post_eps, self.scale = eps, post_eps, scale
@@ -107,6 +109,8 @@ class LayerKernel(WarpSpecialized):
 
     def get_name(self):
         kind = "draft" if self.draft else "target"
+        if self.independent:
+            kind += "_batch"
         if self.mixed:
             kind += "_mixed_" + "".join(map(str, self.factors))
         return f"glimmer_layer_{kind}_h{self.h}_m{self.m}_g{self.groups}_s{self.w.n}"
@@ -201,9 +205,11 @@ class LayerKernel(WarpSpecialized):
             gate = p.scratch[5]
             q_norm, k_norm = None, None
         tid = me.tid
-        t = cute.arch.block_idx()[0]
+        # Row-local phases can span more rows than the resident grid. A CTA
+        # finishes each row before reusing its reduction scratch for the next.
+        first, stride = cute.arch.block_idx()[0], cute.arch.grid_dim()[0]
         with self.trace_region("input.norm"):
-            if t < tokens:
+            for t in cutlass.range(first, tokens, stride, unroll=1):
                 layer_norm.normalize(
                     x, norm, before, self.eps, not self.draft, t, db, self.sync, me
                 )
@@ -259,7 +265,7 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("residual.norm"):
-            if t < tokens:
+            for t in cutlass.range(first, tokens, stride, unroll=1):
                 layer_norm.residual(
                     x, proj, after, self.post_eps, not self.draft, t, db, self.sync, me
                 )
@@ -275,7 +281,7 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("residual.out"):
-            if t < tokens:
+            for t in cutlass.range(first, tokens, stride, unroll=1):
                 layer_norm.residual(
                     x, proj, final, self.post_eps, not self.draft, t, db, self.sync, me
                 )
@@ -436,6 +442,13 @@ def _lookahead(i: int, op: WarpSpecialized, layers: list, mixed_ops: tuple) -> t
 def compile_layer(op: WarpSpecialized, gpu_arch: str):
     tokens = op.fixed_tokens or cute.sym_int()
     capacity = cute.sym_int()
+    if isinstance(op, LayerKernel) and op.independent:
+        sequences = cute.sym_int()
+        kv = (sequences, capacity, op.nkv * 128)
+        pos = make_fake_compact_tensor(Int32, (sequences,), assumed_align=4)
+    else:
+        kv = (capacity, op.nkv * 128)
+        pos = make_fake_compact_tensor(Int64, (1,), assumed_align=8)
 
     def bf(*shape):
         return make_fake_compact_tensor(BFloat16, shape)
@@ -459,9 +472,9 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
             make_fake_compact_tensor(BFloat16, (tokens, width), assumed_align=op.scratch_align)
             for width in op.widths
         ),
-        bf(capacity, op.nkv * 128),
-        bf(capacity, op.nkv * 128),
-        make_fake_compact_tensor(Int64, (1,), assumed_align=8),
+        bf(*kv),
+        bf(*kv),
+        pos,
         make_fake_compact_tensor(Float32, (64,)),
         make_fake_compact_tensor(Int32, (op.state_words,)),
         Int32(1),
@@ -473,8 +486,22 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     )
 
 
+def row_capacity(sms: int) -> int:
+    """Bound the unrolled MMA groups to the tested schedules: eight on Spark,
+    or one row per SM on larger devices."""
+    return max(8 * MMA_N, sms)
+
+
+class LayerCapacityError(ValueError):
+    """The cache or projection schedule cannot fit all rows in one layer launch."""
+
+
 class Layers:
     """Single-stream residual stack with shared scratch. Each call mutates its embedding input.
+
+    A sequence axis in the cache selects independent blocks. The rows of each
+    block are consecutive, starting at its sequence's int32 position. Otherwise
+    an int64 scalar starts one block.
 
     B200 uses a 16-row target schedule for packed BF16 and for ModelOpt
     stacks with at least one quantized projection in each layer. Warm it
@@ -500,19 +527,23 @@ class Layers:
         draft = isinstance(config, MuseGlimmerAssistantConfig)
         h, m = config.hidden_size, config.intermediate_size
         nq, nkv = config.num_attention_heads, config.num_key_value_heads
-        if not 1 <= tokens <= 16 or tokens > cache.max_len:
+        independent = cache.k.ndim == 5
+        sequences = cache.k.shape[1] if independent else 1
+        if sequences < 1 or tokens % sequences:
+            raise ValueError("Glimmer batches require equally sized blocks per cache slot")
+        steps = tokens // sequences
+        if not 1 <= steps <= 16 or steps > cache.max_len:
             raise ValueError("Glimmer layers require a block of 1..16 rows within cache capacity")
+        if independent and draft and steps != config.block_size:
+            raise ValueError("Glimmer draft batches require the full noise block per slot")
         if min(nq, nkv) <= 0 or config.head_dim != 128 or nq % nkv or nq * 128 % TILE_K:
             raise ValueError(
                 "Glimmer layers require 128-wide GQA heads and a tiled output projection"
             )
-        if (
-            min(h, m) <= 0
-            or h % TILE_K
-            or m % TILE_K
-            or max(h * m, h * nq * 128, cache.max_len * nkv * 128) >= 2**31
-        ):
+        if min(h, m) <= 0 or h % TILE_K or m % TILE_K or max(h * m, h * nq * 128) >= 2**31:
             raise ValueError("Glimmer layers require 256-wide tiles and int32 matrix offsets")
+        if cache.k.shape[1:].numel() >= 2**31:
+            raise LayerCapacityError("Glimmer requires int32 offsets within each layer's KV")
         if len(set(taps)) != len(taps) or any(not 0 <= i < len(layers) for i in taps):
             raise ValueError("Glimmer feature taps must be distinct layer indices")
         device = cache.k.device
@@ -520,9 +551,10 @@ class Layers:
         self.gpu_arch = hw.gpu_arch
         self.ctas = hw.sms
         split_kv = hw.tcgen05 and not draft
-        if self.ctas < tokens:
-            raise ValueError("Glimmer requires at least one resident CTA per token")
-        specialized = b200_block(config, tokens, device)
+        limit = row_capacity(hw.sms)
+        if tokens > limit:
+            raise LayerCapacityError(f"Glimmer layers support up to {limit} rows on this device")
+        specialized = not independent and b200_block(config, tokens, device)
         if specialized and draft and not taps:
             from .draft_sm100 import DraftKernel
 
@@ -542,7 +574,7 @@ class Layers:
             )
         else:
             # Two 32-row Q/K/V/gate tiles per CTA on the large row-major target.
-            if split_kv and hw.b200_class and (nq, nkv) == (32, 2):
+            if split_kv and hw.b200_class and (nq, nkv) == (32, 2) and tokens <= 136:
                 self.ctas = 136
             # GB10 has less shared memory per CTA for in-flight weight tiles.
             stages, k_unroll = (6, 4) if hw.tcgen05 else (2, 1)
@@ -559,6 +591,7 @@ class Layers:
                 stages,
                 k_unroll,
                 split_kv,
+                independent=independent,
                 **STRICT_CHECKS,
             )
         self.freq = ref.inverse_frequency(config, device)
@@ -609,7 +642,7 @@ class Layers:
             if not window or window < 1:
                 raise ValueError("Glimmer attention needs a positive window")
             tap = taps.index(i) if i in taps else -1
-            keys, values = cache.k[i].flatten(1), cache.v[i].flatten(1)
+            keys, values = cache.k[i].flatten(-2), cache.v[i].flatten(-2)
             packing, matrices = layer_quant.bind(matrices, self.op.shapes, device)
             if packing:
                 recipes[i] = packing

@@ -87,3 +87,27 @@ class DecoderTargetBlock:
     def features(self, tokens: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         """Write the same caches and return just the drafter features during prefill."""
         return self.decoder.decode_block(tokens, pos, self.cache, project=False)
+
+    def prefill(self, ids: list[int], start: int, drafter=None) -> torch.Tensor:
+        """Prefill causal verify blocks and return the last real row's logits.
+
+        Pad the final block as for rejected drafts: decode overwrites the padding before
+        use. Only this block needs logits; the earlier blocks just fill the caches.
+        """
+        k = self.tokens
+        padding = -len(ids) % k
+        tokens = torch.tensor(ids + [ids[-1]] * padding, device=self.cache.k.device)
+        positions = torch.arange(start, start + tokens.numel(), device=tokens.device)
+        last = tokens.numel() - k
+        for first in range(0, last, k):
+            block = positions[first : first + k]
+            features = self.features(tokens[first : first + k], block[:1])
+            if drafter is not None:
+                drafter.commit(features, block)
+        block = positions[last:]
+        logits, features = self(tokens[last:], block[:1])
+        last_row = k - padding - 1
+        if drafter is not None:
+            row = torch.arange(last_row, last_row + 1, device=tokens.device) if padding else None
+            drafter.commit(features, block, last=row)
+        return logits[last_row]

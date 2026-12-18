@@ -1,21 +1,37 @@
 """A replacement gets fresh history while the other Inkling slots continue uninterrupted."""
 
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from mega_decode.inkling import ref
+from mega_decode.inkling import dspark, prefill, quant, ref
 from mega_decode.inkling.batch import DecodeBatch
+from mega_decode.inkling.draft import DSparkMegakernel
 from mega_decode.inkling.megakernel import InklingDecoder
+from mega_decode.inkling.prefill_attention import flex_attend
+from mega_decode.inkling.spec import DecoderTargetBlock
 from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.sampling import GREEDY, Sampling
 
-from .test_inkling_megakernel_visit import random_core_layer
+from .test_inkling_megakernel_visit import (
+    assert_caches_equal,
+    clone,
+    random_core_layer,
+    restore,
+    with_quantized_experts,
+)
 
 
-def random_weights(device: torch.device) -> ref.InklingWeights:
+def random_weights(
+    device: torch.device, top_k: int = 2, full_layers: tuple[int, ...] = ()
+) -> ref.InklingWeights:
     config = ref.InklingConfig(
         hidden_size=768, num_q_heads=8, num_kv_heads=4, rel_extent=64, sliding_window=64,
-        num_experts=32, experts_per_token=2, moe_intermediate_size=192, vocab_size=127,
-        num_layers=3, full_layers=(), block_layers=1, loop_start=1, loop_end=3, num_passes=2,
+        num_experts=32, experts_per_token=top_k, moe_intermediate_size=192, vocab_size=127,
+        num_layers=3, full_layers=full_layers, block_layers=1, loop_start=1, loop_end=3, num_passes=2,
         fp32_lm_head=True,
     )  # fmt: skip
     h = config.hidden_size
@@ -38,13 +54,87 @@ def random_weights(device: torch.device) -> ref.InklingWeights:
     )
 
 
-@pytest.mark.parametrize("width", [2, 4])
+def test_prefill_views_write_packed_visit_rows():
+    config = ref.InklingConfig(num_layers=2, num_passes=1)
+    packed = ref.InklingCache.empty(config, 64, device="cpu", sequences=3)
+    for index, slot in enumerate(packed.slots()):
+        for tensor in vars(slot).values():
+            tensor[1].fill_(index + 1)
+    for tensor in vars(packed).values():
+        assert not tensor[0].any()
+        expected = torch.arange(1, 4).view(3, 1)
+        assert (tensor[1].view(3, -1) == expected).all()
+
+
+def test_replacement_convolution_ignores_stale_rows():
+    ring = torch.full((ref.CONV_RING, 1), torch.nan, dtype=torch.bfloat16)
+    x = ring.new_tensor([[1], [2], [3]])
+    ref.conv_history(ring, x[:1], torch.tensor([0]), 4)
+    history = ref.conv_history(ring, x[1:], torch.tensor([1, 2]), 4)
+    assert torch.equal(history[..., 0], ring.new_tensor([[2, 1, 0, 0], [3, 2, 1, 0]]))
+
+
+@torch.no_grad()
+def test_packed_short_suffix_uses_tiled_attention(requires_sm100_or_sm121, monkeypatch):
+    """A scheduler tail shorter than MIN_PREFILL can still attend to a long prefix."""
+    # This full-attention model only needs prefill, not a new decode specialization.
+    monkeypatch.setattr(DecodeBatch, "capture", lambda self, sampling: None)
+    device = current_device()
+    weights = random_weights(device, full_layers=(1,))
+    layers = tuple(with_quantized_experts(w, NVFP4, i)[0] for i, w in enumerate(weights.layers))
+    weights = replace(weights, layers=layers)
+    start = prefill.CHUNK
+    batch = DecodeBatch(weights, 2, start + 64)
+    slot = batch.slots[1]
+    gen = torch.Generator(device=device).manual_seed(0)
+    slot.k[:, :, :start].normal_(generator=gen)
+    slot.v[:, :, :start].normal_(generator=gen)
+    expected = clone(slot)
+    ids = list(range(17))
+    kernels = ref.Kernels(experts=quant.experts_out, attend=flex_attend)
+    logits = ref.forward_tokens(
+        weights, batch.tokens.new_tensor(ids), start, expected, kernels=kernels
+    )
+    assert torch.equal(batch.prefill(1, ids, start), logits)
+    assert_caches_equal(slot, expected)
+
+
+@torch.no_grad()
+def test_prompt_verifier_uses_the_requested_slot(requires_sm100_or_sm121):
+    """A short suffix can overwrite padding but not a neighbor or the solo chat."""
+    device = current_device()
+    weights = random_weights(device, top_k=8)
+    decoder = InklingDecoder(weights, 2, feature_visits=(0, 1, 2))
+    solo = ref.InklingCache.empty(weights.config, 64, device=device)
+    target = DecoderTargetBlock(decoder, solo)
+    prompt = SimpleNamespace(target=target, parallel_prefill=True, reserve_steps=lambda n: None)
+    batch = DecodeBatch(weights, 2, 64, prompt=prompt)
+    batch.prefill(0, [1, 4, 3])
+    batch.prefill(1, [9, 1])
+    neighbor = clone(batch.slots[1])
+    logits = batch.prefill(0, [2, 7], start=3).clone()
+    assert not any(t.any() for t in vars(solo).values())
+    assert_caches_equal(batch.slots[1], neighbor)
+    for start, block in [(0, [1, 4]), (2, [3, 3]), (3, [2, 7])]:
+        scores = decoder.decode_block(
+            batch.tokens.new_tensor(block), batch.positions.new_tensor([start]), solo
+        )
+    assert torch.equal(logits, scores[-1])
+    assert_caches_equal(batch.slots[0], solo)
+
+
+@pytest.mark.parametrize("width", range(1, 9))
 @torch.no_grad()
 def test_replace_slot_during_replay(requires_sm100_or_sm121, width):
     device = current_device()
     weights = random_weights(device)
     batch = DecodeBatch(weights, width, 64)
-    solo = InklingDecoder(weights)
+    # Compare against an isolated history with the same arithmetic. Multi-row projections
+    # and flash reductions can round differently from the single-row kernel before routing.
+    rows = batch.decoder.token_runners.visit.sequences
+    if requires_sm100_or_sm121.gb10 and width in (2, 3, 4):
+        assert rows == width
+    solo = InklingDecoder(weights, sequences=rows)
     seeds = torch.arange(13, 13 + width, device=device)
     batch.tokens.copy_(seeds)
     batch.advance(ref.CONV_RING + 1)
@@ -53,14 +143,182 @@ def test_replace_slot_during_replay(requires_sm100_or_sm121, width):
     batch.advance(2)
 
     for i, slot in enumerate(batch.slots):
-        cache = ref.InklingCache.empty(weights.config, 64, device=device)
-        token = seeds[i : i + 1].clone() if i else seeds.new_tensor([42])
-        pos = torch.zeros(1, device=device, dtype=torch.int32)
+        cache = ref.InklingCache.empty(weights.config, 64, device=device, sequences=rows)
+        token = seeds.new_full((rows,), 13 + i if i else 42)
+        pos = torch.zeros(rows, device=device, dtype=torch.int32)
         steps = ref.CONV_RING + 3 if i else 2
         for _ in range(steps):
-            token.copy_(solo(token, pos, cache).argmax())
+            token.copy_(solo(token, pos, cache).view(rows, -1).argmax(dim=1))
             pos.add_(1)
-        assert torch.equal(batch.positions[i : i + 1], pos)
-        assert torch.equal(batch.tokens[i : i + 1], token)
-        assert torch.equal(slot.k[:, :, :steps], cache.k[:, :, :steps])
-        assert torch.equal(slot.v[:, :, :steps], cache.v[:, :, :steps])
+        assert torch.equal(batch.positions[i : i + 1], pos[:1])
+        assert torch.equal(batch.tokens[i : i + 1], token[:1])
+        expected = cache.slots()[0]
+        assert torch.equal(slot.k[:, :, :steps], expected.k[:, :, :steps])
+        assert torch.equal(slot.v[:, :, :steps], expected.v[:, :, :steps])
+        for name in ("conv_k", "conv_v", "conv_attn", "conv_mlp"):
+            assert torch.equal(getattr(slot, name)[:, :steps], getattr(expected, name)[:, :steps])
+
+
+@torch.no_grad()
+def test_replacement_prefill_matches_fresh_slot(requires_sm100_or_sm121):
+    device = current_device()
+    batch = DecodeBatch(random_weights(device), 2, 64)
+    batch.prefill(0, list(range(ref.CONV_RING)))
+    replaced, fresh = batch.slots
+    rings = ("conv_k", "conv_v", "conv_attn", "conv_mlp")
+    for name in rings:
+        getattr(replaced, name).fill_(torch.nan)
+    ids = [7, 4, 2]
+    assert torch.equal(batch.prefill(0, ids), batch.prefill(1, ids))
+    assert torch.equal(replaced.k[:, :, :3], fresh.k[:, :, :3])
+    assert torch.equal(replaced.v[:, :, :3], fresh.v[:, :, :3])
+    for name in rings:
+        assert torch.equal(getattr(replaced, name)[:, :3], getattr(fresh, name)[:, :3]), name
+
+
+@torch.no_grad()
+def test_swap_and_rewind_unequal_prompts(requires_sm100_or_sm121):
+    """Replay the same tokens after swapping address-stable slots and rewinding four rows."""
+    device = current_device()
+    weights = random_weights(device)
+    batch = DecodeBatch(weights, 2, 128)
+    for i, length in enumerate((14, 63)):
+        ids = list(range(1, length + 1))
+        batch.tokens[i] = batch.prefill(i, ids).argmax()
+        batch.positions[i] = length
+    tokens = batch.tokens.clone()
+    batch.advance(4)
+    expected = [clone(slot) for slot in batch.slots]
+    outputs = batch.tokens.clone()
+    for slot, saved in zip(batch.slots, reversed(expected), strict=True):
+        restore(slot, saved)
+    batch.tokens.copy_(tokens.flip(0))
+    batch.positions.copy_(batch.positions.flip(0) - 4)
+    batch.advance(4)
+    assert torch.equal(batch.tokens, outputs.flip(0))
+    for slot, saved in zip(batch.slots, reversed(expected), strict=True):
+        for name, tensor in vars(slot).items():
+            assert torch.equal(tensor, getattr(saved, name)), name
+
+
+@pytest.mark.parametrize(
+    "width,sampling,promote",
+    [(2, GREEDY, False), (2, Sampling(1.0, 1), False), (5, GREEDY, False), (2, GREEDY, True)],
+)
+@torch.no_grad()
+def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
+    """Two-token verification against isolated block forwards, committing only real rows.
+
+    Width 5 exceeds one MMA. At width 2 this tiny model has enough gate tiles for the
+    fused schedule on both devices. These short histories fit in two KV splits, so both
+    schedules use the same reduction tree. Top-1 sampling exercises rejection deterministically.
+    """
+    device = current_device()
+    weights = random_weights(device, top_k=8)
+    config = weights.config
+    dc = dspark.DSparkConfig(
+        hidden_size=config.hidden_size, num_layers=1, num_q_heads=6, num_kv_heads=2,
+        intermediate_size=1024, local_layers=(), target_visits=(0, 1, 2, config.num_visits),
+    )  # fmt: skip
+    decoder = InklingDecoder(weights, 2, feature_visits=dc.target_visits[:-1])
+    target = [ref.InklingCache.empty(config, 128, device=device) for _ in range(width)]
+    lengths = [15, 63, 12, 11, 10][:width]
+    prompts = [torch.arange(n, device=device) for n in lengths]
+    # Fix DSpark's proposal to the first history's prediction. The second will reject
+    # and overwrite its stale position 64 after the swap, across both KV and ring wraps.
+    anchor = ref.forward_tokens(weights, prompts[0], 0, target[0]).argmax()
+    first = decoder.decode_block(anchor.expand(2).contiguous(), anchor.new_tensor([15]), target[0])
+    forced = first[0].argmax().item()
+    dw = dspark.random_weights(dc, config.vocab_size, config.vocab_size, device=device)
+    dw.lm_head.zero_()
+    dw.fold_weight.zero_()
+    dw.fold_bias.zero_()
+    dw.fold_bias[forced] = 10.0
+    solo = DSparkMegakernel(dw, 136, num_drafts=3 if promote else 1)
+    expected = [solo.fork(136) for _ in range(width)]
+    wide = DecodeBatch(weights, 4, 128) if promote else None
+    batch = DecodeBatch(
+        weights,
+        width,
+        128,
+        draft=solo,
+        sampling=sampling,
+        wider=wide,
+        verify_tokens=2 if promote else None,
+    )
+    assert batch.decoder.block_runners.visit.sequences == (2 if width == 2 else 1)
+    assert (batch.pair is not None) == (width == 2)
+    for draft in batch.drafters:
+        assert draft.wkv is solo.wkv and draft.wgu is solo.wgu
+
+    def feed(i, ids, start=0):
+        scores, features = dspark.target_forward(
+            weights, ids, start, target[i], dc.target_visits, False
+        )
+        expected[i].commit_rows(features, start)
+        logits = batch.prefill(i, ids.tolist(), start)
+        assert torch.equal(logits, scores)
+        batch.positions[i] = lengths[i] = start + len(ids)
+        batch.tokens[i] = logits.argmax()
+
+    def replay():
+        committed = []
+        for i, pos in enumerate(lengths):
+            block = batch.tokens.new_tensor([batch.tokens[i].item(), forced])
+            expected[i].block_states(block[0], block.new_tensor([pos]))
+            logits, features = decoder.decode_block(
+                block, block.new_tensor([pos]), target[i], features=True
+            )
+            ids = logits.argmax(-1).tolist()
+            count = 2 if ids[0] == forced else 1
+            committed.append(ids[:count])
+            expected[i].commit_rows(features[:count], pos)
+            lengths[i] += count
+        batch.advance()
+        assert batch.readout() == committed
+        assert batch.positions.tolist() == lengths
+        assert batch.tokens.tolist() == [row[-1] for row in committed]
+        for i, end in enumerate(lengths):
+            draft = batch.drafters[i]
+            assert torch.equal(draft.hidden, expected[i].hidden)
+            assert torch.equal(draft.f_rnn, expected[i].f_rnn)
+            for cache, wanted in ((batch.slots[i], target[i]), (draft.cache, expected[i].cache)):
+                assert torch.equal(cache.k[:, :, :end], wanted.k[:, :, :end])
+                assert torch.equal(cache.v[:, :, :end], wanted.v[:, :, :end])
+
+    for i, prompt in enumerate(prompts):
+        feed(i, prompt[:8])
+        feed(i, prompt[8:], 8)
+    replay()
+    assert lengths[:2] == [17, 64]
+
+    # Exchange histories in place without moving any address captured by the graph.
+    def history(index):
+        draft = batch.drafters[index]
+        return [*vars(batch.slots[index]).values(), draft.cache.k, draft.cache.v, draft.f_rnn]
+
+    for a, b in zip(history(0), history(1), strict=True):
+        tmp = a.clone()
+        a.copy_(b)
+        b.copy_(tmp)
+    for rows in (lengths, target, expected):
+        rows[:2] = rows[1::-1]
+    for rows in (batch.tokens, batch.positions):
+        rows[:2].copy_(rows[:2].flip(0))
+    batch.epochs.remaining = 0  # Reset captured launch epochs before reusing the slots.
+    replay()
+    if batch.pair:
+        assert batch.pair.launch.state.tolist() == [1, 0]
+    feed(0, prompts[0][:3])
+    replay()
+    if promote:
+        assert solo.num_drafts == 3
+        assert wide.positions[:2].tolist() == lengths
+        assert torch.equal(wide.tokens[:2], batch.tokens)
+        for i in range(2):
+            assert_caches_equal(wide.slots[i], batch.slots[i])
+        wide.advance()
+        assert wide.positions[:2].tolist() == [n + 1 for n in lengths]
+    assert not solo.cache.k.any() and not solo.cache.v.any() and not solo.f_rnn.any()
+    for launch in (solo.ctx, solo.head, solo.backbone):
+        assert not launch.state.any() and not launch.scratch.any()

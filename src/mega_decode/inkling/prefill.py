@@ -128,6 +128,8 @@ def grouped_experts(
     return out.view(*experts.shape, -1).sum(1, dtype=torch.float32).to(torch.bfloat16)
 
 
+# A short suffix needs only its routed experts, but may still attend to a long prefix.
+ROUTED = ref.Kernels(experts=quant.experts_out, attend=flex_attend)
 PARALLEL = ref.Kernels(experts=grouped_experts, attend=flex_attend)
 
 

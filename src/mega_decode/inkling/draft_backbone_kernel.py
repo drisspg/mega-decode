@@ -29,6 +29,11 @@ through the dense layers, then the final norm of the mask rows. Per layer ``L``:
                 the last quarter's items reduce + residual     stream (tagged)
     FINAL       final norm of the mask rows                 -> bf16 (TOKENS, hidden)
 
+With two independent blocks the same QKV, OPROJ, GATEUP and DOWN items project both sets
+of eight rows: a warp loads a weight fragment once for two MMA N8 accumulators. ATTN, MERGE
+and FINAL keep one block per item. Cache heads are slot-major; in the tagged scratch, each
+layer has one instance per slot, at ``layer * blocks + slot``.
+
 Every query of the block sits at its last position (vLLM's DRAFT attention): each attends to
 the whole block and to the context, all of it (full layers) or the ``window`` positions before
 the block (local layers). The block's own K/V are taken from the projections; they are not
@@ -81,7 +86,13 @@ from mega_decode.megakernel.constants import (
     ROWS,
     TILE_K,
 )
-from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit
+from mega_decode.megakernel.multi_gemv import (
+    lane_units,
+    mma_bf16,
+    mma_unit,
+    store_partials,
+    tile_rows,
+)
 from mega_decode.megakernel.regmath import (
     bf16_round,
     cta_sum,
@@ -128,7 +139,7 @@ class BackboneParams:
     gmem: tuple
     sWS: StageView  # the weight ring's swizzled-box view
     sKV: StageView
-    xs: cute.Tensor  # (TOKENS, x_width) bf16 GEMV inputs
+    xs: cute.Tensor  # (blocks * TOKENS, x_width) bf16 GEMV inputs
     red: cute.Tensor  # ``red_layout(2)`` fp32: the prologue's sums
     gred: cute.Tensor
     qs: cute.Tensor  # (ATTN_ROWS, HEAD_DIM) bf16 an ATTN item's roped q rows (head-major;
@@ -155,9 +166,9 @@ class BackboneParams:
     k_norm: cute.Tensor
     final_norm: cute.Tensor  # (hidden,) bf16
     rope: cute.Tensor  # (max_len, HEAD_DIM) fp32 [cos | sin]
-    token: cute.Tensor  # int64 (1,) the anchor
-    pos: cute.Tensor  # int64 (1,) its position
-    hidden: cute.Tensor  # (TOKENS, hidden) bf16 output: row n - 1 is mask n's final state
+    token: cute.Tensor  # int64 (blocks,) the anchors
+    pos: cute.Tensor  # int64 (blocks,) their positions
+    hidden: cute.Tensor  # (blocks * TOKENS, hidden) bf16: mask n at row slot * TOKENS + n - 1
     state: cute.Tensor  # int32 (2,) launch epoch, finished CTAs
     wqkv: cute.Tensor  # the q/k/v and gate/up weights' addresses, for the L2 prefetch
     wgu: cute.Tensor
@@ -206,8 +217,12 @@ class DraftBackboneKernel(DraftKernel):
         stages: int | None = None,
         *,
         smem_bytes: int,
+        blocks: int = 1,
     ):
         check_draft_sizes(hidden)
+        if blocks not in (1, 2):
+            raise ValueError("the draft backbone takes one or two blocks")
+        self.blocks = blocks
         if down_splits < 1 or qkv_splits < 1:
             raise ValueError(
                 f"need positive down_splits and qkv_splits, got {down_splits}, {qkv_splits}"
@@ -240,23 +255,30 @@ class DraftBackboneKernel(DraftKernel):
             + 4 * ATTN_ROWS * COMPUTE_WARPS  # RMAX
         )
         x_width = max(hidden, self.q_dim, self.down_width)
+        if blocks == 2:
+            # Two 2304-wide inputs just fit beside one ring stage on GB10. ATTN
+            # borrows X between QKV and OPROJ; a wider OPROJ refills X in chunks.
+            per_tile = 2 * blocks * TOKENS * TILE_K
+            x_width = max(hidden, self.down_width, -(-attention_bytes // per_tile) * TILE_K)
         # GEMV consumes one weight at a time; attention releases K before consuming V.
         self.declare_engine(
             x_width,
-            attention_bytes,
+            attention_bytes if blocks == 1 else 0,
             stages,
             reductions=2,
             ring_views=("KV",),
             smem_bytes=smem_bytes,
             min_stages=1,
+            x_rows=blocks * TOKENS,
         )
-        for name in ("Q", "KB", "VB", "P"):
-            self.smem_plan.buffer(name, BFloat16, align=16)
-        self.smem_plan.buffer("RMAX", Float32, align=16)
+        if blocks == 1:
+            for name in ("Q", "KB", "VB", "P"):
+                self.smem_plan.buffer(name, BFloat16, align=16)
+            self.smem_plan.buffer("RMAX", Float32, align=16)
 
     @property
     def scratch_shapes(self) -> dict[str, int]:
-        layers, h = self.layers, self.hidden
+        layers, h = self.layers * self.blocks, self.hidden
         partials = layers * self.kv_heads * self.splits * self.attn_rows
         return {
             "qkv": layers * self.qkv_splits * TOKENS * self.qkv_rows,
@@ -266,7 +288,7 @@ class DraftBackboneKernel(DraftKernel):
             "h_mid": layers * TOKENS * h,
             "act": layers * TOKENS * self.intermediate,
             "d_part": layers * self.down_splits * TOKENS * h,
-            "h_pre": (layers + 1) * TOKENS * h,
+            "h_pre": (layers + self.blocks) * TOKENS * h,
         }
 
     def get_name(self) -> str:
@@ -274,7 +296,7 @@ class DraftBackboneKernel(DraftKernel):
             f"warpdrive_inkling_draft_backbone_h{self.hidden}_l{self.layers}"
             f"_q{self.q_heads}kv{self.kv_heads}_i{self.intermediate}_w{self.window}"
             f"_{''.join(map(str, self.local))}_kv{self.splits}_d{self.down_splits}q{self.qkv_splits}"
-            f"_s{self.stages}{self.trace_key()}"
+            f"_s{self.stages}{'_pair' if self.blocks == 2 else ''}{self.trace_key()}"
         )
 
     def lists(self, ctas: int) -> list[list[list[int]]]:
@@ -300,12 +322,12 @@ class DraftBackboneKernel(DraftKernel):
         for layer in range(self.layers):
             # Item b: row tile b // qkv_splits, K split b % qkv_splits.
             deal([[QKV, layer, b] for b in range(qkv_tiles * self.qkv_splits)])
-            attn = self.kv_heads * self.splits
+            attn = self.blocks * self.kv_heads * self.splits
             # Prefetch tiles (gate/up, then the next layer's q/k/v) in contiguous shares to the
             # CTAs that get no ATTN item now nor an OPROJ item after the q heads' MERGE items,
             # but a GATEUP item: a load warp reads the epoch in its PREFETCH row, so its compute
             # warps must consume a later stage of it before they count the CTA finished.
-            oproj = cursor + attn + self.q_heads
+            oproj = cursor + attn + self.blocks * self.q_heads
             busy = {(cursor + i) % ctas for i in range(attn)}
             busy |= {(oproj + t) % ctas for t in range(h_tiles)}
             gateup = {(oproj + h_tiles + t) % ctas for t in range(gu_tiles)}
@@ -317,13 +339,13 @@ class DraftBackboneKernel(DraftKernel):
                 if lo < hi < 1 << UNIT_BITS:
                     lists[cta].append([PREFETCH, layer, lo << UNIT_BITS | hi])
             deal([[ATTN, layer, b] for b in range(attn)])
-            deal([[MERGE, layer, hq] for hq in range(self.q_heads)])
+            deal([[MERGE, layer, hq] for hq in range(self.blocks * self.q_heads)])
             deal([[OPROJ, layer, t] for t in range(h_tiles)])
             deal([[GATEUP, layer, t] for t in range(gu_tiles)])
             for s, group in enumerate(groups):
                 for t in range(h_tiles):
                     lists[group[t % len(group)]].append([DOWN, layer, t * self.down_splits + s])
-        deal([[FINAL, 0, 0]])
+        deal([[FINAL, 0, slot] for slot in range(self.blocks)])
         return lists
 
     # ------------------------------------------------------------------ roles
@@ -333,8 +355,8 @@ class DraftBackboneKernel(DraftKernel):
     def load(self, p: BackboneParams, *, w: Producer, work: WorkCursor):
         w = w.views(WS=p.sWS, KV=p.sKV)
         pos = Int32(p.pos[0])
-        # KV blocks per (layer, kv head) of the cache rows (layers * kv_heads * max_len).
-        head_blocks = cute.size(p.gmem[4], mode=[1]) // (self.layers * self.kv_heads)
+        # KV blocks per (slot, layer, kv head).
+        head_blocks = cute.size(p.gmem[4], mode=[1]) // (self.blocks * self.layers * self.kv_heads)
         h_k = self.hidden // TILE_K
         h_tiles = self.hidden // ROWS
         while work.valid:
@@ -345,9 +367,11 @@ class DraftBackboneKernel(DraftKernel):
                 w = load_boxes(w, p.tma[0], p.gmem[0], tile, b % self.qkv_splits * part, part,
                                "WS")  # fmt: skip
             elif op == ATTN:
-                kvh = b // self.splits
+                slot, kvh = self.block_head(b // self.splits, self.kv_heads)
+                if cutlass.const_expr(self.blocks == 2):
+                    pos = Int32(p.pos[slot])
                 blk0, blk1 = self.split_blocks(a, pos, b % self.splits)
-                row0 = (a * self.kv_heads + kvh) * head_blocks
+                row0 = ((slot * self.layers + a) * self.kv_heads + kvh) * head_blocks
                 for blk in cutlass.range(blk0, blk1, unroll=1):
                     w = load_tiles(w, p.tma[4], p.gmem[4], row0 + blk, 0, 1, "KV")
                     w = load_tiles(w, p.tma[5], p.gmem[5], row0 + blk, 0, 1, "KV")
@@ -375,7 +399,7 @@ class DraftBackboneKernel(DraftKernel):
         followed by the next layer's q/k/v tiles into L2, from one lane."""
         with self.trace_region("l2.gate"):
             tiles = self.qkv_rows // ROWS
-            index = ((layer * self.qkv_splits + self.qkv_splits - 1) * TOKENS * self.qkv_rows
+            index = ((layer * self.blocks * self.qkv_splits + self.qkv_splits - 1) * TOKENS * self.qkv_rows
                      + (tiles - 1) * ROWS)  # fmt: skip
             word = cute.make_rmem_tensor((1,), Float32)
             fetch([(p.qkv, index, 1)], word, p.state[0] + 1, uniform=True, backoff=BACKOFF_NS)
@@ -404,7 +428,7 @@ class DraftBackboneKernel(DraftKernel):
         epoch = p.state[0] + 1
         pos = Int32(p.pos[0])
         h = self.hidden
-        rinv_e = self.prologue(p, tid, warp, lane)
+        rinv_e = [self.prologue(p, slot, tid, warp, lane) for slot in range(self.blocks)]
         xkey = Int32(self.xkey(X_PRE, 0))
         gbuf = Int32(0)
         row = tid // TOKENS
@@ -413,72 +437,146 @@ class DraftBackboneKernel(DraftKernel):
             op, a, b, _row = work.item
             if op == QKV:
                 if xkey != self.xkey(X_PRE, a):
-                    self.fill_norm(p, p.h_pre, a * TOKENS * h, p.input_norm[a, None], epoch,
-                                   warp, lane)  # fmt: skip
+                    self.fill_norm(p, p.h_pre, a, p.input_norm[a, None], epoch, warp, lane)
                     xkey = self.xkey(X_PRE, a)
                 ks = b % self.qkv_splits
                 width = h // self.qkv_splits
-                value, w = self.gemv(p, w, p.xs, width // TILE_K, gbuf, tid, warp, lane,
-                                     ks * width)  # fmt: skip
-                gbuf = 1 - gbuf
-                index = ((a * self.qkv_splits + ks) * TOKENS + n) * self.qkv_rows
-                publish(p.qkv, index + b // self.qkv_splits * ROWS + row, value, epoch)
+                w = self.project(p, w, width, gbuf, warp, lane, ks * width)
+                values, gbuf = self.finish(p, gbuf, row, n)
+                for slot in cutlass.range_constexpr(self.blocks):
+                    layer = a * self.blocks + slot
+                    index = ((layer * self.qkv_splits + ks) * TOKENS + n) * self.qkv_rows
+                    publish(p.qkv, index + b // self.qkv_splits * ROWS + row, values[slot], epoch)
             elif op == ATTN:
-                w = self.attention(p, w, a, b // self.splits, b % self.splits, pos, epoch, tid,
+                slot, kvh = self.block_head(b // self.splits, self.kv_heads)
+                if cutlass.const_expr(self.blocks == 2):
+                    pos = Int32(p.pos[slot])
+                w = self.attention(p, w, a, slot, kvh, b % self.splits, pos, epoch, tid,
                                    warp, lane)  # fmt: skip
             elif op == MERGE:
-                self.merge(p, a, b, epoch, warp, lane)
+                slot, hq = self.block_head(b, self.q_heads)
+                self.merge(p, a * self.blocks + slot, hq, epoch, warp, lane)
             elif op == OPROJ:
-                if xkey != self.xkey(X_ATT, a):
-                    self.fill_raw(p, p.attn_out, a * TOKENS * self.q_dim, self.q_dim,
-                                  self.q_dim, epoch, warp, lane)  # fmt: skip
-                    xkey = self.xkey(X_ATT, a)
-                value, w = self.gemv(p, w, p.xs, self.q_dim // TILE_K, gbuf, tid, warp, lane)
-                gbuf = 1 - gbuf
-                col = b * ROWS + row
-                residual = Float32(0.0)
-                if a == 0:
-                    residual = self.residual0(p, n, col, rinv_e)
+                if cutlass.const_expr(self.q_dim > self.x_width):
+                    w = self.chunked_oproj(p, w, a, epoch, warp, lane)
                 else:
-                    word = cute.make_rmem_tensor((1,), Float32)
-                    fetch([(p.h_pre, (a * TOKENS + n) * h + col, 1)], word, epoch, uniform=True)
-                    residual = bf16_round(word[0])
-                publish(p.h_mid, (a * TOKENS + n) * h + col, bf16_round(value) + residual, epoch)
+                    if xkey != self.xkey(X_ATT, a):
+                        self.fill_raw(p, p.attn_out, a * self.x_rows * self.q_dim, self.q_dim,
+                                      self.q_dim, epoch, warp, lane)  # fmt: skip
+                        xkey = self.xkey(X_ATT, a)
+                    w = self.project(p, w, self.q_dim, gbuf, warp, lane)
+                values, gbuf = self.finish(p, gbuf, row, n)
+                col = b * ROWS + row
+                for slot in cutlass.range_constexpr(self.blocks):
+                    residual = Float32(0.0)
+                    if a == 0:
+                        residual = self.residual0(p, slot, n, col, rinv_e[slot])
+                    else:
+                        word = cute.make_rmem_tensor((1,), Float32)
+                        index = (a * self.x_rows + slot * TOKENS + n) * h + col
+                        fetch([(p.h_pre, index, 1)], word, epoch, uniform=True)
+                        residual = bf16_round(word[0])
+                    index = (a * self.x_rows + slot * TOKENS + n) * h + col
+                    publish(p.h_mid, index, bf16_round(values[slot]) + residual, epoch)
             elif op == GATEUP:
                 if xkey != self.xkey(X_POST, a):
-                    self.fill_norm(p, p.h_mid, a * TOKENS * h, p.post_norm[a, None], epoch,
-                                   warp, lane)  # fmt: skip
+                    self.fill_norm(p, p.h_mid, a, p.post_norm[a, None], epoch, warp, lane)
                     xkey = self.xkey(X_POST, a)
-                w = self.gemv_partials(p, w, p.xs, h // TILE_K, gbuf, warp, lane)
+                w = self.project(p, w, h, gbuf, warp, lane)
                 if tid < 16 * TOKENS:
-                    gate = bf16_round(self.partial(p, gbuf, row, n))
-                    up = bf16_round(self.partial(p, gbuf, row + 16, n))
-                    sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-gate))
-                    index = (a * TOKENS + n) * self.intermediate + b * 16 + row
-                    publish(p.act, index, bf16_round(gate * sig * up), epoch)
-                gbuf = 1 - gbuf
+                    for slot in cutlass.range_constexpr(self.blocks):
+                        gate = bf16_round(self.partial(p, gbuf + slot, row, n))
+                        up = bf16_round(self.partial(p, gbuf + slot, row + 16, n))
+                        sig = Float32(1.0) / (Float32(1.0) + cute.math.exp(-gate))
+                        token = a * self.x_rows + slot * TOKENS + n
+                        index = token * self.intermediate + b * 16 + row
+                        publish(p.act, index, bf16_round(gate * sig * up), epoch)
+                gbuf = self.next_buffer(gbuf)
             elif op == DOWN:
                 t = b // self.down_splits
                 s = b % self.down_splits
                 if xkey != self.xkey(X_ACT, a, s):
-                    self.fill_raw(p, p.act, a * TOKENS * self.intermediate + s * self.down_width,
-                                  self.intermediate, self.down_width, epoch, warp, lane)  # fmt: skip
+                    base = a * self.x_rows * self.intermediate + s * self.down_width
+                    self.fill_raw(p, p.act, base, self.intermediate, self.down_width, epoch,
+                                  warp, lane)  # fmt: skip
                     xkey = self.xkey(X_ACT, a, s)
-                value, w = self.gemv(p, w, p.xs, self.down_width // TILE_K, gbuf, tid, warp, lane)
-                gbuf = 1 - gbuf
+                w = self.project(p, w, self.down_width, gbuf, warp, lane)
+                values, gbuf = self.finish(p, gbuf, row, n)
                 col = t * ROWS + row
-                if s < self.down_splits - 1:
-                    index = ((a * self.down_splits + s) * TOKENS + n) * h + col
-                    publish(p.d_part, index, value, epoch)
-                else:
-                    self.reduce_down(p, a, n, col, value, epoch)
+                for slot in cutlass.range_constexpr(self.blocks):
+                    layer = a * self.blocks + slot
+                    if s < self.down_splits - 1:
+                        index = ((layer * self.down_splits + s) * TOKENS + n) * h + col
+                        publish(p.d_part, index, values[slot], epoch)
+                    else:
+                        self.reduce_down(p, layer, n, col, values[slot], epoch)
             elif op == FINAL:
-                self.final(p, epoch, warp, lane)
+                self.final(p, epoch, b, warp, lane)
             work.advance()
         advance_epoch(p.state, epoch, tid)
         return w, work
 
     # ------------------------------------------------------------ helpers
+
+    def block_head(self, head, count):
+        return (head // count, head % count) if self.blocks == 2 else (0, head)
+
+    def next_buffer(self, gbuf):
+        # Solo alternates GRED buffers; a pair writes both and barriers before reuse.
+        return 1 - gbuf if self.blocks == 1 else gbuf
+
+    @cute.jit
+    def finish(self, p, gbuf, row, n):
+        values = [self.partial(p, gbuf + slot, row, n) for slot in range(self.blocks)]
+        return values, self.next_buffer(gbuf)
+
+    @cute.jit
+    def project(self, p, w, width: cutlass.Constexpr, gbuf, warp, lane, col0=0):
+        if cutlass.const_expr(self.blocks == 1):
+            w = self.gemv_partials(p, w, p.xs, width // TILE_K, gbuf, warp, lane, col0)
+        else:
+            acc = [[Float32(0.0)] * 4 for _ in range(2)]
+            acc, w = self.paired_mma(p, w, acc, width, col0, warp, lane)
+            self.store_pair(p, acc, warp, lane)
+        return w
+
+    @cute.jit
+    def paired_mma(self, p, w, acc, width: cutlass.Constexpr, col0, warp, lane):
+        """The K order of ``gemv_bf16``, reusing both weight fragments across N8 tiles."""
+        quarter = warp // 2
+        r0, r1 = tile_rows(warp, lane)
+        for k in cutlass.range(width // TILE_K, unroll_full=True):
+            with w.consume() as stage:
+                boxes = stage.view("WS")
+                for unit in lane_units(quarter, lane):
+                    a0 = load_words16(boxes[r0, None, quarter], unit % 8 * 8)
+                    a1 = load_words16(boxes[r1, None, quarter], unit % 8 * 8)
+                    for slot in cutlass.range_constexpr(2):
+                        xrow = slot * TOKENS + lane // 4
+                        x = load_words16(p.xs[xrow, None], col0 + k * TILE_K + unit * 8)
+                        acc[slot] = mma_unit(acc[slot], a0, a1, x)
+        return acc, w
+
+    @cute.jit
+    def store_pair(self, p, acc, warp, lane):
+        self.csync.sync()  # both buffers can still have readers from the previous tile
+        for slot in cutlass.range_constexpr(2):
+            store_partials(acc[slot], p.gred[None, slot], warp, lane)
+        self.csync.sync()
+
+    @cute.jit
+    def chunked_oproj(self, p, w, layer, epoch, warp, lane):
+        """Carry both accumulators across X refills without a new reduction boundary."""
+        acc = [[Float32(0.0)] * 4 for _ in range(2)]
+        for k0 in cutlass.range_constexpr(0, self.q_dim, self.x_width):
+            if cutlass.const_expr(k0 > 0):
+                self.csync.sync()  # all reads of the preceding X chunk are done
+            width = min(self.x_width, self.q_dim - k0)
+            base = layer * self.x_rows * self.q_dim + k0
+            self.fill_raw(p, p.attn_out, base, self.q_dim, width, epoch, warp, lane)
+            acc, w = self.paired_mma(p, w, acc, width, 0, warp, lane)
+        self.store_pair(p, acc, warp, lane)
+        return w
 
     def xkey(self, kind, layer, split=0):
         """The key of X holding input ``kind`` (``X_PRE`` ..) of ``layer`` (DOWN: of act
@@ -488,14 +586,14 @@ class DraftBackboneKernel(DraftKernel):
     # ------------------------------------------------------------- X fills
 
     @cute.jit
-    def prologue(self, p: BackboneParams, tid, warp, lane):
+    def prologue(self, p: BackboneParams, slot: cutlass.Constexpr, tid, warp, lane):
         """Layer 0's input in X: RMSNorm(input_norm[0]) of ``[embed_norm(embed(anchor)),
         mask_embed x 7]``. Returns the embedding row's RMS reciprocal (OPROJ recomputes the
         residual from it)."""
         h = self.hidden
         per = h // COMPUTE_THREADS
         inv_h = fp32_reciprocal(h)
-        anchor = Int32(p.token[0])
+        anchor = Int32(p.token[slot])
         e = cute.make_rmem_tensor((per,), Float32)
         m = cute.make_rmem_tensor((per,), Float32)
         ss = Float32(0.0)
@@ -519,10 +617,17 @@ class DraftBackboneKernel(DraftKernel):
         for r in cutlass.range_constexpr(per):
             k = r * COMPUTE_THREADS + tid
             weight = Float32(p.input_norm[0, k])
-            p.xs[0, k] = BFloat16(weight * (e[r] * rinv0))
+            p.xs[slot * TOKENS, k] = BFloat16(weight * (e[r] * rinv0))
             xm = BFloat16(weight * (m[r] * rinvm))
             for t in cutlass.range_constexpr(1, TOKENS):
-                p.xs[t, k] = xm
+                p.xs[slot * TOKENS + t, k] = xm
+        if cutlass.const_expr(self.blocks == 1):
+            self.clear_attention(p, tid)
+        self.csync.sync()
+        return rinv_e
+
+    @cute.jit
+    def clear_attention(self, p, tid):
         # Rows no ATTN item writes stay zero: Q's past the item's rows, KB/VB's past the block.
         for i in cutlass.range_constexpr(ATTN_ROWS * HEAD_DIM // COMPUTE_THREADS):
             e = i * COMPUTE_THREADS + tid
@@ -531,13 +636,11 @@ class DraftBackboneKernel(DraftKernel):
             e = i * COMPUTE_THREADS + tid
             p.kb[TOKENS + e // HEAD_DIM, e % HEAD_DIM] = BFloat16(0.0)
             p.vb[TOKENS + e // HEAD_DIM, e % HEAD_DIM] = BFloat16(0.0)
-        self.csync.sync()
-        return rinv_e
 
     @cute.jit
-    def residual0(self, p: BackboneParams, n, col, rinv_e):
+    def residual0(self, p: BackboneParams, slot: cutlass.Constexpr, n, col, rinv_e):
         """Layer 0's residual (the block's embedding rows) at token ``n``, column ``col``."""
-        anchor = Int32(p.token[0])
+        anchor = Int32(p.token[slot])
         e = bf16_round(Float32(p.embed_norm[col]) * (Float32(p.embed[anchor, col]) * rinv_e))
         return cutlass.select_(n == 0, e, Float32(p.mask_embed[col]))
 
@@ -551,9 +654,12 @@ class DraftBackboneKernel(DraftKernel):
         self.store_row(out, n, h, vals, warp_inv_rms(vals, self.rms_eps), weights, lane)
 
     @cute.jit
-    def fill_norm(self, p: BackboneParams, buf, base, weights, epoch, warp, lane):
-        """X row n = ``norm_row`` of row n of the stream at ``buf[base ..]``, warp n's."""
-        self.norm_row(buf, base + warp * self.hidden, weights, p.xs, warp, epoch, lane)
+    def fill_norm(self, p: BackboneParams, buf, layer, weights, epoch, warp, lane):
+        """Warp n normalizes row n of each block."""
+        for slot in cutlass.range_constexpr(self.blocks):
+            row = slot * TOKENS + warp
+            base = layer * self.x_rows * self.hidden + row * self.hidden
+            self.norm_row(buf, base, weights, p.xs, row, epoch, lane)
         self.csync.sync()
 
     @cute.jit
@@ -561,17 +667,23 @@ class DraftBackboneKernel(DraftKernel):
                  warp, lane):  # fmt: skip
         """X row n = the ``width`` bf16 values at ``buf[base + n * stride ..]``, in chunks of
         12 vectors per lane (bounds registers)."""
+        for slot in cutlass.range_constexpr(self.blocks):
+            row = slot * TOKENS + warp
+            self.fill_row(p, buf, base + row * stride, width, epoch, row, lane)
+        self.csync.sync()
+
+    @cute.jit
+    def fill_row(self, p, buf, base, width: cutlass.Constexpr, epoch, row, lane):
         chunks = width // 128
         for j0 in cutlass.range_constexpr(0, chunks, 12):
             count = min(12, chunks - j0)
             vals = cute.make_rmem_tensor((4 * count,), Float32)
-            segments = [(buf, base + warp * stride + 128 * (j0 + j) + 4 * lane, 4)
+            segments = [(buf, base + 128 * (j0 + j) + 4 * lane, 4)
                         for j in range(count)]  # fmt: skip
             fetch(segments, vals, epoch, uniform=True)
             for j in cutlass.range_constexpr(count):
                 for e in cutlass.range_constexpr(4):
-                    p.xs[warp, 128 * (j0 + j) + 4 * lane + e] = BFloat16(vals[4 * j + e])
-        self.csync.sync()
+                    p.xs[row, 128 * (j0 + j) + 4 * lane + e] = BFloat16(vals[4 * j + e])
 
     # ------------------------------------------------------------- attention
 
@@ -627,14 +739,17 @@ class DraftBackboneKernel(DraftKernel):
         return x
 
     @cute.jit
-    def attention(self, p: BackboneParams, w, layer, kvh, split, pos, epoch, tid, warp, lane):
+    def attention(
+        self, p: BackboneParams, w, layer, slot, kvh, split, pos, epoch, tid, warp, lane
+    ):
         """Flash partial of kv head ``kvh``'s q heads (rows ``head * TOKENS + token``) over KV
         split ``split`` on tensor cores; a split with no blocks (not the last) publishes an
         empty partial at once. See ``attention_setup``, ``score_block``, ``value_block``."""
         blk0, blk1 = self.split_blocks(layer, pos, split)
         last = split == self.splits - 1
         rows = self.attn_rows
-        item = (layer * self.kv_heads + kvh) * self.splits + split
+        instance = layer * self.blocks + slot
+        item = (instance * self.kv_heads + kvh) * self.splits + split
         if (blk0 == blk1) & (not last):
             if tid < rows * 2:  # interleaved maximum and denominator for row tid // 2
                 ml = cutlass.select_(tid % 2 == 0, Float32(EMPTY_MAX), Float32(0.0))
@@ -643,11 +758,17 @@ class DraftBackboneKernel(DraftKernel):
                 publish(p.attn_o, item * rows * HEAD_DIM + i * COMPUTE_THREADS + tid,
                         Float32(0.0), epoch)  # fmt: skip
         else:
-            w = self.attend(p, w, layer, kvh, blk0, blk1, last, item, pos, epoch, warp, lane)
+            if cutlass.const_expr(self.blocks == 2):
+                # X just held the QKV input. Initialize the overlapping padding
+                # before attention_setup fills the real rows from other threads.
+                self.clear_attention(p, tid)
+                self.csync.sync()
+            w = self.attend(p, w, layer, instance, kvh, blk0, blk1, last, item, pos, epoch,
+                            warp, lane)  # fmt: skip
         return w
 
     @cute.jit
-    def attend(self, p: BackboneParams, w, layer, kvh, blk0, blk1, last, item, pos, epoch, warp,
+    def attend(self, p: BackboneParams, w, layer, instance, kvh, blk0, blk1, last, item, pos, epoch, warp,
                lane):  # fmt: skip
         """The flash partial over context blocks ``[blk0, blk1)`` (and the block's own keys
         when ``last``), published. Rows: 2 m16 tiles (rows past ``attn_rows`` are zero q).
@@ -658,7 +779,7 @@ class DraftBackboneKernel(DraftKernel):
         g = lane // 4
         t = lane % 4
         with self.trace_region("attn.setup"):
-            qa = self.attention_setup(p, layer, kvh, pos, epoch, warp, lane)
+            qa = self.attention_setup(p, layer, instance, kvh, pos, epoch, warp, lane)
         lo = self.context_start(layer, pos)
         m = cute.make_rmem_tensor((4,), Float32)  # rows 8 i + g: g, g + 8 of each m16 tile
         lsum = cute.make_rmem_tensor((4,), Float32)
@@ -714,7 +835,7 @@ class DraftBackboneKernel(DraftKernel):
         return w
 
     @cute.jit
-    def attention_setup(self, p: BackboneParams, layer, kvh, pos, epoch, warp, lane):
+    def attention_setup(self, p: BackboneParams, layer, instance, kvh, pos, epoch, warp, lane):
         """Q rows (q_norm, RoPE) and the block's keys (k_norm, RoPE) and values in SMEM, warp
         n on token n; then this thread's q fragments (``score_block``'s A operand) of both m16
         tiles and the 4 32-dim chunks: ``qa[tile, chunk, word]`` (words 0-3: row g, 4-7: row
@@ -725,7 +846,7 @@ class DraftBackboneKernel(DraftKernel):
         rope = self.rope_of(p, position, lane)
         # The projections: the sum of the split-K partials, rounded to bf16 (F.linear's).
         per = 4 * g_n + 8  # words per split: the q heads', then k's and v's
-        bases = [((layer * self.qkv_splits + k) * TOKENS + n) * self.qkv_rows
+        bases = [((instance * self.qkv_splits + k) * TOKENS + n) * self.qkv_rows
                  for k in range(self.qkv_splits)]  # fmt: skip
         k_col = self.q_dim + kvh * HEAD_DIM + 4 * lane
         segments = [
@@ -910,14 +1031,15 @@ class DraftBackboneKernel(DraftKernel):
                 acc = acc + vals[s]
             acc = acc + own
         total = bf16_round(acc) + bf16_round(vals[ds - 1])
-        publish(p.h_pre, ((layer + 1) * TOKENS + n) * h + col, total, epoch)
+        publish(p.h_pre, ((layer + self.blocks) * TOKENS + n) * h + col, total, epoch)
 
     @cute.jit
-    def final(self, p: BackboneParams, epoch, warp, lane):
-        """The mask rows' final norm: warp n (n >= 1) -> ``hidden[n - 1]``."""
+    def final(self, p: BackboneParams, epoch, slot, warp, lane):
+        """Warp n (n >= 1) writes mask n to the slot's row n - 1."""
         h = self.hidden
         if warp > 0:
-            base = (self.layers * TOKENS + warp) * h
+            row = slot * TOKENS + warp if cutlass.const_expr(self.blocks == 2) else warp
+            base = (self.layers * self.x_rows + row) * h
             vals = cute.make_rmem_tensor((h // 32,), Float32)
             self.fetch_rows(p.h_pre, base, h, vals, epoch, lane)
             scale = warp_inv_rms(vals, self.rms_eps)
@@ -931,15 +1053,27 @@ class DraftBackboneKernel(DraftKernel):
                 out = cute.make_rmem_tensor((4,), BFloat16)
                 for e in cutlass.range_constexpr(4):
                     out[e] = BFloat16(Float32(weights[e, j]) * (vals[4 * j + e] * scale))
-                tile = cute.local_tile(p.hidden[warp - 1, None], (4,), (32 * j + lane,))
+                tile = cute.local_tile(p.hidden[row - 1, None], (4,), (32 * j + lane,))
                 cute.autovec_copy(out, tile)
 
     # ----------------------------------------------------------------- kernel
 
+    def attention_buffers(self, layouts):
+        """Pack the paired kernel's attention temporaries into X's disjoint lifetime."""
+        if self.blocks == 1:
+            return {name: self.buffer(name) for name in layouts}
+        ptr = self.buffer("X").iterator
+        buffers = {}
+        for name, layout in layouts.items():
+            if name == "RMAX":
+                ptr = cute.recast_ptr(ptr, dtype=Float32)
+            buffers[name] = cute.make_tensor(ptr, layout)
+            ptr += cute.cosize(layout)
+        return buffers
+
     @cute.kernel
     def kernel(self, tma, gtensors, scratch, tensors, bound):
         layouts = {
-            "KV": kv_stages(self.stages),
             "Q": cute.make_layout((ATTN_ROWS, HEAD_DIM), stride=(HEAD_DIM + QPAD, 1)),
             "KB": cute.make_layout((2 * TOKENS, HEAD_DIM), stride=(HEAD_DIM, 1)),
             "VB": cute.make_layout((2 * TOKENS, HEAD_DIM), stride=(HEAD_DIM, 1)),
@@ -947,16 +1081,20 @@ class DraftBackboneKernel(DraftKernel):
             "RMAX": cute.make_layout((ATTN_ROWS, COMPUTE_WARPS), stride=(COMPUTE_WARPS, 1)),
         }
         boxes = [("WS", (ROWS, BOX))] * 4 + [("KV", (BLOCK, HEAD_DIM))] * 2
+        storage = {"KV": kv_stages(self.stages)}
+        if cutlass.const_expr(self.blocks == 1):
+            storage.update(layouts)
         trace_buffer, fields, smem = self.begin_draft(
-            bound, layouts, TENSOR_ARGS, tensors, scratch, tma, gtensors, boxes
+            bound, storage, TENSOR_ARGS, tensors, scratch, tma, gtensors, boxes
         )
+        attn = self.attention_buffers(layouts)
         params = BackboneParams(
             sKV=StageView(smem[4], axis=1),
-            qs=self.buffer("Q"),
-            kb=self.buffer("KB"),
-            vb=self.buffer("VB"),
-            probs=self.buffer("P"),
-            rmax=self.buffer("RMAX"),
+            qs=attn["Q"],
+            kb=attn["KB"],
+            vb=attn["VB"],
+            probs=attn["P"],
+            rmax=attn["RMAX"],
             **fields,
         )
         self.run_roles(params, trace_buffer=trace_buffer)
@@ -1022,7 +1160,7 @@ def compile_draft_backbone_kernel(op: DraftBackboneKernel, gpu_arch: str):
         make_fake_compact_tensor(bf16, (layers, HEAD_DIM)),  # k norms
         make_fake_compact_tensor(bf16, (h,)),  # final norm
         make_fake_compact_tensor(f32, (cute.sym_int(divisibility=BLOCK), HEAD_DIM)),  # rope
-        make_fake_compact_tensor(Int64, (1,), assumed_align=8),  # anchor
-        make_fake_compact_tensor(Int64, (1,), assumed_align=8),  # pos
-        make_fake_compact_tensor(bf16, (TOKENS, h)),  # hidden out
+        make_fake_compact_tensor(Int64, (op.blocks,), assumed_align=8),  # anchors
+        make_fake_compact_tensor(Int64, (op.blocks,), assumed_align=8),  # positions
+        make_fake_compact_tensor(bf16, (op.blocks * TOKENS, h)),  # hidden out
     )

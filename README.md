@@ -54,7 +54,7 @@ uv run --locked mega-decode pi --no-tools 'What is the capital of France?'
 uv run --project /path/to/mega-decode --locked mega-decode --model glimmer pi
 ```
 
-**Streaming HTTP server** *(minimal OpenAI-compatible SSE, loopback only, no auth, one request at a time)*
+**Streaming HTTP server** *(minimal OpenAI-compatible SSE, loopback only, no auth, serial by default; [batching options](docs/usage.md#streaming-http-server))*
 
 ```bash
 uv run --locked mega-decode serve

@@ -173,13 +173,14 @@ class MTPDrafter:
         num_drafts: int,
         *,
         kernels: ref.Kernels = ref.REFERENCE,
+        cache: ref.Qwen4Cache | None = None,
     ):
         if not 1 <= num_drafts < ref.CONV_RING:
             raise ValueError(f"num_drafts must be in 1 .. {ref.CONV_RING - 1}")
         self.weights, self.target_tokens = weights, target_tokens
         self.num_drafts, self.kernels = num_drafts, kernels
         config = weights.decoder.config
-        self.cache = ref.Qwen4Cache.empty(
+        self.cache = cache or ref.Qwen4Cache.empty(
             config, target_tokens.numel(), device=target_tokens.device
         )
         self.features = weights.decoder.embed.new_zeros((ref.CONV_RING, config.hc_size))

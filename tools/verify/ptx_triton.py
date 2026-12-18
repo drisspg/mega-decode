@@ -69,6 +69,12 @@ def mtp_launches(draft: mtp_kernel.MTPMegakernel, tokens: int) -> None:
     c = draft.context.weights.decoder.config
     positions = draft.drafts.new_empty(tokens)
     draft.repair(draft.hidden.new_empty((tokens, c.hc_size)), positions)
+    if tokens == 2 and hasattr(draft.context.cache, "slot"):
+        # DecodeBatch repairs two slots separately; only the first position pair is aligned.
+        pairs = positions.new_empty((2, tokens), dtype=torch.int32)
+        features = draft.hidden.new_empty((2, tokens, c.hc_size))
+        for rows, pos in zip(features, pairs, strict=True):
+            draft.repair(rows, pos)
     for i in (0, 1):
         row = positions[i : i + 1]
         draft.inputs(draft.hidden, row)

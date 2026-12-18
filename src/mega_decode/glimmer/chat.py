@@ -1,8 +1,10 @@
 """Muse Glimmer BF16 or ModelOpt FP8/NVFP4 chat with batched prefill and optional DFlash speculation."""
 
 import json
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 import typer
@@ -11,6 +13,9 @@ from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import available_hardware
 
 from . import serve
+
+if TYPE_CHECKING:
+    from . import ref
 
 REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
 NVFP4_MODEL = "nvidia/Muse-Glimmer-30B-NVFP4"
@@ -74,6 +79,34 @@ def checkpoint_dir(
     )
 
 
+@torch.no_grad()
+def prefill(
+    weights: "ref.Weights",
+    cache: "ref.Cache",
+    ids: list[int],
+    start: int,
+    *,
+    chunk_size: int,
+    taps: tuple[int, ...],
+    commit: Callable[[torch.Tensor, torch.Tensor], None] | None,
+) -> torch.Tensor:
+    """Fill one history, committing every tapped row but returning only the final logits."""
+    from . import ref
+
+    if not ids or start < 0 or start + len(ids) > cache.max_len:
+        raise ValueError("expected a nonempty Glimmer prompt suffix within the cache")
+    tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
+    for chunk in tokens.split(chunk_size):
+        logits, features = ref.forward_tokens(
+            weights, cache, chunk, start, taps=taps, last_only=True
+        )
+        end = start + len(chunk)
+        if commit is not None:
+            commit(features, torch.arange(start, end, device=tokens.device))
+        start = end
+    return logits[0]
+
+
 class GlimmerChatModel:
     def __init__(self, checkpoint: Path, options: driver.ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
@@ -132,23 +165,16 @@ class GlimmerChatModel:
         """``prefill`` feeds a prompt suffix in pieces of this many tokens from its start."""
         return CHUNK
 
-    @torch.no_grad()
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        from . import ref
-
-        if not ids or start < 0 or start + len(ids) > self.max_len:
-            raise ValueError("expected a nonempty Glimmer prompt suffix within the cache")
-        tokens = torch.tensor(ids, device=self.weights.embed.device, dtype=torch.long)
-        taps = self.drafter.taps if self.drafter is not None else ()
-        for chunk in tokens.split(CHUNK):
-            logits, features = ref.forward_tokens(
-                self.weights, self.cache, chunk, start, taps=taps, last_only=True
-            )
-            end = start + len(chunk)
-            if self.drafter is not None:
-                self.drafter.commit(features, torch.arange(start, end, device=tokens.device))
-            start = end
-        return logits[0]
+        return prefill(
+            self.weights,
+            self.cache,
+            ids,
+            start,
+            chunk_size=self.prefill_chunk,
+            taps=self.target.taps,
+            commit=self.drafter.commit if self.drafter is not None else None,
+        )
 
     def warm_prefill(self) -> torch.Tensor:
         return self.prefill([0] * min(self.max_len, 32), 0)

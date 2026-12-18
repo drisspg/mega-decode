@@ -7,6 +7,8 @@ the block and the rings), its MLP half against ``ref.mlp_block`` on the launch's
 must ignore; and the multi-token message launch. Both expert engines are checked at 4 and 8
 tokens; native block-scaled MMA is also checked at 2."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -31,7 +33,11 @@ from mega_decode.megakernel.formats import NVFP4
 from .test_inkling_megakernel_visit import (
     CACHE_ULPS,
     CONFIG,
+    MAX_ULPS,
+    MLP_ULPS,
+    RING_ULPS,
     activation_format,
+    check_activations,
     check_visit,
     clone,
     oracle_messages,
@@ -40,6 +46,8 @@ from .test_inkling_megakernel_visit import (
     random_inputs,
     random_layer,
     random_pass,
+    restore,
+    scale_ulps,
     ulps,
     with_quantized_experts,
 )
@@ -96,6 +104,94 @@ def test_block_visit_random_weights(
     for case, pos in enumerate(positions):
         h, states = random_inputs(CONFIG, blocks, seed=100 * layer + case, tokens=tokens)
         check_visit(runner, dense, layer, 1, h, states, cache, pos, launch_w=quantized)
+
+
+@pytest.mark.parametrize(
+    "layer,starts,steps",
+    [(1, (0, 63, 64, 1100), 1), (23, (8199, 1), 1), (1, (63, 1100), 2), (23, (8199, 0), 2)],
+    ids=["sliding", "full", "paired-sliding", "paired-full"],
+)
+@torch.no_grad()
+def test_independent_visit(layer, starts, steps):
+    """One quantized visit against independent oracle histories, including a shared expert."""
+    sequences = len(starts)
+    tokens = sequences * steps
+    config = CONFIG
+    packed, w = with_quantized_experts(
+        random_layer(config, layer, seed=layer), activation_format(layer), 10, unsigned_nvfp4=True
+    )
+    packed.router_bias[0] = 2  # all tokens take expert 0, with the rest chosen independently
+    runner = InklingVisitMegakernel(config, (packed,), tokens=tokens, sequences=sequences)
+    h, blocks = random_inputs(config, 1, seed=layer, tokens=tokens)
+    positions = torch.tensor(starts, device=h.device)
+    capacity = ((max(starts) + steps - 1) // 64 + 1) * 64
+    cache = ref.InklingCache.empty(
+        replace(config, num_layers=2, num_passes=1), capacity, device=h.device, sequences=sequences
+    )
+    slots = cache.slots()
+    expected = []
+    for i, (slot, pos) in enumerate(zip(slots, starts, strict=True)):
+        oracle = random_cache(config, 2, capacity, seed=layer + i)
+        restore(slot, oracle)
+        lo = 0 if config.is_full(layer) else max(0, pos + 1 - config.sliding_window)
+        for tensor in (slot.k, slot.v):
+            tensor[1, :, :lo] = float("nan")
+            tensor[1, :, pos:] = float("nan")
+        row = slice(i * steps, (i + 1) * steps)
+        offsets = torch.arange(pos, pos + steps, device=h.device)
+        resid, _ = ref.attention_block(
+            config,
+            w,
+            layer,
+            1,
+            h[row],
+            [b[row] for b in blocks],
+            None,
+            oracle,
+            offsets,
+            None,
+            FAST,
+        )
+        expected.append((row, offsets, oracle, resid, lo))
+
+    out = runner(packed, layer, 1, h, blocks, cache, positions)
+    residual = runner.residual()
+    # As in check_visit, isolate activation quantization from attention rounding, then
+    # use the actual activation rows to check down projection and the last convolution.
+    x = ref.block_residual(w.mlp_query[None], blocks, residual)[:, 0]
+    x = ref.rms_norm(x, w.post_norm, config.rms_eps).bfloat16()
+    experts, weights = ref.route(config, w, x)
+    assert torch.equal(runner.routed_experts(packed), experts.sort(dim=-1).values)
+    assert tokens < runner.union_size().item() == experts.unique().numel() < experts.numel()
+    routed, acts = check_activations(runner, config, w, x, experts, weights)
+    down = ref.declared_down(w, x, routed, acts)
+    for i, (row, offsets, oracle, resid, lo) in enumerate(expected):
+        assert ulps(residual[row] - h[row], resid - h[row]).max() <= MAX_ULPS
+        conv = ref.short_conv(
+            oracle.conv_mlp[1], down[row], w.mlp_conv, offsets, config.conv_kernel
+        )
+        assert scale_ulps(out[row], (residual[row] + conv).bfloat16()).max() <= MLP_ULPS
+        slot, pos = slots[i], starts[i]
+        for name in ("k", "v"):
+            actual, wanted = getattr(slot, name), getattr(oracle, name)
+            assert torch.equal(actual[0], wanted[0])
+            assert actual[1, :, :lo].isnan().all()
+            assert torch.equal(actual[1, :, lo:pos], wanted[1, :, lo:pos])
+            assert ulps(actual[1, :, offsets], wanted[1, :, offsets]).max() <= CACHE_ULPS
+            assert actual[1, :, pos + steps :].isnan().all()
+        for name, budget in (
+            ("conv_k", RING_ULPS),
+            ("conv_v", RING_ULPS),
+            ("conv_attn", MAX_ULPS),
+            ("conv_mlp", MLP_ULPS),
+        ):
+            actual, wanted = getattr(slot, name), getattr(oracle, name)
+            rows = offsets % ref.CONV_RING
+            assert ulps(actual[1, rows], wanted[1, rows]).max() <= budget, name
+            assert torch.equal(actual[0], wanted[0]), name
+            untouched = torch.ones(ref.CONV_RING, device=h.device, dtype=torch.bool)
+            untouched[rows] = False
+            assert torch.equal(actual[1, untouched], wanted[1, untouched]), name
 
 
 # A gate's h rounding flip moves its whole gated stream by ~1e-3 relative, which reaches the k/v

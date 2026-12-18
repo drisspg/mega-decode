@@ -4,10 +4,13 @@ import io
 import json
 import time
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
-from http.server import HTTPServer
-from threading import Thread
+from http.server import HTTPServer, ThreadingHTTPServer
+from itertools import count
+from socket import SHUT_WR
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,6 +20,7 @@ import torch
 from mega_decode.glimmer.serve import GlimmerServer
 from mega_decode.inkling.serve import Server as InklingServer
 from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
+from mega_decode.megakernel.scheduler import Scheduler
 from mega_decode.megakernel.serve import EchoedReply, make_handler, template_messages
 from mega_decode.qwen4.serve import Qwen4Server
 
@@ -90,8 +94,9 @@ class ScriptedChat(Chat):
 
 
 @contextmanager
-def listening(server, sessions=1):
-    with HTTPServer(("127.0.0.1", 0), make_handler(server, sessions)) as httpd:
+def listening(server, sessions=1, *, scheduler=None):
+    http = HTTPServer if scheduler is None else ThreadingHTTPServer
+    with http(("127.0.0.1", 0), make_handler(server, sessions, scheduler=scheduler)) as httpd:
         thread = Thread(target=httpd.serve_forever)
         thread.start()
         try:
@@ -169,6 +174,194 @@ def endpoint():
     chat.model.thinking = True
     with listening(Qwen4Server(chat, sampling=Sampling(0.7, 7, 0.85))) as port:
         yield port, chat.model
+
+
+@contextmanager
+def automatic(server):
+    chat = server.chat
+    with (
+        closing(
+            Scheduler(lambda _: None, chat.model.stops, server.sampling, solo=chat)
+        ) as scheduler,
+        listening(server, scheduler=scheduler) as port,
+    ):
+        yield port
+
+
+def tool_turn(port, messages):
+    chunks = stream(port, messages)
+    call = chunks[-3]["choices"][0]["delta"]["tool_calls"][0]
+    return [
+        *messages,
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "France"},
+    ]
+
+
+@pytest.mark.parametrize("case", ["same template", "other agent", "missing ending"])
+def test_automatic_preserves_echo_across_other_histories(case):
+    chat = ScriptedChat(range(256, 261))
+    chat.model.thinking = True
+    server = Qwen4Server(chat)
+    ask = [{"role": "user", "content": "Where?"}]
+    with automatic(server) as port:
+        first = tool_turn(port, ask)
+        prefix = chat.cached.copy()
+        if case == "same template":
+            # The template drops call IDs and reasoning. The client retains the IDs.
+            chat.tokens.insert(0, 256)
+            other = tool_turn(port, ask)
+            assert first[-1]["tool_call_id"] != other[-1]["tool_call_id"]
+        elif case == "other agent":
+            other = [{"role": "user", "content": "Other agent"}]
+            for _ in range(5):
+                other = tool_turn(port, other)
+        else:
+            chat.model.stops = {999}
+            tool_turn(port, [{"role": "user", "content": "No ending"}])
+            chat.model.stops = {ord("!")}
+        stream(port, first, max_tokens=1)
+        assert chat.model.prefills[-1] == (0, prefix + list(b"!\ntool:France!\n"))
+
+
+@pytest.mark.parametrize("advance_first", [False, True])
+def test_automatic_rerenders_ambiguous_replies_without_tool_ids(advance_first):
+    chat = ScriptedChat([256, 257, *b"Paris"])
+    chat.model.thinking = True
+    server = Qwen4Server(chat)
+    ask = [{"role": "user", "content": "Where?"}]
+    with automatic(server) as port:
+        stream(port, ask)
+        if advance_first:
+            stream(
+                port,
+                [
+                    *ask,
+                    {"role": "assistant", "content": "Paris"},
+                    {"role": "user", "content": "Earlier"},
+                ],
+            )
+        chat.tokens.insert(0, 256)
+        stream(port, ask)
+        # Finish more than one branch. Eviction of one half of a collision
+        # must not turn the remaining ambiguous history into a valid hit.
+        for text in ("One", "Two", "Three", "Four"):
+            follow = [
+                *ask,
+                {"role": "assistant", "content": "Paris"},
+                {"role": "user", "content": text},
+            ]
+            stream(port, follow)
+            start, ids = chat.model.prefills[-1]
+            assert start == 0 and bytes(ids).endswith(f"assistant:Paris!\nuser:{text}!\n".encode())
+
+
+def test_automatic_admits_a_slow_prompt_before_a_later_short_one(monkeypatch):
+    from mega_decode.megakernel import serve
+
+    chat = ScriptedChat([ord("a")])
+    server = Qwen4Server(chat)
+    admitted = [Event() for _ in range(4)]
+    entered = Event()
+    loads = json.loads
+
+    def tickets():
+        for i, event in enumerate(admitted):
+            event.set()
+            yield i
+        yield from count(len(admitted))
+
+    def parse(payload, **kwargs):
+        if isinstance(payload, bytes) and b'"long"' in payload:
+            entered.set()
+            assert admitted[-1].wait(5)
+        return loads(payload, **kwargs)
+
+    def send(name):
+        with request(
+            port,
+            [{"role": "user", "content": name}],
+            **({"max_tokens": 0} if name == "bad" else {}),
+        ) as response:
+            response.read()
+            return response.status
+
+    monkeypatch.setattr(serve, "count", tickets)
+    monkeypatch.setattr(serve.json, "loads", parse)
+    with automatic(server) as port, ThreadPoolExecutor(4) as clients:
+        first = clients.submit(send, "long")
+        assert entered.wait(5)
+        queued = []
+        for name, event in zip(["bad", "second", "third"], admitted[1:], strict=True):
+            queued.append(clients.submit(send, name))
+            assert event.wait(5)
+        assert [call.result(timeout=5) for call in [first, *queued]] == [200, 400, 200, 200]
+    assert [bytes(ids).split(b"user:")[1] for _, ids in chat.model.prefills] == [
+        b"long!\n",
+        b"second!\n",
+        b"third!\n",
+    ]
+
+
+def test_scheduled_disconnect_during_prefill_does_not_promote_retry(monkeypatch):
+    from mega_decode.megakernel import serve
+
+    chat = ScriptedChat([ord("a")])
+    server = Qwen4Server(chat)
+    closed = Event()
+    write, prefill = serve.write_events, chat.model.prefill
+
+    def writer(*args, **kwargs):
+        write(*args, **kwargs)
+        closed.set()
+
+    def wait_for_disconnect(ids, start):
+        prefill(ids, start)
+        assert closed.wait(5)
+
+    monkeypatch.setattr(serve, "write_events", writer)
+    monkeypatch.setattr(chat.model, "prefill", wait_for_disconnect)
+    build = Mock(return_value=None)
+    with (
+        closing(Scheduler(build, chat.model.stops, server.sampling, solo=chat)) as scheduler,
+        listening(server, scheduler=scheduler) as port,
+    ):
+        with request(port, []) as response:
+            assert response.status == 200
+            response.close()  # abandon before the first generated token
+        retry = stream(port, [])
+        assert retry[-2]["choices"][0]["finish_reason"] == "stop"
+        assert retry[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+    build.assert_not_called()
+
+
+def test_incomplete_body_does_not_start_prefill():
+    chat = ScriptedChat()
+    body = json.dumps({"messages": [], "tools": [LOOKUP]}).encode()
+    with (
+        automatic(Qwen4Server(chat)) as port,
+        closing(HTTPConnection("127.0.0.1", port, timeout=5)) as client,
+    ):
+        client.request(
+            "POST", "/v1/chat/completions", body, {"Content-Length": str(len(body) + 1)}
+        )
+        client.sock.shutdown(SHUT_WR)
+        with client.getresponse() as response:
+            assert response.status == 400
+    assert not chat.model.prefills
+
+
+def test_failed_scheduler_ends_stream_and_refuses_later_requests():
+    chat = ScriptedChat()
+    chat.generate = Mock(side_effect=ValueError("compute failed"))
+    with automatic(Qwen4Server(chat)) as port:
+        with request(port, []) as response:
+            assert response.status == 200
+            event = json.loads(response.read().removeprefix(b"data: "))
+            assert event["error"]["type"] == "server_error"
+        with request(port, []) as retry:
+            assert retry.status == 503
+    chat.generate.assert_called_once()
 
 
 # Only the tool's schema tells the parser that the model's 3 is a number, not text.

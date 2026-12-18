@@ -175,7 +175,8 @@ class IndexedRows:
     def init_indexed(self):
         self.smem_plan.buffer("iselect", Int64, align=8)
 
-    def fake_body_args(self) -> tuple:
+    def fake_body_args(self, sequences=1) -> tuple:
+        prefix = () if sequences == 1 else (sequences,)
         length = cute.sym_int(divisibility=GROUP)
         capacity, nodes, budget = cute.sym_int(), cute.sym_int(), cute.sym_int()
 
@@ -192,11 +193,11 @@ class IndexedRows:
             bf(DIM),
             bf(INDEX_DIM),
             bf(INDEX_DIM),
-            bf(KV_HEADS, length, DIM),
-            bf(KV_HEADS, length, DIM),
-            bf(length, INDEX_DIM),
-            bf(capacity, INDEX_DIM),
-            buf(Int32, 1),
+            bf(*prefix, KV_HEADS, length, DIM),
+            bf(*prefix, KV_HEADS, length, DIM),
+            bf(*prefix, length, INDEX_DIM),
+            bf(*prefix, capacity, INDEX_DIM),
+            buf(Int32, sequences),
             buf(Float32, 32),
             bf(sum(PROJ_WIDTHS)),
             bf(HEADS, DIM),
