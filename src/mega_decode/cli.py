@@ -11,7 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from functools import partial
 from http.server import HTTPServer
 from pathlib import Path
@@ -21,14 +21,21 @@ from typing import Annotated
 import typer
 
 from .inkling.chat import parse_effort
+from .megakernel.paging import paged_kv
 from .runtime import Backend, Model, Precision, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
 HERE = Path(__file__).parent
 
+PagedKV = Annotated[
+    bool,
+    typer.Option("--paged-kv", help="Experimentally remap CUDA KV pages between conversations."),
+]
 Sessions = Annotated[
-    int,
-    typer.Option(min=1, help="Keep up to this many conversations on GPU, serving one at a time."),
+    int | None,
+    typer.Option(
+        min=1, help="Limit resident conversations. Pi defaults to the GPU memory budget."
+    ),
 ]
 MaxLen = Annotated[int | None, typer.Option(help="Cache capacity in tokens.")]
 VerifyTokens = Annotated[
@@ -178,8 +185,14 @@ def chat(
     selected.chat(max_tokens)
 
 
-def endpoint(selected: Profile, port: int, sessions: int = 1) -> HTTPServer:
-    return HTTPServer(("127.0.0.1", port), selected.handler(sessions))
+def endpoint(
+    selected: Profile, port: int, sessions: int | None = 1, paged: bool = False
+) -> HTTPServer:
+    if paged and sessions == 1:
+        raise typer.BadParameter("--paged-kv needs multiple sessions; use --sessions 2 or more")
+    with paged_kv(selected.device) if paged else nullcontext():
+        handler = selected.handler(sessions)
+    return HTTPServer(("127.0.0.1", port), handler)
 
 
 @app.command()
@@ -190,10 +203,11 @@ def serve(
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
     sessions: Sessions = 1,
+    paged: PagedKV = False,
 ):
     """Serve requests serially on loopback. Requests cannot override the startup sampling options."""
     selected = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
-    with endpoint(selected, port, sessions) as httpd:
+    with endpoint(selected, port, sessions, paged) as httpd:
         url = f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions"
         typer.echo(f"Listening on {url}", err=True)
         httpd.serve_forever()
@@ -398,7 +412,8 @@ def pi(
     max_len: MaxLen = 131072,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
-    sessions: Sessions = 1,
+    sessions: Sessions = None,
+    paged: PagedKV = False,
 ):
     """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""
     if thinking is None and ctx.parent.params["model"] == "qwen4":
@@ -411,7 +426,7 @@ def pi(
     parent = pi_overlay_parent(source)
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
     with (
-        endpoint(selected, 0, sessions) as httpd,
+        endpoint(selected, 0, sessions, paged) as httpd,
         TemporaryDirectory(prefix=".mega-decode-pi-", dir=parent) as directory,
     ):
         config, level = pi_config(selected, httpd.server_port)

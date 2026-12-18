@@ -330,8 +330,8 @@ def test_pi_serves_only_its_own_endpoint(
             self.end_headers()
             self.wfile.write(b"connected")
 
-    def endpoint(selected, port, sessions):
-        assert sessions == 1
+    def endpoint(selected, port, sessions, paged):
+        assert sessions is None and not paged
         assert port == 0 and selected.settings.max_len == context
         assert selected.settings.sampling == (
             driver.Sampling(0.65, 4, 0.75)
@@ -539,6 +539,13 @@ def test_pi_overlay_handles_small_context_missing_source_codemode_and_unwritable
     assert seen["settings"]["codemode"] == {"mode": "only"}
 
 
+@pytest.mark.parametrize("command", ["serve", "pi"])
+def test_paged_kv_requires_multiple_sessions(command, monkeypatch, sm100_host):
+    monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
+    result = CliRunner().invoke(cli.app, [command, "--sessions", "1", "--paged-kv"])
+    assert result.exit_code == 2 and "--paged-kv needs multiple sessions" in result.output
+
+
 @pytest.mark.parametrize("pick", ["requested", "free"])
 def test_serve_listens_on_the_port_it_reports(monkeypatch, pick):
     """``--port 0`` must report the port it bound, in the line ``tools.verify real`` reads to
@@ -583,7 +590,7 @@ def test_command_defaults_and_bounds(monkeypatch, args, called):
     monkeypatch.setattr(Profile, "generate", lambda self, *args: calls.append(("generate", *args)))
     monkeypatch.setattr(Profile, "chat", lambda self, *args: calls.append(("chat", *args)))
     monkeypatch.setattr(
-        cli, "endpoint", lambda selected, port, sessions: calls.append(("serve", port))
+        cli, "endpoint", lambda selected, port, sessions, paged: calls.append(("serve", port))
     )
     result = CliRunner().invoke(cli.app, args)
     if isinstance(called, str):
@@ -1060,8 +1067,8 @@ def test_public_commands_use_and_display_loaded_sampling(
     # Keep profile/loading and HTTP routing real, with scripted GPU output and no socket
     # or Pi process. Request sampling fields deliberately disagree.
     @contextmanager
-    def endpoint(selected, port, sessions):
-        assert sessions == 2
+    def endpoint(selected, port, sessions, paged):
+        assert sessions == 2 and not paged
         handler = selected.handler(sessions)
         chunks = []
 

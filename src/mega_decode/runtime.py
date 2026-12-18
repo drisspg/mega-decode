@@ -50,7 +50,7 @@ class Profile(ABC):
     def chat(self, max_tokens: int | None) -> None:
         driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.sampling)
 
-    def handler(self, sessions: int = 1) -> type[BaseHTTPRequestHandler]:
+    def handler(self, sessions: int | None = 1) -> type[BaseHTTPRequestHandler]:
         return serve.make_handler(self.server(self.load(), self.settings.sampling), sessions)
 
 

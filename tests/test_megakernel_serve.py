@@ -198,6 +198,59 @@ def request(port, messages, **options):
         yield connection.getresponse()
 
 
+@pytest.mark.parametrize("phase", ["activate", "generate"])
+def test_cuda_illegal_instruction_ends_stream_and_blocks_gpu_retries(phase):
+    chat = ScriptedChat()
+    server = Qwen4Server(chat)
+    if phase == "activate":
+        message = "CUDA error: an illegal instruction was encountered"
+        server.activate = Mock(side_effect=RuntimeError(message))
+    else:
+        message = "Triton Error [CUDA]: an illegal instruction was encountered"
+        chat.generate = Mock(side_effect=RuntimeError(message))
+    with listening(server) as port:
+        with request(port, []) as response:
+            assert response.status == 200
+            event = json.loads(response.read().removeprefix(b"data: "))
+            assert "715" in event["error"]["message"]
+            assert "restart" in event["error"]["message"]
+        with request(port, []) as retry:
+            assert retry.status == 503
+            assert b"715" in retry.read()
+    (server.activate if phase == "activate" else chat.generate).assert_called_once()
+
+
+def test_prefill_oom_frees_parked_storage_for_retry(monkeypatch):
+    chat = ScriptedChat()
+    server = Qwen4Server(chat)
+    live = torch.zeros(1)
+    monkeypatch.setattr(server, "session_tensors", lambda length: [live])
+    handler = make_handler(server, sessions=None)
+    chat.cached = [999]
+
+    def prefill(ids, start):
+        if server.parked:
+            raise torch.OutOfMemoryError("no room for prefill")
+
+    chat.model.prefill = prefill
+    chunks = []
+    with pytest.raises(torch.OutOfMemoryError):
+        post(handler, chunks.append, tools=[LOOKUP])
+    post(handler, chunks.append, tools=[LOOKUP])
+    assert chunks[-1] == b"data: [DONE]\n\n"
+
+
+def test_other_runtime_errors_do_not_disable_generation():
+    chat = ScriptedChat()
+    handler = make_handler(Qwen4Server(chat))
+    chat.model.prefill = Mock(side_effect=[RuntimeError("CUDA out of memory"), None])
+    chunks = []
+    with pytest.raises(RuntimeError, match="out of memory"):
+        post(handler, chunks.append, tools=[LOOKUP])
+    post(handler, chunks.append, tools=[LOOKUP])
+    assert chunks[-1] == b"data: [DONE]\n\n"
+
+
 def stream(port, messages, **options):
     """The chunks of a streamed reply, checked as OpenAI clients read them: each event one data
     line ended by a blank line, each chunk a ``chat.completion.chunk`` whose one choice has index
@@ -392,7 +445,7 @@ def test_echoed_reasoning_content_reuses_the_generated_reply():
     assert cached == prompt + len(reply)
 
 
-@pytest.mark.parametrize("sessions", [1, 2])
+@pytest.mark.parametrize("sessions", [1, 2, None])
 def test_interleaved_histories_restore_echo_and_cache_in_place(sessions):
     reply = [256, 257, *b"Paris"]
     chat = ScriptedChat(reply)
@@ -416,20 +469,20 @@ def test_interleaved_histories_restore_echo_and_cache_in_place(sessions):
     histories = {name: [{"role": "user", "content": name}] for name in "ABC"}
     previous = {}
     with listening(StatefulServer(chat), sessions) as port:
-        # B is evicted before A. An invalid request between turns must not evict either.
+        # With two slots, B is evicted before A. An invalid request between turns must not evict either.
         for name, hit in [
             ("A", False),
             ("B", False),
             ("A", True),
             ("C", False),
             ("A", True),
-            ("B", False),
+            ("B", sessions is None),
         ]:
             messages = histories[name]
             expected = previous.get(name, [])
             chunks = stream(port, messages)
             cached = chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"]
-            assert cached == (len(expected) if hit and sessions == 2 else 0)
+            assert cached == (len(expected) if hit and sessions != 1 else 0)
             previous[name] = chat.cached.copy()
             messages.extend(
                 [
@@ -439,6 +492,16 @@ def test_interleaved_histories_restore_echo_and_cache_in_place(sessions):
             )
             with request(port, [{"role": "user", "content": "x" * 1024}]) as response:
                 assert response.status == 400
+
+
+def test_auto_sessions_bound_echo_only_histories():
+    server = Qwen4Server(ScriptedChat())
+    for token in range(5):
+        server.echo = EchoedReply([token], [token])
+        server.activate([token + 1], None)
+    assert len(server.parked) == 1
+    server.activate([4], None)
+    assert server.echo == EchoedReply([4], [4])
 
 
 def test_disconnected_history_keeps_echo_without_a_snapshot():
@@ -503,6 +566,7 @@ def test_session_eviction_releases_storage_only_for_an_admitted_replacement(monk
     chat.cached = [1, 2, 3]
     server.activate([4], 2)
     chat.cached = [4] * 5
+    server.echo = EchoedReply(chat.cached, chat.cached)
     server.activate([5], 2)
     assert saved[0]() is not None  # An oversized history must not evict a usable one.
     chat.cached = [5, 6]

@@ -48,6 +48,7 @@ from mega_decode.megakernel.device import (
     indexed,
     load_safetensors_cuda,
 )
+from mega_decode.megakernel.paging import kv_pair
 
 CONV_RING = 32  # convolution inputs kept per layer, by position
 STATE_RING = 16  # recurrent states kept per linear-attention layer, by position
@@ -844,9 +845,10 @@ class Qwen4Cache:
         def zeros(*shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
 
+        k, v = kv_pair((attn, config.num_kv_heads, max_len, config.head_dim), device, axis=2)
         return cls(
-            k=zeros(attn, config.num_kv_heads, max_len, config.head_dim),
-            v=zeros(attn, config.num_kv_heads, max_len, config.head_dim),
+            k=k,
+            v=v,
             index_k=zeros(attn, max_len, config.index_head_dim),
             index_groups=zeros(attn, max_len // config.index_group, config.index_head_dim),
             conv=zeros(linear, CONV_RING, config.linear_conv_dim),

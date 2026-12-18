@@ -19,6 +19,7 @@ import torch
 from jinja2 import TemplateError
 
 from .chat import Chat, extends
+from .paging import PageTable, current_pool
 from .sampling import GREEDY, Sampling
 
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
@@ -75,10 +76,13 @@ class ParkedSession:
     cached: list[int]
     echo: EchoedReply | None
     tensors: list[tuple[torch.Tensor, torch.Tensor]]
+    pages: PageTable
 
     @property
     def nbytes(self) -> int:
-        return sum(saved.nbytes for _, saved in self.tensors)
+        return sum(saved.nbytes for _, saved in self.tensors) + sum(
+            p.size for p in self.pages.values()
+        )
 
 
 class StreamingReply(ABC):
@@ -97,22 +101,24 @@ class StreamingReply(ABC):
 
 
 class Server(ABC):
-    """One conversation's endpoint: a family supplies its template (``render``) and its reply
-    reader (``parser``); ``echo`` holds the last reply that ended at a stop token."""
+    """One serial executor. The active conversation owns the live cache and last complete
+    reply; parked conversations retain only the state needed to resume."""
 
     def __init__(self, chat: Chat, sampling: Sampling = GREEDY):
         self.chat, self.tokenizer = chat, chat.model.tokenizer
         self.sampling = sampling
         self.echo: EchoedReply | None = None
+        self.pool = current_pool.get()
         self.parked: list[ParkedSession] = []  # most recently used first
         self.snapshot_budget: int | None = None
+        self.fatal_error: str | None = None
 
     @abstractmethod
     def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
         """Live views needed to prefill after the first length tokens, including draft state."""
 
     @torch.no_grad()
-    def activate(self, ids: list[int], sessions: int) -> None:
+    def activate(self, ids: list[int], sessions: int | None) -> None:
         """Switch only between requests. Restore in place: captured graphs keep these addresses."""
         if sessions == 1:
             return
@@ -120,8 +126,22 @@ class Server(ABC):
         if index is None and best >= 0:
             return
         incoming = self.parked.pop(index) if index is not None else None
-        if self.chat.cached or self.echo:
-            self.park(sessions, incoming)
+        outgoing = self.park(sessions, incoming)
+        if self.pool:
+            try:
+                kept = self.pool.exchange(
+                    outgoing.pages if outgoing else {}, incoming.pages if incoming else {}
+                )
+                if outgoing and outgoing.pages and not kept:
+                    outgoing = ParkedSession([], self.echo, [], {}) if self.echo else None
+            except RuntimeError:
+                self.fatal_error = "CUDA KV page exchange failed; restart mega-decode."
+                raise
+        if outgoing:
+            if sessions is None and not outgoing.cached:
+                # Echo-only histories cost no GPU bytes. Keep just the latest for retries.
+                self.parked = [s for s in self.parked if s.cached]
+            self.parked.insert(0, outgoing)
         self.chat.cached, self.echo = [], None
         if incoming is not None:
             for live, snapshot in incoming.tensors:
@@ -147,29 +167,42 @@ class Server(ABC):
             return 0
         return -1
 
-    def park(self, sessions: int, incoming: ParkedSession | None) -> None:
+    def park(self, sessions: int | None, incoming: ParkedSession | None) -> ParkedSession | None:
         cached = self.chat.cached
+        if not cached and not self.echo:
+            return None
         views = list(self.session_tensors(len(cached))) if cached else []
+        pages = self.pool.prefix(len(cached)) if self.pool and cached else {}
+        if self.pool:
+            views = [x for x in views if x.data_ptr() not in self.pool.regions]
         if self.snapshot_budget is not None:
             available = self.snapshot_budget - (incoming.nbytes if incoming else 0)
-            size = sum(t.nbytes for t in views)
+            size = sum(t.nbytes for t in views) + sum(p.size for p in pages.values())
             if size > available:
                 if not self.echo:
-                    return
+                    return None
                 views = []
+                pages = {}
             else:
                 available -= sum(s.nbytes for s in self.parked)
                 while available < size:
                     available += self.parked.pop().nbytes
-        if len(self.parked) == sessions - 1:
+        if sessions is not None and len(self.parked) == sessions - 1:
+            # Don't evict a resumable history just to keep a rendered reply.
+            if not (views or pages) and self.parked[-1].cached:
+                return None
             self.parked.pop()
         try:
             tensors = [(x, x.clone()) for x in views]
         except torch.cuda.OutOfMemoryError:
             self.parked.clear()
             tensors = []
-        if tensors or self.echo:
-            self.parked.insert(0, ParkedSession(cached if tensors else [], self.echo, tensors))
+            pages = {}
+        if tensors or pages:
+            return ParkedSession(cached, self.echo, tensors, pages)
+        if self.echo:
+            return ParkedSession([], self.echo, [], {})
+        return None
 
     @abstractmethod
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
@@ -248,10 +281,10 @@ def token_limit(body: dict) -> int | None:
     return next((limit for limit in limits.values() if limit is not None), None)
 
 
-def make_handler(server: Server, sessions: int = 1) -> type[BaseHTTPRequestHandler]:
-    if sessions < 1:
+def make_handler(server: Server, sessions: int | None = 1) -> type[BaseHTTPRequestHandler]:
+    if sessions is not None and sessions < 1:
         raise ValueError("sessions must be positive")
-    if sessions > 1 and server.chat.model.device.type == "cuda":
+    if sessions != 1 and server.chat.model.device.type == "cuda":
         # Leave half of post-warmup free memory for prefill and temporary allocations.
         free, _ = torch.cuda.mem_get_info(server.chat.model.device)
         server.snapshot_budget = free // 2
@@ -264,6 +297,9 @@ def make_handler(server: Server, sessions: int = 1) -> type[BaseHTTPRequestHandl
             pass
 
         def do_POST(self):
+            if server.fatal_error:
+                self.send_error(503, server.fatal_error)
+                return
             try:
                 length = self.headers.get("Content-Length")
                 if length is None or not length.isascii() or not length.isdecimal():
@@ -290,7 +326,6 @@ def make_handler(server: Server, sessions: int = 1) -> type[BaseHTTPRequestHandl
                     400, f"the conversation would pass max_len = {server.chat.model.max_len}"
                 )
                 return
-            server.activate(ids, sessions)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -324,6 +359,7 @@ def make_handler(server: Server, sessions: int = 1) -> type[BaseHTTPRequestHandl
             writer = Thread(target=write_events, args=(self.wfile, events, disconnected))
             writer.start()
             try:
+                server.activate(ids, sessions)
                 reply = server.chat.generate(
                     ids, cap, server.sampling, on_token, on_prefill=on_prefill
                 )
@@ -341,6 +377,17 @@ def make_handler(server: Server, sessions: int = 1) -> type[BaseHTTPRequestHandl
                 usage = {"prompt_tokens": len(ids), "completion_tokens": len(reply.tokens)}
                 send(usage={**usage, "prompt_tokens_details": {"cached_tokens": cached}})
                 events.put(b"data: [DONE]\n\n")
+            except torch.OutOfMemoryError:
+                # A retry may need the memory held by inactive conversations.
+                server.parked.clear()
+                raise
+            except RuntimeError as error:
+                # Triton can report CUDA 715 as plain RuntimeError. The context cannot recover.
+                if "CUDA" in str(error) and "an illegal instruction was encountered" in str(error):
+                    server.fatal_error = "CUDA 715: illegal instruction; restart mega-decode."
+                if server.fatal_error:
+                    send(error={"message": server.fatal_error, "type": "server_error"})
+                raise
             finally:
                 events.put(None)
                 writer.join()

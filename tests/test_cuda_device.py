@@ -59,6 +59,7 @@ CUDA_DEVICE = {
         )
     },
     "torch.cuda.stream": ("stream", 0),
+    "torch.cuda.use_mem_pool": ("device", 1),
 }  # fmt: skip
 DEVICE_FREE = {"torch.cuda.is_available", "torch.cuda.Event"}
 # Capture: torch.cuda.graph synchronizes the current device on entry, and a bare CUDAGraph
@@ -70,6 +71,7 @@ CAPTURES = {"torch.cuda.graph", "torch.cuda.CUDAGraph"}
 GUARDED = {
     "torch.profiler.profile",  # synchronizes the current device on exit
     "torch.cuda.is_current_stream_capturing",
+    "torch.cuda.MemPool.from_py_allocator",
 }
 # The functions that may call megakernel.device.current_device: each picks the GPU of a process
 # that holds no tensor yet.

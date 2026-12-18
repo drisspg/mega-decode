@@ -21,6 +21,7 @@ from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
 from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
 from mega_decode.megakernel.device import can_parallel_h2d, load_safetensors_cuda
+from mega_decode.megakernel.paging import kv_pair
 
 TEXT_PREFIX = "model.language_model."
 # A whole MLP matrix fits, without retaining a multi-GiB pinned block for the embedding.
@@ -249,8 +250,7 @@ class Cache:
         device: str | torch.device,
     ) -> "Cache":
         shape = (config.num_hidden_layers, max_len, config.num_key_value_heads, config.head_dim)
-        k = torch.empty(shape, device=device, dtype=torch.bfloat16)
-        return cls(k, torch.empty_like(k))
+        return cls(*kv_pair(shape, device, axis=1, zero=False))
 
 
 def rms_norm(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:

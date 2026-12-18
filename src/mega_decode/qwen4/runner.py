@@ -215,6 +215,12 @@ class Qwen4Megakernel:
         """Feed a device int64 token at a device int32 position (both ``(1,)``). The caller
         keeps ``0 <= pos < cache.max_len``. Returns fp32 logits overwritten by the next step.
         """
+        x = self.head_input(token, pos)
+        self.head(self.weights.lm_head, x, self.logits)
+        return self.logits
+
+    def head_input(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        """Advance one private cache, returning the runner-owned BF16 input to the LM head."""
         w = self.weights
         h, other = self.h, self.other
         x, scale, out = self.mixed, self.inject, self.out
@@ -252,5 +258,4 @@ class Qwen4Megakernel:
                 self.moe(layer.moe, x, out)
                 self.mixer.inject(other, out, scale, h)
         self.mixer.pre(w.final_mixer, h, x, None)
-        self.head(w.lm_head, x, self.logits)
-        return self.logits
+        return x

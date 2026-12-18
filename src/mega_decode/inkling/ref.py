@@ -73,6 +73,7 @@ from mega_decode.inkling.act_quant import (
 )
 from mega_decode.megakernel.device import can_parallel_h2d, indexed, load_safetensors_cuda
 from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.paging import kv_pair
 
 # Ring length of the convolution input history. Larger than the 3 earlier positions a kernel-4
 # convolution reads plus the decode steps a CUDA graph may run past a stop token (chat's
@@ -328,9 +329,10 @@ class InklingCache:
         def zeros(*shape):
             return torch.zeros(shape, device=device, dtype=torch.bfloat16)
 
+        k, v = kv_pair((visits, kv, max_len, d), device, axis=2)
         return cls(
-            k=zeros(visits, kv, max_len, d),
-            v=zeros(visits, kv, max_len, d),
+            k=k,
+            v=v,
             conv_k=zeros(visits, CONV_RING, config.kv_dim),
             conv_v=zeros(visits, CONV_RING, config.kv_dim),
             conv_attn=zeros(visits, CONV_RING, config.hidden_size),

@@ -68,6 +68,7 @@ from mega_decode.inkling.ref import (
     stop_tokens,
 )
 from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.paging import kv_pair
 from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
 from mega_decode.megakernel.spec import SpecResult, greedy_host_loop
 
@@ -198,10 +199,7 @@ class DSparkCache:
         cls, config: DSparkConfig, max_len: int, *, device: torch.device | str
     ) -> "DSparkCache":
         shape = (config.num_layers, config.num_kv_heads, max_len, config.head_dim)
-        return cls(
-            k=torch.zeros(shape, device=device, dtype=torch.bfloat16),
-            v=torch.zeros(shape, device=device, dtype=torch.bfloat16),
-        )
+        return cls(*kv_pair(shape, device, axis=2))
 
 
 # Checkpoint loading -------------------------------------------------------------------------
