@@ -202,6 +202,8 @@ class InklingKernel(WarpSpecialized):
         self.hidden, self.rms_eps = hidden, rms_eps
         self.hidden_k_tiles = hidden // TILE_K
 
+    compact = False
+
     def init_messages(self, messages: bool, gate_query: tuple[int, ...]):
         """All GATES message gates when ``messages``; ``gate_query[s]`` is the prologue query
         whose block residual gate s's x is (the xs row and MIX weights its prologue wrote)."""
@@ -371,7 +373,9 @@ class InklingKernel(WarpSpecialized):
                 row = q * self.tokens + token
                 for r in cutlass.range_constexpr(per):
                     xraw[row * h + r * COMPUTE_THREADS + tid] = y[q, r]
-        self.store_norm_rows(p, y, weights, token, tid, warp, lane)
+        self.store_norm_rows(
+            p, y, weights, token % self.tokens if self.compact else token, tid, warp, lane
+        )
         self.csync.sync()
 
     @cute.jit

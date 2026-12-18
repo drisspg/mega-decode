@@ -157,11 +157,12 @@ class Scheduler:
                         # Admit at most one prompt before sharing the next tick with
                         # every live stream, even when several slots just opened up.
                         incoming = None
-                        admit = head is not None and (solo or self._fits(head))
-                        if admit and None not in slots and batch.wider is not None:
+                        candidate = batch if None in slots else batch.wider
+                        admit = head is not None and (solo or self._fits(candidate, head))
+                        if admit and candidate is not batch:
                             # The wider graph shares the live prefix. Stay wide until
                             # drain: a target-only fallback stops updating draft state.
-                            batch = batch.wider
+                            batch = candidate
                             slots.extend([None] * (len(batch.tokens) - len(slots)))
                         if admit and None in slots:
                             incoming = slots.index(None)
@@ -188,13 +189,21 @@ class Scheduler:
                         request.future.set_exception(error)
                 self._pending.clear()
 
-    def _fits(self, request: _Request) -> bool:
+    def _fits(self, batch: DecodeBatch | None, request: _Request) -> bool:
         # Explicit batches always have the full advertised context. Only automatic
         # mode can keep an oversized turn queued for the full-size solo graph.
-        return self.solo is None or request.required <= self.batch.slots[0].max_len
+        if batch is None:
+            return False
+        if self.solo is None:
+            return True
+        # The last replay can start two rows before the requested end: the last
+        # emitted anchor plus one remaining output. Even rejected rows write KV.
+        output = batch.output
+        steps = 1 if output is None else output.shape[1] - 1  # [count, tokens...]
+        return request.required + max(0, steps - 2) <= batch.slots[0].max_len
 
     def _solo(self, request: _Request) -> bool:
-        """Yield only at a committed token boundary. The batch rebuilds the emitted prefix."""
+        """Yield only at a committed token boundary. Import or rebuild the emitted prefix."""
         handoff = False
         attempted = None
         interrupted = False
@@ -232,9 +241,9 @@ class Scheduler:
                 self.build = None
             handoff = (
                 self.batch is not None
-                and self._fits(request)
+                and self._fits(self.batch, request)
                 and self._next() is head
-                and self._fits(head)
+                and self._fits(self.batch, head)
             )
             return not handoff
 
@@ -272,6 +281,10 @@ class Scheduler:
         ids = request.ids + request.tokens if request.tokens else request.ids
         chunk = batch.prefill_chunk or len(ids)
         offset = 0
+        if request.tokens:
+            # Refeed the emitted anchor to get the next distribution, not the
+            # speculative suffix left in the drained solo graph's buffers.
+            offset = batch.import_solo(index, len(ids) - 1)
         while len(ids) - offset > chunk:
             if slots is None or not any(other for other in slots if other is not request):
                 break

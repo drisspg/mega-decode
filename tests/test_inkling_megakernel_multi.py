@@ -38,6 +38,7 @@ from .test_inkling_megakernel_visit import (
     RING_ULPS,
     activation_format,
     check_activations,
+    check_gates,
     check_visit,
     clone,
     oracle_messages,
@@ -108,8 +109,17 @@ def test_block_visit_random_weights(
 
 @pytest.mark.parametrize(
     "layer,starts,steps",
-    [(1, (0, 63, 64, 1100), 1), (23, (8199, 1), 1), (1, (63, 1100), 2), (23, (8199, 0), 2)],
-    ids=["sliding", "full", "paired-sliding", "paired-full"],
+    [
+        (1, (0, 63, 64, 1100), 1),
+        (23, (8199, 1), 1),
+        (1, (63, 1100), 2),
+        (23, (8199, 0), 2),
+        (1, (63, 1100), 4),
+        (23, (8199, 0, 63), 2),
+        (1, (63, 0, 1100, 17), 2),
+        (11, (8199, 0, 63, 17), 2),
+    ],
+    ids=["sliding", "full", "paired-sliding", "paired-full", "2x4", "3x2", "4x2", "gated-full"],
 )
 @torch.no_grad()
 def test_independent_visit(layer, starts, steps):
@@ -117,12 +127,19 @@ def test_independent_visit(layer, starts, steps):
     sequences = len(starts)
     tokens = sequences * steps
     config = CONFIG
+    gated = config.loop_start <= layer < config.loop_end
+    build = random_core_layer if gated else random_layer
     packed, w = with_quantized_experts(
-        random_layer(config, layer, seed=layer), activation_format(layer), 10, unsigned_nvfp4=True
+        build(config, layer, seed=layer), activation_format(layer), 10, unsigned_nvfp4=True
     )
     packed.router_bias[0] = 2  # all tokens take expert 0, with the rest chosen independently
     runner = InklingVisitMegakernel(config, (packed,), tokens=tokens, sequences=sequences)
-    h, blocks = random_inputs(config, 1, seed=layer, tokens=tokens)
+    gates = messages = None
+    if gated:
+        queries, block, partial = random_pass(config, 1, seed=layer + 100, tokens=tokens)
+        gates = MessageGates((packed,), queries, tokens=tokens).layer(0, block, partial)
+        messages = oracle_messages(queries, block, partial)[0]
+    h, blocks = random_inputs(config, 2 if gated else 1, seed=layer, tokens=tokens)
     positions = torch.tensor(starts, device=h.device)
     capacity = ((max(starts) + steps - 1) // 64 + 1) * 64
     cache = ref.InklingCache.empty(
@@ -146,7 +163,7 @@ def test_independent_visit(layer, starts, steps):
             1,
             h[row],
             [b[row] for b in blocks],
-            None,
+            messages[row] if gated else None,
             oracle,
             offsets,
             None,
@@ -154,11 +171,17 @@ def test_independent_visit(layer, starts, steps):
         )
         expected.append((row, offsets, oracle, resid, lo))
 
-    out = runner(packed, layer, 1, h, blocks, cache, positions)
+    out = runner(packed, layer, 1, h, blocks, cache, positions, gates=gates)
     residual = runner.residual()
     # As in check_visit, isolate activation quantization from attention rounding, then
     # use the actual activation rows to check down projection and the last convolution.
-    x = ref.block_residual(w.mlp_query[None], blocks, residual)[:, 0]
+    mlp = ref.block_residual(w.mlp_query[None], blocks, residual)
+    x = mlp[:, 0]
+    if gated:
+        launch = runner.launch_of(packed, layer, messages=True)
+        attn = ref.block_residual(w.attn_query, blocks, h).expand(-1, 3, -1)
+        streams = torch.cat((attn, mlp), dim=1)
+        x = check_gates(config, launch, w, streams, messages, gates)[:, 3]
     x = ref.rms_norm(x, w.post_norm, config.rms_eps).bfloat16()
     experts, weights = ref.route(config, w, x)
     assert torch.equal(runner.routed_experts(packed), experts.sort(dim=-1).values)
@@ -177,7 +200,8 @@ def test_independent_visit(layer, starts, steps):
             assert torch.equal(actual[0], wanted[0])
             assert actual[1, :, :lo].isnan().all()
             assert torch.equal(actual[1, :, lo:pos], wanted[1, :, lo:pos])
-            assert ulps(actual[1, :, offsets], wanted[1, :, offsets]).max() <= CACHE_ULPS
+            limit = MESSAGE_CACHE_ULPS if gated else CACHE_ULPS
+            assert ulps(actual[1, :, offsets], wanted[1, :, offsets]).max() <= limit
             assert actual[1, :, pos + steps :].isnan().all()
         for name, budget in (
             ("conv_k", RING_ULPS),

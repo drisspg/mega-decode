@@ -7,7 +7,8 @@ message gates and the expert union. ATTN items instead cover one (sequence, KV h
 The launch implements ``ref.attention_block`` and ``ref.mlp_block`` (``start=None``)::
 
     CTA (q,t)   one query's block residual and RMSNorm for token t, published;
-                without messages every CTA copies all tokens' rows into xs
+                without messages CTAs copy the inputs to xs (one stream at a time
+                in the compact schedule)
     [messages]  MSGDOWN, GATEMIX over the block's tokens; one owner per (stream, token)
                 normalizes the gated row, and a QKV CTA copies only its projection's stream
     QKV         32-row tiles x hidden x all tokens   -> bf16 projections per token (tagged)
@@ -52,7 +53,8 @@ xs (``x_rows`` rows, padded for ``mega_decode.megakernel.multi_gemv``) also hold
 the items' bf16 head vectors and fp32 scores (``qkvs_view``, ``scores_view``);
 OPROJ inputs alternate between rows ``0 .. tokens`` and ``tokens .. 2 tokens`` of its view
 ``OIN``; the MLP reads its inputs from rows ``0 .. tokens`` and one expert's activations from
-rows ``tokens .. 2 tokens``.
+rows ``tokens .. 2 tokens``. In the compact schedule all GATEUP items precede DOWN on
+each CTA, so DOWN can reuse the first ``tokens`` rows once the last GATEUP has reduced.
 """
 
 import math
@@ -211,6 +213,17 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         self.tokens = tokens
         self.sequences = sequences
         self.block_tokens = tokens // sequences
+        # The checkpoint needs one X stream for six or eight rows on GB10.
+        # Narrower models may need the original layout for O's double buffer.
+        o_stride = kwargs["q_heads"] // O_SPLITS * HEAD_DIM + self.x_pad
+        self.compact = (
+            sequences > 1
+            and tokens > 4
+            and kwargs["smem_bytes"] <= 99 * 1024
+            and 2 * o_stride <= kwargs["hidden"] + self.x_pad
+        )
+        if self.compact:
+            kwargs["prefetch_code"] = False
         super().__init__(**kwargs)
         self.cache_heads = self.sequences * self.kv_heads
         # o_proj split-K: halves of the q heads up to 4 tokens (one OPROJ item per CTA; with 8
@@ -234,7 +247,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             raise UnsupportedMultiVisit(
                 f"DOWN items take {DOWN_TILES} row tiles of the hidden size"
             )
-        if self.queries * tokens > self.x_rows:
+        if not self.compact and self.queries * tokens > self.x_rows:
             raise UnsupportedMultiVisit("the prologue's inputs exceed xs")
         if self.d_rel % 16:
             raise UnsupportedMultiVisit(
@@ -258,6 +271,8 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     @property
     def x_rows(self) -> int:
+        if self.compact:
+            return self.tokens
         return max(self.streams * self.tokens, 2 * self.tokens)
 
     mix_floats = 4  # unused: multi-token GATEMIX reads prologues' fp32 outputs from xraw
@@ -514,7 +529,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                             p, idx // self.tokens, idx % self.tokens, epoch, tid, warp, lane
                         )
                         idx = idx + grid
-            else:
+            elif cutlass.const_expr(not self.compact):
                 self.copy_rows(p, epoch, tid, ATTN_PROLOGUE)
         self.stage_scales(p, tid)
         obuf = Int32(self.tokens)
@@ -540,6 +555,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                     p, w, op, a, b, gathered, xs_src, attn_f, mlp_f, msg_f,
                     epoch, tid, warp, lane, item,
                 )  # fmt: skip
+            elif cutlass.const_expr(self.compact):  # noqa: SIM102
+                if op == QKV:
+                    stream = self.stream_of(b)
+                    if xs_src != stream:
+                        self.copy_stream(p, stream, epoch, tid, ATTN_PROLOGUE)
+                        xs_src = stream
             if op < ROUTER:
                 w, obuf = self.attention_row(
                     p, w, op, a, b, item, obuf, pos, epoch, tid, warp, lane
@@ -570,7 +591,12 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         if op == MSGDOWN:
             if b < GATE_SPLITS:
                 if a < MLP_GATE * GATE_TILES:
-                    if xs_src != 0:
+                    if cutlass.const_expr(self.compact):
+                        query = self.gate_input(a // GATE_TILES)
+                        if xs_src != 30 + query:
+                            self.copy_stream(p, query, epoch, tid, ATTN_PROLOGUE)
+                            xs_src = 30 + query
+                    elif xs_src != 0:
                         self.copy_rows(p, epoch, tid, ATTN_PROLOGUE)
                         xs_src = Int32(0)
                         attn_f = Int32(1)
@@ -688,7 +714,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
 
     @cute.jit
     def share_expert_input(self, p, t, first_row: cutlass.Constexpr, tid, warp, lane):
-        source = self.tokens + t
+        source = t if self.compact else self.tokens + t
         amax = quantize_rows(
             self.activation_format, p.xs, t, source, 1, 1, self.hidden, p.red, AMAX_RED,
             self.csync, tid, warp, lane,
@@ -769,7 +795,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
             source, first = p.msg_xin, 0
         else:
             source = p.xin
-            first, _ = self.shared_layout(ATTN_GATHER)
+            first, _ = self.shared_layout(kind)
         self.copy_xs_rows(p, source, first + stream * self.tokens, 1, tid)
         self.csync.sync()
 
@@ -859,7 +885,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         )  # fmt: skip
         first_row, _ = self.shared_layout(ATTN_PROLOGUE)
         flag0, _ = self.flag_layout(ATTN_PROLOGUE)
-        self.store_xs_rows(p, row, row, first_row, 1, tid)
+        self.store_xs_rows(p, row, t if self.compact else row, first_row, 1, tid)
         self.csync.sync()
         if tid == 0:
             cute.arch.fence_acq_rel_gpu()
@@ -1043,7 +1069,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         nt = self.tokens
         row, t = tid // MMA_N, tid % MMA_N
         if op == QKV:
-            rows = self.rows_of(Int32(0) if self.messages else self.stream_of(b) * nt)
+            rows = self.rows_of(
+                Int32(0) if self.messages or self.compact else self.stream_of(b) * nt
+            )
             v, w = self.gemv(p, w, p.xs, rows, 0, self.hidden_k_tiles, warp, lane, tid)
             if t < nt:
                 index = t * self.proj_size + self.proj_offset(b) + a * ROWS + row
@@ -1938,7 +1966,9 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 row_amax = pick(amax, t)
                 self.csync.sync()
             for i in cutlass.range_constexpr(DOWN_TILES):
-                v, w, meta = self.expert_gemv(p, w, meta, 1, self.rows_of(nt), warp, lane, tid)
+                v, w, meta = self.expert_gemv(
+                    p, w, meta, 1, self.rows_of(0 if self.compact else nt), warp, lane, tid
+                )
                 if t < count:
                     y = self.scaled(p, 1, expert, row_amax, v)
                     index = entry * self.hidden + (a * DOWN_TILES + i) * ROWS + row
@@ -2006,7 +2036,7 @@ class InklingMultiVisitKernel(InklingVisitKernel):
                 x = [vals[8 * r + e] for e in range(8)]
                 values = quantize_chunk(self.activation_format, x, pick(amax, i))
                 if i < count:
-                    store_block_values(p.xs[nt + i, None], cc, values)
+                    store_block_values(p.xs[i if self.compact else nt + i, None], cc, values)
         return amax
 
     @cute.jit
@@ -2040,7 +2070,11 @@ class InklingMultiVisitKernel(InklingVisitKernel):
         per = self.hidden // TILE_K // GATE_SPLITS
         is_m = split >= GATE_SPLITS
         col_split = cutlass.select_(is_m, split - GATE_SPLITS, split)
-        xrow0 = cutlass.select_(is_m, Int32(0), self.gate_input(a // GATE_TILES) * nt)
+        xrow0 = (
+            Int32(0)
+            if self.compact
+            else cutlass.select_(is_m, Int32(0), self.gate_input(a // GATE_TILES) * nt)
+        )
         rows = self.rows_of(xrow0)
         v, w = self.gemv(p, w, p.xs, rows, col_split * per * TILE_K, per, warp, lane, tid)
         row, t = tid // MMA_N, tid % MMA_N

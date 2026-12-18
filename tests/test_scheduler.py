@@ -18,6 +18,7 @@ class FakeBatch:
 
     prefill_chunk = None
     wider = None
+    output = None
 
     def __init__(self, width=2):
         self.tokens = torch.zeros(width, dtype=torch.long)
@@ -26,6 +27,9 @@ class FakeBatch:
         self.owners = set()
         self.prefills = []
         self.replays = []
+
+    def import_solo(self, index, length):
+        return 0
 
     def prefill(self, index, ids, start=0):
         self.owners.add(current_thread())
@@ -59,6 +63,31 @@ def test_sampling_stream_stop_and_idle_rows(monkeypatch):
     for tokens, elapsed in streamed:
         assert tokens == reply.tokens[: len(tokens)] and 0 <= elapsed <= reply.decode_s
     assert [sorted(row) for row in batch.replays] == [[0, 2], [0, 3], [0, 4]]
+
+
+def test_admission_uses_the_promoted_verifier_width():
+    pair, wide = FakeBatch(), FakeBatch(4)
+    pair.wider = wide
+    pair.tokens, pair.positions = wide.tokens[:2], wide.positions[:2]
+    pair.output, wide.output = torch.empty(2, 5), torch.empty(4, 3)
+    for slot in pair.slots + wide.slots:
+        slot.max_len = 10
+    ready = Event()
+
+    def generate(ids, cap, sampling, on_token, *, on_prefill):
+        assert ready.wait(5)
+        assert ids == [1], "a wide request was unnecessarily queued for solo"
+        on_token([1], 0.1)
+        return Reply([1], 1, 0.01, 0.1, False)
+
+    solo = SimpleNamespace(model=SimpleNamespace(device=pair.tokens.device), generate=generate)
+    with closing(Scheduler(lambda _: pair, set(), sampling.GREEDY, solo=solo)) as scheduler:
+        calls = [
+            scheduler.submit([i], cap, lambda *_: None) for i, cap in enumerate((7, 7, 9, 9), 1)
+        ]
+        ready.set()
+        assert [len(c.result(timeout=5).tokens) for c in calls] == [7, 7, 9, 9]
+    assert wide.prefills == [(2, [3]), (3, [4])]
 
 
 def test_disconnect_frees_one_slot_while_another_keeps_decoding():
@@ -343,6 +372,38 @@ def test_auto_handoff_preserves_stream_and_returns_to_solo(case):
     assert batch.prefills == ([] if serial else [(0, [1, 1, 2]), (1, [6])])
     if not serial:
         assert batch.replays[0] == [3, 1]
+
+
+@pytest.mark.parametrize("capacity, handoff", [(6, False), (7, False), (8, True)])
+def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
+    """A four-row graph may run with only one token left. The final two rows need slack."""
+    ready = Event()
+
+    class Verified(FakeBatch):
+        output = torch.empty(2, 5, dtype=torch.long)  # [count, token, token, token, token]
+
+        def import_solo(self, index, length):
+            assert index == 0 and length == 2
+            return length
+
+    def generate(ids, cap, sampling, on_token, *, on_prefill):
+        assert ready.wait(5)
+        out = [3, 4]
+        if on_token(out, 0.1) is not False:
+            out.extend([5] * (cap - len(out)))
+        return Reply(out, len(ids), 0.01, 0.2, False)
+
+    batch = Verified()
+    for slot in batch.slots:
+        slot.max_len = capacity
+    solo = SimpleNamespace(model=SimpleNamespace(device=batch.tokens.device), generate=generate)
+    with closing(Scheduler(lambda _: batch, set(), sampling.GREEDY, solo=solo)) as scheduler:
+        first = scheduler.submit([1], 5, lambda *_: None)
+        second = scheduler.submit([6], 3, lambda *_: None)
+        ready.set()
+        assert len(first.result(timeout=5).tokens) == 5
+        assert len(second.result(timeout=5).tokens) == 3
+    assert batch.prefills == ([(0, [4]), (1, [6])] if handoff else [])
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode", "disconnect"])

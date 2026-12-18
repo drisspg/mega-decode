@@ -115,9 +115,12 @@ def inkling(arch: str) -> Iterator[tuple]:
 
         # Older --revision snapshots predate independent histories.
         if hasattr(cache, "slots"):
+            # Older GB10 schedules need a complete second input stream in SMEM.
+            compact = hasattr(megakernel.InklingMultiVisitKernel, "compact")
+            limit = 4 if arch == "sm_121a" and not compact else 8
             for width in (2, 3, 4):
                 for steps in (1, 2, 4):
-                    if width * steps > (4 if arch == "sm_121a" else 8):
+                    if width * steps > limit:
                         continue
                     decoder = megakernel.InklingDecoder(
                         weights, None if steps == 1 else steps, sequences=width

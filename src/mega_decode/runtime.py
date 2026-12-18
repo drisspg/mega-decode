@@ -70,17 +70,12 @@ class Profile(ABC):
                 draft.context.cache if self.provider == "qwen4" else draft.cache
             )
         if self.provider == "inkling" and draft is not None:
-            # Two rows per agent fit a single paired Inkling visit on GB10. The
-            # solo verifier keeps its original length for prompt and solo work.
             create = partial(create, prompt=chat.model.backend)
-            if self.batch_size is None:
-                create = partial(create, verify_tokens=2)
         capacity = self.settings.max_len
         slot_bytes = cache_bytes(target.cache)
 
         def build(needed: int):
-            # GB10 shares RAM with the host. Overcommitting it can kill the process
-            # before CUDA reports OOM. Leave a quarter for scratch, prefill and the OS.
+            # GB10 shares RAM with the host. Leave a quarter for scratch, prefill and the OS.
             free, _ = torch.cuda.mem_get_info(self.device)
             budget = free * 3 // 4
             if self.provider == "glimmer":
@@ -91,31 +86,40 @@ class Profile(ABC):
                     except torch.OutOfMemoryError:
                         pass
 
-            width = min(AUTO_WIDTH, budget // slot_bytes)
             length = capacity
-            pair_bytes = 2 * draft_bytes if self.provider != "glimmer" else 0
-            if width < 2:
-                if self.provider != "inkling":
-                    raise UnsupportedBatch("Not enough free memory for two full contexts")
-                # Reserve both draft histories before sizing the shorter target arena.
-                size = inkling_slots(target.cache, budget - pair_bytes, needed)
-                if size is None:
-                    pair_bytes = 0
-                    size = inkling_slots(target.cache, budget, needed)
-                if size is None:
+            width = min(AUTO_WIDTH, budget // slot_bytes)
+            drafts = 0
+            pair_create = wide_create = create
+            if self.provider == "inkling":
+                sampled = sampling.temperature > 0
+                plan = inkling_slots(
+                    target.cache, budget, needed, draft.cache if draft else None, sampled=sampled
+                )
+                if plan is None:
                     return None
-                width, length = size
-            elif width * slot_bytes + pair_bytes > budget:
-                pair_bytes = 0
+                width, length, drafts = plan
+                if drafts:
+                    # Both shapes use at most eight verifier rows. At the end of
+                    # a short arena the pair may need to use only two per slot.
+                    steps = min(4, self.settings.verify_tokens) if sampled else 2
+                    wide_create = partial(create, verify_tokens=2)
+                    pair_create = (
+                        partial(create, verify_tokens=steps)
+                        if needed + steps - 2 <= length
+                        else wide_create
+                    )
+            elif width < 2:
+                raise UnsupportedBatch("Not enough free memory for two full contexts")
+            elif self.provider == "qwen4" and draft is not None:
+                if width * (slot_bytes + draft_bytes) <= budget:
+                    drafts = width
+                elif width * slot_bytes + 2 * draft_bytes <= budget:
+                    drafts = 2
 
             wide = None
-            if width > 2 and (
-                self.provider == "qwen4"
-                and draft is not None
-                and width * (slot_bytes + draft_bytes) <= budget
-            ):
+            if width > 2 and drafts == width:
                 try:
-                    wide = create(width, length, draft=draft)
+                    wide = wide_create(width, length, draft=draft)
                 except torch.OutOfMemoryError:
                     pass
             if width > 2 and wide is None:
@@ -123,10 +127,10 @@ class Profile(ABC):
                     wide = create(width, length)
                 except torch.OutOfMemoryError:
                     pass
-            if pair_bytes:
-                # When available, the wider graph shares both live target histories.
+            if drafts:
+                # Both graphs share the live target histories, and draft histories if present.
                 try:
-                    return create(2, length, draft=draft, wider=wide)
+                    return pair_create(2, length, draft=draft, wider=wide)
                 except torch.OutOfMemoryError:
                     pass
             if wide is not None:
@@ -190,17 +194,23 @@ def cache_bytes(cache) -> int:
 
 
 def inkling_slots(
-    cache: inkling_ref.InklingCache, budget: int, needed: int
-) -> tuple[int, int] | None:
-    """Fit whole KV blocks, accounting for each slot's fixed convolution rings."""
+    cache: inkling_ref.InklingCache, budget: int, needed: int, draft=None, *, sampled: bool = False
+) -> tuple[int, int, int] | None:
+    """Fit (target slots, length, draft slots), favoring more live histories over speculation."""
     kv = cache.k.nbytes + cache.v.nbytes
-    fixed = cache_bytes(cache) - kv
+    rings = cache_bytes(cache) - kv
     block = inkling_chat.BLOCK
-    block_bytes = kv // (cache.max_len // block)
+    target_bytes = kv // (cache.max_len // block)
+    draft_bytes = 0 if draft is None else cache_bytes(draft) // (draft.max_len // block)
     for width in range(AUTO_WIDTH, 1, -1):
-        capacity = (budget // width - fixed) // block_bytes * block
-        if capacity >= needed:
-            return width, capacity
+        counts = (width, 2, 0) if sampled and width > 2 else (2, 0)
+        for drafts in counts if draft is not None else (0,):
+            # DSpark rounds up a full extra KV block for its eight rows of lookahead.
+            free = budget - width * rings - drafts * draft_bytes
+            per_block = width * target_bytes + drafts * draft_bytes
+            length = min(cache.max_len, free // per_block * block)
+            if length >= needed:
+                return width, length, drafts
     return None  # Try another pair of prompts later.
 
 

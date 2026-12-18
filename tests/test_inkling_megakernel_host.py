@@ -280,6 +280,26 @@ def test_native_expert_resource_fallback(geometry, full, smem_bytes):
     assert len(mlp_lists_tokens(op, 148)) == 148
 
 
+def test_multi_visit_keeps_two_streams_when_o_needs_them():
+    from mega_decode.inkling.megakernel import visit_kernel_for
+    from mega_decode.megakernel.formats import NVFP4
+
+    config = dataclasses.replace(
+        CONFIG,
+        hidden_size=768,
+        num_q_heads=16,
+        num_kv_heads=8,
+        num_experts=32,
+        moe_intermediate_size=192,
+        rel_extent=64,
+        sliding_window=64,
+    )
+    op = visit_kernel_for(
+        config, False, True, NVFP4, NVFP4, 8, sequences=4, max_ctas=48, smem_bytes=99 * 1024
+    )
+    assert op.x_rows >= 2 * op.tokens
+
+
 def test_static_native_spans_cover_underfilled_grid():
     """Even a CTA with no GATEUP tiles needs its span marker to join the union barrier."""
     from mega_decode.inkling.megakernel import (
@@ -430,6 +450,38 @@ def test_random_drafter_weights_ignore_the_ambient_device():
         weights = dspark.random_weights(config, 32, 32, device="cpu")
     assert torch.equal(weights.lm_head, expected.lm_head)
     assert torch.equal(weights.markov_w1, expected.markov_w1)
+
+
+def test_batched_markov_conditionals_follow_each_history(monkeypatch):
+    """Replaying the same draws per slot recovers every recurrent conditional."""
+    import torch
+
+    from mega_decode.inkling import dspark
+    from mega_decode.megakernel import sampling
+
+    config = dspark.DSparkConfig(
+        hidden_size=64, num_layers=1, num_q_heads=2, num_kv_heads=1, intermediate_size=128
+    )
+    weights = dspark.random_weights(config, vocab=40, padded_vocab=48, device="cpu")
+    gen = torch.Generator().manual_seed(3)
+    h = torch.randn(3, 3, 64, generator=gen).bfloat16()
+    context = torch.randn(3, 64, generator=gen).bfloat16()
+    anchors = torch.tensor([1, 7, 4])
+    draws = torch.tensor([[1, 5, 8], [9, 7, 4], [3, 0, 11]])
+
+    def replay(index):
+        scripted = iter(draws[index].unbind(-1))
+        monkeypatch.setattr(sampling, "categorical", lambda weights: next(scripted))
+        with HostOps():
+            ids, q = dspark.markov_proposal(
+                weights, context[index], h[index], anchors[index], Sampling(1.0)
+            )
+        assert torch.equal(ids, draws[index])
+        return torch.stack(q, dim=-2)
+
+    actual = replay(slice(None))
+    for i in range(len(draws)):
+        torch.testing.assert_close(actual[i], replay(i))
 
 
 def test_drafter_conditionals_follow_the_sampled_tokens(monkeypatch):

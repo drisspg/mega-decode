@@ -17,7 +17,11 @@ from mega_decode.qwen4 import batch as qwen4_batch
 @pytest.fixture
 def cache(monkeypatch):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (1024, 2048))
-    return SimpleNamespace(
+
+    class Cache(SimpleNamespace):
+        max_len = 512
+
+    return Cache(
         k=torch.empty(40, dtype=torch.uint8),
         v=torch.empty(40, dtype=torch.uint8),
         conv_k=torch.empty(0),
@@ -165,12 +169,15 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
     monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
     _, build = runtime.profile(model).batch_server()
-    build(512)
+    build(510)
     assert factory.call_args.args[1] == width
     assert factory.call_args.kwargs["draft"] is draft
     if model == "inkling":
-        assert factory.call_args.kwargs["verify_tokens"] == 2
+        assert factory.call_args.kwargs["verify_tokens"] == 4
         assert factory.call_args.kwargs["wider"] is factory.return_value
+        wide, pair = factory.call_args_list
+        assert wide.args[1] == 4 and pair.args[1] == 2
+        assert wide.kwargs["verify_tokens"] == 2 and wide.kwargs["draft"] is draft
 
 
 @pytest.mark.parametrize("width", [2, 3, 4, 5])
@@ -196,6 +203,36 @@ def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu,
     assert "draft" not in factory.call_args.kwargs
 
 
+@pytest.mark.parametrize("budget, draft_slots", [(294, 2), (360, 4)])
+@pytest.mark.parametrize("needed, steps", [(254, 4), (255, 2), (256, 2)])
+def test_inkling_width_before_drafts_and_verify_tail(
+    monkeypatch, fake_gpu, cache, budget, draft_slots, needed, steps
+):
+    """Four 256-token targets fit. At 294 bytes, only three histories could fit with drafts."""
+    fake_gpu((12, 1))
+    draft = SimpleNamespace(cache=cache)
+    loaded = SimpleNamespace(
+        stops=set(),
+        tokenizer=None,
+        cache=cache,
+        weights=object(),
+        backend=SimpleNamespace(drafter=draft),
+    )
+    factory = Mock()
+    monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
+    monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
+    monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
+    _, build = runtime.profile("inkling").batch_server()
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (budget * 4 // 3, 2048))
+    build(needed)
+    calls = factory.call_args_list
+    assert calls[0].args[1:] == (4, 256)
+    assert [c.args[1] for c in calls if c.kwargs.get("draft") is draft] == (
+        [4, 2] if draft_slots == 4 else [2]
+    )
+    assert calls[-1].kwargs["verify_tokens"] == steps
+
+
 def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     block = runtime.inkling_chat.BLOCK
     lengths = 8 * block
@@ -205,9 +242,9 @@ def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     cache = runtime.inkling_ref.InklingCache(kv, kv.clone(), ring, empty, empty, empty)
     # Each slot needs one block's worth of fixed ring space plus two per KV block.
     budget = 18 * block
-    assert runtime.inkling_slots(cache, budget, block) == (4, block)
-    assert runtime.inkling_slots(cache, budget, 2 * block) == (3, 2 * block)
-    assert runtime.inkling_slots(cache, budget, 4 * block) == (2, 4 * block)
+    assert runtime.inkling_slots(cache, budget, block) == (4, block, 0)
+    assert runtime.inkling_slots(cache, budget, 2 * block) == (3, 2 * block, 0)
+    assert runtime.inkling_slots(cache, budget, 4 * block) == (2, 4 * block, 0)
     assert runtime.inkling_slots(cache, budget, 4 * block + 1) is None
 
 

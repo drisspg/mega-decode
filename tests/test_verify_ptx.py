@@ -76,9 +76,17 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     assert {op.tokens for op in visits if getattr(op, "sequences", 1) == 1} == (
         {1, 2, 4, 8} if sm100 else {1, 2, 4}
     )
-    assert {(op.sequences, op.tokens) for op in visits if getattr(op, "sequences", 1) > 1} == (
-        {(2, 2), (3, 3), (4, 4), (2, 4)} | ({(3, 6), (4, 8), (2, 8)} if sm100 else set())
-    )
+    batched = [op for op in visits if getattr(op, "sequences", 1) > 1]
+    assert {(op.sequences, op.tokens) for op in batched} == {
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (2, 4),
+        (3, 6),
+        (4, 8),
+        (2, 8),
+    }
+    assert all(op.compact == (not sm100 and op.tokens > 4) for op in batched)
     assert any(call.source.name == "_commit_kv_batch" for call in triton)
     assert any(isinstance(op, InklingMultiTcVisitKernel) for op in visits) == sm100
     assert {op.blocks for op in ops if isinstance(op, DraftBackboneKernel)} == {1, 2}

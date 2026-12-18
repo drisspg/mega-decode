@@ -1,10 +1,9 @@
 """Independent causal blocks sharing each visit's projections and routed expert union.
 
 Each visit covers up to four sequences and eight total rows, subject to grid and shared
-memory limits. On GB10 the checkpoint fits two two-token blocks but not two four-token
-blocks. Otherwise verify one slot at a time in stream order. Target-only fallback still
-shares the LM projection. Two DSpark slots share their backbone's weight loads but
-keep separate eight-row attention blocks, context commits and Markov heads.
+memory limits. Otherwise verify one slot at a time in stream order. Target-only fallback
+still shares the LM projection. Adjacent DSpark slots share a backbone launch. The
+sampled Markov head projects all slots at once, with independent recurrent histories.
 """
 
 import torch
@@ -61,23 +60,36 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
             )
         self.slots = self.cache.slots()
         self.drafters: list[DSparkMegakernel] = []
-        self.pair = None
+        self.pairs: list[PairedBackbone] = []
         steps = 1
         if draft is not None:
             steps = draft.num_drafts + 1 if verify_tokens is None else verify_tokens
             if draft.config.target_visits[-1] != config.num_visits:
                 raise ValueError("DSpark's last feature must be the target's final norm")
             capacity = max_len + draft.config.block_size
-            if width == 2:
+            # Share KV and the committed Markov context across promotion, never launch
+            # scratch or epochs. The two graphs can verify different prefix lengths.
+            shared = wider if wider is not None and wider.drafters else None
+            for i in range(width // 2):
+                if shared is not None and i >= len(shared.pairs):
+                    break
+                cache = shared.pairs[i].cache if shared is not None else None
                 try:
-                    self.pair = PairedBackbone(draft, capacity, steps - 1)
+                    pair = PairedBackbone(draft, capacity, steps - 1, cache=cache)
                 except InsufficientSharedMemory:
-                    pass
-            self.drafters = (
-                self.pair.slots
-                if self.pair
-                else [draft.fork(capacity, num_drafts=steps - 1) for _ in self.slots]
-            )
+                    break
+                self.pairs.append(pair)
+                self.drafters.extend(pair.slots)
+            for i in range(len(self.drafters), width):
+                slot = None
+                if shared is not None:
+                    slot = shared.drafters[i].cache, torch.empty_like(draft.hidden)
+                self.drafters.append(draft.fork(capacity, num_drafts=steps - 1, _slot=slot))
+            if shared is not None:
+                for i, d in enumerate(self.drafters):
+                    d.f_rnn = shared.drafters[i].f_rnn
+        elif wider is not None and wider.drafters:
+            raise ValueError("a target-only graph cannot promote to live speculative histories")
 
         def decoder(sequences: int) -> InklingDecoder:
             if draft is None:
@@ -102,15 +114,36 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
             launches.extend(self.decoder.block_runners.visit.launches.values())
             for d in self.drafters:
                 launches.extend((d.ctx, d.head))
-            if self.pair:
-                launches.append(self.pair.launch)
-            else:
-                launches.extend(d.backbone for d in self.drafters)
+            launches.extend(pair.launch for pair in self.pairs)
+            launches.extend(d.backbone for d in self.drafters[2 * len(self.pairs) :])
         self.epochs = LaunchEpochs(launches, width // runners.visit.sequences * config.num_visits)
         self.capture(sampling)
 
     def reserve_steps(self, steps: int) -> None:
         self.epochs.reserve_steps(steps)
+
+    def import_solo(self, index: int, length: int) -> int:
+        """Copy the committed prefix; the caller then prefills the last emitted token.
+
+        The single in-flight solo replay writes at most SYNC_EVERY rows past the
+        prefix. InklingChatModel checks that the predecessor convolution rows
+        survive that overrun. Refeeding the anchor replaces DSpark's f_rnn.
+        """
+        if self.prompt is None:
+            return 0
+        source, slot = self.prompt.cache, self.slots[index]
+        slot.k[:, :, :length].copy_(source.k[:, :, :length])
+        slot.v[:, :, :length].copy_(source.v[:, :, :length])
+        slot.conv_k.copy_(source.conv_k)
+        slot.conv_v.copy_(source.conv_v)
+        slot.conv_attn.copy_(source.conv_attn)
+        slot.conv_mlp.copy_(source.conv_mlp)
+        if self.drafters:
+            draft = self.drafters[index].cache
+            context = self.prompt.drafter.cache
+            draft.k[:, :, :length].copy_(context.k[:, :, :length])
+            draft.v[:, :, :length].copy_(context.v[:, :, :length])
+        return length
 
     @torch.no_grad()
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
@@ -164,20 +197,22 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
             return super().step(sampling)
         # Snapshot before accept advances the anchors. DSpark's ABI takes int64 positions.
         starts = self.positions.long()
-        proposals, probabilities = [], []
-        if self.pair:
-            self.pair(self.tokens, starts)
-        for i, draft in enumerate(self.drafters):
-            if not self.pair:
-                draft.block_states(self.tokens[i], starts[i])
-            if sampling.temperature > 0:
-                ids, q = draft.sample_markov(self.tokens[i], sampling)
-                probabilities.append(q)
-            else:
-                ids = draft.markov(self.tokens[i])
-            proposals.append(ids)
-        drafts = torch.stack(proposals)
-        q = torch.stack(probabilities) if probabilities else None
+        for i, pair in enumerate(self.pairs):
+            rows = slice(2 * i, 2 * i + 2)
+            pair(self.tokens[rows], starts[rows])
+        for i in range(2 * len(self.pairs), len(self.drafters)):
+            self.drafters[i].block_states(self.tokens[i], starts[i])
+        q = None
+        if sampling.temperature > 0:
+            d = self.drafters[0]
+            hidden = torch.stack([slot.hidden[: d.num_drafts] for slot in self.drafters])
+            context = torch.stack([slot.f_rnn for slot in self.drafters])
+            drafts, conditionals = dspark.markov_proposal(
+                d.weights, context, hidden, self.tokens, sampling
+            )
+            q = torch.stack(conditionals, dim=1)
+        else:
+            drafts = torch.stack([d.markov(self.tokens[i]) for i, d in enumerate(self.drafters)])
         tokens = torch.cat((self.tokens[:, None], drafts), dim=1)
         logits, features = self._verify(tokens)
         out, last = self.accept(logits, drafts, q, sampling)

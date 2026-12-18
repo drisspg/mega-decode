@@ -78,6 +78,10 @@ class DecodeBatch[Slot](ABC):
         self.tokens.zero_()
         self.positions.zero_()
 
+    def import_solo(self, index: int, length: int) -> int:
+        """Return the imported prefix length. By default, prefill the whole history again."""
+        return 0
+
     @abstractmethod
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
         """Feed the suffix at start and return its final logits. Zero replaces the slot."""

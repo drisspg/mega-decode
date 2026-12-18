@@ -123,6 +123,61 @@ def test_prompt_verifier_uses_the_requested_slot(requires_sm100_or_sm121):
     assert_caches_equal(batch.slots[0], solo)
 
 
+@torch.no_grad()
+def test_import_solo_after_drained_replay(requires_sm100_or_sm121):
+    """Only the anchor needs to be refed; unused solo KV and f_rnn are not part of the prefix."""
+    from mega_decode.megakernel.chat import SYNC_EVERY
+
+    device = current_device()
+    weights = random_weights(device, top_k=8)
+    c = weights.config
+    dc = dspark.DSparkConfig(
+        hidden_size=c.hidden_size, num_layers=1, num_q_heads=6, num_kv_heads=2,
+        intermediate_size=1024, local_layers=(), target_visits=(0, 1, 2, c.num_visits),
+    )  # fmt: skip
+    dw = dspark.random_weights(dc, c.vocab_size, c.vocab_size, device=device)
+    drafter = DSparkMegakernel(dw, 136, num_drafts=1)
+    cache = ref.InklingCache.empty(c, 128, device=device)
+    decoder = InklingDecoder(weights, 2, feature_visits=dc.target_visits[:-1])
+    target = DecoderTargetBlock(decoder, cache)
+    prompt = SimpleNamespace(
+        cache=cache,
+        target=target,
+        drafter=drafter,
+        parallel_prefill=True,
+        reserve_steps=lambda n: None,
+    )
+    wide = DecodeBatch(weights, 4, 128, draft=drafter, prompt=prompt)
+    pair = DecodeBatch(weights, 2, 128, draft=drafter, prompt=prompt, wider=wide)
+    ids = list(range(17))
+    target.prefill(ids, 0, drafter)
+    target.prefill([10] * SYNC_EVERY, len(ids), drafter)
+    drafter.f_rnn.fill_(torch.nan)
+    for history in (cache, drafter.cache):
+        history.k[:, :, len(ids) :] = torch.nan
+        history.v[:, :, len(ids) :] = torch.nan
+    pair.prefill(1, ids)
+    start = pair.import_solo(0, len(ids))
+    assert start == len(ids)
+    resumed = pair.prefill(0, [37], start).clone()
+    fresh = pair.prefill(1, [37], start)
+    assert torch.equal(resumed, fresh)
+    pair.tokens.fill_(fresh.argmax())
+    pair.positions.fill_(start + 1)
+    pair.advance()
+    assert torch.equal(wide.drafters[0].f_rnn, pair.drafters[1].f_rnn)
+    assert torch.isfinite(wide.drafters[0].f_rnn).all()
+    end = int(pair.positions[0])
+    for slot, reference in (
+        (wide.slots[0], pair.slots[1]),
+        (wide.drafters[0].cache, pair.drafters[1].cache),
+    ):
+        assert torch.equal(slot.k[:, :, :end], reference.k[:, :, :end])
+        assert torch.equal(slot.v[:, :, :end], reference.v[:, :, :end])
+    wide.advance()
+    assert wide.readout()[0] == wide.readout()[1]
+
+
 @pytest.mark.parametrize("width", range(1, 9))
 @torch.no_grad()
 def test_replace_slot_during_replay(requires_sm100_or_sm121, width):
@@ -203,11 +258,17 @@ def test_swap_and_rewind_unequal_prompts(requires_sm100_or_sm121):
 
 @pytest.mark.parametrize(
     "width,sampling,promote",
-    [(2, GREEDY, False), (2, Sampling(1.0, 1), False), (5, GREEDY, False), (2, GREEDY, True)],
+    [
+        (2, GREEDY, False),
+        (2, Sampling(1.0, 1), False),
+        (5, GREEDY, False),
+        (2, GREEDY, True),
+        pytest.param(2, Sampling(1.0, 1), True, id="sampled-promotion"),
+    ],
 )
 @torch.no_grad()
 def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
-    """Two-token verification against isolated block forwards, committing only real rows.
+    """Verify against isolated block forwards, committing only real rows.
 
     Width 5 exceeds one MMA. At width 2 this tiny model has enough gate tiles for the
     fused schedule on both devices. These short histories fit in two KV splits, so both
@@ -220,14 +281,18 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         hidden_size=config.hidden_size, num_layers=1, num_q_heads=6, num_kv_heads=2,
         intermediate_size=1024, local_layers=(), target_visits=(0, 1, 2, config.num_visits),
     )  # fmt: skip
-    decoder = InklingDecoder(weights, 2, feature_visits=dc.target_visits[:-1])
+    sampled_promotion = promote and sampling.temperature > 0
+    steps = 4 if sampled_promotion else 2
+    decoder = InklingDecoder(weights, steps, feature_visits=dc.target_visits[:-1])
     target = [ref.InklingCache.empty(config, 128, device=device) for _ in range(width)]
     lengths = [15, 63, 12, 11, 10][:width]
     prompts = [torch.arange(n, device=device) for n in lengths]
     # Fix DSpark's proposal to the first history's prediction. The second will reject
     # and overwrite its stale position 64 after the swap, across both KV and ring wraps.
     anchor = ref.forward_tokens(weights, prompts[0], 0, target[0]).argmax()
-    first = decoder.decode_block(anchor.expand(2).contiguous(), anchor.new_tensor([15]), target[0])
+    first = decoder.decode_block(
+        anchor.expand(steps).contiguous(), anchor.new_tensor([15]), target[0]
+    )
     forced = first[0].argmax().item()
     dw = dspark.random_weights(dc, config.vocab_size, config.vocab_size, device=device)
     dw.lm_head.zero_()
@@ -236,7 +301,11 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
     dw.fold_bias[forced] = 10.0
     solo = DSparkMegakernel(dw, 136, num_drafts=3 if promote else 1)
     expected = [solo.fork(136) for _ in range(width)]
-    wide = DecodeBatch(weights, 4, 128) if promote else None
+    wide = None
+    if sampled_promotion:
+        wide = DecodeBatch(weights, 4, 128, draft=solo, sampling=sampling, verify_tokens=2)
+    elif promote:
+        wide = DecodeBatch(weights, 4, 128)
     batch = DecodeBatch(
         weights,
         width,
@@ -244,10 +313,10 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         draft=solo,
         sampling=sampling,
         wider=wide,
-        verify_tokens=2 if promote else None,
+        verify_tokens=steps,
     )
     assert batch.decoder.block_runners.visit.sequences == (2 if width == 2 else 1)
-    assert (batch.pair is not None) == (width == 2)
+    assert len(batch.pairs) == width // 2
     for draft in batch.drafters:
         assert draft.wkv is solo.wkv and draft.wgu is solo.wgu
 
@@ -261,28 +330,30 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         batch.positions[i] = lengths[i] = start + len(ids)
         batch.tokens[i] = logits.argmax()
 
-    def replay():
+    def replay(graph=batch, verifier=decoder):
         committed = []
         for i, pos in enumerate(lengths):
-            block = batch.tokens.new_tensor([batch.tokens[i].item(), forced])
+            block = graph.tokens.new_tensor(
+                [graph.tokens[i].item()] + [forced] * (verifier.block_tokens - 1)
+            )
             expected[i].block_states(block[0], block.new_tensor([pos]))
-            logits, features = decoder.decode_block(
+            logits, features = verifier.decode_block(
                 block, block.new_tensor([pos]), target[i], features=True
             )
             ids = logits.argmax(-1).tolist()
-            count = 2 if ids[0] == forced else 1
+            count = next((j + 1 for j, token in enumerate(ids) if token != forced), len(ids))
             committed.append(ids[:count])
             expected[i].commit_rows(features[:count], pos)
             lengths[i] += count
-        batch.advance()
-        assert batch.readout() == committed
-        assert batch.positions.tolist() == lengths
-        assert batch.tokens.tolist() == [row[-1] for row in committed]
+        graph.advance()
+        assert graph.readout()[:width] == committed
+        assert graph.positions[:width].tolist() == lengths
+        assert graph.tokens[:width].tolist() == [row[-1] for row in committed]
         for i, end in enumerate(lengths):
-            draft = batch.drafters[i]
+            draft = graph.drafters[i]
             assert torch.equal(draft.hidden, expected[i].hidden)
             assert torch.equal(draft.f_rnn, expected[i].f_rnn)
-            for cache, wanted in ((batch.slots[i], target[i]), (draft.cache, expected[i].cache)):
+            for cache, wanted in ((graph.slots[i], target[i]), (draft.cache, expected[i].cache)):
                 assert torch.equal(cache.k[:, :, :end], wanted.k[:, :, :end])
                 assert torch.equal(cache.v[:, :, :end], wanted.v[:, :, :end])
 
@@ -307,8 +378,8 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         rows[:2].copy_(rows[:2].flip(0))
     batch.epochs.remaining = 0  # Reset captured launch epochs before reusing the slots.
     replay()
-    if batch.pair:
-        assert batch.pair.launch.state.tolist() == [1, 0]
+    for pair in batch.pairs:
+        assert pair.launch.state.tolist() == [1, 0]
     feed(0, prompts[0][:3])
     replay()
     if promote:
@@ -317,8 +388,11 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         assert torch.equal(wide.tokens[:2], batch.tokens)
         for i in range(2):
             assert_caches_equal(wide.slots[i], batch.slots[i])
-        wide.advance()
-        assert wide.positions[:2].tolist() == [n + 1 for n in lengths]
+        if sampled_promotion:
+            replay(wide, InklingDecoder(weights, 2, feature_visits=dc.target_visits[:-1]))
+        else:
+            wide.advance()
+            assert wide.positions[:2].tolist() == [n + 1 for n in lengths]
     assert not solo.cache.k.any() and not solo.cache.v.any() and not solo.f_rnn.any()
     for launch in (solo.ctx, solo.head, solo.backbone):
         assert not launch.state.any() and not launch.scratch.any()

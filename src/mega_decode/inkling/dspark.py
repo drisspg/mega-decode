@@ -547,36 +547,45 @@ def markov_proposal(
     sampling: Sampling = GREEDY,
 ) -> tuple[torch.Tensor, list[torch.Tensor]]:
     """Run the recurrent head over the mask states, feeding each draw to the next row.
+    Hidden states are [drafts, hidden] or [slots, drafts, hidden]. The base projection
+    spans all rows; each recurrent step and fold spans only the independent slots.
     Only sampling needs the conditional distributions for verification. Rounding follows
     vLLM's ops/dspark.py:188-254, including the bf16 cast after the softcap.
     """
     c = w.config
     rank = c.markov_rank
+    slots = hidden.shape[:-2]
+    count, width = hidden.shape[-2:]
     base = F.linear(hidden, w.lm_head)  # bf16 GEMM (dspark.py:544-547)
-    inputs = torch.cat([hidden, f_rnn.expand_as(hidden)], dim=-1)
-    context = torch.addmm(w.rnn_bias, inputs, w.rnn_proj[:, 2 * rank :].T, out_dtype=torch.float32)
-    state = hidden.new_zeros(rank)
-    prev = torch.as_tensor(anchor, device=hidden.device).reshape(())
+    inputs = torch.cat([hidden, f_rnn.unsqueeze(-2).expand_as(hidden)], dim=-1)
+    context = torch.addmm(
+        w.rnn_bias,
+        inputs.reshape(-1, 2 * width),
+        w.rnn_proj[:, 2 * rank :].T,
+        out_dtype=torch.float32,
+    ).view(-1, count, 3 * rank)
+    state = hidden.new_zeros(*slots, rank).view(-1, rank)
+    prev = torch.as_tensor(anchor, device=hidden.device).reshape(slots)
     drafts, conditionals = [], []
-    for i in range(hidden.shape[0]):
-        step_in = torch.cat([state, w.markov_w1.index_select(0, prev.reshape(1))[0]])[None]
+    for i in range(count):
+        step_in = torch.cat([state, w.markov_w1.index_select(0, prev.reshape(-1))], dim=-1)
         raw = torch.addmm(
-            context[i : i + 1], step_in, w.rnn_proj[:, : 2 * rank].T, out_dtype=torch.float32
-        )[0]
-        gate, cand, out = raw.to(torch.bfloat16).chunk(3)  # each bf16 op rounds
+            context[:, i], step_in, w.rnn_proj[:, : 2 * rank].T, out_dtype=torch.float32
+        )
+        gate, cand, out = raw.to(torch.bfloat16).chunk(3, dim=-1)  # each bf16 op rounds
         gate = torch.sigmoid(gate)
         state = gate * state + (1 - gate) * torch.tanh(cand)
-        bias = torch.addmm(w.fold_bias, torch.tanh(out)[None], w.fold_weight.T)[0]
-        logits = (base[i].float() + bias.float()).to(torch.bfloat16).float()
+        bias = torch.addmm(w.fold_bias, torch.tanh(out), w.fold_weight.T).view(*slots, -1)
+        logits = (base[..., i, :].float() + bias.float()).to(torch.bfloat16).float()
         logits = torch.tanh(logits / c.logit_softcap) * c.logit_softcap  # add_softcap
         logits = logits.to(torch.bfloat16).nan_to_num(nan=-float("inf"))
         if sampling.temperature > 0:
             prev, q = sample_logits(logits.float(), sampling)
             conditionals.append(q)
         else:
-            prev = logits.argmax()
+            prev = logits.argmax(dim=-1)
         drafts.append(prev)
-    return torch.stack(drafts), conditionals
+    return torch.stack(drafts, dim=-1), conditionals
 
 
 # Speculative decoding -----------------------------------------------------------------------

@@ -343,11 +343,18 @@ class DSparkMegakernel:
 class PairedBackbone:
     """One backbone launch over two contiguous but independently committed histories."""
 
-    def __init__(self, draft: DSparkMegakernel, max_len: int, num_drafts: int):
+    def __init__(
+        self,
+        draft: DSparkMegakernel,
+        max_len: int,
+        num_drafts: int,
+        *,
+        cache: DSparkCache | None = None,
+    ):
         op = draft._backbone_op.with_settings(blocks=2)
         device = draft.hidden.device
         self.launch = Launch(op, draft_table, device)
-        self.cache = DSparkCache.empty(
+        self.cache = cache or DSparkCache.empty(
             draft.config, -(-max_len // BLOCK) * BLOCK, device=device, blocks=2
         )
         self.hidden = draft.hidden.new_zeros((2 * TOKENS, draft.config.hidden_size))
