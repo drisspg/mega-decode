@@ -159,8 +159,8 @@ class Scheduler:
                         incoming = None
                         admit = head is not None and (solo or self._fits(head))
                         if admit and None not in slots and batch.wider is not None:
-                            # A wider target shares this graph's live prefix. Its draft
-                            # state is no longer current, so stay wide until the batch drains.
+                            # The wider graph shares the live prefix. Stay wide until
+                            # drain: a target-only fallback stops updating draft state.
                             batch = batch.wider
                             slots.extend([None] * (len(batch.tokens) - len(slots)))
                         if admit and None in slots:

@@ -24,6 +24,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, cute
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     COMPUTE_THREADS,
+    COMPUTE_WARPS,
     MMA_N,
     ROWS,
     STRICT_CHECKS,
@@ -62,16 +63,16 @@ class TmaMlpKernel(TmaBlockKernel):
         if stream_fp8 and not fp8:
             raise ValueError("stream_fp8 needs E4M3 routed weights")
         self.fp8, self.stream_fp8 = fp8, stream_fp8
-        super().__init__(tokens, hidden, rank, eps, stages, aux_width=width)
-        if (
-            width < TILE_K
-            or width % TILE_K
-            or tokens * k > geometry.MAX_ROUTED_PAIRS
-            or not 1 <= k <= experts <= 256
-            or 2 * experts * width * hidden >= 2**31
-        ):
+        # All MLP rows are independent, even within a single verified history.
+        super().__init__(tokens, hidden, rank, eps, stages, aux_width=width, sequences=tokens)
+        if not 1 <= k <= experts <= 256 or k + 1 > 32:
             raise ValueError(
-                "TMA block MLP needs expert width tiled by 256, at most 32 token/slot pairs and int32 expert offsets"
+                "TMA block MLP needs top-k over at most 256 experts and one warp lane per "
+                "pick including the shared expert"
+            )
+        if width < TILE_K or width % TILE_K or 2 * experts * width * hidden >= 2**31:
+            raise ValueError(
+                "TMA block MLP needs expert width tiled by 256 and int32 expert offsets"
             )
         self.experts, self.k, self.width = experts, k, width
         self.slots = min(experts, tokens * k) + 1  # slot zero is shared
@@ -119,6 +120,31 @@ class TmaMlpKernel(TmaBlockKernel):
         )
 
     @cute.jit
+    def wide_union(self, p, owner, picks, experts, lane):
+        """Warp 0 compacts one 32-expert mask at a time, in ascending ID order."""
+        pairs = self.tokens * self.k
+        # Repeating a real pick in the tail cannot change the union.
+        ids = [picks[cutlass.min(i + lane, pairs - 1)] for i in range(0, pairs, 32)]
+        count = Int32(0)
+        for tile in cutlass.range_constexpr(self.nrouter):
+            mask = Int32(0)
+            for e in ids:
+                mask |= cutlass.select_(e // 32 == tile, Int32(1) << (e % 32), Int32(0))
+            mask = cute.arch.warp_redux_sync(mask, "or")
+            slot = count + Int32(cute.arch.popc(mask & cute.arch.lanemask_lt())) + 1
+            if ((mask >> lane) & 1) != 0:
+                experts[slot] = tile * 32 + lane
+            if owner:
+                for j in cutlass.range_constexpr(len(ids)):
+                    i = j * 32 + lane
+                    u = cute.arch.shuffle_sync(slot, ids[j] % 32)
+                    if (i < pairs) & (ids[j] // 32 == tile):
+                        p.slots[i // self.k, i % self.k] = u
+            count += Int32(cute.arch.popc(mask))
+        if lane == 0:
+            experts[0] = count
+
+    @cute.jit
     def route(self, p, owner, me):
         """Build the CTA's local union. Only the owner writes the global routing results."""
         picks, experts = self.buffer("picks"), self.buffer("experts")
@@ -146,13 +172,18 @@ class TmaMlpKernel(TmaBlockKernel):
                 if owner:
                     p.ids[me.warp, s] = e
                     p.weights[me.warp, s] = BFloat16(prob / kept)
-        if owner & (me.warp >= self.tokens) & (me.warp < 2 * self.tokens):
-            t = me.warp - self.tokens
+        # Use spare warps for shared gates when possible; otherwise each router does both.
+        start = self.tokens if 2 * self.tokens <= COMPUTE_WARPS else 0
+        if owner & (me.warp >= start) & (me.warp < start + self.tokens):
+            t = me.warp - start
             gate = shared_gate_weight(p.x[t, None], p.w_shared_scalar, self.hidden, me.lane)
             if me.lane == 0:
                 p.weights[t, self.k] = gate
         self.sync.sync()
-        if me.warp == 0:
+        if cutlass.const_expr(self.tokens * self.k > geometry.MAX_ROUTED_PAIRS):
+            if me.warp == 0:
+                self.wide_union(p, owner, picks, experts, me.lane)
+        elif me.warp == 0:
             valid = me.lane < self.tokens * self.k
             t, s = me.lane // self.k, me.lane % self.k
             e = Int32(-1)

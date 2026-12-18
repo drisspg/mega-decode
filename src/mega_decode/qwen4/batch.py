@@ -1,4 +1,4 @@
-"""One fused block for independent decode rows or paired draft verification."""
+"""One fused block for independent decode rows or two-step verification per slot."""
 
 import torch
 
@@ -15,10 +15,7 @@ from mega_decode.qwen4.ref import Qwen4Cache, Qwen4Weights
 
 
 class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
-    """The verification MLP supports at most 32 slot/expert pairs per layer.
-
-    Its MMA reductions can change greedy tokens relative to solo GEMV.
-    """
+    """MMA reductions can change greedy tokens relative to solo GEMV."""
 
     check_width = staticmethod(check_verify_tokens)
 
@@ -35,7 +32,6 @@ class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
         device = weights.embed.device
         super().__init__(device, width)
         steps = 2 if draft is not None else 1
-        check_verify_tokens(width * steps)
         self.prefill_chunk = prefill.SPARK_CHUNK if hardware(device).gb10 else prefill.CHUNK
         if wider is None:
             cache = Qwen4Cache.empty(weights.config, max_len, device=device, sequences=width)
@@ -51,7 +47,8 @@ class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
         )
         self.drafter = None
         if draft is not None:
-            self.drafter = BatchMTP(draft, self.target.cache.tokens)
+            shared = wider.drafter if wider is not None else None
+            self.drafter = BatchMTP(draft, self.target.cache.tokens, shared)
         self.capture(sampling)
 
     def reserve_steps(self, steps: int) -> None:
@@ -93,17 +90,25 @@ class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
 class BatchMTP:
     """One draft per sequence. Each verified pair repairs only its own rewindable KV."""
 
-    def __init__(self, draft: MTPMegakernel, tokens: torch.Tensor):
+    def __init__(
+        self, draft: MTPMegakernel, tokens: torch.Tensor, shared: "BatchMTP | None" = None
+    ):
         weights = draft.context.weights
         width, capacity = tokens.shape
         decoder, device = weights.decoder, tokens.device
         self.weights = weights
-        cache = Qwen4Cache.empty(decoder.config, capacity, sequences=width, device=device)
-        self.contexts = [
-            mtp.MTPDrafter(weights, tokens[i], 1, cache=cache.slot(i)) for i in range(width)
-        ]
-        self.repairs = [MTPRepair(ctx) for ctx in self.contexts]
-        self.layer = BlockTarget(decoder, cache, width)
+        if shared is None:
+            cache = Qwen4Cache.empty(decoder.config, capacity, sequences=width, device=device)
+            self.contexts = [
+                mtp.MTPDrafter(weights, tokens[i], 1, cache=cache.slot(i)) for i in range(width)
+            ]
+            self.repairs = [MTPRepair(ctx) for ctx in self.contexts]
+        else:
+            # Promotion needs the feature rings as well as the draft KV prefix.
+            cache = shared.layer.cache
+            self.contexts = shared.contexts[:width]
+            self.repairs = shared.repairs[:width]
+        self.layer = BlockTarget(decoder, cache, width, sequences=width)
         self.epochs = LaunchEpochs(
             (), 1, generations=self.layer.generations, scratch=self.layer.epoch_scratch()
         )

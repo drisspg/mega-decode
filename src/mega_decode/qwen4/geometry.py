@@ -8,12 +8,13 @@ from functools import partial
 
 import torch
 
-from mega_decode.megakernel.constants import TILE_K
+from mega_decode.megakernel.constants import MMA_N, TILE_K
 from mega_decode.megakernel.device import available_hardware
 from mega_decode.qwen4 import ref
 
 MAX_VERIFY_TOKENS = 4
-MAX_ROUTED_PAIRS = 32  # one lane per (row, expert) in the block MLP router
+MAX_BLOCK_ROWS = MMA_N
+MAX_ROUTED_PAIRS = 32  # Single-warp fast path; larger unions use expert masks.
 
 
 def check_verify_tokens(tokens: int) -> None:
@@ -23,10 +24,16 @@ def check_verify_tokens(tokens: int) -> None:
 
 def block_steps(tokens: int, sequences: int) -> int:
     """Rows of consecutive history verified by each independent sequence."""
-    check_verify_tokens(tokens)
+    if type(tokens) is not int or not 2 <= tokens <= MAX_BLOCK_ROWS:
+        raise ValueError(f"block rows must be in 2 .. {MAX_BLOCK_ROWS}, got {tokens}")
     if type(sequences) is not int or sequences <= 0 or tokens % sequences:
         raise ValueError("sequences must evenly divide the block rows")
-    return tokens // sequences
+    steps = tokens // sequences
+    if sequences == 1:
+        check_verify_tokens(steps)
+    elif steps > 2:
+        raise ValueError("batched GDN convolution supports one or two steps per sequence")
+    return steps
 
 
 def check_config(c: ref.Qwen4Config) -> None:

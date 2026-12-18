@@ -1,4 +1,4 @@
-"""Causal T=2..4 indexed attention on the batched TMA hyper-connection shell.
+"""Causal indexed attention for independent histories on the batched TMA hyper-connection shell.
 
 TMA accesses immutable projection weights only. A warp appends one head for one token,
 except that one warp per sequence owns its raw-to-pooled transitions. QSA, QK and PV jobs use a
@@ -83,12 +83,23 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
 
     def __init__(self, tokens, hidden, rank, eps, stages, sequences=1):
         super().__init__(
-            tokens, hidden, rank, eps, stages, aux_width=HEADS * DIM, sequences=sequences
+            tokens,
+            hidden,
+            rank,
+            eps,
+            stages,
+            aux_width=HEADS * DIM,
+            sequences=sequences,
+            panelled=tokens > geometry.MAX_VERIFY_TOKENS,
         )
         self.init_indexed()
         # All QK/PV jobs precede OPROJ. copy_x joins all compute warps before
         # overwriting the 32-row KV tile with the (at least two) gated rows.
-        self.smem_plan.buffer("itile", BFloat16, overlaps=self.smem_plan["A"])
+        self.smem_plan.buffer(
+            "itile",
+            BFloat16,
+            overlaps=self.smem_plan["X" if tokens > geometry.MAX_VERIFY_TOKENS else "A"],
+        )
 
     def get_name(self):
         return f"qwen4_tma_indexed_t{self.tokens}{self.sequence_key}_h{self.hidden}_r{self.rank}_s{self.w.n}{self.trace_key()}"
@@ -263,8 +274,11 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
             if me.warp < self.tokens:
                 common.poll_flags(p.iflags[me.warp, None], ix.F_GATE + me.lane, p.epoch, "acquire")
             self.sync.sync()
-            self.copy_x(p.a, p.igated, me)
-            y, w = self.multiply(p, w, p.a, HEADS * DIM // TILE_K, me)
+            if cutlass.const_expr(self.aux_width < HEADS * DIM):
+                y, w = self.project_panels(p, w, p.igated, me)
+            else:
+                self.copy_x(p.a, p.igated, me)
+                y, w = self.multiply(p, w, p.a, HEADS * DIM // TILE_K, me)
             self.wait(p, self.fscale, bc.STREAMS, me)
             if t < self.tokens:
                 self.inject(p, t, col, Float32(BFloat16(y)))
@@ -287,7 +301,7 @@ class BlockIndexedHalf:
     ):
         geometry.check_config(config)
         geometry.check_capacity(max_len, GROUP)
-        fixed = 8 * ix.SELECT_WORDS + bc.input_bytes(tokens, config.hidden_size, HEADS * DIM)
+        fixed = 8 * ix.SELECT_WORDS + bc.mixer_bytes(tokens, config.hidden_size, HEADS * DIM)
         op = TmaIndexedKernel.get_or_build(
             tokens,
             config.hidden_size,

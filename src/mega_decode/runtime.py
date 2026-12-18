@@ -91,14 +91,9 @@ class Profile(ABC):
                     except torch.OutOfMemoryError:
                         pass
 
-            rows = AUTO_WIDTH
-            if self.provider == "qwen4":
-                rows = (
-                    qwen4_chat.geometry.MAX_ROUTED_PAIRS // target.weights.config.experts_per_token
-                )
-            width = min(AUTO_WIDTH, rows, budget // slot_bytes)
+            width = min(AUTO_WIDTH, budget // slot_bytes)
             length = capacity
-            pair_bytes = 2 * draft_bytes if self.provider != "glimmer" and rows >= 4 else 0
+            pair_bytes = 2 * draft_bytes if self.provider != "glimmer" else 0
             if width < 2:
                 if self.provider != "inkling":
                     raise UnsupportedBatch("Not enough free memory for two full contexts")
@@ -114,7 +109,16 @@ class Profile(ABC):
                 pair_bytes = 0
 
             wide = None
-            if width > 2:
+            if width > 2 and (
+                self.provider == "qwen4"
+                and draft is not None
+                and width * (slot_bytes + draft_bytes) <= budget
+            ):
+                try:
+                    wide = create(width, length, draft=draft)
+                except torch.OutOfMemoryError:
+                    pass
+            if width > 2 and wide is None:
                 try:
                     wide = create(width, length)
                 except torch.OutOfMemoryError:
@@ -250,13 +254,8 @@ def profile(
         if backend == "megakernel-spec":
             if verify_tokens is None:
                 verify_tokens = 2
-            if (
-                model == "qwen4"
-                and batch_size * verify_tokens > qwen4_chat.geometry.MAX_VERIFY_TOKENS
-            ):
-                raise typer.BadParameter(
-                    "Qwen4 needs at most 4 total rows: --batch-size × --verify-tokens"
-                )
+            if model == "qwen4" and verify_tokens != 2:
+                raise typer.BadParameter("Qwen4 batches require --verify-tokens 2")
         elif backend in (None, "megakernel"):
             backend = "megakernel"
         else:

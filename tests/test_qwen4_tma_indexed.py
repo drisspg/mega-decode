@@ -71,7 +71,7 @@ def test_two_layers_rewind_across_attention_split(tokens, checked):
             assert torch.isfinite(pooled[: end // 4]).all()
 
 
-@pytest.mark.parametrize("sequences,steps", [(2, 1), (3, 1), (4, 1), (2, 2)])
+@pytest.mark.parametrize("sequences,steps", [(2, 1), (3, 1), (4, 1), (2, 2), (3, 2), (4, 2)])
 @torch.inference_mode()
 def test_disjoint_dense_and_sparse_histories(sequences, steps):
     device = current_device()

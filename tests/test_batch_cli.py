@@ -34,8 +34,18 @@ def cache(monkeypatch):
         (["serve", "--batch-size", "9"], "at most 8"),
         (["--model", "qwen4", "serve", "--batch-size", "5"], "2 .. 4"),
         (
-            ["--model", "qwen4", "--backend", "megakernel-spec", "serve", "--batch-size", "3"],
-            "4 total rows",
+            [
+                "--model",
+                "qwen4",
+                "--backend",
+                "megakernel-spec",
+                "serve",
+                "--batch-size",
+                "3",
+                "--verify-tokens",
+                "3",
+            ],
+            "--verify-tokens 2",
         ),
         (
             ["--model", "qwen4", "--backend", "spark", "serve", "--batch-size", "4"],
@@ -201,10 +211,11 @@ def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     assert runtime.inkling_slots(cache, budget, 4 * block + 1) is None
 
 
-@pytest.mark.parametrize("experts, widths", [(8, [4, 2]), (9, [3]), (16, [2])])
-def test_auto_qwen_respects_expert_pair_budget(monkeypatch, fake_gpu, cache, experts, widths):
+@pytest.mark.parametrize("slots, speculative", [(4, []), (6, [2]), (8, [4, 2])])
+def test_auto_qwen_fits_draft_histories(monkeypatch, fake_gpu, cache, slots, speculative):
     fake_gpu((12, 1))
-    weights = SimpleNamespace(config=SimpleNamespace(experts_per_token=experts))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (slots * 107, 2048))
+    weights = object()
     draft = SimpleNamespace(context=SimpleNamespace(cache=cache))
     backend = SimpleNamespace(weights=weights, cache=cache, drafter=draft)
     loaded = SimpleNamespace(stops=set(), tokenizer=None, backend=backend)
@@ -214,8 +225,9 @@ def test_auto_qwen_respects_expert_pair_budget(monkeypatch, fake_gpu, cache, exp
     monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
     _, build = runtime.profile("qwen4").batch_server()
     build(512)
-    assert [call.args[1] for call in factory.call_args_list] == widths
-    assert ("draft" in factory.call_args.kwargs) == (experts == 8)
+    calls = factory.call_args_list
+    assert calls[0].args[1] == 4
+    assert [c.args[1] for c in calls if c.kwargs.get("draft") is draft] == speculative
 
 
 def test_default_endpoint_stays_serial(monkeypatch):

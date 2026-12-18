@@ -175,7 +175,9 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
 
                 for width in (2, 3, 4):
                     slots = qwen4_ref.Qwen4Cache.empty(c, length, device=META, sequences=width)
-                    for rows in range(width, geometry.MAX_VERIFY_TOKENS + 1, width):
+                    # Older revisions only supported one verification block across two slots.
+                    limit = getattr(geometry, "MAX_BLOCK_ROWS", geometry.MAX_VERIFY_TOKENS)
+                    for rows in range(width, min(2 * width, limit) + 1, width):
                         yield from BlockTarget(weights, slots, rows).kernels()
             decoder = replace(weights, config=indexed, layers=(weights.layers[-1],))
             draft = mtp.MTPWeights(decoder, bf16(h), bf16(c.hc_size), bf16(h, h), bf16(h, h))

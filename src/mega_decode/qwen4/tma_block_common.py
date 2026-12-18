@@ -60,6 +60,7 @@ from mega_decode.megakernel.regmath import (
     cta_sum,
     load_tile,
     red_layout,
+    store_vec,
 )
 from mega_decode.megakernel.ring import (
     box_layout,
@@ -87,6 +88,12 @@ def input_bytes(tokens: int, hidden: int, aux_width: int) -> int:
     return 2 * tokens * (hidden + aux_width + 2 * X_PAD)
 
 
+def mixer_bytes(tokens: int, hidden: int, width: int) -> int:
+    if tokens <= geometry.MAX_VERIFY_TOKENS:
+        return input_bytes(tokens, hidden, width)
+    return 2 * tokens * (max(hidden, width // 2) + X_PAD)
+
+
 @dsl_user_op
 def acquire_payload(*, loc=None, ip=None):
     """Pair the successful relaxed poll with the producer's release before reading its payload."""
@@ -94,14 +101,16 @@ def acquire_payload(*, loc=None, ip=None):
 
 
 class TmaBlockKernel(WarpSpecialized):
-    def __init__(self, tokens, hidden, rank, eps, stages=8, aux_width=512, sequences=1):
+    def __init__(
+        self, tokens, hidden, rank, eps, stages=8, aux_width=512, sequences=1, panelled=False
+    ):
         self.sequences, self.steps = sequences, geometry.block_steps(tokens, sequences)
         self.cache_prefix = () if sequences == 1 else (sequences,)
         self.sequence_key = "" if sequences == 1 else f"_b{sequences}"
         if not 0 < rank <= hidden or hidden % TILE_K or rank % TILE_K:
             raise ValueError("TMA HC needs aligned hidden/rank rows, 0 < rank <= hidden")
         self.tokens, self.hidden, self.rank, self.eps = tokens, hidden, rank, eps
-        self.aux_width = aux_width
+        self.aux_width = aux_width // 2 if panelled else aux_width
         self.mix_jobs = hidden // (MIX_TILES * ROWS // STREAMS)
         self.fscale = self.mix_jobs
         self.fbody = self.fscale + STREAMS
@@ -112,8 +121,10 @@ class TmaBlockKernel(WarpSpecialized):
             Warps,
             buffer={"WS": self.smem_plan.buffer("WS", BFloat16, align=1024)},
         )
-        self.smem_plan.buffer("X", BFloat16, align=16)
-        self.smem_plan.buffer("A", BFloat16, align=16)
+        # Warpdrive sizes overlapping storage from the first view.
+        root, other = ("A", "X") if panelled and self.aux_width > hidden else ("X", "A")
+        storage = self.smem_plan.buffer(root, BFloat16, align=16)
+        self.smem_plan.buffer(other, BFloat16, align=16, overlaps=storage if panelled else None)
         self.smem_plan.buffer("DB", Float32, align=16)
         self.smem_plan.buffer("RED", Float32, align=16)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
@@ -164,6 +175,33 @@ class TmaBlockKernel(WarpSpecialized):
     def multiply(self, p, w, x, tiles: cutlass.Constexpr, me):
         rows = [min(t, self.tokens - 1) for t in range(MMA_N)]
         acc, w = gemv_bf16(w, x, rows, 0, tiles, me.warp, me.lane)
+        return finish(acc, p.db, self.sync, me.warp, me.lane, me.tid), w
+
+    @cute.jit
+    def project_panels(self, p, w, src, me):
+        """After the last input projection, reuse X for two consecutive O panels.
+
+        Eight full gated rows alone leave less than two TMA stages on GB10. Keep
+        the four FP32 partials live across panels, in the original K order.
+        """
+        rows = [min(t, self.tokens - 1) for t in range(MMA_N)]
+        n = self.aux_width
+        acc = [Float32(0)] * 4
+        for panel in cutlass.range_constexpr(2):
+            self.sync.sync()
+            for j in cutlass.range_constexpr(self.tokens * n // (8 * COMPUTE_THREADS)):
+                i = me.tid + j * COMPUTE_THREADS
+                t, col = i // (n // 8), i % (n // 8)
+                if cutlass.const_expr(src.element_type == Int64):
+                    offset = (t * 2 + panel) * n + col * 8
+                    vals = cute.make_rmem_tensor(8, Float32)
+                    fetch([(src, offset, 8)], vals, p.epoch, uniform=True, backoff=BACKOFF_NS)
+                    store_vec(p.a[t, None], col * 8, vals, 8)
+                else:
+                    frag = load_tile(src[t, None], panel * (n // 8) + col, 8)
+                    cute.autovec_copy(frag, cute.local_tile(p.a[t, None], (8,), (col,)))
+            self.sync.sync()
+            acc, w = gemv_bf16(w, p.a, rows, 0, n // TILE_K, me.warp, me.lane, acc)
         return finish(acc, p.db, self.sync, me.warp, me.lane, me.tid), w
 
     @cute.jit

@@ -124,14 +124,15 @@ def pv_words(value_at: Callable[[int, int, int], BFloat16]) -> list[Int32]:
 
 
 @cute.jit
-def gemv_bf16(w, xs, xrows, col0, k_tiles: cutlass.Constexpr, warp, lane):
+def gemv_bf16(w, xs, xrows, col0, k_tiles: cutlass.Constexpr, warp, lane, acc=None):
     """The lane's accumulators of one tile of bf16 weights (``k_tiles`` 256-column stages of
     the weight ring ``w``) against the xs rows ``xrows`` from column ``col0``; returns ``(acc,
-    w)`` for ``finish``."""
+    w)`` for ``finish``. Pass the accumulators back to continue across K panels."""
     quarter = warp // 2
     r0, r1 = tile_rows(warp, lane)
     xrow = token_row(xrows, lane)
-    acc = [Float32(0.0)] * 4
+    if cutlass.const_expr(acc is None):
+        acc = [Float32(0.0)] * 4
     for kt in cutlass.range(k_tiles, unroll_full=True):
         with w.consume() as h:
             boxes = h.view("WS")  # (ROWS, BOX, boxes): the quarter's columns are box ``quarter``

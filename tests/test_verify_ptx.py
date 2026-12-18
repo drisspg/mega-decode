@@ -87,7 +87,7 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     )
     assert any(isinstance(op, IndexedVisitKernel) for op in ops)
     assert {(op.tokens, op.fp8, op.stream_fp8) for op in ops if isinstance(op, TmaMlpKernel)} == {
-        (t, fp8, fp8 and sm100) for t in (2, 3, 4) for fp8 in (True, False)
+        (t, fp8, fp8 and sm100) for t in (2, 3, 4, 6, 8) for fp8 in (True, False)
     }
     portable = [op for op in ops if isinstance(op, layer.LayerKernel)]
     assert {op.groups for op in portable if not op.draft and not op.independent} == {1, 2}

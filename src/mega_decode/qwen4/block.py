@@ -44,7 +44,7 @@ def block_logits(
 
 
 class BlockTarget:
-    """Two to four rows in sequence-major order. Keep every sequence's block in bounds."""
+    """One MMA tile of rows in sequence-major order. Keep every sequence's block in bounds."""
 
     def __init__(
         self,

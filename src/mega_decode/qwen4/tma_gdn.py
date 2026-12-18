@@ -32,7 +32,7 @@ from mega_decode.megakernel.regmath import (
 )
 from mega_decode.megakernel.ring import load_boxes
 from mega_decode.megakernel.tagged import fetch, publish
-from mega_decode.qwen4 import ref
+from mega_decode.qwen4 import geometry, ref
 from mega_decode.qwen4 import tma_block_common as bc
 from mega_decode.qwen4.gdn_half import (
     CHANNELS,
@@ -98,7 +98,16 @@ class TmaGdnKernel(bc.TmaBlockKernel):
     body_names = GdnRows.body_names
 
     def __init__(self, tokens: int, hidden: int, rank: int, eps: float, stages: int, sequences=1):
-        super().__init__(tokens, hidden, rank, eps, stages, aux_width=VALUES, sequences=sequences)
+        super().__init__(
+            tokens,
+            hidden,
+            rank,
+            eps,
+            stages,
+            aux_width=VALUES,
+            sequences=sequences,
+            panelled=tokens > geometry.MAX_VERIFY_TOKENS,
+        )
         self.nbody_flags = 0
 
     def get_name(self):
@@ -231,7 +240,7 @@ class TmaGdnKernel(bc.TmaBlockKernel):
                     ki = r * 32 + g * k_lanes + klane
                     row = ring[(start - 1) % slots, head, ki, None]
                     state[None, r, g].store(load_tile(row, col // VEC, VEC).load())
-        # A holds at least VALUES BF16s per token and has no live GEMV input in a STATE row.
+        # The gated projection panel has room for PREP_WIDTH floats per row.
         a = cute.make_tensor(
             cute.recast_ptr(p.a.iterator, dtype=Float32),
             cute.make_layout((self.tokens, PREP_WIDTH), stride=(PREP_WIDTH, 1)),
@@ -280,7 +289,7 @@ class TmaGdnKernel(bc.TmaBlockKernel):
         current = BFloat16(dot)
         previous = Float32(0)
         if cutlass.const_expr(self.steps == 2):
-            # Two steps by two sequences is the only multi-step batch within four rows.
+            # The two steps of each sequence occupy neighboring MMA columns.
             previous = cute.arch.shuffle_sync(Float32(current), lane ^ 1)
         y = BFloat16(0)
         if t < self.tokens:
@@ -330,14 +339,17 @@ class TmaGdnKernel(bc.TmaBlockKernel):
         elif op == STATE:
             self.head(p, tile, b, me)
         elif op == OUT:
-            for j in cutlass.range_constexpr(self.tokens * VALUES // (8 * COMPUTE_THREADS)):
-                idx = me.tid + j * COMPUTE_THREADS
-                vals = cute.make_rmem_tensor((8,), Float32)
-                fetch([(p.gated, idx * 8, 8)], vals, p.epoch, uniform=True, backoff=BACKOFF_NS)
-                token, group = idx // (VALUES // 8), idx % (VALUES // 8)
-                store_vec(p.a[token, None], group * 8, vals, 8)
-            self.sync.sync()
-            v, w = self.multiply(p, w, p.a, VALUES // TILE_K, me)
+            if cutlass.const_expr(self.aux_width < VALUES):
+                v, w = self.project_panels(p, w, p.gated, me)
+            else:
+                for j in cutlass.range_constexpr(self.tokens * VALUES // (8 * COMPUTE_THREADS)):
+                    idx = me.tid + j * COMPUTE_THREADS
+                    vals = cute.make_rmem_tensor((8,), Float32)
+                    fetch([(p.gated, idx * 8, 8)], vals, p.epoch, uniform=True, backoff=BACKOFF_NS)
+                    token, group = idx // (VALUES // 8), idx % (VALUES // 8)
+                    store_vec(p.a[token, None], group * 8, vals, 8)
+                self.sync.sync()
+                v, w = self.multiply(p, w, p.a, VALUES // TILE_K, me)
             self.wait(p, self.fscale, bc.STREAMS, me)
             if t < self.tokens:
                 self.inject(p, t, col, Float32(BFloat16(v)))
@@ -382,7 +394,7 @@ class BlockGdnHalf:
             config.hidden_size,
             config.hc_lowrank,
             config.rms_eps,
-            bc.block_stages(device, bc.input_bytes(tokens, config.hidden_size, VALUES)),
+            bc.block_stages(device, bc.mixer_bytes(tokens, config.hidden_size, VALUES)),
             sequences=sequences,
             checked=checked,
             **STRICT_CHECKS,

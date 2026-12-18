@@ -1,5 +1,7 @@
 """Reusing a fused TMA half across layers must not reuse another layer's ready tiles."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -57,26 +59,38 @@ def test_two_layers_share_tma_workspace_across_rewind(tokens, checked):
                 check_rows(actual, eager, promoted)
 
 
-@pytest.mark.parametrize("sequences,steps", [(2, 1), (3, 1), (4, 1), (2, 2)])
+@pytest.mark.parametrize(
+    "sequences,steps,hidden",
+    [
+        (2, 1, 2048),
+        (3, 1, 2048),
+        (4, 1, 2048),
+        (2, 2, 2048),
+        (3, 2, 2048),
+        (4, 2, 2048),
+        (3, 2, 512),
+    ],
+)
 @torch.inference_mode()
-def test_independent_recurrences_and_rewind(sequences, steps):
+def test_independent_recurrences_and_rewind(sequences, steps, hidden):
+    config = replace(CONFIG, hidden_size=hidden)
     device = current_device()
     rows = sequences * steps
-    layer = ref.random_weights(CONFIG, seed=501, device=device).layers[0]
+    layer = ref.random_weights(config, seed=501, device=device).layers[0]
     hc, w = layer.attn_hc, layer.mixer
-    half = BlockGdnHalf(CONFIG, rows, device=device, sequences=sequences)
-    solo = BlockGdnHalf(CONFIG, 2, device=device)
+    half = BlockGdnHalf(config, rows, device=device, sequences=sequences)
+    solo = BlockGdnHalf(config, 2, device=device)
     rng = torch.Generator(device=device).manual_seed(7)
-    h = w.qkv.new_empty(rows, CONFIG.hc_size)
+    h = w.qkv.new_empty(rows, config.hc_size)
     out = torch.empty_like(h)
     pos = torch.zeros(sequences, device=device, dtype=torch.int32)
-    conv = h.new_zeros(sequences, ref.CONV_RING, CONFIG.linear_conv_dim)
+    conv = h.new_zeros(sequences, ref.CONV_RING, config.linear_conv_dim)
     state = h.new_zeros(
         sequences,
         ref.STATE_RING,
-        CONFIG.linear_v_heads,
-        CONFIG.linear_k_dim,
-        CONFIG.linear_v_dim,
+        config.linear_v_heads,
+        config.linear_k_dim,
+        config.linear_v_dim,
         dtype=torch.float32,
     )
 

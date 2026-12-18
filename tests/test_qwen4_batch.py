@@ -1,7 +1,5 @@
 """Replacing one decode slot must leave its neighbors on their own histories."""
 
-from dataclasses import replace
-
 import pytest
 import torch
 
@@ -42,9 +40,9 @@ def test_replace_slot_during_replay(requires_qwen4_gpu, width):
             assert torch.equal(batch.features[i], fresh.features[i])
 
 
-@pytest.mark.parametrize("sampling", [GREEDY, Sampling(0.6, 1)])
+@pytest.mark.parametrize("sampling, promote_spec", [(GREEDY, False), (Sampling(0.6, 1), True)])
 @torch.no_grad()
-def test_paired_mtp_unequal_rewinds_and_replacement(requires_qwen4_gpu, sampling):
+def test_paired_mtp_unequal_rewinds_and_replacement(requires_qwen4_gpu, sampling, promote_spec):
     (solo,) = make_backends(2, copies=1)
     weights, draft = solo.weights, solo.drafter.context.weights
     # The only draft id is the first sequence's next greedy token. This forces
@@ -58,7 +56,7 @@ def test_paired_mtp_unequal_rewinds_and_replacement(requires_qwen4_gpu, sampling
         expected.append(int(scores[0].argmax()))
     assert expected[0] != expected[1]
     short = MTPMegakernel(draft, solo.cache.tokens, 1, draft_token_ids=(expected[0],))
-    wide = DecodeBatch(weights, 4, 64, sampling=sampling)
+    wide = DecodeBatch(weights, 4, 64, sampling=sampling, draft=short if promote_spec else None)
     batch = DecodeBatch(weights, 2, 64, sampling=sampling, draft=short, wider=wide)
     for i, prompt in enumerate(prompts):
         batch.prefill(i, prompt)
@@ -94,35 +92,45 @@ def test_paired_mtp_unequal_rewinds_and_replacement(requires_qwen4_gpu, sampling
     wide.positions[2] = 4
     wide.tokens[2] = 5
     wide.advance()
-    assert wide.positions.tolist() == [before[0] + 1, before[1] + 1, 5, 1]
-    assert wide.tokens[0] == expected[0].argmax()
+    emitted = wide.readout()
+    assert wide.positions.tolist() == [
+        a + len(b) for a, b in zip([*before, 4, 0], emitted, strict=True)
+    ]
+    assert emitted[0][0] == expected[0].argmax()
+    if not promote_spec:
+        assert wide.positions.tolist() == [before[0] + 1, before[1] + 1, 5, 1]
 
 
 @torch.no_grad()
 def test_paired_mtp_draft_state_matches_isolated_histories(requires_qwen4_gpu, monkeypatch):
-    first, second, replacement = make_backends(2, copies=3, draft_token_ids=(51, 17, 43, 9, 35))
+    first, second, third, fourth, replacement = make_backends(
+        2, copies=5, draft_token_ids=(51, 17, 43, 9, 35)
+    )
     sampling = Sampling(1.0)
     device = first.weights.embed.device
     # The small shortlist makes each proposal much more likely under q than p.
     # Control only the acceptance uniforms: keep the first draft, reject the second.
-    draws = torch.tensor([0.0, 0.99], device=device).view(2, 1, 1)
+    draws = torch.tensor([0.0, 0.99, 0.99, 0.0], device=device).view(4, 1, 1)
     with monkeypatch.context() as patch:
-        patch.setattr(torch, "rand_like", lambda _: draws)
-        batch = DecodeBatch(first.weights, 2, 64, sampling=sampling, draft=first.drafter)
+        patch.setattr(torch, "rand_like", lambda x: draws[: len(x)])
+        wide = DecodeBatch(first.weights, 4, 64, sampling=sampling, draft=first.drafter)
+        batch = DecodeBatch(
+            first.weights, 2, 64, sampling=sampling, draft=first.drafter, wider=wide
+        )
 
     def feed(i: int, solo: chat.MegakernelSpec, prompt: list[int]) -> None:
         solo.batched_prefill(prompt, 0)
         batch.tokens[i] = batch.prefill(i, prompt).argmax()
         batch.positions[i] = len(prompt)
 
-    def check_step(neighbor: chat.MegakernelSpec) -> None:
+    def check_step(*histories: chat.MegakernelSpec) -> None:
         starts = batch.positions.tolist()
         anchors = batch.tokens.tolist()
         batch.advance()
         replies = batch.readout()
-        assert [len(row) for row in replies] == [2, 1]
+        assert [len(row) for row in replies] == [2, 1, 1, 2][: len(histories)]
         expected = []
-        for i, solo in enumerate((first, neighbor)):
+        for i, solo in enumerate(histories):
             # Re-prefilling generated tokens changes rounding. Teacher-force the same
             # decode blocks, but commit only real rows (the second input can be padding).
             reply = replies[i]
@@ -146,14 +154,10 @@ def test_paired_mtp_draft_state_matches_isolated_histories(requires_qwen4_gpu, m
         torch.cuda.manual_seed(17)
         feed(0, first, list(range(7)))
         feed(1, second, [37, 52, 64])
-        check_step(second)  # The first slot completes a group of four MTP pairs.
-        check_step(second)  # The second completes one by overwriting a rejected pair.
+        check_step(first, second)  # The first slot completes a group of four MTP pairs.
+        batch = wide  # Both draft histories must survive promotion, including partial groups.
+        feed(2, third, [11, 21, 31, 41, 51])
+        feed(3, fourth, [17, 19])
+        check_step(first, second, third, fourth)
         feed(1, replacement, [99, 33, 27, 15])
-        check_step(replacement)
-
-
-def test_mlp_route_limit(requires_qwen4_gpu):
-    config = replace(ref.KERNEL_TEST_CONFIG, experts_per_token=9, num_experts=16)
-    weights = ref.random_weights(config, seed=0, device=current_device())
-    with pytest.raises(ValueError, match="at most 32 token/slot pairs"):
-        DecodeBatch(weights, 4, 64)
+        check_step(first, replacement, third, fourth)
