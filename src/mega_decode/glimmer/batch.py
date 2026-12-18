@@ -1,11 +1,12 @@
 """Independent Glimmer sequences in one launch per target or DFlash noise layer."""
 
+from collections.abc import Iterator
 from functools import partial
 
 import torch
 import torch.nn.functional as F
 
-from mega_decode.glimmer import chat, ref
+from mega_decode.glimmer import chat, ref, serve
 from mega_decode.glimmer.commit_kv import CommitKV
 from mega_decode.glimmer.dflash import DFlash, prefill_context
 from mega_decode.glimmer.layer import LayerCapacityError, Layers, row_capacity
@@ -66,6 +67,10 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             self.layers = None
             self.solo = [Layers(config, weights.layers, slot, 1) for slot in self.slots]
         self.capture(sampling)
+
+    def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
+        draft = self.drafter.cache.slot(index) if self.drafter is not None else None
+        return serve.session_views(self.slots[index], draft, length)
 
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
         commit = None

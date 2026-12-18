@@ -1,16 +1,109 @@
 """Replacing one decode slot must leave its neighbors on their own histories."""
 
+from dataclasses import replace
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.history import transfer
 from mega_decode.megakernel.sampling import GREEDY, Sampling
-from mega_decode.qwen4 import chat, ref
+from mega_decode.qwen4 import chat, mtp, prefill, ref
 from mega_decode.qwen4.batch import DecodeBatch
 from mega_decode.qwen4.mtp_kernel import MTPMegakernel
+from mega_decode.qwen4.serve import Qwen4Server
 
-from .qwen4_tiny import assert_mtp_prefix_close
+from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
+from .test_qwen4_spec import model  # noqa: F401
 from .test_qwen4_spec_kernel import make_backends
+
+
+def test_resume_swapped_slots_via_solo(model):  # noqa: F811
+    cfg = replace(model.config, layer_types=(ref.INDEXED,), ple_layers=())
+    h = cfg.hidden_size
+    weights = mtp.MTPWeights(
+        replace(model, config=cfg, layers=(model.layers[1],)),
+        model.final_mixer.norm[:h], model.final_mixer.norm, model.embed[:h], model.lm_head[:h],
+    )  # fmt: skip
+    # Exercise real slot strides and CPU forwards without capturing a CUDA graph.
+    target = ref.Qwen4Cache.empty(model.config, 64, device="cpu", sequences=2)
+    draft = ref.Qwen4Cache.empty(cfg, 64, device="cpu", sequences=2)
+    batch = DecodeBatch.__new__(DecodeBatch)
+    batch.slots = [target.slot(i) for i in range(2)]
+    contexts = [
+        mtp.MTPDrafter(weights, c.tokens, 1, cache=draft.slot(i))
+        for i, c in enumerate(batch.slots)
+    ]
+    batch.drafter = SimpleNamespace(contexts=contexts)
+    solo = chat.Reference(model, ref.Qwen4Cache.empty(model.config, 96, device="cpu"))
+    solo.prefill_context = mtp.MTPDrafter(weights, solo.cache.tokens, 2)
+    server = Qwen4Server(SimpleNamespace(model=SimpleNamespace(backend=solo, tokenizer=None)))
+
+    # Wrap both rings and discard a speculative pair across an indexer group boundary.
+    prefixes = [torch.arange(35), torch.arange(43, 79)]
+    for i, prefix in enumerate(prefixes):
+        prefill_mtp_oracle(model, prefix, 0, batch.slots[i], contexts[i])
+        prefill_mtp_oracle(model, torch.tensor([91, 92]), len(prefix), batch.slots[i], contexts[i])
+    a, b = map(len, prefixes)
+    transfer(batch.session_tensors(0, a), server.session_tensors(a))
+    transfer(batch.session_tensors(1, b), batch.session_tensors(0, b))
+    transfer(server.session_tensors(a), batch.session_tensors(1, a))
+
+    def resume(
+        cache: ref.Qwen4Cache, context: mtp.MTPDrafter, start: int
+    ) -> tuple[torch.Tensor, ...]:
+        logits = prefill.prefill_prompt(
+            model, cache, [3], start, context.commit, kernels=ref.REFERENCE
+        )
+        feature = context.features[[start % ref.CONV_RING]]
+        proposal, _ = mtp.forward_tokens(
+            weights, feature, logits.argmax().view(1), start, context.cache
+        )
+        # Top-k can hide a missing raw key or an incorrect pending MTP pair.
+        return logits, proposal, cache.index_k[:, :start], context.cache.index_k[:, :start]
+
+    for i, prefix in enumerate(reversed(prefixes)):
+        prefill_mtp_oracle(model, prefix, 0, solo.cache, solo.prefill_context)
+        expected = resume(solo.cache, solo.prefill_context, len(prefix))
+        actual = resume(batch.slots[i], contexts[i], len(prefix))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    # A wider target-only graph can consume the leading views without a draft cache.
+    batch.drafter = None
+    transfer(server.session_tensors(a + 1), batch.session_tensors(0, a + 1))
+    assert torch.equal(batch.slots[0].tokens[: a + 1], solo.cache.tokens[: a + 1])
+    next_id = torch.tensor([7])
+    assert torch.equal(
+        ref.forward_tokens(model, next_id, a + 1, batch.slots[0]),
+        ref.forward_tokens(model, next_id, a + 1, solo.cache),
+    )
+
+
+@torch.no_grad()
+def test_resumed_chunk_ignores_interleaved_mtp_replay(requires_qwen4_gpu):
+    (solo,) = make_backends(3, capacity=1088, copies=1)
+    batch = DecodeBatch(solo.weights, 2, 1088, draft=solo.drafter)
+    server = Qwen4Server(SimpleNamespace(model=SimpleNamespace(backend=solo, tokenizer=None)))
+    prefix, chunk, tail = list(range(35)), list(range(1024)), [42, 43]
+    start = len(prefix)
+    end = start + len(chunk)
+    solo.batched_prefill(prefix, 0)
+    transfer(server.session_tensors(start), batch.session_tensors(1, start))
+    solo.batched_prefill(chunk, start)
+    batch.prefill(1, chunk, start)
+
+    # While the other slot decodes, the paused slot feeds a real anchor and a guess.
+    # Resume from the chunk tip, not from the speculative pair's updated position.
+    batch.tokens[0] = batch.prefill(0, [7, 8]).argmax()
+    batch.positions[0] = 2
+    batch.tokens[1] = tail[0]
+    batch.positions[1] = end
+    batch.advance()
+    expected = solo.batched_prefill(tail, end)
+    actual = batch.prefill(1, tail, end)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert_mtp_prefix_close(batch.drafter.contexts[1], solo.prefill_context, end + len(tail))
 
 
 @pytest.mark.parametrize("width", [2, 3, 4])

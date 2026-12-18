@@ -1,6 +1,7 @@
 """Experimental fixed-width decode over independent, address-stable cache slots."""
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 
 import torch
 
@@ -78,9 +79,9 @@ class DecodeBatch[Slot](ABC):
         self.tokens.zero_()
         self.positions.zero_()
 
-    def import_solo(self, index: int, length: int) -> int:
-        """Return the imported prefix length. By default, prefill the whole history again."""
-        return 0
+    @abstractmethod
+    def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
+        """Prefix views in the solo server's order: target first, then optional draft state."""
 
     @abstractmethod
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:

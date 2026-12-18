@@ -10,9 +10,13 @@ shared serving code owns the HTTP stream, echoed replies, and cancellation.
 import json
 import re
 import uuid
+from collections.abc import Iterator
+
+import torch
 
 from mega_decode.inkling import ref
 from mega_decode.inkling.chat import PART, parse_effort
+from mega_decode.inkling.dspark import DSparkCache
 from mega_decode.megakernel import serve
 from mega_decode.megakernel.chat import Chat, Sampling, SpecBackend
 
@@ -95,22 +99,36 @@ class ReplyParser(serve.StreamingReply):
         return delta if delta["function"]["arguments"] or "id" in delta else None
 
 
+def convolution_rings(cache: ref.InklingCache) -> tuple[torch.Tensor, ...]:
+    return cache.conv_k, cache.conv_v, cache.conv_attn, cache.conv_mlp
+
+
+def session_views(
+    cache: ref.InklingCache, draft: DSparkCache | None, length: int
+) -> Iterator[torch.Tensor]:
+    """Resume only where the rings still hold the preceding conv_kernel - 1 rows.
+
+    InklingChatModel checks that even a drained replay preserves them at the anchor.
+    The next prefill replaces DSpark's last-row f_rnn before the next proposal.
+    """
+    yield cache.k[:, :, :length]
+    yield cache.v[:, :, :length]
+    yield from convolution_rings(cache)
+    if draft is not None:
+        yield draft.k[:, :, :length]
+        yield draft.v[:, :, :length]
+
+
 class Server(serve.Server):
     def __init__(self, chat: Chat, sampling: Sampling):
         super().__init__(chat, sampling)
-        cache = chat.model.cache
-        self.rings = (cache.conv_k, cache.conv_v, cache.conv_attn, cache.conv_mlp)
+        self.rings = convolution_rings(chat.model.cache)
         self.saved = tuple(ring.new_empty(ring.shape) for ring in self.rings)
 
-    def session_tensors(self, length):
+    def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
         model = self.chat.model
-        yield model.cache.k[:, :, :length]
-        yield model.cache.v[:, :, :length]
-        yield from self.rings
-        if isinstance(model.backend, SpecBackend):
-            draft = model.backend.drafter
-            yield draft.cache.k[:, :, :length]
-            yield draft.cache.v[:, :, :length]
+        draft = model.backend.drafter.cache if isinstance(model.backend, SpecBackend) else None
+        return session_views(model.cache, draft, length)
 
     def save_prompt(self) -> None:
         """Only the convolution rings wrap; target and draft K/V are position-indexed."""

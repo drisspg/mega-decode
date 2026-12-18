@@ -4,9 +4,8 @@ coding agent such as Pi can drive the megakernel decode. A demo for one user.
     mega-decode --model qwen4 pi
     mega-decode --model qwen4 serve
 
-One conversation's caches stay on the GPU (``megakernel.chat.Chat``): a request extending the
-cached tokens prefills only the new ones, so each turn of an agent's tool loop prefills just the
-tool result (``megakernel.serve``). Prompts come from the checkpoint's chat template
+A request extending a cached conversation prefills only the new tokens, such as a tool result
+(``megakernel.serve``). Prompts come from the checkpoint's chat template
 (``tokenizer-compat/chat_template.jinja``), replies are read as its ``response_template``
 (``tokenizer_config.json``) describes them::
 
@@ -32,8 +31,14 @@ import re
 import uuid
 from collections.abc import Iterator
 from io import StringIO
+from typing import TYPE_CHECKING
+
+import torch
 
 from mega_decode.megakernel import serve
+
+if TYPE_CHECKING:
+    from mega_decode.qwen4 import mtp, ref
 
 MODEL = "Qwen/Qwen4-35B-A3B"
 # OpenAI's reasoning efforts that the template (off, low, high, xhigh) does not name.
@@ -217,28 +222,33 @@ class ReplyParser(serve.StreamingReply):
         return (function[1], arguments) if END_FUNCTION.fullmatch(text, pos) else None
 
 
-class Qwen4Server(serve.Server):
-    def session_tensors(self, length):
-        backend = self.chat.model.backend
-        cache = backend.cache
-        yield cache.tokens[:length]
-        yield cache.conv
-        yield cache.ple_conv
-        # Continuation reads only the predecessor; the other ring slots support rewind.
-        yield cache.state[:, (length - 1) % cache.state.shape[1]]
-        yield from self.attention_tensors(cache, length)
-        context = backend.prefill_context
-        if context is not None:
-            yield context.features[(length - 1) % context.features.shape[0]]
-            yield from self.attention_tensors(context.cache, length)
+def session_views(
+    cache: "ref.Qwen4Cache", context: "mtp.MTPDrafter | None", length: int
+) -> Iterator[torch.Tensor]:
+    """Resume at a committed prefix tip, never inside a prefill chunk. Target views come first."""
 
-    @staticmethod
-    def attention_tensors(cache, length):
+    def attention(cache: "ref.Qwen4Cache") -> Iterator[torch.Tensor]:
         group = cache.max_len // cache.index_groups.shape[1]
         yield cache.k[:, :, :length]
         yield cache.v[:, :, :length]
         yield cache.index_k[:, :length]
         yield cache.index_groups[:, : (length + group - 1) // group]
+
+    yield cache.tokens[:length]
+    yield cache.conv
+    yield cache.ple_conv
+    # Continuation reads only the predecessor; the other ring slots support rewind.
+    yield cache.state[:, (length - 1) % cache.state.shape[1]]
+    yield from attention(cache)
+    if context is not None:
+        yield context.features[(length - 1) % context.features.shape[0]]
+        yield from attention(context.cache)
+
+
+class Qwen4Server(serve.Server):
+    def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
+        backend = self.chat.model.backend
+        return session_views(backend.cache, backend.prefill_context, length)
 
     def effort(self, body: dict) -> str:
         """The template's reasoning effort for a request; one naming none gets the server's

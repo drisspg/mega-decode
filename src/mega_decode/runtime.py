@@ -1,5 +1,6 @@
 """Select a checkpoint, decode backend and matching chat/server driver for a conversation."""
 
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
@@ -19,6 +20,8 @@ from .megakernel import chat as driver
 from .megakernel import serve
 from .megakernel.batch import UnsupportedBatch
 from .megakernel.device import available_hardware, current_device
+from .megakernel.dynamic import DynamicPool
+from .megakernel.paging import current_pool
 from .megakernel.scheduler import AUTO_WIDTH, Scheduler
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
@@ -61,6 +64,9 @@ class Profile(ABC):
         chat = self.load()
         sampling = self.settings.sampling
         server = self.server(chat, sampling)
+        pool = current_pool.get()
+        if isinstance(pool, DynamicPool):
+            pool.reset(server.session_tensors(64))
         target = chat.model.backend if self.provider == "qwen4" else chat.model
         create = partial(batch_driver(self.provider), target.weights, sampling=sampling)
         draft = chat.model.backend.drafter if self.settings.backend == "megakernel-spec" else None
@@ -74,7 +80,9 @@ class Profile(ABC):
         capacity = self.settings.max_len
         slot_bytes = cache_bytes(target.cache)
 
-        def build(needed: int):
+        def build():
+            # Capture before the first request. No weights, scratch or graphs are
+            # allocated by the handoff on a live token stream.
             # GB10 shares RAM with the host. Leave a quarter for scratch, prefill and the OS.
             free, _ = torch.cuda.mem_get_info(self.device)
             budget = free * 3 // 4
@@ -92,22 +100,31 @@ class Profile(ABC):
             pair_create = wide_create = create
             if self.provider == "inkling":
                 sampled = sampling.temperature > 0
-                plan = inkling_slots(
-                    target.cache, budget, needed, draft.cache if draft else None, sampled=sampled
-                )
-                if plan is None:
+                # Preserve a useful context before trading rows for extra drafters.
+                floor = max(inkling_chat.BLOCK, min(target.cache.max_len // 2, 8192))
+                for needed in (floor, inkling_chat.BLOCK):
+                    plan = inkling_slots(
+                        target.cache,
+                        budget,
+                        needed,
+                        draft.cache if draft else None,
+                        sampled=sampled,
+                    )
+                    if plan is not None:
+                        break
+                else:
                     return None
                 width, length, drafts = plan
+                if isinstance(pool, DynamicPool) and length < capacity:
+                    # Keep rows page-aligned even when the memory budget shortens a slot.
+                    rows = pool.size // (target.cache.k.size(-1) * target.cache.k.element_size())
+                    if length >= rows:
+                        length -= length % rows
                 if drafts:
-                    # Both shapes use at most eight verifier rows. At the end of
-                    # a short arena the pair may need to use only two per slot.
+                    # At most eight verifier rows; admission checks the final write.
                     steps = min(4, self.settings.verify_tokens) if sampled else 2
                     wide_create = partial(create, verify_tokens=2)
-                    pair_create = (
-                        partial(create, verify_tokens=steps)
-                        if needed + steps - 2 <= length
-                        else wide_create
-                    )
+                    pair_create = partial(create, verify_tokens=steps)
             elif width < 2:
                 raise UnsupportedBatch("Not enough free memory for two full contexts")
             elif self.provider == "qwen4" and draft is not None:
@@ -138,11 +155,22 @@ class Profile(ABC):
             return create(2, length)
 
         if self.batch_size is None:
-            return server, Scheduler(build, chat.model.stops, sampling, solo=chat)
+            print("Preparing concurrent decode graphs...", file=sys.stderr)
+            try:
+                batch = build()
+            except (UnsupportedBatch, torch.OutOfMemoryError) as error:
+                print(f"{error}; continuing serially.", file=sys.stderr)
+                batch = None
+            return server, Scheduler(
+                batch, chat.model.stops, sampling, solo=chat, solo_prefix=server.session_tensors
+            )
         if draft is not None:
             create = partial(create, draft=draft)
         free, _ = torch.cuda.mem_get_info(self.device)
-        if self.batch_size * (slot_bytes + draft_bytes) > free:
+        if (
+            not isinstance(pool, DynamicPool)
+            and self.batch_size * (slot_bytes + draft_bytes) > free
+        ):
             raise typer.BadParameter(
                 "Not enough free memory for these caches; reduce --batch-size or --max-len"
             )

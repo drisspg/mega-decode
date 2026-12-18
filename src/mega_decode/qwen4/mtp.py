@@ -20,6 +20,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
+from mega_decode.megakernel.dynamic import DynamicPool
+from mega_decode.megakernel.paging import current_pool
 from mega_decode.megakernel.sampling import Sampling, sample_logits
 from mega_decode.qwen4 import fast, geometry, ref
 
@@ -183,6 +185,9 @@ class MTPDrafter:
         self.cache = cache or ref.Qwen4Cache.empty(
             config, target_tokens.numel(), device=target_tokens.device
         )
+        pool = current_pool.get()
+        if isinstance(pool, DynamicPool):
+            pool.pin_last((self.cache.k, self.cache.v))
         self.features = weights.decoder.embed.new_zeros((ref.CONV_RING, config.hc_size))
 
     def prefill_commit(self, features: torch.Tensor, positions: torch.Tensor) -> None:

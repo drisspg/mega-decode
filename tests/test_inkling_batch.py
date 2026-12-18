@@ -6,14 +6,16 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mega_decode.inkling import dspark, prefill, quant, ref
+from mega_decode.inkling import dspark, prefill, quant, ref, serve
 from mega_decode.inkling.batch import DecodeBatch
 from mega_decode.inkling.draft import DSparkMegakernel
 from mega_decode.inkling.megakernel import InklingDecoder
 from mega_decode.inkling.prefill_attention import flex_attend
 from mega_decode.inkling.spec import DecoderTargetBlock
+from mega_decode.megakernel.chat import SYNC_EVERY, SpecBackend
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.history import transfer
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 
 from .test_inkling_megakernel_visit import (
@@ -64,6 +66,42 @@ def test_prefill_views_write_packed_visit_rows():
         assert not tensor[0].any()
         expected = torch.arange(1, 4).view(3, 1)
         assert (tensor[1].view(3, -1) == expected).all()
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+def test_restore_solo_prefix_into_packed_slot(speculative):
+    config = ref.InklingConfig(num_layers=2, num_passes=1, num_kv_heads=2, hidden_size=32)
+    dc = dspark.DSparkConfig(num_layers=1, num_kv_heads=1)
+    solo = ref.InklingCache.empty(config, 128, device="cpu")
+    draft = dspark.DSparkCache.empty(dc, 192, device="cpu")
+    backend = SpecBackend(SimpleNamespace(tokens=2), SimpleNamespace(cache=draft, num_drafts=1))
+    model = SimpleNamespace(cache=solo, backend=backend, tokenizer=None)
+    server = serve.Server(SimpleNamespace(model=model), GREEDY)
+    for i, tensor in enumerate((*vars(solo).values(), draft.k, draft.v), 1):
+        tensor.fill_(i)
+
+    batch = DecodeBatch.__new__(DecodeBatch)
+    batch.slots = ref.InklingCache.empty(config, 64, device="cpu", sequences=2).slots()
+    batch.drafters = []
+    if speculative:
+        for _ in batch.slots:
+            cache = dspark.DSparkCache.empty(dc, 128, device="cpu")
+            batch.drafters.append(SimpleNamespace(cache=cache))
+    length = ref.CONV_RING + 1
+    transfer(server.session_tensors(length), batch.session_tensors(1, length))
+
+    def check(source, neighbor, restored):
+        for name, expected in vars(source).items():
+            assert not getattr(neighbor, name).any()
+            actual = getattr(restored, name)
+            if name in ("k", "v"):
+                assert not actual[:, :, length:].any()
+                actual, expected = actual[:, :, :length], expected[:, :, :length]
+            assert torch.equal(actual, expected), name
+
+    check(solo, *batch.slots)
+    if speculative:
+        check(draft, batch.drafters[0].cache, batch.drafters[1].cache)
 
 
 def test_replacement_convolution_ignores_stale_rows():
@@ -126,8 +164,6 @@ def test_prompt_verifier_uses_the_requested_slot(requires_sm100_or_sm121):
 @torch.no_grad()
 def test_import_solo_after_drained_replay(requires_sm100_or_sm121):
     """Only the anchor needs to be refed; unused solo KV and f_rnn are not part of the prefix."""
-    from mega_decode.megakernel.chat import SYNC_EVERY
-
     device = current_device()
     weights = random_weights(device, top_k=8)
     c = weights.config
@@ -157,8 +193,8 @@ def test_import_solo_after_drained_replay(requires_sm100_or_sm121):
         history.k[:, :, len(ids) :] = torch.nan
         history.v[:, :, len(ids) :] = torch.nan
     pair.prefill(1, ids)
-    start = pair.import_solo(0, len(ids))
-    assert start == len(ids)
+    start = len(ids)
+    transfer(serve.session_views(cache, drafter.cache, start), pair.session_tensors(0, start))
     resumed = pair.prefill(0, [37], start).clone()
     fresh = pair.prefill(1, [37], start)
     assert torch.equal(resumed, fresh)

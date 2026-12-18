@@ -1,15 +1,18 @@
-"""CUDA virtual pages for a serial decode executor.
+"""CUDA virtual pages for a decode executor.
 
 The graph, TMA descriptors and instruction tables all keep the original tensor addresses.
-Only between requests, exchange the physical pages behind those addresses. Every row stays
+Only between launches, exchange the physical pages behind those addresses. Every row stays
 mapped: some kernels read masked rows beyond the live prefix. No prefix is shared writable.
 """
 
 import math
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import partial
+from itertools import product
 
 import torch
 from cuda.bindings import driver as cu
@@ -34,8 +37,24 @@ class Page:
 PageTable = dict[int, Page]
 
 
+@dataclass
+class DetachedPages:
+    """Single-use KV prefix in logical row order, independent of slot and capacity."""
+
+    device: torch.device
+    shape: torch.Size
+    token_shape: torch.Size
+    pages: list[Page]
+
+    @property
+    def nbytes(self) -> int:
+        return sum(page.size for page in self.pages)
+
+
 class Region:
     """One unsplit PyTorch segment. Its backing can be larger than the KV tensor."""
+
+    pin_last = False
 
     def __init__(
         self, nbytes: int, size: int, prop: cu.CUmemAllocationProp, access: cu.CUmemAccessDesc
@@ -58,6 +77,8 @@ class Region:
 
     def bind(self, tensor: torch.Tensor, axis: int) -> None:
         self.rows = math.prod(tensor.shape[:axis])
+        self.token_shape = tensor.shape[axis + 1 :]
+        self.inner_strides = tensor.stride()[axis:]
         self.token_bytes = tensor.stride(axis) * tensor.element_size()
         self.row_bytes = tensor.size(axis) * self.token_bytes
 
@@ -65,9 +86,9 @@ class Region:
         checked(cu.cuMemMap(address, page.size, 0, page.handle, 0))
         self.pages[address] = page
 
-    def prefix(self, length: int, size: int) -> Iterator[int]:
-        # Adjacent heads can occupy parts of the same physical page.
-        for i in range(self.rows):
+    def prefix(self, length: int, size: int, rows: Iterable[int]) -> Iterator[int]:
+        # Adjacent heads can occupy parts of the same physical page in the serial executor.
+        for i in rows:
             offset = i * self.row_bytes
             first = offset // size
             end = math.ceil((offset + length * self.token_bytes) / size)
@@ -78,15 +99,13 @@ class Region:
 def segment_pool(
     device: torch.device,
     regions: dict[int, Region],
-    size: int,
-    prop: cu.CUmemAllocationProp,
-    access: cu.CUmemAccessDesc,
+    create: Callable[[int], Region],
 ) -> torch.cuda.MemPool:
     # The callbacks must outlive any tensors, without retaining the MemPool that owns them.
     def allocate(nbytes: int, ordinal: int, stream: int) -> int | None:
         with torch.cuda.device(device):
             try:
-                region = Region(nbytes, size, prop, access)
+                region = create(nbytes)
             except torch.OutOfMemoryError:
                 return None  # let PyTorch reclaim cached segments and retry
             regions[region.base] = region
@@ -117,7 +136,11 @@ class PagePool:
         with torch.cuda.device(device):
             self.size = checked(cu.cuMemGetAllocationGranularity(self.prop, 0))
         self.regions: dict[int, Region] = {}
-        self.memory = segment_pool(device, self.regions, self.size, self.prop, self.access)
+        self.memory = segment_pool(
+            device,
+            self.regions,
+            partial(Region, size=self.size, prop=self.prop, access=self.access),
+        )
 
     def new_page(self) -> Page:
         return Page(self.size, self.prop)
@@ -135,8 +158,79 @@ class PagePool:
         return {
             address: region.pages[address]
             for region in self.regions.values()
-            for address in region.prefix(length, self.size)
+            for address in region.prefix(length, self.size, range(region.rows))
         }
+
+    def _selection(
+        self, view: torch.Tensor, saved: DetachedPages | None = None
+    ) -> tuple[Region, list[int]] | None:
+        if view.device != self.device or view.dtype != torch.bfloat16 or not view.numel():
+            return None
+        region = self.regions.get(view.untyped_storage().data_ptr())
+        # A partial final page may cover the tail of this row, but never another slot.
+        if region is None or region.row_bytes % self.size:
+            return None
+        axis = view.ndim - len(region.inner_strides)
+        if (
+            axis < 0
+            or view.shape[axis + 1 :] != region.token_shape
+            or view.stride()[axis:] != region.inner_strides
+            or view.size(axis) * region.token_bytes > region.row_bytes
+        ):
+            return None
+        if saved is not None and (
+            not saved.pages
+            or saved.device != self.device
+            or saved.shape != view.shape
+            or saved.token_shape != region.token_shape
+        ):
+            return None
+
+        # Selecting a slot can remove a batch dimension or slice a packed head dimension.
+        # Walk only the selected rows, in logical order rather than address order.
+        row_elements = region.row_bytes // view.element_size()
+        strides = view.stride()[:axis]
+        if view.storage_offset() % row_elements or any(s % row_elements for s in strides):
+            return None
+        first = view.storage_offset() // row_elements
+        rows = [
+            first + sum(i * s for i, s in zip(index, strides)) // row_elements
+            for index in product(*(range(n) for n in view.shape[:axis]))
+        ]
+        if max(rows) >= region.rows or len(set(rows)) != len(rows):
+            return None
+        return region, list(region.prefix(view.size(axis), self.size, rows))
+
+    def page_bytes(self, view: torch.Tensor) -> int | None:
+        """Whole-page snapshot cost, or None if the caller must copy this view."""
+        selection = self._selection(view)
+        return len(selection[1]) * self.size if selection else None
+
+    def detach(self, view: torch.Tensor) -> DetachedPages | None:
+        """Replace this prefix with zeroed pages. Allocation OOM leaves the view intact."""
+        selection = self._selection(view)
+        if selection is None:
+            return None
+        region, addresses = selection
+        pages = [region.pages[addr] for addr in addresses]
+        with torch.cuda.device(self.device):
+            fresh = {addr: self.new_page() for addr in addresses}
+            self._remap(fresh, fresh)
+        return DetachedPages(self.device, view.shape, region.token_shape, pages)
+
+    def compatible(self, view: torch.Tensor, saved: DetachedPages) -> bool:
+        return self._selection(view, saved) is not None
+
+    def restore(self, view: torch.Tensor, saved: DetachedPages) -> bool:
+        """Consume saved pages on success. An incompatible destination changes nothing."""
+        selection = self._selection(view, saved)
+        if selection is None:
+            return False
+        _, addresses = selection
+        with torch.cuda.device(self.device):
+            self._remap(dict(zip(addresses, saved.pages, strict=True)), {})
+        saved.pages.clear()
+        return True
 
     def exchange(self, outgoing: PageTable, incoming: PageTable) -> bool:
         """Restore incoming pages. If fresh backing won't fit, discard the outgoing history."""
@@ -150,9 +244,14 @@ class PagePool:
             replacements = incoming | fresh
             if not replacements:
                 return False
-            # cuMemUnmap is not stream ordered. Retire all work on the executor stream first.
-            stream = torch.cuda.current_stream(self.device)
-            stream.synchronize()
+            self._remap(replacements, fresh)
+            return bool(outgoing)
+
+    def _remap(self, replacements: PageTable, fresh: PageTable) -> None:
+        # cuMemUnmap is not stream ordered. Retire all work on the executor stream first.
+        stream = torch.cuda.current_stream(self.device)
+        stream.synchronize()
+        try:
             for region in self.regions.values():
                 changed = region.pages.keys() & replacements.keys()
                 if not changed:
@@ -164,7 +263,9 @@ class PagePool:
                 checked(cu.cuMemSetAccess(region.base, region.size, [self.access], 1))
             for addr in fresh:
                 checked(cu.cuMemsetD8Async(addr, 0, self.size, stream.cuda_stream))
-            return bool(outgoing)
+        except torch.OutOfMemoryError as error:
+            # Once unmapping starts, the executor cannot safely recover by evicting history.
+            raise RuntimeError("CUDA KV remap failed; restart the executor") from error
 
 
 current_pool: ContextVar[PagePool | None] = ContextVar("kv_pool", default=None)

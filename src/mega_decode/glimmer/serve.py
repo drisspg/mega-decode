@@ -8,11 +8,17 @@ The prompt ends at ``<|start|>assistant``. Each message continues with
 import json
 import re
 import uuid
+from collections.abc import Iterator
 from io import StringIO
+from typing import TYPE_CHECKING
 
+import torch
 from tokenizers.decoders import DecodeStream
 
 from mega_decode.megakernel import serve
+
+if TYPE_CHECKING:
+    from . import ref
 
 MODEL = "meta-models/Muse-Glimmer-30B"
 EFFORTS = ("low", "medium", "high", "xhigh")
@@ -190,14 +196,21 @@ def assistant_message(tokenizer, ids: list[int], effort: str) -> dict:
     return parser.message
 
 
+def session_views(
+    cache: "ref.Cache", draft: "ref.Cache | None", length: int
+) -> Iterator[torch.Tensor]:
+    yield cache.k[:, :length]
+    yield cache.v[:, :length]
+    if draft is not None:
+        yield draft.k[:, :length]
+        yield draft.v[:, :length]
+
+
 class GlimmerServer(serve.Server):
-    def session_tensors(self, length):
+    def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
         model = self.chat.model
-        yield model.cache.k[:, :length]
-        yield model.cache.v[:, :length]
-        if model.drafter is not None:
-            yield model.drafter.cache.k[:, :length]
-            yield model.drafter.cache.v[:, :length]
+        draft = model.drafter.cache if model.drafter is not None else None
+        return session_views(model.cache, draft, length)
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort") or self.chat.model.effort

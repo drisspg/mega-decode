@@ -180,9 +180,7 @@ def endpoint():
 def automatic(server):
     chat = server.chat
     with (
-        closing(
-            Scheduler(lambda _: None, chat.model.stops, server.sampling, solo=chat)
-        ) as scheduler,
+        closing(Scheduler(None, chat.model.stops, server.sampling, solo=chat)) as scheduler,
         listening(server, scheduler=scheduler) as port,
     ):
         yield port
@@ -321,9 +319,8 @@ def test_scheduled_disconnect_during_prefill_does_not_promote_retry(monkeypatch)
 
     monkeypatch.setattr(serve, "write_events", writer)
     monkeypatch.setattr(chat.model, "prefill", wait_for_disconnect)
-    build = Mock(return_value=None)
     with (
-        closing(Scheduler(build, chat.model.stops, server.sampling, solo=chat)) as scheduler,
+        closing(Scheduler(None, chat.model.stops, server.sampling, solo=chat)) as scheduler,
         listening(server, scheduler=scheduler) as port,
     ):
         with request(port, []) as response:
@@ -332,7 +329,6 @@ def test_scheduled_disconnect_during_prefill_does_not_promote_retry(monkeypatch)
         retry = stream(port, [])
         assert retry[-2]["choices"][0]["finish_reason"] == "stop"
         assert retry[-1]["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
-    build.assert_not_called()
 
 
 def test_incomplete_body_does_not_start_prefill():

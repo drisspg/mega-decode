@@ -5,16 +5,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mega_decode.glimmer import chat, layer, modelopt, packing, ref
+from mega_decode.glimmer import chat, layer, modelopt, packing, ref, serve
 from mega_decode.glimmer.batch import DecodeBatch, check_spec_width
 from mega_decode.glimmer.dflash import DFlash
 from mega_decode.glimmer.runner import Target
 from mega_decode.megakernel.batch import UnsupportedBatch
 from mega_decode.megakernel.chat import ChatOptions
 from mega_decode.megakernel.device import Hardware, current_device
+from mega_decode.megakernel.history import transfer
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
+from .test_glimmer_dflash import models  # noqa: F401
 from .test_glimmer_layer import _graph_names, mixed_weights  # noqa: F401
 from .test_glimmer_ref import tiny_model  # noqa: F401
 
@@ -43,6 +45,49 @@ def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_mo
     last = feed(ids[1:], 1)
     torch.testing.assert_close(last, logits[-1], rtol=0, atol=0)
     torch.testing.assert_close(committed, features, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+def test_resume_chunked_prefill_via_solo(models, speculative):  # noqa: F811
+    target, assistant = models
+    weights = ref.weights_from_state_dict(target.config.text_config, target.state_dict())
+    # Use the real packed cache views and prefill without capturing a GPU graph.
+    batch = DecodeBatch.__new__(DecodeBatch)
+    batch.weights = weights
+    batch.prefill_chunk = chat.CHUNK
+    batch.taps = tuple(assistant.config.target_layer_ids)
+    packed = ref.Cache.empty(weights.config, 1088, device="cpu", sequences=2)
+    batch.slots = [packed.slot(i) for i in range(2)]
+    capacity = packed.max_len + assistant.config.block_size - 2
+    draft = ref.Cache.empty(assistant.config, capacity, device="cpu", sequences=2)
+    batch.drafter = SimpleNamespace(model=assistant, cache=draft)
+    for cache in (packed, draft):
+        cache.k.fill_(torch.nan)
+        cache.v.fill_(torch.nan)
+    model = SimpleNamespace(
+        tokenizer=None,
+        cache=ref.Cache.empty(weights.config, 2048, device="cpu"),
+        drafter=SimpleNamespace(cache=ref.Cache.empty(assistant.config, 2048, device="cpu")),
+    )
+    server = serve.GlimmerServer(SimpleNamespace(model=model))
+    prefix = list(range(13))
+    start = len(prefix)
+    batch.prefill(0, prefix)
+    transfer(batch.session_tensors(0, start), server.session_tensors(start))
+    if not speculative:
+        batch.drafter, batch.taps = None, ()
+    transfer(server.session_tensors(start), batch.session_tensors(1, start))
+
+    chunk = list(range(128)) * 8
+    end = start + len(chunk)
+    for index in range(2):
+        batch.prefill(index, chunk, start)
+    batch.prefill(1, [97] * 7, end)  # A discarded block at the next chunk boundary.
+    expected = batch.prefill(0, [5, 7], end)
+    assert torch.equal(batch.prefill(1, [5, 7], end), expected)
+    for cache in (packed, draft) if speculative else (packed,):
+        for tensor in (cache.k, cache.v):
+            assert torch.equal(tensor[:, 0, : end + 2], tensor[:, 1, : end + 2])
 
 
 def test_batch_is_not_a_b200_verification_block(monkeypatch):
@@ -356,6 +401,9 @@ def test_paired_dflash_replay(checkpoint, steps, sampling):  # noqa: F811
     feed(0, list(range(13)))
     feed(1, list(range(17, 30)))
     batch.advance()  # Discard an idle replay after the first prompt chunk.
+    batch.prefill(1, [0] * 13)  # Restore this prefix into a reused slot.
+    server = serve.GlimmerServer(SimpleNamespace(model=solos[1]))
+    transfer(server.session_tensors(13), batch.session_tensors(1, 13))
     feed(0, list(range(13, 19)), 13)
     feed(1, list(range(30, 42)), 13)
     for i, start in enumerate(lengths):

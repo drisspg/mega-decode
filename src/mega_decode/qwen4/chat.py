@@ -40,6 +40,8 @@ from mega_decode.megakernel.device import (
     current_device,
     hardware,
 )
+from mega_decode.megakernel.dynamic import DynamicPool
+from mega_decode.megakernel.paging import current_pool
 from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
@@ -466,6 +468,14 @@ class Qwen4ChatModel:
     def warm_prefill(self) -> torch.Tensor:
         """Warm batched kernels and short-prompt replay before the first request rebuilds
         the caches from position zero."""
+        pool = current_pool.get()
+        if isinstance(pool, DynamicPool):
+            rows = (
+                self.backend.weights.config.index_budget + 64
+                if self.backend.gb10
+                else prefill.CHUNK + 33
+            )
+            pool.ensure_all(rows)
         if self.backend.gb10:
             end = min(self.max_len, self.backend.weights.config.index_budget + 64)
             logits = self.backend.batched_prefill([0] * end, 0)

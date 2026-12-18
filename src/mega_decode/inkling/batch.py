@@ -6,9 +6,11 @@ still shares the LM projection. Adjacent DSpark slots share a backbone launch. T
 sampled Markov head projects all slots at once, with independent recurrent histories.
 """
 
+from collections.abc import Iterator
+
 import torch
 
-from mega_decode.inkling import dspark, prefill, quant, ref
+from mega_decode.inkling import dspark, prefill, quant, ref, serve
 from mega_decode.inkling.chat import MegakernelSpec
 from mega_decode.inkling.draft import DSparkMegakernel, PairedBackbone
 from mega_decode.inkling.megakernel import InklingDecoder, InklingHeadMegakernel
@@ -122,28 +124,9 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
     def reserve_steps(self, steps: int) -> None:
         self.epochs.reserve_steps(steps)
 
-    def import_solo(self, index: int, length: int) -> int:
-        """Copy the committed prefix; the caller then prefills the last emitted token.
-
-        The single in-flight solo replay writes at most SYNC_EVERY rows past the
-        prefix. InklingChatModel checks that the predecessor convolution rows
-        survive that overrun. Refeeding the anchor replaces DSpark's f_rnn.
-        """
-        if self.prompt is None:
-            return 0
-        source, slot = self.prompt.cache, self.slots[index]
-        slot.k[:, :, :length].copy_(source.k[:, :, :length])
-        slot.v[:, :, :length].copy_(source.v[:, :, :length])
-        slot.conv_k.copy_(source.conv_k)
-        slot.conv_v.copy_(source.conv_v)
-        slot.conv_attn.copy_(source.conv_attn)
-        slot.conv_mlp.copy_(source.conv_mlp)
-        if self.drafters:
-            draft = self.drafters[index].cache
-            context = self.prompt.drafter.cache
-            draft.k[:, :, :length].copy_(context.k[:, :, :length])
-            draft.v[:, :, :length].copy_(context.v[:, :, :length])
-        return length
+    def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
+        draft = self.drafters[index].cache if self.drafters else None
+        return serve.session_views(self.slots[index], draft, length)
 
     @torch.no_grad()
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:

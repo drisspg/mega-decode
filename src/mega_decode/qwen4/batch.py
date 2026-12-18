@@ -1,12 +1,14 @@
 """One fused block for independent decode rows or two-step verification per slot."""
 
+from collections.abc import Iterator
+
 import torch
 
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.launch import LaunchEpochs
 from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
-from mega_decode.qwen4 import mtp, prefill
+from mega_decode.qwen4 import mtp, prefill, serve
 from mega_decode.qwen4.block import BlockTarget, block_logits
 from mega_decode.qwen4.geometry import check_verify_tokens
 from mega_decode.qwen4.mtp_kernel import MTPMegakernel
@@ -56,12 +58,17 @@ class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
         if self.drafter is not None:
             self.drafter.epochs.reserve_steps(steps)
 
+    def prefill_context(self, index: int) -> mtp.MTPDrafter | None:
+        return self.drafter.contexts[index] if self.drafter is not None else None
+
+    def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
+        return serve.session_views(self.slots[index], self.prefill_context(index), length)
+
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
         from .chat import Reference
 
         prompt = Reference(self.target.weights, self.slots[index])
-        if self.drafter is not None:
-            prompt.prefill_context = self.drafter.contexts[index]
+        prompt.prefill_context = self.prefill_context(index)
         return prompt.batched_prefill(ids, start)
 
     def project(self) -> torch.Tensor:

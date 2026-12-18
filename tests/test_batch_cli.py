@@ -56,7 +56,6 @@ def cache(monkeypatch):
             "--backend megakernel",
         ),
         (["serve", "--batch-size", "2", "--sessions", "2"], "--sessions"),
-        (["pi", "--batch-size", "4", "--paged-kv"], "--paged-kv"),
     ],
 )
 def test_invalid_batch_options_do_not_load(monkeypatch, tmp_path, args, error):
@@ -167,9 +166,8 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(
     factory = Mock()
     monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
-    monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
-    _, build = runtime.profile(model).batch_server()
-    build(510)
+    monkeypatch.setattr(runtime, "Scheduler", Mock())
+    runtime.profile(model).batch_server()
     assert factory.call_args.args[1] == width
     assert factory.call_args.kwargs["draft"] is draft
     if model == "inkling":
@@ -180,8 +178,8 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(
         assert wide.kwargs["verify_tokens"] == 2 and wide.kwargs["draft"] is draft
 
 
-@pytest.mark.parametrize("width", [2, 3, 4, 5])
-def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu, cache, width):
+@pytest.mark.parametrize("budget", [160, 240, 294, 320, 400])
+def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu, cache, budget):
     fake_gpu((12, 1))
     loaded = SimpleNamespace(
         stops=set(),
@@ -193,44 +191,21 @@ def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu,
     factory = Mock()
     monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
-    monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
-    _, build = runtime.profile("inkling").batch_server()
-    assert not factory.called
-    # The free memory measurement belongs at overlap, not at startup.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (width * 107, 2048))
-    build(512)
-    assert factory.call_args_list[0].args[1] == min(4, width)
-    assert "draft" not in factory.call_args.kwargs
+    monkeypatch.setattr(runtime, "Scheduler", Mock())
+    # Size at startup, leaving a quarter free. Four shorter histories are preferred.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: ((budget * 4 + 2) // 3, 2048))
+    runtime.profile("inkling").batch_server()
+    assert factory.call_args_list[0].args[1] == 4
+    assert 256 <= factory.call_args_list[0].args[2] <= 512
+    if budget == 294:
+        assert "draft" not in factory.call_args_list[0].kwargs
+        assert "draft" in factory.call_args.kwargs
 
 
 @pytest.mark.parametrize("budget, draft_slots", [(294, 2), (360, 4)])
-@pytest.mark.parametrize("needed, steps", [(254, 4), (255, 2), (256, 2)])
-def test_inkling_width_before_drafts_and_verify_tail(
-    monkeypatch, fake_gpu, cache, budget, draft_slots, needed, steps
-):
-    """Four 256-token targets fit. At 294 bytes, only three histories could fit with drafts."""
-    fake_gpu((12, 1))
-    draft = SimpleNamespace(cache=cache)
-    loaded = SimpleNamespace(
-        stops=set(),
-        tokenizer=None,
-        cache=cache,
-        weights=object(),
-        backend=SimpleNamespace(drafter=draft),
-    )
-    factory = Mock()
-    monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
-    monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
-    monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
-    _, build = runtime.profile("inkling").batch_server()
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (budget * 4 // 3, 2048))
-    build(needed)
-    calls = factory.call_args_list
-    assert calls[0].args[1:] == (4, 256)
-    assert [c.args[1] for c in calls if c.kwargs.get("draft") is draft] == (
-        [4, 2] if draft_slots == 4 else [2]
-    )
-    assert calls[-1].kwargs["verify_tokens"] == steps
+def test_inkling_width_before_drafts(cache, budget, draft_slots):
+    """Four 256-token targets fit. At 294 bytes, only three could fit with drafts."""
+    assert runtime.inkling_slots(cache, budget, 256, cache, sampled=True) == (4, 256, draft_slots)
 
 
 def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
@@ -248,6 +223,22 @@ def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     assert runtime.inkling_slots(cache, budget, 4 * block + 1) is None
 
 
+def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache):
+    fake_gpu((12, 1))
+    backend = SimpleNamespace(weights=object(), cache=cache, drafter=None)
+    loaded = SimpleNamespace(stops=set(), tokenizer=None, backend=backend)
+    chat = SimpleNamespace(model=loaded)
+    factory = Mock(side_effect=torch.OutOfMemoryError)
+    scheduler = Mock()
+    monkeypatch.setattr(driver, "load_chat", Mock(return_value=chat))
+    monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
+    monkeypatch.setattr(runtime, "Scheduler", scheduler)
+    runtime.profile("qwen4", backend="megakernel").batch_server()
+    assert factory.called
+    assert scheduler.call_args.args[0] is None
+    assert scheduler.call_args.kwargs["solo"] is chat
+
+
 @pytest.mark.parametrize("slots, speculative", [(4, []), (6, [2]), (8, [4, 2])])
 def test_auto_qwen_fits_draft_histories(monkeypatch, fake_gpu, cache, slots, speculative):
     fake_gpu((12, 1))
@@ -259,12 +250,33 @@ def test_auto_qwen_fits_draft_histories(monkeypatch, fake_gpu, cache, slots, spe
     factory = Mock()
     monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
-    monkeypatch.setattr(runtime, "Scheduler", lambda build, *a, **kw: build)
-    _, build = runtime.profile("qwen4").batch_server()
-    build(512)
+    monkeypatch.setattr(runtime, "Scheduler", Mock())
+    runtime.profile("qwen4").batch_server()
     calls = factory.call_args_list
     assert calls[0].args[1] == 4
     assert [c.args[1] for c in calls if c.kwargs.get("draft") is draft] == speculative
+
+
+@pytest.mark.parametrize("width", [None, 2])
+def test_paged_batch_allocates_and_captures_inside_the_pool(monkeypatch, fake_gpu, width):
+    fake_gpu((12, 1))
+    from mega_decode.megakernel.paging import current_pool
+
+    pool = object()
+    monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
+    selected = runtime.profile("qwen4", batch_size=width)
+    scheduler = Mock()
+
+    def capture(self):
+        assert current_pool.get() is pool
+        return object(), scheduler
+
+    monkeypatch.setattr(runtime.Profile, "batch_server", capture)
+    monkeypatch.setattr(cli, "make_handler", lambda *a, **kw: BaseHTTPRequestHandler)
+    with cli.endpoint(selected, 0, sessions=None, paged=True) as server:
+        assert isinstance(server, ThreadingHTTPServer)
+        assert current_pool.get() is None
+    scheduler.close.assert_called_once_with()
 
 
 def test_default_endpoint_stays_serial(monkeypatch):

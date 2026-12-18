@@ -24,7 +24,7 @@ from jinja2 import TemplateError
 from .chat import Chat, extends
 from .paging import PageTable, current_pool
 from .sampling import GREEDY, Sampling
-from .scheduler import AUTO_WIDTH, Scheduler
+from .scheduler import Scheduler
 
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
 COMMENT = b": \n\n"  # SSE comment, not a model delta
@@ -352,8 +352,7 @@ def make_handler(
 
     recent = None
     if scheduler is not None:
-        capacity = len(scheduler.batch.tokens) if scheduler.batch is not None else AUTO_WIDTH
-        recent = deque(maxlen=capacity)
+        recent = deque(maxlen=scheduler.histories.capacity)
 
     # A mutex alone lets later handlers overtake earlier waiters. Number complete
     # bodies before parsing; even a rejected request must release the next ticket.

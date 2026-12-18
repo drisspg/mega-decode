@@ -21,6 +21,7 @@ from typing import Annotated
 import typer
 
 from .inkling.chat import parse_effort
+from .megakernel.dynamic import dynamic_kv
 from .megakernel.paging import paged_kv
 from .megakernel.serve import make_handler
 from .runtime import Backend, Model, Precision, Profile, profile
@@ -30,7 +31,10 @@ HERE = Path(__file__).parent
 
 PagedKV = Annotated[
     bool,
-    typer.Option("--paged-kv", help="Experimentally remap CUDA KV pages between conversations."),
+    typer.Option(
+        "--paged-kv",
+        help="Grow batched CUDA KV caches on demand or page serial histories (experimental).",
+    ),
 ]
 BatchSize = Annotated[
     int | None,
@@ -209,14 +213,16 @@ class BatchHTTPServer(ThreadingHTTPServer):
 def endpoint(
     selected: Profile, port: int, sessions: int | None = 1, paged: bool = False
 ) -> HTTPServer:
-    auto = sessions is None and not paged and selected.settings.backend == "megakernel-spec"
-    if selected.batch_size is not None or auto:
-        if sessions not in (None, 1) or paged:
-            raise typer.BadParameter("--batch-size cannot use multiple --sessions or --paged-kv")
-        return BatchHTTPServer(("127.0.0.1", port), selected)
-    if paged and sessions == 1:
+    batch = selected.batch_size is not None
+    auto = not batch and sessions is None and selected.settings.backend == "megakernel-spec"
+    if batch and sessions not in (None, 1):
+        raise typer.BadParameter("--batch-size cannot use multiple --sessions")
+    if paged and sessions == 1 and not batch:
         raise typer.BadParameter("--paged-kv needs multiple sessions; use --sessions 2 or more")
-    with paged_kv(selected.device) if paged else nullcontext():
+    allocate = dynamic_kv if batch or auto else paged_kv
+    with allocate(selected.device) if paged else nullcontext():
+        if batch or auto:
+            return BatchHTTPServer(("127.0.0.1", port), selected)
         handler = selected.handler(sessions)
     return HTTPServer(("127.0.0.1", port), handler)
 

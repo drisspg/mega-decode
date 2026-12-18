@@ -4,12 +4,17 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
 
 from mega_decode.megakernel import sampling
 from mega_decode.megakernel.chat import Reply
+from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.dynamic import dynamic_kv
+from mega_decode.megakernel.history import Histories, transfer
+from mega_decode.megakernel.paging import kv_pair
 from mega_decode.megakernel.scheduler import Scheduler
 
 
@@ -28,8 +33,8 @@ class FakeBatch:
         self.prefills = []
         self.replays = []
 
-    def import_solo(self, index, length):
-        return 0
+    def session_tensors(self, index, length):
+        return ()
 
     def prefill(self, index, ids, start=0):
         self.owners.add(current_thread())
@@ -46,6 +51,216 @@ class FakeBatch:
         self.replays.append(self.positions.tolist())
         self.tokens.add_(1)
         self.positions.add_(1)
+
+
+class StatefulBatch(FakeBatch):
+    """Each replay overwrites even idle rows, as a captured batch does."""
+
+    def __init__(self):
+        super().__init__()
+        self.cache = torch.full((2, 32), -1)
+
+    def session_tensors(self, index, length):
+        yield self.cache[index, :length]
+
+    def prefill(self, index, ids, start=0):
+        self.cache[index, start : start + len(ids)] = torch.tensor(ids)
+        return super().prefill(index, ids, start)
+
+    def advance(self):
+        self.cache[torch.arange(2), self.positions.long()] = self.tokens
+        super().advance()
+
+
+def test_dynamic_slots_share_prompt_but_not_draft_or_continuation(requires_cuda):
+    device = current_device()
+    n = 8192
+
+    class PagedBatch(FakeBatch):
+        def __init__(self):
+            super().__init__()
+            self.tokens = self.tokens.to(device)
+            self.positions = self.positions.to(device)
+            self.k, self.v = kv_pair((2, 4 * n, 128), device, axis=1)
+            self.draft, _ = kv_pair((2, 4 * n, 128), device, axis=1)
+
+        def session_tensors(self, index, length):
+            for tensor in (self.k, self.v, self.draft):
+                yield tensor[index, :length]
+
+        def prefill(self, index, ids, start=0):
+            for tensor in (self.k, self.v):
+                tensor[index, start : start + len(ids)].fill_(ids[-1])
+            # MTP writes the preceding row, even at a page boundary.
+            self.draft[index, start - 1 : start + len(ids) if start else None].fill_(ids[-1])
+            return super().prefill(index, ids, start)
+
+        def advance(self):
+            self.k[torch.arange(2, device=device), self.positions.long()] = 9
+            super().advance()
+
+    with dynamic_kv(device) as pool:
+        batch = PagedBatch()
+        pool.pin_last([batch.draft])
+        initial = pool.mapped_bytes
+        scheduler = Scheduler(batch, set(), sampling.GREEDY)
+    prompt = [1] * n
+    ready = Event()
+
+    def inspect():
+        assert batch.k[:, n - 1, 0].tolist() == [1, 1]
+        assert batch.k[:, n, 0].tolist() == [2, 3]
+        assert batch.draft[:, n - 1, 0].tolist() == [2, 3]
+        # Six additional writable suffix pages, two fewer physical prefix pages.
+        assert pool.mapped_bytes == initial + 4 * pool.size
+
+    with closing(scheduler):
+        first = scheduler.submit(
+            prompt + [2], 5, lambda *_: None, on_prefill=lambda: ready.wait(5)
+        )
+        second = scheduler.submit(prompt + [3], 2, lambda *_: None, on_prefill=inspect)
+        ready.set()
+        assert first.result(timeout=10).prompt_tokens == n + 1
+        assert second.result(timeout=10).prompt_tokens == 1
+        third = scheduler.submit(prompt + [4], 1, lambda *_: None)
+        assert third.result(timeout=10).prompt_tokens == 1
+    assert pool.mapped_bytes == initial
+
+
+def test_handoff_moves_pages_before_growing_destination(requires_cuda, monkeypatch):
+    device = current_device()
+    ready = Event()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        source = pool.allocate((1, n * 4, 128), axis=1)
+        dest = pool.allocate((2, n * 4, 128), axis=1)
+        batch = FakeBatch()
+        batch.session_tensors = lambda i, length: (dest[i : i + 1, :length],)
+        solo = SimpleNamespace(model=SimpleNamespace(device=device), cached=[])
+
+        def generate(ids, cap, sampling, on_token, *, on_prefill):
+            assert ready.wait(5)
+            source[:, : len(ids)].fill_(7)
+            assert not on_token([3], 0.1)
+            return Reply([3], len(ids), 0.01, 0.1, False)
+
+        solo.generate = generate
+        solo.prefill = lambda ids: source[:, : len(ids)].fill_(7)
+        scheduler = Scheduler(
+            batch,
+            set(),
+            sampling.GREEDY,
+            solo=solo,
+            solo_prefix=lambda length: (source[:, :length],),
+        )
+    seen = []
+    original = pool.ensure
+
+    def check(views):
+        views = list(views)
+        if any(
+            t.untyped_storage().data_ptr() == dest.data_ptr() and t.shape[1] > n for t in views
+        ):
+            seen.append(dest[0, n, 0].item())
+        original(views)
+
+    monkeypatch.setattr(pool, "ensure", check)
+    with closing(scheduler):
+        first = scheduler.submit([1] * (n + 1), 6, lambda *_: None)
+        second = scheduler.submit([2], 2, lambda *_: None)
+        ready.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+    assert seen == [7]
+
+
+def test_tool_return_after_idle_replay_restores_only_the_fed_prefix():
+    batch = StatefulBatch()
+    ready = Event()
+    with closing(Scheduler(batch, {7}, sampling.GREEDY)) as scheduler:
+        a = scheduler.submit([1, 4], 8, lambda *_: None, on_prefill=lambda: ready.wait(5))
+        b = scheduler.submit([8, 9], 6, lambda *_: None)
+        ready.set()
+        assert a.result(timeout=5).tokens == [4, 5, 6]
+        assert b.result(timeout=5).tokens == [9, 10, 11, 12, 13, 14]
+        assert batch.cache[0, 0] != 1  # idle replay destroyed the original prefix
+        resumed = scheduler.submit([1, 4, 4, 5, 6, 7, 3], 1, lambda *_: None).result(timeout=5)
+        assert resumed.prompt_tokens == 2
+        assert batch.prefills[-1] == (0, [7, 3])
+        assert batch.cache[0, :7].tolist() == [1, 4, 4, 5, 6, 7, 3]
+        # A length-limited reply's last emitted token has not been fed yet.
+        resumed = scheduler.submit([8, 9, 9, 10, 11, 12, 13, 14, 1], 1, lambda *_: None).result(
+            timeout=5
+        )
+        assert resumed.prompt_tokens == 2
+        assert batch.cache[0, :9].tolist() == [8, 9, 9, 10, 11, 12, 13, 14, 1]
+
+
+def test_prefix_selection_requires_the_whole_state_and_a_nonempty_suffix():
+    histories = Histories(torch.device("cpu"), 4)
+    target, draft = torch.arange(4), torch.arange(4) + 10
+
+    def views(n):
+        return target[:n], draft[:n]
+
+    histories.park([1, 2], views(2))
+    histories.park([1, 2, 3], (target[:3],))  # target-only promotion
+    target.fill_(-1)
+    draft.fill_(-1)
+    assert not histories.resume([1, 2], views)
+    assert not histories.resume([1, 3, 4], views)
+    assert histories.resume([1, 2, 3, 4], views) == [1, 2]
+    assert target.tolist() == [0, 1, -1, -1]
+    assert draft.tolist() == [10, 11, -1, -1]
+    assert not histories.resume([1, 2, 3, 4], views)
+    assert histories.resume([1, 2, 3, 4], lambda n: (target[:n],)) == [1, 2, 3]
+    assert target.tolist() == [0, 1, 2, -1]
+
+
+@pytest.mark.parametrize("handoff", [False, True])
+def test_restore_oom_can_release_last_inspected_history_before_retry(handoff):
+    histories = Histories(torch.device("cpu"), 3)
+    cache = torch.arange(3)
+    histories.park([2], (cache[:1],))
+    evicted = ref(histories.saved[0].state[0])
+    histories.park([1], (cache[:1],))
+    attempts = []
+
+    def ensure(views):
+        attempts.append(evicted() is None)
+        if not attempts[-1]:
+            raise torch.OutOfMemoryError
+
+    histories.dynamic = SimpleNamespace(
+        ensure=ensure, page_bytes=lambda dest: dest.nbytes, detach=lambda _: None
+    )
+    if handoff:
+        dest = torch.full_like(cache, -1)
+        transfer((cache,), (dest,), histories)
+        assert torch.equal(dest, cache)
+    else:
+        assert histories.resume([1, 3], lambda n: (cache[:n],)) == [1]
+    assert attempts == [False, True]
+
+
+def test_solo_switch_and_eviction_never_alias_live_rows():
+    histories = Histories(torch.device("cpu"), 3)
+    cache = torch.arange(5)
+    histories.budget = cache.nbytes
+
+    def views(n):
+        return (cache[:n],)
+
+    histories.park([1, 2], views(2))
+    cache.fill_(8)
+    assert histories.resume([1, 2, 3], views, [8, 8, 8]) == [1, 2]
+    assert cache.tolist() == [0, 1, 8, 8, 8]
+    cache.fill_(6)
+    histories.park([6, 6], views(2))
+    histories.park([7, 7], views(2))
+    assert not histories.resume([8, 8, 8, 8], views)
+    assert histories.resume([6, 6, 6], views) == [6, 6]
+    assert cache[:2].tolist() == [6, 6]
 
 
 def test_sampling_stream_stop_and_idle_rows(monkeypatch):
@@ -81,7 +296,7 @@ def test_admission_uses_the_promoted_verifier_width():
         return Reply([1], 1, 0.01, 0.1, False)
 
     solo = SimpleNamespace(model=SimpleNamespace(device=pair.tokens.device), generate=generate)
-    with closing(Scheduler(lambda _: pair, set(), sampling.GREEDY, solo=solo)) as scheduler:
+    with closing(Scheduler(pair, set(), sampling.GREEDY, solo=solo)) as scheduler:
         calls = [
             scheduler.submit([i], cap, lambda *_: None) for i, cap in enumerate((7, 7, 9, 9), 1)
         ]
@@ -153,11 +368,8 @@ def test_fifth_request_refills_first_finished_slot_while_three_keep_decoding(pro
 def test_waiter_does_not_repeatedly_interrupt_solo_decode(disconnect):
     batch = FakeBatch()
     ready, closed = Event(), Event()
-    attempts = []
-
-    def build(needed):
-        attempts.append(needed)
-        return batch if needed <= 4 else None
+    for slot in batch.slots:
+        slot.max_len = 4
 
     def generate(ids, cap, sampling, on_token, *, on_prefill):
         assert ready.wait(5)
@@ -167,7 +379,7 @@ def test_waiter_does_not_repeatedly_interrupt_solo_decode(disconnect):
         return Reply([1] * n, len(ids), 0.1, 0.1, False)
 
     solo = SimpleNamespace(model=SimpleNamespace(device=batch.tokens.device), generate=generate)
-    with closing(Scheduler(build, set(), sampling.GREEDY, solo=solo)) as scheduler:
+    with closing(Scheduler(batch, set(), sampling.GREEDY, solo=solo)) as scheduler:
         first = scheduler.submit([1], 5, lambda *_: None)
         second = scheduler.submit([2], 3, lambda *_: None, disconnected=closed)
         if disconnect:
@@ -178,10 +390,8 @@ def test_waiter_does_not_repeatedly_interrupt_solo_decode(disconnect):
     assert first.result().tokens == [1] * 5
     if disconnect:
         assert second.result().tokens == []
-        assert not attempts
     else:
         # The smaller second and third requests can share the arena.
-        assert attempts == [6, 4]
         assert second.result().tokens == [1, 1, 2]
         assert third.result().tokens == [3, 4]
 
@@ -326,19 +536,12 @@ def test_close_drains_accepted_work_and_rejects_new_calls():
 @pytest.mark.parametrize("case", ["overlap", "oom", "oversized active", "oversized queued"])
 def test_auto_handoff_preserves_stream_and_returns_to_solo(case):
     batch = FakeBatch()
-    builds = []
     solo_calls = []
     streamed = []
 
-    def build(needed):
-        assert needed == (8 if case == "oversized queued" else 6)
-        builds.append(True)
-        if case == "oom":
-            raise torch.OutOfMemoryError()
-        if case.startswith("oversized"):
-            for slot in batch.slots:
-                slot.max_len = 5 if case == "oversized active" else 6
-        return batch
+    if case.startswith("oversized"):
+        for slot in batch.slots:
+            slot.max_len = 5 if case == "oversized active" else 6
 
     def generate(ids, cap, sampling, on_token, *, on_prefill):
         solo_calls.append(ids)
@@ -352,9 +555,10 @@ def test_auto_handoff_preserves_stream_and_returns_to_solo(case):
 
     solo = SimpleNamespace(model=SimpleNamespace(device=batch.tokens.device), generate=generate)
     queued = Event()
-    with closing(Scheduler(build, set(), sampling.GREEDY, solo=solo)) as scheduler:
+    with closing(
+        Scheduler(None if case == "oom" else batch, set(), sampling.GREEDY, solo=solo)
+    ) as scheduler:
         assert scheduler.submit([3], 3, lambda *_: None).result(timeout=5).tokens == [3, 4, 5]
-        assert not builds
         first = scheduler.submit([1], 5, lambda out, _: streamed.append(out[:]))
         cap = 7 if case == "oversized queued" else 3
         second = scheduler.submit([6], cap, lambda *_: None)
@@ -362,7 +566,6 @@ def test_auto_handoff_preserves_stream_and_returns_to_solo(case):
         assert second.result(timeout=5).tokens == list(range(6, 6 + cap))
         reply = first.result(timeout=5)
         assert scheduler.submit([9], 3, lambda *_: None).result(timeout=5).tokens == [9, 10, 11]
-    assert builds == [True]
     serial = case != "overlap"
     if not serial:
         assert not solo.cached
@@ -382,9 +585,8 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
     class Verified(FakeBatch):
         output = torch.empty(2, 5, dtype=torch.long)  # [count, token, token, token, token]
 
-        def import_solo(self, index, length):
-            assert index == 0 and length == 2
-            return length
+        def session_tensors(self, index, length):
+            yield self.cache[index, :length]
 
     def generate(ids, cap, sampling, on_token, *, on_prefill):
         assert ready.wait(5)
@@ -394,16 +596,23 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
         return Reply(out, len(ids), 0.01, 0.2, False)
 
     batch = Verified()
+    batch.cache = torch.zeros(2, capacity, dtype=torch.long)
     for slot in batch.slots:
         slot.max_len = capacity
     solo = SimpleNamespace(model=SimpleNamespace(device=batch.tokens.device), generate=generate)
-    with closing(Scheduler(lambda _: batch, set(), sampling.GREEDY, solo=solo)) as scheduler:
+    solo.cached = []
+    source = torch.tensor([1, 3])
+    with closing(
+        Scheduler(batch, set(), sampling.GREEDY, solo=solo, solo_prefix=lambda n: (source[:n],))
+    ) as scheduler:
         first = scheduler.submit([1], 5, lambda *_: None)
         second = scheduler.submit([6], 3, lambda *_: None)
         ready.set()
         assert len(first.result(timeout=5).tokens) == 5
         assert len(second.result(timeout=5).tokens) == 3
     assert batch.prefills == ([(0, [4]), (1, [6])] if handoff else [])
+    if handoff:
+        assert torch.equal(batch.cache[0, :2], source)
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode", "disconnect"])
@@ -419,7 +628,7 @@ def test_interrupted_solo_does_not_reuse_abandoned_state_or_close_admission(phas
         raise ValueError("client left")
 
     solo = SimpleNamespace(model=SimpleNamespace(device=torch.device("cpu")), generate=generate)
-    with closing(Scheduler(lambda _: None, set(), sampling.GREEDY, solo=solo)) as scheduler:
+    with closing(Scheduler(None, set(), sampling.GREEDY, solo=solo)) as scheduler:
         if phase == "disconnect":
             scheduler.submit([2], 3, lambda *_: False).result(timeout=5)
         else:
