@@ -330,7 +330,8 @@ def test_pi_serves_only_its_own_endpoint(
             self.end_headers()
             self.wfile.write(b"connected")
 
-    def endpoint(selected, port):
+    def endpoint(selected, port, sessions):
+        assert sessions == 1
         assert port == 0 and selected.settings.max_len == context
         assert selected.settings.sampling == (
             driver.Sampling(0.65, 4, 0.75)
@@ -547,7 +548,7 @@ def test_serve_listens_on_the_port_it_reports(monkeypatch, pick):
     from mega_decode.runtime import Profile
 
     bound = []
-    monkeypatch.setattr(Profile, "handler", lambda self: BaseHTTPRequestHandler)
+    monkeypatch.setattr(Profile, "handler", lambda self, sessions: BaseHTTPRequestHandler)
     monkeypatch.setattr(
         cli.HTTPServer, "serve_forever", lambda self: bound.append(self.server_port)
     )
@@ -581,7 +582,9 @@ def test_command_defaults_and_bounds(monkeypatch, args, called):
     calls = []
     monkeypatch.setattr(Profile, "generate", lambda self, *args: calls.append(("generate", *args)))
     monkeypatch.setattr(Profile, "chat", lambda self, *args: calls.append(("chat", *args)))
-    monkeypatch.setattr(cli, "endpoint", lambda selected, port: calls.append(("serve", port)))
+    monkeypatch.setattr(
+        cli, "endpoint", lambda selected, port, sessions: calls.append(("serve", port))
+    )
     result = CliRunner().invoke(cli.app, args)
     if isinstance(called, str):
         assert result.exit_code == 2 and called in result.output and not calls, result.output
@@ -1057,8 +1060,9 @@ def test_public_commands_use_and_display_loaded_sampling(
     # Keep profile/loading and HTTP routing real, with scripted GPU output and no socket
     # or Pi process. Request sampling fields deliberately disagree.
     @contextmanager
-    def endpoint(selected, port):
-        handler = selected.handler()
+    def endpoint(selected, port, sessions):
+        assert sessions == 2
+        handler = selected.handler(sessions)
         chunks = []
 
         def request():
@@ -1097,6 +1101,8 @@ def test_public_commands_use_and_display_loaded_sampling(
         "0.85",
         command,
     ]
+    if command in {"serve", "pi"}:
+        args.extend(["--sessions", "2"])
     if command in {"generate", "pi"}:
         args.append("Hi")
     result = CliRunner().invoke(cli.app, args, input="Hi\n\n")

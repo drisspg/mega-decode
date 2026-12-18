@@ -53,6 +53,14 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_device_placement.py::test_the_qwen4_runner_allocates_and_launches_on_its_weights_gpu",
         "tests/test_device_placement.py::test_the_qwen4_spec_backend_keeps_its_verifier_and_drafter_on_its_weights_gpu",
     ),
+    "serve and pi --sessions": (
+        "tests/test_app.py::test_public_commands_use_and_display_loaded_sampling",
+        "tests/test_megakernel_serve.py::test_interleaved_histories_restore_echo_and_cache_in_place",
+        "tests/test_megakernel_serve.py::test_disconnected_history_keeps_echo_without_a_snapshot",
+        "tests/test_megakernel_serve.py::test_session_budget_includes_incoming_snapshot_and_preserves_longest_prefix",
+        "tests/test_megakernel_serve.py::test_session_eviction_releases_storage_only_for_an_admitted_replacement",
+        "tests/test_megakernel_serve.py::test_family_session_restores_both_caches_after_ring_wrap",
+    ),
     "serve on the GPU current at launch": (
         "tests/test_app.py::test_profile_loads_on_the_gpu_it_chose_its_settings_for",
         "tests/test_megakernel_chat.py::test_decode_graph_follows_the_resident_position",

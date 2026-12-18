@@ -362,6 +362,11 @@ class Reply:
     stopped: bool  # ended at a stop token, not at max_new_tokens or by the caller
 
 
+def extends(ids: list[int], cached: list[int]) -> bool:
+    """A nonempty suffix supplies the logits for the first reply token."""
+    return len(ids) > len(cached) and ids[: len(cached)] == cached
+
+
 class Chat:
     """A conversation whose caches hold every token fed so far (positions 0 .. len - 1)."""
 
@@ -379,7 +384,7 @@ class Chat:
         tokens were fed."""
         # A failed prefill may already have overwritten rolling cache rows.
         cached, self.cached = self.cached, []
-        start = len(cached) if len(ids) > len(cached) and ids[: len(cached)] == cached else 0
+        start = len(cached) if extends(ids, cached) else 0
         new = ids[start:]
         logits = self.model.prefill(new, start)
         self.cached = list(ids)

@@ -218,6 +218,28 @@ class ReplyParser(serve.StreamingReply):
 
 
 class Qwen4Server(serve.Server):
+    def session_tensors(self, length):
+        backend = self.chat.model.backend
+        cache = backend.cache
+        yield cache.tokens[:length]
+        yield cache.conv
+        yield cache.ple_conv
+        # Continuation reads only the predecessor; the other ring slots support rewind.
+        yield cache.state[:, (length - 1) % cache.state.shape[1]]
+        yield from self.attention_tensors(cache, length)
+        context = backend.prefill_context
+        if context is not None:
+            yield context.features[(length - 1) % context.features.shape[0]]
+            yield from self.attention_tensors(context.cache, length)
+
+    @staticmethod
+    def attention_tensors(cache, length):
+        group = cache.max_len // cache.index_groups.shape[1]
+        yield cache.k[:, :, :length]
+        yield cache.v[:, :, :length]
+        yield cache.index_k[:, :length]
+        yield cache.index_groups[:, : (length + group - 1) // group]
+
     def effort(self, body: dict) -> str:
         """The template's reasoning effort for a request; one naming none gets the server's
         ``--thinking`` setting."""

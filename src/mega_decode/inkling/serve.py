@@ -14,7 +14,7 @@ import uuid
 from mega_decode.inkling import ref
 from mega_decode.inkling.chat import PART, parse_effort
 from mega_decode.megakernel import serve
-from mega_decode.megakernel.chat import Chat, Sampling
+from mega_decode.megakernel.chat import Chat, Sampling, SpecBackend
 
 # The opening of a tool call body in the chat template's form.
 CALL_PREFIX = re.compile(r'\{"name":\s*"([^"]*)",\s*"args":\s*')
@@ -101,6 +101,16 @@ class Server(serve.Server):
         cache = chat.model.cache
         self.rings = (cache.conv_k, cache.conv_v, cache.conv_attn, cache.conv_mlp)
         self.saved = tuple(ring.new_empty(ring.shape) for ring in self.rings)
+
+    def session_tensors(self, length):
+        model = self.chat.model
+        yield model.cache.k[:, :, :length]
+        yield model.cache.v[:, :, :length]
+        yield from self.rings
+        if isinstance(model.backend, SpecBackend):
+            draft = model.backend.drafter
+            yield draft.cache.k[:, :, :length]
+            yield draft.cache.v[:, :, :length]
 
     def save_prompt(self) -> None:
         """Only the convolution rings wrap; target and draft K/V are position-indexed."""

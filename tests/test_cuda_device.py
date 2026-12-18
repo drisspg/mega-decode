@@ -54,7 +54,7 @@ CUDA_DEVICE = {
         f"torch.cuda.{name}": ("device", 0)
         for name in (
             "synchronize", "get_device_capability", "get_device_properties", "get_device_name",
-            "memory_allocated", "max_memory_allocated", "max_memory_reserved",
+            "mem_get_info", "memory_allocated", "max_memory_allocated", "max_memory_reserved",
             "reset_peak_memory_stats", "current_stream", "Stream", "device",
         )
     },
@@ -591,6 +591,7 @@ def asks_beside_a_device(source: str, module: str) -> set[int]:
         ("torch.cuda.get_device_properties()", True),
         ("torch.cuda.get_device_name()", True),
         ("torch.cuda.mem_get_info()", True),
+        ("torch.cuda.mem_get_info(device)", False),
         ("torch.cuda.max_memory_allocated()", True),
         ("torch.cuda.reset_peak_memory_stats()", True),
         ("torch.cuda.default_stream()", True),

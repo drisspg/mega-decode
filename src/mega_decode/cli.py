@@ -26,6 +26,10 @@ from .runtime import Backend, Model, Precision, Profile, profile
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
 HERE = Path(__file__).parent
 
+Sessions = Annotated[
+    int,
+    typer.Option(min=1, help="Keep up to this many conversations on GPU, serving one at a time."),
+]
 MaxLen = Annotated[int | None, typer.Option(help="Cache capacity in tokens.")]
 VerifyTokens = Annotated[
     int | None,
@@ -174,8 +178,8 @@ def chat(
     selected.chat(max_tokens)
 
 
-def endpoint(selected: Profile, port: int) -> HTTPServer:
-    return HTTPServer(("127.0.0.1", port), selected.handler())
+def endpoint(selected: Profile, port: int, sessions: int = 1) -> HTTPServer:
+    return HTTPServer(("127.0.0.1", port), selected.handler(sessions))
 
 
 @app.command()
@@ -185,10 +189,11 @@ def serve(
     max_len: MaxLen = None,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
+    sessions: Sessions = 1,
 ):
-    """Serve one conversation on loopback. Requests cannot override the startup sampling options."""
+    """Serve requests serially on loopback. Requests cannot override the startup sampling options."""
     selected = ctx.obj(max_len=max_len, verify_tokens=verify_tokens, thinking=thinking)
-    with endpoint(selected, port) as httpd:
+    with endpoint(selected, port, sessions) as httpd:
         url = f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions"
         typer.echo(f"Listening on {url}", err=True)
         httpd.serve_forever()
@@ -393,6 +398,7 @@ def pi(
     max_len: MaxLen = 131072,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
+    sessions: Sessions = 1,
 ):
     """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""
     if thinking is None and ctx.parent.params["model"] == "qwen4":
@@ -405,7 +411,7 @@ def pi(
     parent = pi_overlay_parent(source)
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
     with (
-        endpoint(selected, 0) as httpd,
+        endpoint(selected, 0, sessions) as httpd,
         TemporaryDirectory(prefix=".mega-decode-pi-", dir=parent) as directory,
     ):
         config, level = pi_config(selected, httpd.server_port)

@@ -8,18 +8,18 @@ the actual generated tokens when the client echoes back the message those deltas
 import json
 import sys
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler
 from queue import Empty, SimpleQueue
 from threading import Event, Thread
-from typing import TYPE_CHECKING, BinaryIO
+from typing import BinaryIO
 
+import torch
 from jinja2 import TemplateError
 
+from .chat import Chat, extends
 from .sampling import GREEDY, Sampling
-
-if TYPE_CHECKING:
-    from .chat import Chat
 
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
 COMMENT = b": \n\n"  # SSE comment, not a model delta
@@ -61,10 +61,24 @@ class EchoedReply:
     rendered: list[int]
     generated: list[int]
 
+    def matches(self, ids: list[int]) -> bool:
+        return ids[: len(self.rendered)] == self.rendered
+
     def restore(self, ids: list[int]) -> list[int]:
-        if ids[: len(self.rendered)] != self.rendered:
+        if not self.matches(ids):
             return ids  # the client changed the history
         return self.generated + ids[len(self.rendered) :]
+
+
+@dataclass
+class ParkedSession:
+    cached: list[int]
+    echo: EchoedReply | None
+    tensors: list[tuple[torch.Tensor, torch.Tensor]]
+
+    @property
+    def nbytes(self) -> int:
+        return sum(saved.nbytes for _, saved in self.tensors)
 
 
 class StreamingReply(ABC):
@@ -86,10 +100,76 @@ class Server(ABC):
     """One conversation's endpoint: a family supplies its template (``render``) and its reply
     reader (``parser``); ``echo`` holds the last reply that ended at a stop token."""
 
-    def __init__(self, chat: "Chat", sampling: Sampling = GREEDY):
+    def __init__(self, chat: Chat, sampling: Sampling = GREEDY):
         self.chat, self.tokenizer = chat, chat.model.tokenizer
         self.sampling = sampling
         self.echo: EchoedReply | None = None
+        self.parked: list[ParkedSession] = []  # most recently used first
+        self.snapshot_budget: int | None = None
+
+    @abstractmethod
+    def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
+        """Live views needed to prefill after the first length tokens, including draft state."""
+
+    @torch.no_grad()
+    def activate(self, ids: list[int], sessions: int) -> None:
+        """Switch only between requests. Restore in place: captured graphs keep these addresses."""
+        if sessions == 1:
+            return
+        index, best = self.select(ids)
+        if index is None and best >= 0:
+            return
+        incoming = self.parked.pop(index) if index is not None else None
+        if self.chat.cached or self.echo:
+            self.park(sessions, incoming)
+        self.chat.cached, self.echo = [], None
+        if incoming is not None:
+            for live, snapshot in incoming.tensors:
+                live.copy_(snapshot)
+            self.chat.cached, self.echo = incoming.cached, incoming.echo
+
+    def select(self, ids: list[int]) -> tuple[int | None, int]:
+        """Return only the index and score so eviction releases storage before allocation."""
+        best = self.match(ids, self.chat.cached, self.echo)
+        index = None
+        for i, session in enumerate(self.parked):
+            score = self.match(ids, session.cached, session.echo)
+            if score > best:
+                index, best = i, score
+        return index, best
+
+    @staticmethod
+    def match(ids: list[int], cached: list[int], echo: EchoedReply | None) -> int:
+        if cached and extends(ids, cached):
+            return len(cached)
+        # A disconnect may leave a complete echo but no reusable device state.
+        if not cached and echo and ids[: len(echo.generated)] == echo.generated:
+            return 0
+        return -1
+
+    def park(self, sessions: int, incoming: ParkedSession | None) -> None:
+        cached = self.chat.cached
+        views = list(self.session_tensors(len(cached))) if cached else []
+        if self.snapshot_budget is not None:
+            available = self.snapshot_budget - (incoming.nbytes if incoming else 0)
+            size = sum(t.nbytes for t in views)
+            if size > available:
+                if not self.echo:
+                    return
+                views = []
+            else:
+                available -= sum(s.nbytes for s in self.parked)
+                while available < size:
+                    available += self.parked.pop().nbytes
+        if len(self.parked) == sessions - 1:
+            self.parked.pop()
+        try:
+            tensors = [(x, x.clone()) for x in views]
+        except torch.cuda.OutOfMemoryError:
+            self.parked.clear()
+            tensors = []
+        if tensors or self.echo:
+            self.parked.insert(0, ParkedSession(cached if tensors else [], self.echo, tensors))
 
     @abstractmethod
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
@@ -113,7 +193,16 @@ class Server(ABC):
 
     def prompt_ids(self, body: dict) -> list[int]:
         ids = self.render(body, template_messages(body["messages"]), generation_prompt=True)
-        return self.echo.restore(ids) if self.echo else ids
+        if not self.parked:
+            return self.echo.restore(ids) if self.echo else ids
+        # An edited history may branch from a shorter conversation still in the cache.
+        candidates = [self.echo, *(s.echo for s in self.parked)]
+        echo = max(
+            (e for e in candidates if e and e.matches(ids)),
+            key=lambda e: len(e.rendered),
+            default=None,
+        )
+        return echo.restore(ids) if echo else ids
 
     def remember(self, body: dict, ids: list[int], tokens: list[int], message: dict) -> None:
         messages = template_messages([*body["messages"], message])
@@ -159,7 +248,14 @@ def token_limit(body: dict) -> int | None:
     return next((limit for limit in limits.values() if limit is not None), None)
 
 
-def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
+def make_handler(server: Server, sessions: int = 1) -> type[BaseHTTPRequestHandler]:
+    if sessions < 1:
+        raise ValueError("sessions must be positive")
+    if sessions > 1 and server.chat.model.device.type == "cuda":
+        # Leave half of post-warmup free memory for prefill and temporary allocations.
+        free, _ = torch.cuda.mem_get_info(server.chat.model.device)
+        server.snapshot_budget = free // 2
+
     class Handler(BaseHTTPRequestHandler):
         timeout = 60  # a stalled socket must not hold the only conversation indefinitely
         protocol_version = "HTTP/1.0"  # the stream ends when the connection closes
@@ -194,6 +290,7 @@ def make_handler(server: Server) -> type[BaseHTTPRequestHandler]:
                     400, f"the conversation would pass max_len = {server.chat.model.max_len}"
                 )
                 return
+            server.activate(ids, sessions)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()

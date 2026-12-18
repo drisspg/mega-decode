@@ -3,6 +3,7 @@
 import io
 import json
 import time
+import weakref
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from http.server import HTTPServer
@@ -13,7 +14,9 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from mega_decode.megakernel.chat import Chat, Reply, Sampling
+from mega_decode.glimmer.serve import GlimmerServer
+from mega_decode.inkling.serve import Server as InklingServer
+from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
 from mega_decode.megakernel.serve import EchoedReply, make_handler, template_messages
 from mega_decode.qwen4.serve import Qwen4Server
 
@@ -87,8 +90,8 @@ class ScriptedChat(Chat):
 
 
 @contextmanager
-def listening(server):
-    with HTTPServer(("127.0.0.1", 0), make_handler(server)) as httpd:
+def listening(server, sessions=1):
+    with HTTPServer(("127.0.0.1", 0), make_handler(server, sessions)) as httpd:
         thread = Thread(target=httpd.serve_forever)
         thread.start()
         try:
@@ -387,6 +390,184 @@ def test_echoed_reasoning_content_reuses_the_generated_reply():
         chunks = stream(port, messages)
     cached = chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"]
     assert cached == prompt + len(reply)
+
+
+@pytest.mark.parametrize("sessions", [1, 2])
+def test_interleaved_histories_restore_echo_and_cache_in_place(sessions):
+    reply = [256, 257, *b"Paris"]
+    chat = ScriptedChat(reply)
+    chat.model.tokenizer, chat.model.thinking = ReasoningTokenizer(), True
+    live = torch.zeros(1024, dtype=torch.long)
+    ring = torch.zeros(1, dtype=torch.long)
+
+    class StatefulServer(Qwen4Server):
+        def session_tensors(self, length):
+            yield live[:length]
+            yield ring
+
+    def prefill(ids, start):
+        if start:
+            assert live[:start].tolist() == expected[:start]
+            assert ring.item() == sum(expected[:start])
+        live[start : start + len(ids) + len(reply)] = torch.tensor(ids + reply)
+        ring[0] = live[: start + len(ids) + len(reply)].sum()
+
+    chat.model.prefill = prefill
+    histories = {name: [{"role": "user", "content": name}] for name in "ABC"}
+    previous = {}
+    with listening(StatefulServer(chat), sessions) as port:
+        # B is evicted before A. An invalid request between turns must not evict either.
+        for name, hit in [
+            ("A", False),
+            ("B", False),
+            ("A", True),
+            ("C", False),
+            ("A", True),
+            ("B", False),
+        ]:
+            messages = histories[name]
+            expected = previous.get(name, [])
+            chunks = stream(port, messages)
+            cached = chunks[-1]["usage"]["prompt_tokens_details"]["cached_tokens"]
+            assert cached == (len(expected) if hit and sessions == 2 else 0)
+            previous[name] = chat.cached.copy()
+            messages.extend(
+                [
+                    {"role": "assistant", "content": "Paris", "reasoning_content": "checking"},
+                    {"role": "user", "content": "Sure?"},
+                ]
+            )
+            with request(port, [{"role": "user", "content": "x" * 1024}]) as response:
+                assert response.status == 400
+
+
+def test_disconnected_history_keeps_echo_without_a_snapshot():
+    chat = ScriptedChat([ord("x")])
+    server = Qwen4Server(chat)
+    body = {"messages": [{"role": "user", "content": "Retry?"}], "tools": [LOOKUP]}
+    ids = server.prompt_ids(body)
+    previous = EchoedReply(ids[:-2], [17])
+    server.echo = previous
+    handler = make_handler(server, sessions=2)
+
+    def disconnect(chunk):
+        if chunk == b"data: [DONE]\n\n":
+            raise BrokenPipeError
+
+    # Qwen drops all device state on each disconnect, even before an unrelated request.
+    for prompt in (body, {**body, "messages": []}, body, body):
+        post(handler, disconnect, **prompt)
+    assert chat.model.prefills[-2:] == [(0, [17] + ids[-2:])] * 2
+    assert server.echo is previous
+
+
+def test_session_budget_includes_incoming_snapshot_and_preserves_longest_prefix():
+    chat = ScriptedChat()
+    live = torch.zeros(8, dtype=torch.uint8)
+
+    class PrefixServer(Qwen4Server):
+        def session_tensors(self, length):
+            yield live[:length]
+
+    server = PrefixServer(chat)
+    server.snapshot_budget = 4
+    chat.cached = [1, 2, 3]
+    live.fill_(7)
+    server.activate([1, 2], 2)
+    chat.cached = [1, 2]
+    live.fill_(8)
+    # Restoring the three-byte prefix leaves no room to retain the shorter branch.
+    server.activate([1, 2, 3, 4], 2)
+    assert chat.cached == [1, 2, 3]
+    assert live.tolist() == [7, 7, 7, 8, 8, 8, 8, 8]
+    server.activate([1, 2, 5], 2)
+    assert not chat.cached
+
+
+def test_session_eviction_releases_storage_only_for_an_admitted_replacement(monkeypatch):
+    chat = ScriptedChat()
+    live = torch.zeros(6, dtype=torch.uint8)
+    server = Qwen4Server(chat)
+    server.snapshot_budget = 3
+    monkeypatch.setattr(server, "session_tensors", lambda length: [live[:length]])
+    clone = torch.Tensor.clone
+    saved = []
+
+    def track_clone(tensor):
+        assert not saved or saved[-1]() is None
+        result = clone(tensor)
+        saved.append(weakref.ref(result))
+        return result
+
+    monkeypatch.setattr(torch.Tensor, "clone", track_clone)
+    chat.cached = [1, 2, 3]
+    server.activate([4], 2)
+    chat.cached = [4] * 5
+    server.activate([5], 2)
+    assert saved[0]() is not None  # An oversized history must not evict a usable one.
+    chat.cached = [5, 6]
+    server.activate([7], 2)
+    assert len(saved) == 2
+
+
+@pytest.mark.parametrize("family", [InklingServer, Qwen4Server, GlimmerServer])
+def test_family_session_restores_both_caches_after_ring_wrap(family):
+    chat = ScriptedChat()
+    length = 35
+    # Fill the rows a continuation reads, then let the second request overwrite all storage.
+    rows = []
+
+    def buffer(*shape):
+        return torch.zeros(shape, dtype=torch.int32)
+
+    def kv():
+        shape = (2, 48, 3, 4) if family is GlimmerServer else (2, 3, 48, 4)
+        cache = SimpleNamespace(k=buffer(*shape), v=buffer(*shape))
+        for x in (cache.k, cache.v):
+            rows.append(x[:, :length] if family is GlimmerServer else x[:, :, :length])
+        return cache
+
+    target, draft = kv(), kv()
+    chat.model.cache = target
+    if family is Qwen4Server:
+        for cache in (target, draft):
+            cache.max_len = 48
+            cache.index_k, cache.index_groups = buffer(2, 48, 4), buffer(2, 12, 4)
+            rows.extend([cache.index_k[:, :length], cache.index_groups[:, :8]])
+        target.tokens = buffer(48)
+        target.conv, target.ple_conv = buffer(2, 32, 4), buffer(2, 32, 4)
+        target.state = buffer(2, 16, 4)
+        context = SimpleNamespace(cache=draft, features=buffer(32, 4))
+        chat.model.backend = SimpleNamespace(cache=target, prefill_context=context)
+        rows.extend(
+            [
+                target.tokens[:length],
+                target.conv,
+                target.ple_conv,
+                target.state[:, 2],
+                context.features[2],
+            ]
+        )
+    elif family is InklingServer:
+        for name in ("conv_k", "conv_v", "conv_attn", "conv_mlp"):
+            ring = buffer(2, 32, 4)
+            setattr(target, name, ring)
+            rows.append(ring)
+        chat.model.backend = Mock(spec=SpecBackend, drafter=SimpleNamespace(cache=draft))
+    else:
+        chat.model.drafter = SimpleNamespace(cache=draft)
+    server = family(chat, Sampling(0))
+    for i, row in enumerate(rows, 1):
+        row.fill_(i)
+    chat.cached = list(range(length))
+    server.activate([99], 2)
+    for row in rows:
+        row.zero_()
+    chat.cached = [99]
+    server.activate(list(range(length + 1)), 2)
+    assert chat.cached == list(range(length))
+    for i, row in enumerate(rows, 1):
+        assert (row == i).all()
 
 
 def test_echoed_reasoning_and_call_arguments_reach_the_template():

@@ -191,6 +191,14 @@ def assistant_message(tokenizer, ids: list[int], effort: str) -> dict:
 
 
 class GlimmerServer(serve.Server):
+    def session_tensors(self, length):
+        model = self.chat.model
+        yield model.cache.k[:, :length]
+        yield model.cache.v[:, :length]
+        if model.drafter is not None:
+            yield model.drafter.cache.k[:, :length]
+            yield model.drafter.cache.v[:, :length]
+
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort") or self.chat.model.effort
         return render(self.tokenizer, messages, effort, body.get("tools"), generation_prompt)
