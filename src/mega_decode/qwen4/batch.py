@@ -1,53 +1,65 @@
-"""Experimental fixed-width greedy decode. Only the vocabulary projection is batched.
-
-Capture before prefill. Each row owns a separate virtual range and recurrent state.
-To refill a row, start its next prompt at position zero; no other row moves.
-"""
+"""Independent attention histories, shared row-parallel expert and vocabulary projections."""
 
 import torch
 import torch.nn.functional as F
 
-from mega_decode.megakernel.device import capture_graph
-from mega_decode.megakernel.paging import paged_kv
+from mega_decode.megakernel import batch
+from mega_decode.megakernel.launch import LaunchEpochs
 from mega_decode.qwen4.ref import Qwen4Cache, Qwen4Weights
 from mega_decode.qwen4.runner import Qwen4Megakernel
+from mega_decode.qwen4.tma_mlp import BlockMlpHalf
 
 
-class DecodeBatch:
+class DecodeBatch(batch.DecodeBatch[Qwen4Megakernel]):
+    """The verification MLP supports at most 32 slot/expert pairs per layer.
+
+    Its MMA reductions can change greedy tokens relative to solo GEMV.
+    """
+
     def __init__(self, weights: Qwen4Weights, width: int, max_len: int):
-        if width not in (2, 4):
-            raise ValueError("expected two or four decode slots")
-        device = weights.embed.device
-        with paged_kv(device):
-            self.slots = [
-                Qwen4Megakernel(weights, Qwen4Cache.empty(weights.config, max_len, device=device))
-                for _ in range(width)
-            ]
-        self.tokens = torch.zeros(width, device=device, dtype=torch.int64)
-        self.positions = torch.zeros(width, device=device, dtype=torch.int32)
+        c, device = weights.config, weights.embed.device
+        self.weights = weights
 
-        def step():
-            rows = [
-                slot.head_input(token, pos)
-                for slot, token, pos in zip(
-                    self.slots, self.tokens.split(1), self.positions.split(1), strict=True
-                )
-            ]
-            logits = F.linear(torch.stack(rows), weights.lm_head)
-            self.tokens.copy_(logits.argmax(dim=1))
-            self.positions.add_(1)
+        def build_slot():
+            return Qwen4Megakernel(weights, Qwen4Cache.empty(c, max_len, device=device))
 
-        self.reserve_steps(2)  # warm-up and capture
-        self.graph, _ = capture_graph(device, step, step)
-        self.tokens.zero_()
-        self.positions.zero_()
+        super().__init__(device, width, build_slot)
+        self.mlp = BlockMlpHalf(c, width, device=device, fp8=weights.fp8)
+        self.epochs = LaunchEpochs((), c.num_layers, scratch=(*self.mlp.scratch, self.mlp.state))
+        self.h = weights.embed.new_empty((width, c.hc_size))
+        self.other = torch.empty_like(self.h)
+        self.capture()
 
     def reserve_steps(self, steps: int) -> None:
+        self.epochs.reserve_steps(steps)
         for slot in self.slots:
             slot.epochs.reserve_steps(steps)
 
-    def advance(self, steps: int = 1) -> None:
-        """Consume each row's token and position in place. Caller keeps every row in bounds."""
-        self.reserve_steps(steps)
-        for _ in range(steps):
-            self.graph.replay()
+    def project(self) -> torch.Tensor:
+        w = self.weights
+        h, other = self.h, self.other
+        positions = self.positions.split(1)
+        for j, slot in enumerate(self.slots):
+            slot.embed.step(w.embed, self.tokens[j : j + 1], h[j], slot.cache.tokens, positions[j])
+        for i, layer in enumerate(w.layers):
+            if layer.ple is not None:
+                for j, slot in enumerate(self.slots):
+                    slot.ple(
+                        layer.ple,
+                        h[j],
+                        slot.cache.tokens,
+                        slot.ple_rings[i],
+                        positions[j],
+                        other[j],
+                    )
+                h, other = other, h
+            for j, slot in enumerate(self.slots):
+                caches = slot.linear[i] if i in slot.linear else slot.indexed[i]
+                slot.attention_halves[i](
+                    layer.attn_hc, layer.mixer, *caches, h[j], positions[j], other[j]
+                )
+            # Unlike a speculative block, only the MLP can treat independent slots as adjacent tokens.
+            self.mlp(layer.mlp_hc, layer.moe, other, h)
+        for j, slot in enumerate(self.slots):
+            slot.mixer.pre(w.final_mixer, h[j], slot.mixed, None)
+        return F.linear(torch.stack([slot.mixed for slot in self.slots]), w.lm_head)

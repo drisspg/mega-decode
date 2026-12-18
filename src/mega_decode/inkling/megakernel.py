@@ -1247,6 +1247,18 @@ class InklingDecoder:
     ) -> torch.Tensor:
         """The launches of one step of ``tokens`` (as many as ``runners`` take) on
         ``runners``; the head's logits or, without projection, its normalized states."""
+        blocks, h = self.head_inputs(runners, tokens, pos, cache)
+        return runners.head(blocks, h, project=project)
+
+    def head_inputs(
+        self,
+        runners: StepRunners,
+        tokens: torch.Tensor,
+        pos: torch.Tensor,
+        cache: InklingCache,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """Run through the last visit. The completed blocks and partial alias runners.states
+        until the next call, so independent slots must save them before reusing the runners."""
         config, weights = self.config, self.weights
         positions = device_position(pos)
         embed = EmbedArgs(weights.embed, weights.embed_norm, tokens)
@@ -1282,4 +1294,4 @@ class InklingDecoder:
             if layer % config.block_layers == 0:  # h completes a block
                 blocks = blocks + [h]
             h = out
-        return runners.head(blocks, h, project=project)
+        return blocks, h
