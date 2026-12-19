@@ -271,6 +271,11 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 if hasattr(head_sm100, "GreedyHead"):
                     dense = replace(weights, lm_head=weights.embed)
                     yield from head_sm100.GreedyHead(dense, None).kernels()
+                if hasattr(runner, "BlockIO"):
+                    for embed, draft in product((weights.embed, head), (False, True)):
+                        yield from runner.BlockIO(
+                            embed, norm, c.rms_norm_eps, draft=draft
+                        ).kernels()
                 calls = runner.Target(weights, cache).kernels()
                 yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)

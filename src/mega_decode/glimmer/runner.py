@@ -9,6 +9,8 @@ from mega_decode.megakernel.sampling import GREEDY, Sampling
 from mega_decode.megakernel.spec import SpecStep
 
 from . import heads, modelopt, ref
+from .block import BlockIO
+from .dflash import DFlash
 from .head_sm100 import GreedyHead, VocabHead
 from .layer import Layers
 from .modelopt import NVFP4
@@ -33,10 +35,15 @@ class Target:
         )
 
         self.greedy = GreedyHead(weights, self.vocab) if self.fast_head else None
+        self.block = (
+            BlockIO.bind(weights.embed, weights.norm, weights.config.rms_norm_eps, draft=False)
+            if self.fast_head
+            else None
+        )
 
     def kernels(self) -> list[tuple]:
         calls = self.layers.kernels()
-        for stage in (self.vocab, self.greedy):
+        for stage in (self.vocab, self.greedy, self.block):
             if stage is not None:
                 calls += stage.kernels()
         return calls
@@ -70,6 +77,7 @@ class GlimmerStep(SpecStep):
     """Full-width greedy verification merges the head's keys directly into the chat state."""
 
     target: Target
+    drafter: DFlash
 
     @torch.no_grad()
     def __call__(
@@ -83,9 +91,16 @@ class GlimmerStep(SpecStep):
         head = self.target.greedy
         if head is None or sampling.temperature > 0:
             return super().__call__(token, pos, out, sampling)
-        positions = pos.reshape(1) + head.offsets
-        drafts = self.drafter.propose(token, positions[:1])
-        ids = torch.cat([token.reshape(1), drafts])
-        x, features = self.target.hidden(ids, positions[:1])
+        block = self.target.block
+        if block is not None and self.drafter.block is not None:
+            drafts, positions = self.drafter.propose_block(token, pos)
+            x = block.embed(token, drafts)
+            features = self.target.layers(x, positions[:1])
+            x = block.norm(x)
+        else:
+            positions = pos.reshape(1) + head.offsets
+            drafts = self.drafter.propose(token, positions[:1])
+            ids = torch.cat([token.reshape(1), drafts])
+            x, features = self.target.hidden(ids, positions[:1])
         last = head(x, drafts, token, pos, out)
         self.drafter.commit(features, positions, last=last)

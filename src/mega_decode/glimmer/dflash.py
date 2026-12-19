@@ -904,6 +904,7 @@ class DFlash(ReferenceDFlash):
 
     def _init_layers(self, config: DFlash2Config, device: torch.device) -> None:
         from . import commit_kv, heads
+        from .block import BlockIO
         from .head_sm100 import VocabHead
         from .mlp import CommitContext
 
@@ -922,7 +923,7 @@ class DFlash(ReferenceDFlash):
                 self.layers = layer.DraftLayers(self.weights, self.cache)
             except layer.layer_quant.UnsupportedRecipe:
                 pass
-        self.head = None
+        self.head = self.block = None
         hw = available_hardware(device)
         if (
             hw is not None
@@ -939,10 +940,14 @@ class DFlash(ReferenceDFlash):
                 self.head = DraftHead(
                     self.weights.candidate_selector, self.lm_head, self.vocab, (self.num_drafts,)
                 )
+                if tokens == config.block_size and self.layers is not None:
+                    self.block = BlockIO.bind(
+                        self.embed, self.weights.norm, config.rms_norm_eps, draft=True
+                    )
 
     def kernels(self) -> list[tuple]:
         calls = []
-        for stage in (self.context, self.kv, self.layers, self.vocab, self.head):
+        for stage in (self.context, self.kv, self.layers, self.vocab, self.head, self.block):
             if stage is not None:
                 calls += stage.kernels()
         return calls
@@ -951,6 +956,15 @@ class DFlash(ReferenceDFlash):
         if self.layers is None:
             return super()._denoise(x, pos)
         return self.layers(x, pos.long())
+
+    def propose_block(
+        self, anchor: torch.Tensor, pos: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Propose all mask rows and materialize positions from the last fed position."""
+        positions = torch.empty_like(self.offsets)
+        x = self.block.embed(anchor, self.masks, (pos, positions))
+        hidden = self.block.norm(self.layers(x, positions[:1])[1:])
+        return self.head.propose(hidden, anchor), positions
 
     def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         if self.head is None:

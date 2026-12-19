@@ -6,6 +6,7 @@ import pytest
 import torch
 
 from mega_decode.glimmer import layer
+from mega_decode.glimmer.block import BlockKernel
 from mega_decode.glimmer.commit_kv import CommitKVKernel
 from mega_decode.glimmer.draft_selector import SelectorKernel
 from mega_decode.glimmer.draft_sm100 import ContextKernel, DraftKernel
@@ -79,6 +80,7 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         layer.LayerKernel,
         TargetKernel,
         HeadKernel,
+        BlockKernel,
         DenseKeys,
         WinnerKernel,
         CommitKVKernel,
@@ -192,6 +194,9 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     assert {op.sampling for op in ops if isinstance(op, SelectorKernel)} == {False, True}
     assert any(isinstance(op, WinnerKernel) for op in ops)
     assert any(isinstance(op, DenseKeys) for op in ops)
+    assert {(op.draft, op.source) for op in ops if isinstance(op, BlockKernel)} == {
+        (draft, source) for draft in (False, True) for source in ("bf16", "nvfp4", "norm")
+    }
     # Logits and argmax for the target; for the draft, top-16 lists of 15, 30 and, in two
     # waves of CTAs, 60 rows. Each for the grids of a B200 and a GB300.
     assert {

@@ -47,7 +47,11 @@ At the default width a step drafts 15 tokens after the current one, verifies the
 | Target: head | Final RMSNorm, then the vocabulary projection | For solo verification at width 16 on a B200-class GPU, [`VocabHead`](../../src/mega_decode/glimmer/head_sm100.py) for an NVFP4 `lm_head`; otherwise the Triton NVFP4 projection for an NVFP4 `lm_head` and a PyTorch projection for a BF16 one |
 | Commit | Two launches for the whole block | [`CommitContext`](../../src/mega_decode/glimmer/mlp.py) projects the tapped target features and normalizes them; [`CommitKV`](../../src/mega_decode/glimmer/commit_kv.py) writes K and V of all five assistant layers (and of every batch slot) |
 
-Embedding lookups, normalization and sampled noise draws are separate launches. The solo NVFP4 greedy head uses precomputed softcap ordering; the full-logit path applies softcap separately. A CUDA graph replays the whole step. On a GB300, one profiled replay of a solo NVFP4 step launched 73 kernels when greedy (52 target layers, 5 drafter layers, 2 heads, the selector, 2 commit kernels and 11 small ones) and 100 when sampling; the [step benchmark](#step-benchmark) gives the counts of the other configurations and their source.
+A CUDA graph replays the whole step. For solo greedy decode at width 16 with the pinned checkpoints on a B200-class GPU, [the draft entry](../../src/mega_decode/glimmer/block.py) embeds the anchor and masks and writes the block positions in one launch. The target entry embeds the anchor and drafts and applies input RMSNorm in one launch. The draft has **no** separate input RMSNorm. Each head still takes a separately normalized input.
+
+The greedy target uses a lookup table for the four BF16 softcap roundings. The NVFP4 head writes partial winners directly; a BF16 projection takes one extra launch to produce them. [One CTA](../../src/mega_decode/glimmer/head_sm100.py) merges the winners, accepts the matching prefix and advances the token and position. No Inductor graphs are needed for this step. Sampling still uses full target logits and draws noise.
+
+This gives 67 launches for solo NVFP4 greedy decode: 52 target layers, 5 drafter layers, 2 heads, the selector, 2 commit kernels, 2 entries, 2 final norms and the winner reduction. The [GB300 step benchmark](#step-benchmark) predates this fusion: a profiled replay then launched 73 kernels when greedy and 100 when sampling.
 
 ### Drafter layers
 

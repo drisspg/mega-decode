@@ -7,7 +7,7 @@ from transformers.models.muse_glimmer_assistant.modeling_muse_glimmer_assistant 
     MuseGlimmerAssistantRMSNorm,
 )
 
-from mega_decode.glimmer import head_sm100, heads, modelopt, packing, ref, runner
+from mega_decode.glimmer import block, head_sm100, heads, modelopt, packing, ref, runner
 from mega_decode.glimmer.dflash import DFlash, DFlash2Config
 from mega_decode.glimmer.head_sm100 import VocabHead
 from mega_decode.megakernel.bench_support import capture
@@ -151,7 +151,7 @@ def test_heads_embedding_supports_nvfp4_cpu(seed_cpu):
     torch.testing.assert_close(heads.embedding(ids, table), table.embedding(ids), rtol=0, atol=0)
 
 
-@pytest.mark.usefixtures("seed_torch", "requires_sm100")
+@pytest.mark.usefixtures("seed_torch", "requires_blackwell")
 @torch.no_grad()
 def test_b200_heads_replay_bitwise():
     c = ref.MuseGlimmerTextConfig()
@@ -275,9 +275,13 @@ def test_nvfp4_heads_replay_logits_and_greedy_ids():
 
 
 @pytest.mark.usefixtures("seed_torch", "requires_b200", "release_cuda_memory")
-@pytest.mark.parametrize("precision", ["nvfp4", "bf16"])
+@pytest.mark.parametrize(
+    "precision, aligned",
+    [("nvfp4", True), ("bf16", True), ("nvfp4", False)],
+    ids=["nvfp4", "bf16", "unaligned-norm"],
+)
 @torch.no_grad()
-def test_target_and_dflash_greedy_match_logits(tmp_path, record_compiles, precision):
+def test_target_and_dflash_greedy_match_logits(tmp_path, record_compiles, precision, aligned):
     # Reuse the head as the full embedding so every proposed id is valid.
     # The real fixed-width layer stacks share one target layer.
     c = ref.MuseGlimmerTextConfig(num_hidden_layers=2)
@@ -299,6 +303,8 @@ def test_target_and_dflash_greedy_match_logits(tmp_path, record_compiles, precis
         weight.weight_scale_2.fill_(1)  # Saturate the target softcap, but not the draft.
     else:
         weight = norm.new_empty(c.vocab_size, c.hidden_size).normal_(std=0.01)
+    if not aligned:
+        norm = norm.new_ones(c.hidden_size + 1)[1:]  # Outside BlockIO's vector-load ABI.
     weights = ref.Weights(c, weight, weight, (layer, layer), norm)
     cache = ref.Cache.empty(c, 32, device=ids.device)
     draft = DFlash(tmp_path, weights, 32, 16)
@@ -336,12 +342,20 @@ def test_target_and_dflash_greedy_match_logits(tmp_path, record_compiles, precis
         call(token, position, out)
 
     listed = set(target.kernels() + draft.kernels())
-    calls = record_compiles(head_sm100)
+    calls = record_compiles(head_sm100, block)
     replay = capture(lambda: run(step), reps=1, device=ids.device)
     assert calls <= listed
     launched = {op.get_name() for _, op, _ in calls}
     assert "glimmer_winners_accept" in launched
     assert ("glimmer_dense_keys" in launched) == (precision == "bf16")
+    entries = {
+        f"glimmer_block_{role}_{source}"
+        for role in ("draft", "target")
+        for source in (precision, "norm")
+    }
+    assert {name for name in launched if name.startswith("glimmer_block_")} == (
+        entries if aligned else set()
+    )
     for word in (3, c.vocab_size - 1):
         anchor.fill_(word)
         run(oracle)
