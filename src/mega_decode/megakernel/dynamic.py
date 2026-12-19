@@ -73,15 +73,15 @@ class DynamicPool(PagePool):
         """Distinct mapped physical bytes, including zero, excluding detached-only pages."""
         return self.size * len({p for r in self.regions.values() for p in r.pages.values()})
 
-    def allocate(self, shape: tuple[int, ...], axis: int) -> torch.Tensor:
+    def allocate(self, shape: tuple[int, ...], axis: int, dtype: torch.dtype) -> torch.Tensor:
         # If one page can cover two slots, leave this tensor on private static backing.
-        if math.prod(shape[axis:]) * torch.bfloat16.itemsize % self.size:
-            return super().allocate(shape, axis)
+        if math.prod(shape[axis:]) * dtype.itemsize % self.size:
+            return super().allocate(shape, axis, dtype)
         with (
             torch.cuda.device(self.device),
             torch.cuda.use_mem_pool(self.sparse, device=self.device),
         ):
-            tensor = torch.empty(shape, device=self.device, dtype=torch.bfloat16)
+            tensor = torch.empty(shape, device=self.device, dtype=dtype)
         region = self.regions[tensor.data_ptr()]
         region.bind(tensor, axis)
         region.pin_last = False
@@ -188,7 +188,7 @@ class DynamicPool(PagePool):
         pages = [region.pages[addr] for addr in addresses]
         with torch.cuda.device(self.device):
             self._remap(dict.fromkeys(addresses, self.zero), {})
-        return DetachedPages(self.device, view.shape, region.token_shape, pages)
+        return DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
 
     def share(self, view: torch.Tensor) -> DetachedPages | None:
         """Publish a complete-page prefix. All owners must extend it, never rewind into it."""
@@ -207,7 +207,7 @@ class DynamicPool(PagePool):
                 if page not in self.readonly:
                     self.readonly.add(page)
                     checked(cu.cuMemSetAccess(addr, self.size, [self.read], 1))
-        return DetachedPages(self.device, view.shape, region.token_shape, pages)
+        return DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
 
     @contextmanager
     def _mapping(self) -> Iterator[torch.cuda.Stream]:

@@ -48,7 +48,7 @@ def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
     if cutlass.const_expr(threads % CHUNKS or rows * CHUNKS % threads):
         raise ValueError(f"{threads} threads cannot evenly copy {rows} rows of {CHUNKS} chunks")
     for i in cutlass.range(rows * CHUNKS // threads, unroll=4):
-        row, col = _chunk(i, tid, threads)
+        row, col = tile_chunk(i, tid, threads)
         src_row = src[cutlass.min(first + row, end - 1), None]
         vec = cute.local_tile(src_row, (8,), (col,))
         dest = dst[None, col ^ (row & 7), row]
@@ -58,8 +58,8 @@ def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
             cute.autovec_copy(vec, dest)
 
 
-def _chunk(i, tid, threads: cutlass.Constexpr):
-    # The row and 16-byte chunk of a thread's i-th copy into a tile.
+def tile_chunk(i, tid, threads: cutlass.Constexpr):
+    """The row and 16-byte chunk of a thread's i-th copy into a tile."""
     return i * (threads // CHUNKS) + tid // CHUNKS, tid % CHUNKS
 
 
@@ -72,7 +72,7 @@ def fetch_rows(src, first, end, frag, tid, threads: cutlass.Constexpr):
     registers keeps cp.async out of a kernel: with it, ptxas pads every CTA fence.
     """
     for i in cutlass.range_constexpr(frag.shape[0]):
-        row, col = _chunk(i, tid, threads)
+        row, col = tile_chunk(i, tid, threads)
         src_row = src[cutlass.min(first + row, end - 1), None]
         frag[i, None].store(load_frag(src_row, 8 * col, 8).load())
 
@@ -81,7 +81,7 @@ def fetch_rows(src, first, end, frag, tid, threads: cutlass.Constexpr):
 def store_rows(frag, dst, tid, threads: cutlass.Constexpr):
     """Store a thread's ``fetch_rows`` registers into the tile ``dst``, swizzled as ``stage_rows``."""
     for i in cutlass.range_constexpr(frag.shape[0]):
-        row, col = _chunk(i, tid, threads)
+        row, col = tile_chunk(i, tid, threads)
         cute.autovec_copy(frag[i, None], dst[None, col ^ (row & 7), row])
 
 

@@ -1,5 +1,6 @@
 """The expert weight formats of the quantized GEMVs (``quant_gemv``) and their geometry on the
-weight tiles (``constants``), which a model's loader (``mega_decode.inkling.quant``) packs to.
+weight tiles (``constants``), which a model's loader (``mega_decode.inkling.quant``) packs to,
+and the storage formats of a KV cache (``kv_cache``).
 Imports only ``constants``: loaders and oracles need no CuTeDSL, and kernel modules import no
 host module."""
 
@@ -9,6 +10,8 @@ BF16, NVFP4, MXFP8 = "bf16", "nvfp4", "mxfp8"
 FORMATS = (BF16, NVFP4, MXFP8)
 ACTIVATION_FORMATS = (NVFP4, MXFP8)  # expert input quantizations (``act_quant``)
 BLOCK_COLUMNS = {NVFP4: 16, MXFP8: 32}  # columns per scale byte
+KV_FORMATS = (BF16, NVFP4)  # what a layer's cached keys and values are stored as
+KV_BLOCK = BLOCK_COLUMNS[NVFP4]  # channels of a head per NVFP4 scale byte
 LANE_WORDS = {NVFP4: 1, MXFP8: 2}  # weight words per lane, row, subtile
 SUBTILE_WORDS = {f: 32 * w for f, w in LANE_WORDS.items()}
 WEIGHT_BITS = {BF16: 16, NVFP4: 4, MXFP8: 8}  # bits per stored weight

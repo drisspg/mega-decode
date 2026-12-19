@@ -4,7 +4,8 @@ import pytest
 import torch
 
 from mega_decode.megakernel.device import capture_graph, current_device
-from mega_decode.megakernel.paging import kv_pair, paged_kv
+from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv, quantize_nvfp4_kv
+from mega_decode.megakernel.paging import kv_alloc, kv_pair, paged_kv
 
 
 @pytest.mark.parametrize("axis", [1, 2])
@@ -55,6 +56,60 @@ def test_kv_view_outlives_pool(requires_cuda):
     del view
     torch.cuda.empty_cache()
     assert not regions
+
+
+@pytest.mark.parametrize("dtype", [torch.uint8, torch.float8_e4m3fn, torch.bfloat16])
+def test_unpaged_kv_alloc_zeroes_on_request(dtype):
+    plane = kv_alloc((3, 5, 16), dtype, "cpu", axis=1, zero=True)
+    assert plane.dtype == dtype and plane.shape == (3, 5, 16)
+    assert not plane.view(torch.uint8).any()
+    assert kv_alloc((3, 5, 16), dtype, "cpu", axis=1).dtype == dtype
+    k, v = kv_pair((3, 5, 16), "cpu", axis=1)
+    assert k.dtype == v.dtype == torch.bfloat16 and k.data_ptr() != v.data_ptr()
+    assert not k.any() and not v.any()
+
+
+def test_paged_nvfp4_planes_start_zero_and_exchange(requires_cuda):
+    """Fresh pages hold zero scale bytes, never an E4M3 NaN, also behind a parked history."""
+    device = current_device()
+    with paged_kv(device) as pool:
+        capacity = 3 * pool.size // (2 * 128)  # a layer: 3 pages of codes, 3/8 of scales
+        planes = NVFP4Planes.empty((2, capacity, 2, 256), device, axis=-3)
+        with pytest.raises(ValueError, match="executor device"):
+            kv_alloc((1, 16), torch.uint8, "cpu", axis=0)
+    assert set(pool.regions) == {planes.codes.data_ptr(), planes.scales.data_ptr()}
+    assert not planes.codes.any() and not planes.scales.view(torch.uint8).any()
+    assert not dequantize_nvfp4_kv(planes).any()
+
+    generator = torch.Generator().manual_seed(0)
+    rows = torch.randn(2, capacity, 2, 256, generator=generator).bfloat16()
+    written = quantize_nvfp4_kv(rows.to(device))
+    on_host = quantize_nvfp4_kv(rows)
+    assert torch.equal(written.codes.cpu(), on_host.codes)
+    assert torch.equal(written.scales.cpu().view(torch.uint8), on_host.scales.view(torch.uint8))
+    planes.codes.copy_(written.codes)
+    planes.scales.copy_(written.scales)
+    history = pool.prefix(capacity)
+    assert len(history) == 2 * 3 + 1  # each layer's codes, and both layers' scales
+    assert pool.exchange(history, {})
+    assert not planes.codes.any() and not planes.scales.view(torch.uint8).any()
+    assert pool.exchange(pool.prefix(1), history)
+    assert torch.equal(planes.codes, written.codes)
+    assert torch.equal(dequantize_nvfp4_kv(planes), dequantize_nvfp4_kv(written))
+
+
+def test_ring_prefix_stops_at_its_capacity(requires_cuda):
+    """A history longer than a sliding-window ring owns the ring, not its neighbour's pages."""
+    device = current_device()
+    with paged_kv(device) as pool:
+        window = pool.size // 256
+        ring = kv_alloc((3, window, 1, 128), torch.bfloat16, device, axis=-3)
+        full = kv_alloc((1, 4 * window, 1, 128), torch.bfloat16, device, axis=-3)
+    whole = {ring.data_ptr() + i * pool.size for i in range(3)}
+    assert set(pool.prefix(window)) == whole | {full.data_ptr()}
+    assert set(pool.prefix(3 * window)) == whole | {
+        full.data_ptr() + i * pool.size for i in range(3)
+    }
 
 
 @torch.no_grad()

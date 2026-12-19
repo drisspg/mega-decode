@@ -132,8 +132,8 @@ def test_handoff_moves_pages_before_growing_destination(requires_cuda, monkeypat
     ready = Event()
     with dynamic_kv(device) as pool:
         n = pool.size // 256
-        source = pool.allocate((1, n * 4, 128), axis=1)
-        dest = pool.allocate((2, n * 4, 128), axis=1)
+        source = pool.allocate((1, n * 4, 128), axis=1, dtype=torch.bfloat16)
+        dest = pool.allocate((2, n * 4, 128), axis=1, dtype=torch.bfloat16)
         batch = FakeBatch()
         batch.session_tensors = lambda i, length: (dest[i : i + 1, :length],)
         solo = SimpleNamespace(model=SimpleNamespace(device=device), cached=[])

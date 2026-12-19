@@ -10,7 +10,16 @@ from cuda.bindings import driver as cu
 
 from mega_decode.megakernel.device import capture_graph, current_device
 from mega_decode.megakernel.dynamic import DynamicPool, dynamic_kv
-from mega_decode.megakernel.paging import Page, Region, checked, current_pool, kv_pair
+from mega_decode.megakernel.history import Histories, transfer
+from mega_decode.megakernel.kv_cache import NVFP4Planes, quantize_nvfp4_kv
+from mega_decode.megakernel.paging import (
+    Page,
+    Region,
+    checked,
+    current_pool,
+    kv_alloc,
+    kv_pair,
+)
 
 
 def host_pool(k: torch.Tensor, monkeypatch) -> DynamicPool:
@@ -30,6 +39,13 @@ def host_pool(k: torch.Tensor, monkeypatch) -> DynamicPool:
     stream = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
     return pool
+
+
+def test_scale_plane_pages_only_as_its_own_dtype(monkeypatch):
+    scales = torch.empty((1, 16, 8), dtype=torch.float8_e4m3fn)
+    pool = host_pool(scales, monkeypatch)
+    assert pool.page_bytes(scales) == scales.nbytes
+    assert pool.page_bytes(scales.view(torch.uint8)) is None
 
 
 def test_growth_oom_does_not_change_any_slot(monkeypatch):
@@ -130,8 +146,8 @@ def test_shared_prefix_private_extension_park_and_idle_reset(requires_cuda, monk
     device = current_device()
     with dynamic_kv(device) as pool:
         n = pool.size // (128 * 2)
-        k = pool.allocate((2, 3, 2, 4 * n, 128), axis=3)
-        tiny = pool.allocate((2, 2, n, 128), axis=2)
+        k = pool.allocate((2, 3, 2, 4 * n, 128), axis=3, dtype=torch.bfloat16)
+        tiny = pool.allocate((2, 2, n, 128), axis=2, dtype=torch.bfloat16)
     a, b, c = k.unbind(dim=1)
     a[:, :, :n].fill_(7)
     initial = pool.mapped_bytes
@@ -161,11 +177,48 @@ def test_shared_prefix_private_extension_park_and_idle_reset(requires_cuda, monk
     assert (c[:, :, :n] == 7).all() and (c[:, :, n] == 5).all()
 
 
+def test_nvfp4_planes_move_between_slots_by_page(requires_cuda, monkeypatch):
+    """Codes and scales page like BF16 rows of their own widths, and trade pages only with
+    their own dtype."""
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 32  # tokens in a page of scales, and in eight pages of codes
+        slots = NVFP4Planes.empty((1, 2, 2 * n, 2, 256), device, axis=2)
+        solo = NVFP4Planes.empty((1, 2 * n, 2, 256), device, axis=1)
+        bf16 = kv_alloc((1, 2 * n, 2, 128), torch.bfloat16, device, axis=1)
+        histories = Histories(device, 2)
+    assert not slots.codes.count_nonzero()
+    assert not slots.scales.view(torch.uint8).count_nonzero()
+    length = n + 1
+    source = [t[:, 1, :length] for t in (slots.codes, slots.scales)]
+    dest = [t[:, :length] for t in (solo.codes, solo.scales)]
+    initial = pool.mapped_bytes
+    histories.resize(source)
+    assert pool.mapped_bytes == initial + (8 + 1) * pool.size
+    written = quantize_nvfp4_kv(torch.randn((1, length, 2, 256), device=device).bfloat16())
+    source[0].copy_(written.codes)
+    source[1].copy_(written.scales)
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "new_page", lambda: pytest.fail("copied instead of moving pages"))
+        transfer(source, dest, histories)
+    # The slot's pages replace the solo's first page of codes and of scales.
+    assert pool.mapped_bytes == initial + (8 + 1 - 2) * pool.size
+    assert torch.equal(solo.codes[:, :length], written.codes)
+    assert torch.equal(solo.scales[:, :length].view(torch.uint8), written.scales.view(torch.uint8))
+    assert not slots.codes.count_nonzero()
+    assert not slots.scales.view(torch.uint8).count_nonzero()
+    saved = pool.detach(dest[0])
+    assert saved.dtype == torch.uint8 and saved.shape == bf16[:, :length].shape
+    assert not pool.compatible(bf16[:, :length], saved)  # the same shape at twice the bytes
+    assert pool.restore(source[0], saved)
+    assert torch.equal(slots.codes[:, 1, :length], written.codes)
+
+
 def test_unaligned_rows_stay_private_and_static(requires_cuda):
     device = current_device()
     with dynamic_kv(device) as pool:
         n = pool.size // (128 * 2)
-        k = pool.allocate((2, 3, n + 1, 128), axis=2)
+        k = pool.allocate((2, 3, n + 1, 128), axis=2, dtype=torch.bfloat16)
     k.fill_(4)
     slot = k[:, 1]
     pool.trim([slot[:, :1]])
@@ -178,12 +231,12 @@ def test_reused_storage_starts_zero_and_view_outlives_pool(requires_cuda):
     device = current_device()
     with dynamic_kv(device) as pool:
         n = pool.size // (128 * 2)
-        k = pool.allocate((1, 6 * n, 128), axis=1)
+        k = pool.allocate((1, 6 * n, 128), axis=1, dtype=torch.bfloat16)
         k[:, :n].fill_(3)
         pool.pin_last([k])
         k[:, -n:].fill_(5)
         del k
-        k = pool.allocate((1, 6 * n, 128), axis=1)
+        k = pool.allocate((1, 6 * n, 128), axis=1, dtype=torch.bfloat16)
         assert not k.count_nonzero()
         assert access(pool, k[0, -1]) == READ
         regions = pool.regions

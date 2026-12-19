@@ -42,6 +42,7 @@ class DetachedPages:
     """Single-use KV prefix in logical row order, independent of slot and capacity."""
 
     device: torch.device
+    dtype: torch.dtype
     shape: torch.Size
     token_shape: torch.Size
     pages: list[Page]
@@ -76,6 +77,7 @@ class Region:
         checked(cu.cuMemAddressFree(self.base, self.size))
 
     def bind(self, tensor: torch.Tensor, axis: int) -> None:
+        self.dtype = tensor.dtype
         self.rows = math.prod(tensor.shape[:axis])
         self.token_shape = tensor.shape[axis + 1 :]
         self.inner_strides = tensor.stride()[axis:]
@@ -91,7 +93,9 @@ class Region:
         for i in rows:
             offset = i * self.row_bytes
             first = offset // size
-            end = math.ceil((offset + length * self.token_bytes) / size)
+            # A sliding-window ring holds fewer rows than a history has tokens.
+            live = min(length * self.token_bytes, self.row_bytes)
+            end = math.ceil((offset + live) / size)
             for index in range(first, end):
                 yield self.base + index * size
 
@@ -145,12 +149,12 @@ class PagePool:
     def new_page(self) -> Page:
         return Page(self.size, self.prop)
 
-    def allocate(self, shape: tuple[int, ...], axis: int) -> torch.Tensor:
+    def allocate(self, shape: tuple[int, ...], axis: int, dtype: torch.dtype) -> torch.Tensor:
         with (
             torch.cuda.device(self.device),
             torch.cuda.use_mem_pool(self.memory, device=self.device),
         ):
-            tensor = torch.zeros(shape, device=self.device, dtype=torch.bfloat16)
+            tensor = torch.zeros(shape, device=self.device, dtype=dtype)
         self.regions[tensor.data_ptr()].bind(tensor, axis)
         return tensor
 
@@ -164,11 +168,11 @@ class PagePool:
     def _selection(
         self, view: torch.Tensor, saved: DetachedPages | None = None
     ) -> tuple[Region, list[int]] | None:
-        if view.device != self.device or view.dtype != torch.bfloat16 or not view.numel():
+        if view.device != self.device or not view.numel():
             return None
         region = self.regions.get(view.untyped_storage().data_ptr())
         # A partial final page may cover the tail of this row, but never another slot.
-        if region is None or region.row_bytes % self.size:
+        if region is None or view.dtype != region.dtype or region.row_bytes % self.size:
             return None
         axis = view.ndim - len(region.inner_strides)
         if (
@@ -181,6 +185,7 @@ class PagePool:
         if saved is not None and (
             not saved.pages
             or saved.device != self.device
+            or saved.dtype != view.dtype
             or saved.shape != view.shape
             or saved.token_shape != region.token_shape
         ):
@@ -216,7 +221,7 @@ class PagePool:
         with torch.cuda.device(self.device):
             fresh = {addr: self.new_page() for addr in addresses}
             self._remap(fresh, fresh)
-        return DetachedPages(self.device, view.shape, region.token_shape, pages)
+        return DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
 
     def compatible(self, view: torch.Tensor, saved: DetachedPages) -> bool:
         return self._selection(view, saved) is not None
@@ -282,16 +287,31 @@ def paged_kv(device: torch.device) -> Iterator[PagePool]:
         current_pool.reset(token)
 
 
-def kv_pair(
-    shape: tuple[int, ...], device: torch.device | str, *, axis: int, zero: bool = True
-) -> tuple[torch.Tensor, torch.Tensor]:
+def kv_alloc(
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    device: torch.device | str,
+    *,
+    axis: int,
+    zero: bool = False,
+) -> torch.Tensor:
+    """One tensor of a KV cache with positions along ``axis``: on the current pool's pages, which
+    start zeroed, or else an ordinary tensor. Pass ``zero`` for rows that are read before they
+    are written, and for every E4M3 scale: an uninitialized byte can be NaN."""
     pool = current_pool.get()
     if pool is None:
         allocate = torch.zeros if zero else torch.empty
-        return (
-            allocate(shape, device=device, dtype=torch.bfloat16),
-            allocate(shape, device=device, dtype=torch.bfloat16),
-        )
+        return allocate(shape, device=device, dtype=dtype)
     if torch.device(device) != pool.device:
         raise ValueError("KV cache must be allocated on the executor device")
-    return pool.allocate(shape, axis), pool.allocate(shape, axis)
+    return pool.allocate(shape, axis, dtype)
+
+
+def kv_pair(
+    shape: tuple[int, ...], device: torch.device | str, *, axis: int, zero: bool = True
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """BF16 keys and values."""
+    return (
+        kv_alloc(shape, torch.bfloat16, device, axis=axis, zero=zero),
+        kv_alloc(shape, torch.bfloat16, device, axis=axis, zero=zero),
+    )
