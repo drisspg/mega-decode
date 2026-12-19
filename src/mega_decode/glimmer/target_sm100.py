@@ -930,16 +930,18 @@ class TargetKernel(WarpSpecialized):
             # Nested: a sliding layer's kernel must not trace the split path at all.
             if cutlass.const_expr(self.full):
                 if split_wide(start, p.window):
-                    # Warm each split's committed keys in L2 while QKV is in flight.
-                    splits = layer_attention.split_count(start, p.window, PARTS, SPLITS)
-                    if t < UNITS * splits:
-                        first, end = layer_attention.split_keys(
-                            start, t % PARTS, p.window, t // UNITS, splits
-                        )
-                        layer_attention.prefetch_split(
-                            p.keys, p.values, (t % UNITS) // PARTS, first, cutlass.min(end, start),
-                            me.tid,
-                        )  # fmt: skip
+                    # Warm NVFP4 rows while QKV is in flight. The BF16 split fetches
+                    # its tiles on demand with cp.async instead of walking the history.
+                    if cutlass.const_expr(self.kv == NVFP4):
+                        splits = layer_attention.split_count(start, p.window, PARTS, SPLITS)
+                        if t < UNITS * splits:
+                            first, end = layer_attention.split_keys(
+                                start, t % PARTS, p.window, t // UNITS, splits
+                            )
+                            layer_attention.prefetch_split(
+                                p.keys, p.values, (t % UNITS) // PARTS, first,
+                                cutlass.min(end, start), me.tid,
+                            )  # fmt: skip
                 else:
                     self.warm_window(p, me, t, token, start)
             else:

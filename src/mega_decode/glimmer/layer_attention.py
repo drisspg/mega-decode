@@ -702,19 +702,16 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
 
 @cute.jit
 def prefetch_split(keys, values, kv, first, end, tid):
-    """Warm the chunk's committed rows in L2: four threads cover a K and a V row, or two an
-    NVFP4 pair."""
-    if cutlass.const_expr(_nvfp4(keys)):
-        for row in cutlass.range(first + tid // 2, end, COMPUTE_THREADS // 2, unroll=1):
-            if tid % 2 == 0:
-                prefetch_nvfp4_row(keys[0][row, None], keys[1][row, None], kv * HEAD_DIM)
-            else:
-                prefetch_nvfp4_row(values[0][row, None], values[1][row, None], kv * HEAD_DIM)
-    else:
-        col = kv * HEAD_DIM + 64 * (tid % 2)
-        for row in cutlass.range(first + tid // 4, end, COMPUTE_THREADS // 4, unroll=1):
-            cache = keys if tid % 4 < 2 else values
-            cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L2")
+    """Warm the split's committed NVFP4 rows in L2, two threads per K/V pair.
+
+    Dropping this walk sped up the isolated layer but cost 65 and 210 us per
+    16-token step on GB300 at 32K and 120K keys, respectively.
+    """
+    for row in cutlass.range(first + tid // 2, end, COMPUTE_THREADS // 2, unroll=1):
+        if tid % 2 == 0:
+            prefetch_nvfp4_row(keys[0][row, None], keys[1][row, None], kv * HEAD_DIM)
+        else:
+            prefetch_nvfp4_row(values[0][row, None], values[1][row, None], kv * HEAD_DIM)
 
 
 @cute.jit
