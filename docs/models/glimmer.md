@@ -286,7 +286,24 @@ GB300, synthetic inputs at the checkpoint's shapes, CUDA-graph replay medians in
 - **Commit rows:** at `edf1cf5`, after the context projection's work items were bounded and each K/V head was split over a cluster of CTAs. Median of six alternating rounds of ten timed replays, four calls per replay, on reused buffers. The `CommitContext` runs had the GPU to themselves.
 - **‡** Another user's process ran on the GPU for every `CommitKV` timing, so read these as an interleaved comparison with the kernel they replaced (48 and 110 µs BF16, 53 and 120 µs NVFP4), not as absolute latencies. The cluster split is used on a B200-class GPU with the 30B assistant's shapes for up to 32 rows in total, or four or more slots with up to 64; other cases keep one CTA per slot and head.
 
+### Prefill replay and benchmark
+
+Run from the repo root on one reserved 152-SM GB300, with the pinned targets and assistants in the Hugging Face cache:
+
+```bash
+gpu-run auto -- uv run --locked python -m examples.replay_glimmer_prefill
+gpu-run auto -- uv run --locked python -m examples.bench_glimmer_prefill prefill.json
+```
+
+The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes at `130089b` of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Each of twelve prompt splits has its own hashes: this checks for changes **at the same split**, not that all splits round alike. Replay checks the recorded revisions and library versions and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
+
+The benchmark repeats or truncates the first `tools.verify real` prompt at low reasoning effort. Both commands exercise both weight formats with both target cache formats. BF16 weights with NVFP4 KV are a cost control only, **not** a supported serving combination.
+
+The benchmark keeps both checkpoints resident. Use `--length 512 --length 1024 --length 2048 --samples 5` for five samples per short length and arm per round. It reports median synchronized wall ms, range and tokens/s over three warmed rounds, reversing the order each round. It discards a round if another compute PID is observed on the GPU just before or after any sample. This includes upload, every context commit, final logits and a greedy seed, not startup, tokenization or decode. `phase_ms` sums device activity by the innermost phase of each CPU launch in separate Kineto profiles of the last chunk at 2,048 tokens and at the longest length. Those sums exclude host gaps and are not whole-prompt wall times.
+
 ### Prefill timings
+
+For the current implementation and both KV formats, run the [prefill benchmark](#prefill-replay-and-benchmark). The following timings are historical.
 
 GB300, real pinned checkpoints and assistants, BF16 KV cache, 131,072-token cache, 2,048-token chunks: one prompt repeated or truncated to each length and prefilled from an empty cache. Median synchronized wall time of three sweeps after a warm-up at that length, including the token upload, every assistant context commit, the last logits and a greedy first token; excluding startup, tokenization and decode. Measured at `afd747a`, before the warm-up change in `4fbd0fe` made the NVFP4 projection kernels' row count a runtime value. An interleaved comparison of that change (ten rounds) put NVFP4 at 89 ms for 512 tokens, 284 ms for 2,048 and 1,157 ms for 8,192, with BF16 unchanged.
 

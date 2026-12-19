@@ -27,6 +27,7 @@ uv run --locked python -m tools.verify device --transformers-src DIR   # all GPU
 
 For model-specific fixture replays and benchmarks, see:
 - [Inkling GB200 fixture replay](models/inkling.md#gb200-fixture-replay)
+- [Glimmer GB300 prefill replay and benchmark](models/glimmer.md#prefill-replay-and-benchmark)
 - [Glimmer step benchmark](models/glimmer.md#step-benchmark) and [layer trace inspector](glimmer-internals.md)
 - [Qwen4 benchmarks & replay checks](models/qwen4.md#developer-cli-benchmarks--replay-checks)
 

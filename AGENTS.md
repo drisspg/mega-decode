@@ -14,4 +14,4 @@ There is no hosted CI: these commands are the CI, run locally from the repositor
 | `feature [QUERY]` | a quick check, not proof: the tests that exercise a named feature (`feature` alone lists them) | when a report names a flag or behavior |
 | `real [--model M]` | a scripted conversation with a real Inkling, Qwen4 or Glimmer 1.5 (`glimmer` BF16, `glimmer-nvfp4` Meta NVFP4, `glimmer-nvfp4-kv` that with an NVFP4 KV cache) checkpoint's server: resume, tool call, edit, disconnect; evidence in `agent_space/evidence/` | after changing chat, serving or the CLI |
 
-A change to numerics needs the GB200 fixture replays in `examples/` and a statement of what moved; a performance claim needs the skill's measurement definitions.
+A change to numerics needs the applicable GB200/GB300 fixture replays in `examples/` and a statement of what moved; a performance claim needs the skill's measurement definitions.
