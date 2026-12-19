@@ -57,7 +57,7 @@ class Arm:
         def observe(
             features: torch.Tensor, positions: torch.Tensor, *, kernels: ref.Kernels
         ) -> None:
-            taps.append(features)
+            taps.append(features.clone())
             commit(features, positions, kernels=kernels)
 
         logits = prefill.prompt(
@@ -149,7 +149,9 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(
             prefill_gemm.Projections,
             "_project",
-            lambda _, x, matrix: projections.get(matrix.operands[0].data_ptr(), "dflash_context"),
+            lambda _, x, matrix, out: projections.get(
+                matrix.operands[0].data_ptr(), "dflash_context"
+            ),
         )
         mark(prefill, "spark_gate_up", "mlp.gate_up")
         mark(prefill, "spark_swiglu_down", "mlp.swiglu_down")

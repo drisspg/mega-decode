@@ -866,6 +866,14 @@ def plan(
 Operand = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
+@dataclass(frozen=True)
+class Buffers:
+    """One chunk's projection destinations and serially reused activation storage."""
+
+    outputs: dict[modelopt.Projection, torch.Tensor]
+    encoded: dict[Activations, Operand]
+
+
 class Projections:
     """A stream-ordered set of projections sharing one live count and TMA workspace.
 
@@ -899,7 +907,36 @@ class Projections:
         )
         return list(dict.fromkeys(calls))
 
-    def encode(self, x: torch.Tensor, matrix: _Matrix) -> Operand:
+    def buffers(self, outputs: dict[modelopt.Projection, torch.Tensor]) -> Buffers:
+        """Size scratch for the widest input each encoder can see."""
+        widths: dict[Activations, int] = {}
+        for weight, matrix in self.args.items():
+            out = outputs[weight]
+            if not (
+                out.shape == (CAPACITY, matrix.op.n)
+                and out.is_contiguous()
+                and out.device == self.live.device
+                and out.dtype == torch.bfloat16
+                and out.data_ptr() % 16 == 0
+            ):
+                raise ValueError("invalid Glimmer projection destination")
+            if (encoder := matrix.encoder) is not None:
+                widths[encoder] = max(widths.get(encoder, 0), matrix.op.k)
+        encoded = {}
+        for encoder, width in widths.items():
+            elements = CAPACITY * width
+            empty = self.live.new_empty
+            encoded[encoder] = (
+                (
+                    empty(elements // 4, dtype=torch.bfloat16),
+                    empty(elements // 16, dtype=torch.uint8),
+                )
+                if encoder.native
+                else empty(elements, dtype=torch.bfloat16)
+            )
+        return Buffers(outputs, encoded)
+
+    def encode(self, x: torch.Tensor, matrix: _Matrix, buffers: Buffers | None = None) -> Operand:
         """Validate and prepare BF16 inputs or the (packed codes, scales) TMA views."""
         op = matrix.op
         if (
@@ -916,7 +953,17 @@ class Projections:
             raise ValueError("expected contiguous 16-byte aligned BF16 activations")
         if matrix.encoder is None:
             return x
-        if matrix.encoder.native:
+        if buffers is not None:
+            scratch = buffers.encoded[matrix.encoder]
+            if isinstance(scratch, tuple):
+                codes, scales = scratch
+                quantized = (
+                    codes[: x.numel() // 4].view(CAPACITY, -1),
+                    scales[: x.numel() // 16].view(CAPACITY, -1),
+                )
+            else:
+                quantized = scratch[: x.numel()].view_as(x)
+        elif matrix.encoder.native:
             quantized = (
                 x.new_empty((len(x), op.k // 4)),
                 x.new_empty((len(x), op.k // 16), dtype=torch.uint8),
@@ -926,22 +973,33 @@ class Projections:
         compile_activations(matrix.encoder, self.arch)(x, matrix.act, self.live, quantized)
         return quantized
 
-    def _project(self, x: Operand, matrix: _Matrix) -> torch.Tensor:
+    def _project(self, x: Operand, matrix: _Matrix, out: torch.Tensor | None) -> torch.Tensor:
         data = x[0] if isinstance(x, tuple) else x
-        out = data.new_empty((len(data), matrix.op.n))
+        if out is None:
+            out = data.new_empty((len(data), matrix.op.n))
+        elif len(data) != CAPACITY or data.data_ptr() == out.data_ptr():
+            raise ValueError("expected distinct capacity-shaped projection input and output")
         compile_gemm(matrix.op, self.arch)(x, *matrix.operands, self.live, self.slots, out)
         return out
 
-    def linear(self, x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
+    def linear(
+        self, x: torch.Tensor, weight: modelopt.Projection, *, buffers: Buffers | None = None
+    ) -> torch.Tensor:
         matrix = self.args.get(weight)
         if matrix is None:
             return ref.linear(x, weight)
-        return self._project(self.encode(x, matrix), matrix)
+        out = buffers.outputs[weight] if buffers is not None else None
+        return self._project(self.encode(x, matrix, buffers), matrix, out)
 
-    def gate_up(self, x: torch.Tensor, layer: ref.Layer) -> tuple[torch.Tensor, torch.Tensor]:
+    def gate_up(
+        self, x: torch.Tensor, layer: ref.Layer, *, buffers: Buffers | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         gate, up = layer.gate_proj, layer.up_proj
         scale = self.native_scales.get(gate)
         if scale is None or scale != self.native_scales.get(up):
-            return self.linear(x, gate), self.linear(x, up)
-        encoded = self.encode(x, self.args[gate])
-        return self._project(encoded, self.args[gate]), self._project(encoded, self.args[up])
+            return self.linear(x, gate, buffers=buffers), self.linear(x, up, buffers=buffers)
+        encoded = self.encode(x, self.args[gate], buffers)
+        a, b = (
+            (buffers.outputs[gate], buffers.outputs[up]) if buffers is not None else (None, None)
+        )
+        return self._project(encoded, self.args[gate], a), self._project(encoded, self.args[up], b)

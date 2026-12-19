@@ -9,7 +9,7 @@ from torch.nn.attention import current_flash_attention_impl
 
 from mega_decode.glimmer import chat, prefill, ref
 from mega_decode.megakernel.chat import ChatOptions
-from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.device import capture_graph, current_device
 from mega_decode.megakernel.dynamic import dynamic_kv
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
@@ -30,6 +30,67 @@ def test_fa4_unavailable(fake_gpu, monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED", "1")
     assert prefill.flash_attention(current_device()) is None
     assert "flash_attn.cute" in capsys.readouterr().out
+
+
+@torch.no_grad()
+def test_fa4_bound_outputs_follow_device_lengths(requires_blackwell, monkeypatch):
+    device = current_device()
+    varlen = prefill.flash_attention(device)
+    assert varlen is not None
+    from flash_attn.cute import flash_attn_varlen_func
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prefill.importlib.metadata, "version", lambda name: "4.0.0b45")
+        with pytest.raises(RuntimeError, match="flash-attn-4==4.0.0b44"):
+            prefill._load_fa4.__wrapped__(prefill.hardware(device))
+
+    capacity = prefill.CAPACITY
+    binding = prefill.Binding(device, [], varlen)
+    options = {"device": device, "dtype": torch.bfloat16}
+    q = torch.randn(capacity, 32, 128, **options)
+    k, v = torch.randn(2, 8192, 2, 128, **options)
+    outputs = {left: torch.empty_like(q) for left in (-1, 2047)}
+
+    def step():
+        for left, out in outputs.items():
+            result = prefill.fa4(
+                q, k, v, left, varlen=varlen, cu_q=binding.cu_q, cu_k=binding.cu_k, out=out
+            )
+            assert result.data_ptr() == out.data_ptr()
+
+    def record():
+        # One 128-byte-per-CTA V descriptor array, not a fresh Q-sized output.
+        before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        step()
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] - before == len(outputs)
+
+    binding.begin(0, 1)
+    graph, _ = capture_graph(device, step, record)
+    for start, live in ((0, 1), (2048, 15), (4097, 169), (0, capacity), (4096, 1)):
+        binding.begin(start, live)
+        q[:live].normal_()
+        q[live:].fill_(torch.nan)
+        for plane in (k, v):
+            plane[: start + live].normal_()
+            plane[start + live :].fill_(torch.nan)
+        for out in outputs.values():
+            out.fill_(torch.nan)
+        graph.replay()
+        for left, out in outputs.items():
+            expected, _ = flash_attn_varlen_func(
+                q[:live],
+                k,
+                v,
+                cu_seqlens_q=binding.cu_q,
+                cu_seqlens_k=binding.cu_k,
+                max_seqlen_q=capacity,
+                max_seqlen_k=len(k),
+                window_size=(left, 0),
+                num_splits=1,
+                disable_scheduler_metadata=True,
+            )
+            assert torch.equal(out[:live].view(torch.int16), expected.view(torch.int16))
+            assert out[live:].isnan().all()
 
 
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])

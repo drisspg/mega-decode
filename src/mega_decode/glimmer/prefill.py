@@ -4,6 +4,7 @@ The target and DFlash context share projection kernels. Only target prefill
 binds FA4 attention. Reference forwards and decode keep their own kernels.
 """
 
+import importlib.metadata
 import os
 from collections.abc import Callable
 from dataclasses import replace
@@ -21,9 +22,10 @@ from mega_decode.megakernel.formats import NVFP4
 from . import dflash, modelopt, prefill_gemm, prefill_rows, ref
 from .dims import H
 from .prefill_config import CAPACITY, WIDE_ROWS
+from .prefill_rows import MLP, NQ, D, K, Q
 
 KERNELS = ref.Kernels()
-Varlen = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
+Varlen = Callable[..., tuple[torch.Tensor, ...]]
 
 
 class Commit(Protocol):
@@ -72,6 +74,16 @@ def spark_swiglu_down(
     return weight.project(out, wide=True)
 
 
+def _tap(features: torch.Tensor, layers: tuple[int, ...]) -> ref.Tap:
+    def save(layer: int, x: torch.Tensor) -> None:
+        # A bound residual can be overwritten in place by the next layer.
+        for index, tap in enumerate(layers):
+            if layer == tap:
+                features[:, index].copy_(x)
+
+    return save, lambda x: features
+
+
 class Binding:
     """One stream's kernels and persistent device lengths shared by every layer."""
 
@@ -92,6 +104,7 @@ class Binding:
         self.min_live = 16 if hardware(device).gb10 else 0
         self.encoder = encoder
         self.ops = KERNELS
+        self.fixed: ref.Kernels | None = None
         if self.rows is not None:
             self.ops = replace(
                 self.ops,
@@ -116,6 +129,69 @@ class Binding:
         if varlen is not None:
             attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
             self.ops = replace(self.ops, attention=attention)
+
+    def bind_outputs(
+        self,
+        weights: ref.Weights,
+        draft: dflash.DFlash2Weights | None,
+        roles: list[tuple[str, modelopt.Projection]],
+    ) -> None:
+        """Assign destinations once, at the lifetimes in ref._forward.
+
+        The residual and normalized input survive a projection. Attention
+        and the MLP do not overlap; the assistant starts after both finish.
+        """
+        p, rows = self.projections, self.rows
+        if rows is None or p is None:
+            return
+        if draft is not None and not draft.layers:
+            return
+        taps = draft.config.target_layer_ids if draft is not None else ()
+        # A reused layer can share destinations, but tying two different
+        # roles to one matrix would make the second overwrite the first.
+        uses = {}
+        for role, weight in roles:
+            if weight not in p.args or uses.setdefault(weight, role) != role:
+                return
+        empty = weights.norm.new_empty
+        self.x, self.y, self.proj = (empty(CAPACITY, H) for _ in range(3))
+        self.features = empty(CAPACITY, len(taps), H)
+        gate, up = (empty(CAPACITY, MLP) for _ in range(2))
+        sizes = [CAPACITY * width for width in (Q, K, K, Q, Q, K, Q)]
+        tiles = gate.flatten()[: sum(sizes)].split(sizes)
+        q, k, v, g, qn, kn, attn = (t.view(CAPACITY, -1) for t in tiles)
+        dest = {
+            "q": q,
+            "k": k,
+            "v": v,
+            "gate": g,
+            "o": self.proj,
+            "gate_proj": gate,
+            "up_proj": up,
+            "down_proj": self.proj,
+        }
+        if draft is not None:
+            width = draft.config.head_dim * draft.config.num_key_value_heads
+            dest.update(
+                fc=self.proj,
+                k_proj=gate.view(-1)[: CAPACITY * width].view(CAPACITY, width),
+                v_proj=up.view(-1)[: CAPACITY * width].view(CAPACITY, width),
+            )
+        buffers = p.buffers({weight: dest[role] for weight, role in uses.items()})
+        ops = self.ops
+        self.fixed = replace(
+            ops,
+            linear=partial(ops.linear, buffers=buffers),
+            gate_up=partial(ops.gate_up, buffers=buffers),
+            centered_norm=partial(ops.centered_norm, out=self.y),
+            post_norm=partial(ops.post_norm, out=self.x),
+            post_pre=partial(ops.post_pre, outputs=(self.x, self.y)),
+            qk=partial(ops.qk, outputs=(qn, kn)),
+            swiglu=partial(ops.swiglu, out=up),
+            attention_gate=partial(ops.attention_gate, dst=q),
+            attention=partial(ops.attention, out=attn.view(CAPACITY, NQ, D)),
+            tap=partial(_tap, self.features),
+        )
 
     def kernels(self) -> list[tuple]:
         calls = self.projections.kernels() if self.projections is not None else []
@@ -149,7 +225,7 @@ class Binding:
             torch.add(self.meta[:1], self.meta[1:], out=self.cu_k[1:])
         if self.rows is not None:
             self.rows.prepare_angles()
-        return self.ops
+        return self.fixed if self.fixed is not None and live == CAPACITY else self.ops
 
 
 def warmup_chunks(binding: Binding | None, chunk: int) -> tuple[int, ...]:
@@ -188,11 +264,12 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         _report_rows(hw, fused)
     inv = ref.inverse_frequency(weights.config, device) if fused else None
     fields = ref._projections(weights.config).values()
-    matrices = [getattr(layer, field) for layer in weights.layers for field, _, _ in fields]
+    roles = [(field, getattr(layer, field)) for layer in weights.layers for field, _, _ in fields]
     if draft is not None:
-        matrices.append(draft.fc)
+        roles.append(("fc", draft.fc))
         for layer in draft.layers:
-            matrices.extend((layer.k_proj, layer.v_proj))
+            roles.extend((("k_proj", layer.k_proj), ("v_proj", layer.v_proj)))
+    matrices = [weight for _, weight in roles]
     if not hw.tcgen05:
         encoder = None
         if (
@@ -211,6 +288,8 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
             _report_projections("portable NVFP4 (no tcgen05)")
         return Binding(device, [], varlen, inv, encoder=encoder) if fused else None
     binding = Binding(device, matrices, varlen, inv)
+    if varlen is not None:
+        binding.bind_outputs(weights, draft, roles)
     if device.type == "cuda":
         bound = binding.projections.args if binding.projections is not None else {}
         paths = sorted({m.op.description for m in bound.values()})
@@ -231,12 +310,18 @@ def _load_fa4(gpu: Hardware) -> Varlen | None:
         os.environ.setdefault("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED", "1")
         os.environ.setdefault("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", str(get_cache_path() / "fa4"))
         try:
-            from flash_attn.cute import flash_attn_varlen_func
+            from flash_attn.cute import interface
         except (ImportError, OSError) as error:
             reason = str(error)
         else:
+            # The public varlen interface does not yet expose the output buffer.
+            version = importlib.metadata.version("flash-attn-4")
+            if version != "4.0.0b44":
+                raise RuntimeError(
+                    f"Glimmer prefill requires flash-attn-4==4.0.0b44, got {version}"
+                )
             console.print("[dim]Glimmer prefill attention: FA4[/]")
-            return flash_attn_varlen_func
+            return interface._flash_attn_fwd
     console.print(
         f"Glimmer prefill attention: PyTorch varlen; FA4 not used: {reason}", markup=False
     )
@@ -257,12 +342,13 @@ def fa4(
     varlen: Varlen,
     cu_q: torch.Tensor,
     cu_k: torch.Tensor,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Lower-right causal GQA over a live prefix of full-capacity K/V."""
     # Keep key tile zero fixed even for sliding layers. Cropping to the window
     # or splitting K changes reduction order when a chunk boundary moves.
     with torch.cuda.device(q.device):
-        out, _ = varlen(
+        result = varlen(
             q,
             k,
             v,
@@ -270,12 +356,16 @@ def fa4(
             cu_seqlens_k=cu_k,
             max_seqlen_q=CAPACITY,
             max_seqlen_k=k.shape[0],
-            window_size=(left, 0),
+            window_size_left=left,
+            window_size_right=0,
+            out=out,
             num_splits=1,
             # One sequence: no scheduler metadata or short-Q specialization.
             disable_scheduler_metadata=True,
         )
-    return out
+    if out is not None and result[0].data_ptr() != out.data_ptr():
+        raise RuntimeError("FA4 did not use the bound Glimmer attention output")
+    return result[0]
 
 
 def prepare_attention(weights: ref.Weights, cache: ref.Cache, attention: ref.Attention) -> None:

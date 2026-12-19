@@ -4,9 +4,8 @@ The target prefill oracle at M >= 16 defines the reduction tree for *every* row.
 No kernel reads or writes a padding row. Single-role CTAs have no channels or
 cross-CTA dependencies. The only inter-warp exchange is in Centered below.
 
-Only operation outputs are allocated during capture. Allocate reusable scratch
-before capture: otherwise the graph pool can reuse a temporary for a later
-output and a replay will clobber that output's inactive rows.
+Binding supplies capacity-shaped destinations before capture. Compact eager
+calls keep the same capacity grid but expose only the input's physical rows.
 """
 
 import math
@@ -334,8 +333,8 @@ class Rows:
         self.offsets = torch.arange(CAPACITY, dtype=torch.float32, device=self.device)
         self.positions = torch.empty_like(self.offsets)
         self.phase = inv.new_empty((CAPACITY, D // 2))
-        self.cos = self._empty(D // 2)
-        self.sin = self._empty(D // 2)
+        self.cos = self.phase.new_empty(self.phase.shape, dtype=torch.bfloat16)
+        self.sin = torch.empty_like(self.cos)
         hw = hardware(self.device)
         self.arch = hw.gpu_arch
         # Bound the cost of checking empty tiles on short replays. On GB300,
@@ -359,22 +358,39 @@ class Rows:
                 and t.data_ptr() % 16 == 0
             )
 
-    def _empty(self, width: int) -> torch.Tensor:
-        return torch.empty((CAPACITY, width), device=self.device, dtype=torch.bfloat16)
+    def _output(
+        self, x: torch.Tensor, out: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Kernel destination and caller view. Only uncaptured inputs can be compact."""
+        if out is None:
+            storage = x.new_empty(CAPACITY, x.shape[1])
+            return storage, storage.narrow(0, 0, x.shape[0])
+        self._check(out)
+        if out.shape != x.shape:
+            raise ValueError(f"expected a row output matching {tuple(x.shape)}")
+        return out, out
 
-    def centered_norm(self, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    def centered_norm(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
         self._check(x, weight)
-        out = self._empty(H)
+        out, result = self._output(x, out)
         compile_rows(self.single, self.arch)(self.meta, x, weight, x, out, eps, 0, None)
-        return out[: len(x)]
+        return result
 
     def post_norm(
-        self, residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float
+        self,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         self._check(residual, x, weight)
-        out = self._empty(H)
+        out, result = self._output(x, out)
         compile_rows(self.single, self.arch)(self.meta, x, weight, residual, out, eps, 1, None)
-        return out[: len(x)]
+        return result
 
     def post_pre(
         self,
@@ -384,20 +400,31 @@ class Rows:
         eps: float,
         next_weight: torch.Tensor,
         next_eps: float,
+        *,
+        outputs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return both the tapped residual and its input to the next projection."""
         self._check(residual, x, weight, next_weight)
-        out, y = self._empty(H), self._empty(H)
+        out, y = outputs or (None, None)
+        (out, post), (y, pre) = self._output(x, out), self._output(x, y)
         compile_rows(self.pair, self.arch)(
             self.meta, x, weight, residual, out, eps, 1, (next_weight, y, next_eps)
         )
-        return out[: len(x)], y[: len(x)]
+        return post, pre
 
     def qk(
-        self, q: torch.Tensor, k: torch.Tensor, eps: float, q_scale: float, rotate: bool
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        eps: float,
+        q_scale: float,
+        rotate: bool,
+        *,
+        outputs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         self._check(q, k)
-        qo, ko = self._empty(Q), self._empty(K)
+        qo, ko = outputs or (None, None)
+        (qo, q_result), (ko, k_result) = self._output(q, qo), self._output(k, ko)
         compile_rows(self.heads, self.arch)(
             self.meta,
             q,
@@ -411,22 +438,28 @@ class Rows:
             int(rotate),
             math.ceil(self.workers / HEAD_GROUPS),
         )
-        return qo[: len(q)].view(-1, NQ, D), ko[: len(k)].view(-1, NKV, D)
+        return q_result.view(-1, NQ, D), k_result.view(-1, NKV, D)
 
-    def _gated(self, gate: torch.Tensor, other: torch.Tensor, silu: bool) -> torch.Tensor:
+    def _gated(
+        self, gate: torch.Tensor, other: torch.Tensor, silu: bool, out: torch.Tensor | None
+    ) -> torch.Tensor:
         self._check(gate, other)
         assert (
             gate.shape == other.shape and gate.ndim == 2 and gate.shape[1] == (MLP if silu else Q)
         )
-        out = self._empty(gate.shape[1])
+        out, result = self._output(gate, out)
         tiles = math.ceil(gate.shape[1] / (THREADS * 8))
         compile_rows(self.gate, self.arch)(
             self.meta, gate, other, out, int(silu), math.ceil(self.workers / tiles)
         )
-        return out[: len(gate)]
+        return result
 
-    def swiglu(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        return self._gated(gate, up, True)
+    def swiglu(
+        self, gate: torch.Tensor, up: torch.Tensor, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self._gated(gate, up, True, out)
 
-    def attention_gate(self, out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        return self._gated(gate, out, False)
+    def attention_gate(
+        self, out: torch.Tensor, gate: torch.Tensor, *, dst: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return self._gated(gate, out, False, dst)
