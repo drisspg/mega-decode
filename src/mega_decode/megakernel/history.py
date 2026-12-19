@@ -104,7 +104,7 @@ class Histories:
         slots = self.capacity - int(restoring is not None and restoring.shared)
         if not slots or cost > available:
             return
-        self.saved = [h for h in self.saved if h.ids != ids and not (shared and h.shared)]
+        self.saved = [h for h in self.saved if h.ids != ids]
         while len(self.saved) >= slots or sum(h.nbytes for h in self.saved) + cost > available:
             self.saved.pop()
         try:
@@ -120,9 +120,23 @@ class Histories:
             return
         self.saved.insert(0, _History(ids, state, cost, shared, slot))
 
-    def seen_prefix(self, prefix: list[int]) -> bool:
-        """A previous longer turn justifies making a reusable fork on the next prefill."""
-        return any(extends(history.ids, prefix) for history in self.saved)
+    def branch_point(self, ids: list[int], minimum: int, waiting: list[int] | None) -> int:
+        """Where to save state during prefill, never where to rewind an existing state."""
+        if len(ids) <= minimum:
+            return 0
+        others = [history.ids for history in self.saved]
+        if waiting is not None:
+            others.append(waiting)
+        prefix = ids[:minimum]
+        best = 0
+        for other in others:
+            if len(other) <= minimum or other[:minimum] != prefix:
+                continue
+            for i in range(minimum, min(len(ids), len(other))):
+                if ids[i] != other[i]:
+                    best = max(best, i)
+                    break
+        return best
 
     def preferred_slot(self, ids: list[int], free: list[int]) -> int:
         """Prefer the longest matching snapshot's slot if free, otherwise the first hole."""

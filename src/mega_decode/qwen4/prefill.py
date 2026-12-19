@@ -7,7 +7,7 @@ from functools import cache, partial
 
 import torch
 import torch.nn.functional as F
-from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
+from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope, get_compile_target
 
 from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, prefill_moe, ref
@@ -74,6 +74,17 @@ def gdn_target(gpu_arch: str, *, device_type: str) -> CompileTarget:
     return CompileTarget(device_type, configured_arch=gpu_arch)
 
 
+def compile_scope(weights: ref.Qwen4Weights, kernels: ref.Kernels):
+    # Warpdrive keys all kernels in this scope by target, including the routed experts.
+    if weights.config.linear_layers and kernels.linear_attention is prefill_gdn.linear_attention:
+        device = weights.embed.device
+        target = gdn_target(hardware(device).gpu_arch, device_type=device.type)
+        # Keep the parallel precompiler's cache key when it already targets this GPU.
+        if get_compile_target().gpu_arch != target.gpu_arch:
+            return compile_target_scope(target)
+    return nullcontext()
+
+
 @torch.no_grad()
 def prefill_prompt(
     weights: ref.Qwen4Weights,
@@ -95,13 +106,8 @@ def prefill_prompt(
         raise ValueError(
             f"empty or out-of-bounds prefill [{start}, {end}) for capacity {cache.max_len}"
         )
-    device = weights.embed.device
-    scope = nullcontext()
-    if weights.config.linear_layers and kernels.linear_attention is prefill_gdn.linear_attention:
-        target = gdn_target(hardware(device).gpu_arch, device_type=device.type)
-        scope = compile_target_scope(target)
-    tokens = torch.tensor(ids, device=device)
-    with scope:
+    with compile_scope(weights, kernels):
+        tokens = torch.tensor(ids, device=weights.embed.device)
         for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
             end = start + chunk.numel()
             rows = torch.arange(start, end, device=tokens.device)

@@ -429,7 +429,9 @@ def triton_compiles(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
     from triton.runtime.jit import JITFunction
 
     for name, module in list(sys.modules.items()):
-        if module is not None and name.startswith("mega_decode.qwen4."):
+        if module is not None and name.startswith(
+            ("mega_decode.qwen4.", "attn_gym.sparse.paged_decode.")
+        ):
             for kernel in vars(module).values():
                 if isinstance(kernel, JITFunction):
                     kernel.device_caches.clear()

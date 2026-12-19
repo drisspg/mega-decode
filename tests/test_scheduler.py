@@ -234,6 +234,43 @@ def test_solo_only_splits_short_prompts_after_a_repeated_prefix(serial_fallback)
     assert chunks == ([1025] * 3 if serial_fallback else [1025, 1024, 1, 1])
 
 
+def test_two_families_keep_their_exact_forks_and_the_returning_parent(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    batch = StatefulBatch()
+    common = [2] * 4
+    first, second = common + [3] * 5, common + [4] * 7
+    parent = first + [1]
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+
+        def run(ids):
+            reply = scheduler.submit(ids, 2, lambda *_: None).result(timeout=5)
+            assert batch.cache[0, : len(ids)].tolist() == ids
+            return reply
+
+        reply = run(parent)
+        # Learn each deeper fork on a real prefill, not by rewinding a later state.
+        assert run(first + [5]).prompt_tokens == 6
+        assert run(second + [6]).prompt_tokens == 8
+        assert run(second + [7]).prompt_tokens == 8
+        assert run(first + [8]).prompt_tokens == 1
+        assert run(second + [9]).prompt_tokens == 1
+        assert run(parent + reply.tokens + [10]).prompt_tokens == 2
+
+
+def test_queued_siblings_reuse_the_branch_on_first_admission(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    batch = StatefulBatch()
+    ready = Event()
+    common = [3] * 11
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        parent = scheduler.submit([1], 12, lambda *_: None, on_prefill=lambda: ready.wait(5))
+        siblings = [scheduler.submit(common + [i], 2, lambda *_: None) for i in range(4, 10)]
+        ready.set()
+        assert [call.result(timeout=5).prompt_tokens for call in siblings] == [12, 1, 1, 1, 1, 1]
+        assert [call.result().tokens for call in siblings] == [[i, i + 1] for i in range(4, 10)]
+        assert parent.result(timeout=5).tokens == list(range(1, 13))
+
+
 def test_short_prompt_forks_keep_independent_suffixes():
     batch = StatefulBatch()
     batch.cache = torch.full((2, 1100), -1)

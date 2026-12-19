@@ -26,6 +26,18 @@ uv run --locked mega-decode --model qwen4 serve
 
 For short turns, the [chat driver](../../src/mega_decode/qwen4/chat.py) can replay known tokens through the decode kernels without drafting or sampling. Longer prompts, or blocks that can't be padded within the cache, use [batched prefill](../../src/mega_decode/qwen4/prefill.py).
 
+On DGX Spark, the [gate and up projection](../../src/mega_decode/qwen4/prefill_moe.py) reads routed rows directly from the input instead of copying each token eight times. The fused activation still rounds SiLU to BF16 before multiplying by the up projection. The 4,096-token cutoff for taller FP8 tiles is a heuristic: with eight routes per token, that gives an average of 128 rows per expert.
+
+On GB10, the driver replays at most **two blocks**. With a 3,072-token cached prefix, single-token replay beat batched prefill at two tokens (52 vs. 62 ms) but lost at three (77 vs. 63 ms). With the default three-token verifier, replay won at six tokens (67 vs. 74 ms) but lost at seven (98 vs. 75 ms). These are medians of five warm runs on the pinned FP8 checkpoint, not universal cutoffs.
+
+To reproduce, set `CHECKPOINT` to the local FP8 snapshot directory and run from the repository root on GB10:
+
+```bash
+for backend in megakernel megakernel-spec; do
+    uv run --locked python examples/bench_qwen4_resume.py "$CHECKPOINT" src/mega_decode/qwen4/ref.py "resume-$backend.json" --backend "$backend"
+done
+```
+
 With FP8 weights, batched prefill and Spark decode use BF16 activations for routed experts, while SM100 and SM103 decode quantize those inputs to FP8 as well — so the two prefill paths can produce different logits from the same checkpoint.
 
 ## Optional Draft Vocabulary

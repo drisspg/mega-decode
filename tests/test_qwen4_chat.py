@@ -646,7 +646,7 @@ def test_batched_moe_rounding_is_independent_of_first_compile_shape(requires_sm1
 
 
 @torch.no_grad()
-def test_prepared_chat_prefills_new_turns_without_compiling(requires_qwen4_gpu):
+def test_prepared_chat_prefills_new_turns_without_compiling(requires_qwen4_gpu, triton_compiles):
     # Start with cold Dynamo guards even if a previous test ran the same model geometry.
     torch.compiler.reset()
     model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
@@ -660,13 +660,19 @@ def test_prepared_chat_prefills_new_turns_without_compiling(requires_qwen4_gpu):
     conversation = Chat(model)
     prepare(conversation, chat.driver.Sampling())
     graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    triton_compiles.clear()
     ids = [i % cfg.vocab_size for i in range(5001)]
     with torch.compiler.set_stance("fail_on_recompile"):
-        # Large MoE row count, sparse-only singleton, then restart below the dense boundary
-        # (2051 rows) and cross it inside the resumed suffix.
+        # Cross the dense boundary (2051 rows), then vary the number of sparse queries
+        # independently of the cache length. These lengths exercise different split counts.
         for end, new in ((5000, 5000), (5001, 1), (2000, 2000), (2100, 100)):
             logits, fed = conversation.prefill(ids[:end])
             assert fed == new and logits.isfinite().all()
+        if model.backend.gb10:
+            for new in (2, 4, 8, 11, 24, 128):
+                logits, fed = conversation.prefill(ids[: len(conversation.cached) + new])
+                assert fed == new and logits.isfinite().all()
+            assert not triton_compiles
     assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
 
 
@@ -719,6 +725,13 @@ def test_spark_grouped_experts_keep_bf16_additions_in_expert_order(requires_gb10
     _check_expert_order(
         ref.random_weights(config, seed=123, device="cuda"), prefill.SPARK_KERNELS.moe
     )
+
+
+def test_spark_swiglu_rounds_before_multiply(requires_gb10):
+    gate = torch.ones((8, 512), device="cuda", dtype=torch.bfloat16)
+    pair = torch.cat((gate, 9 * gate), dim=1)
+    # Without the intermediate BF16 rounding the product rounds to 6.59375.
+    assert torch.equal(fast._swiglu_rows(pair), torch.full_like(gate, 6.5625))
 
 
 def _check_expert_order(weights, grouped):
@@ -808,22 +821,28 @@ def test_spark_grouped_mm_rejects_fp16_before_reinterpreting_pairs():
 
 @torch.no_grad()
 @pytest.mark.parametrize("tokens", [4095, 4096, 4097])
-def test_spark_expert_tails_across_long_prefill_crossover(requires_gb10, tokens):
+@pytest.mark.parametrize("gather", [False, True])
+def test_spark_expert_tails_across_long_prefill_crossover(requires_gb10, tokens, gather):
     # Independent exact sums for small integer inputs, including both sides
     # of the partial-tile cutoff and of the next full tile.
     counts = [0, 47, 48, 49, 111, 112, 113, 160, 161]
     counts.append(tokens * 8 - sum(counts))
-    x = torch.randint(-2, 3, (tokens * 8, 128), device="cuda").bfloat16()
+    rows = tokens if gather else tokens * 8
+    x = torch.randint(-2, 3, (rows, 128), device="cuda").bfloat16()
+    source = (
+        torch.randperm(tokens * 8, device=x.device, dtype=torch.int32) // 8 if gather else None
+    )
     offsets = torch.zeros(256, device=x.device, dtype=torch.int32)
     offsets[: len(counts)] = offsets.new_tensor(counts)
     offsets.cumsum_(0)
     weights = torch.randint(-2, 3, (256, 128, 128), device=x.device).to(torch.float8_e4m3fn)
     scales = torch.randint(1, 8, (256, 1, 1), device=x.device).float() / 16
-    actual = prefill_moe.grouped_mm(x, weights, scales, offsets)
+    actual = prefill_moe.grouped_mm(x, weights, scales, offsets, source)
+    routed = x[source] if gather else x
     expected = torch.cat(
         [
             F.linear(rows.float(), weights[i].float() * scales[i])
-            for i, rows in enumerate(x.split(counts))
+            for i, rows in enumerate(routed.split(counts))
         ]
     )
     torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
@@ -913,6 +932,34 @@ def test_spark_chunked_prefill_resumes_into_decode(requires_gb10, monkeypatch):
         precise = ref.forward_tokens(fp32, chunk, first, high)
         metrics = compare_logits(actual, expected, precise)
         assert metrics["passed"], metrics
+
+
+@torch.no_grad()
+def test_spark_warmup_loads_long_experts_under_prefill_target(requires_gb10):
+    cfg = replace(
+        tiny_weights().config,
+        hidden_size=128,
+        moe_intermediate_size=128,
+        num_experts=256,
+        experts_per_token=8,
+    )
+    source = ref.random_weights(cfg, device="cuda")
+    weights = replace(source, layers=tuple(map(fp8_layer, source.layers)))
+    model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
+    model.max_len = 4096
+    model.backend = chat.Spark(weights, ref.Qwen4Cache.empty(cfg, model.max_len, device="cuda"))
+    prefill_moe.compile_expert_mm.cache_clear()
+    for fn, *args in model.backend.kernels():
+        fn(*args)
+    compiled = prefill_moe.compile_expert_mm.cache_info()
+    model.warm_prefill()
+    warmed = prefill_moe.compile_expert_mm.cache_info()
+    assert compiled.currsize == warmed.currsize == 4  # short and tall gate/up and down
+    model.prefill([2] * model.max_len, 0)
+    after = prefill_moe.compile_expert_mm.cache_info()
+    # A disk hit still loads a new kernel into this process.
+    assert after.currsize == warmed.currsize and after.misses == warmed.misses
+    assert after.hits > warmed.hits
 
 
 @torch.no_grad()

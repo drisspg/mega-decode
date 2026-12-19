@@ -68,8 +68,8 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         set()
         if sm100
         else {
-            f"qwen4_expert_256_{n}_{k}_{fmt}"
-            for n, k in ((1024, 2048), (2048, 512))
+            f"qwen4_expert_256_{n}_{k}_{fmt}{suffix}"
+            for n, k, suffix in ((1024, 2048, "_gather"), (2048, 512, ""))
             for fmt in ("bf16", "fp8", "fp8_long")
         }
     )

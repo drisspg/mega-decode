@@ -63,6 +63,14 @@ def _combine(down: torch.Tensor, rows: torch.Tensor, gates: torch.Tensor) -> tor
 _combine_rows = compile_rows(_combine)
 
 
+def _swiglu(pair: torch.Tensor) -> torch.Tensor:
+    gate, up = pair.chunk(2, dim=-1)
+    return F.silu(gate) * up
+
+
+_swiglu_rows = compile_rows(_swiglu)
+
+
 def grouped_moe(
     config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor, *, grouped_mm: Callable | None = None
 ) -> torch.Tensor:
@@ -72,26 +80,27 @@ def grouped_moe(
     # Radix-sort IDs, not wide integers: one byte covers the checkpoint's 256 experts.
     key_dtype = torch.uint8 if config.num_experts <= 256 else torch.int32
     sorted_experts, order = experts.flatten().to(key_dtype).sort()
-    eager_fp8 = (
-        grouped_mm is None and w.gate_up_scale is not None and not torch.compiler.is_compiling()
-    )
     offsets = torch.searchsorted(
         sorted_experts,
         torch.arange(config.num_experts, device=x.device, dtype=key_dtype),
         right=True,
         out_int32=True,
     )
-    # In the compiled MoE the outer graph already fuses block scaling and BF16 rounding.
-    expand = expand_experts if eager_fp8 else ref.expert_matrix
+    source = order // k
+    if grouped_mm is not None:
+        pair = grouped_mm(x, w.gate_up, w.gate_up_scale, offsets, source.int())
+        down = grouped_mm(_swiglu_rows(pair), w.down, w.down_scale, offsets)
+    else:
+        # The outer compiled graph already fuses block scaling and BF16 rounding.
+        eager_fp8 = w.gate_up_scale is not None and not torch.compiler.is_compiling()
+        expand = expand_experts if eager_fp8 else ref.expert_matrix
 
-    def project(rows, weight, scale):
-        if grouped_mm is not None:
-            return grouped_mm(rows, weight, scale, offsets)
-        matrix = expand(weight, scale)
-        return F.grouped_mm(rows, matrix.transpose(1, 2), offs=offsets)
+        def project(rows, weight, scale):
+            matrix = expand(weight, scale)
+            return F.grouped_mm(rows, matrix.transpose(1, 2), offs=offsets)
 
-    gate, up = project(x[order // k], w.gate_up, w.gate_up_scale).chunk(2, dim=-1)
-    down = project(F.silu(gate) * up, w.down, w.down_scale)
+        pair = project(x[source], w.gate_up, w.gate_up_scale)
+        down = project(_swiglu(pair), w.down, w.down_scale)
     if tokens == 1:
         contributions = (down * weights.flatten()[order, None]).view(1, k, -1).unbind(1)
         routed = contributions[0]

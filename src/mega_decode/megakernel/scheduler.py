@@ -81,7 +81,7 @@ AUTO_WIDTH = 4
 ADMISSION_CHUNK = 1024
 # Whole 2 MiB pages for both 128- and 256-wide BF16 heads.
 CHECKPOINT = 8192
-# Moving a history and refeeding its anchor costs more than a few wide replays.
+# Heuristic: avoid a history transfer and anchor refeed for a short tail.
 SOLO_TAIL = 12
 
 
@@ -106,7 +106,9 @@ class Scheduler:
         self.solo, self.stops, self.sampling = solo, stops, sampling
         self.batch, self.solo_prefix = batch, solo_prefix
         device = solo.model.device if solo is not None else batch.tokens.device
-        self.histories = Histories(device, max(AUTO_WIDTH, len(batch.slots) if batch else 0))
+        # Leave room for the parent while helpers park both forks and replies.
+        width = max(AUTO_WIDTH, len(batch.slots) if batch else 0)
+        self.histories = Histories(device, 1 + 2 * width)
         self._pending: deque[_Request] = deque()
         self._ready = Condition()
         self._closed = False
@@ -291,13 +293,22 @@ class Scheduler:
         steps = 1 if output is None else output.shape[1] - 1  # [count, tokens...]
         return request.required + max(0, steps - 2) <= batch.slots[0].max_len
 
-    def _checkpoint(self, length: int) -> int:
-        # One reusable fork at an exact prefill boundary. Long paged prompts
-        # can share physical target pages; shorter prefixes use private copies.
-        if self.histories.dynamic and length > CHECKPOINT:
+    def _checkpoint(self, ids: list[int], cached: int, *, solo: bool = False) -> int:
+        # Don't introduce new prefill boundaries for rounding-sensitive verifiers.
+        flexible = self.batch is not None and not self.batch.decode_handoff
+        if flexible and len(ids) > cached + ADMISSION_CHUNK:
+            head = self._next()
+            fork = self.histories.branch_point(
+                ids, cached + ADMISSION_CHUNK, head.ids if head else None
+            )
+            if fork:
+                return fork
+        if cached:
+            return 0
+        if self.histories.dynamic and len(ids) > CHECKPOINT:
             return CHECKPOINT
-        # Don't introduce a new prefill boundary for rounding-sensitive verifiers.
-        return 0 if self.batch is None or self.batch.decode_handoff else ADMISSION_CHUNK
+        # A batch already yields between chunks. Don't split an unseen solo prompt.
+        return ADMISSION_CHUNK if flexible and not solo else 0
 
     def _grow(self, request: _Request, prefix: Prefix, used: int) -> None:
         # Cover speculative writes, including the next replay already in flight
@@ -353,16 +364,10 @@ class Scheduler:
         start = perf_counter()
         self._grow(request, self.solo_prefix, len(prompt))
         cached = len(self.solo.cached) if self.solo_prefix else 0
-        fork = self._checkpoint(len(prompt))
-        # A solo prefill has no natural admission boundary. Don't run the entire
-        # model twice on an unseen short prefix just to speculate about reuse.
-        if (
-            not previous
-            and self.solo_prefix
-            and not cached
-            and 0 < fork < len(prompt)
-            and (fork == CHECKPOINT or self.histories.seen_prefix(prompt[:fork]))
-        ):
+        fork = (
+            self._checkpoint(prompt, cached, solo=True) if self.solo_prefix and not previous else 0
+        )
+        if fork:
             self.solo.prefill(prompt[:fork])
             self.histories.park(
                 self.solo.cached, self.solo_prefix(fork), shared=True, copy_only=fork != CHECKPOINT
@@ -435,10 +440,11 @@ class Scheduler:
         ids = request.ids + request.tokens if request.tokens else request.ids
         chunk = min(batch.prefill_chunk or ADMISSION_CHUNK, ADMISSION_CHUNK)
         prefix = partial(batch.session_tensors, index)
+        fork = 0
         if offset is None:
             offset = request.cached = len(self.histories.resume(ids, prefix))
+            fork = self._checkpoint(ids, offset)
         self._grow(request, prefix, len(ids))
-        fork = self._checkpoint(len(ids)) if not offset else 0
         while True:
             interleave = slots is not None and any(
                 other for other in slots if other is not request

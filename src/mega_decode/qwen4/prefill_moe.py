@@ -25,12 +25,13 @@ LONG_ROWS = 4096 * 8
 
 
 class ExpertMM(WarpSpecialized):
-    def __init__(self, e: int, n: int, k: int, fp8: bool, tall: bool):
+    def __init__(self, e: int, n: int, k: int, fp8: bool, tall: bool, gather: bool):
         self.e, self.n, self.k, self.fp8 = e, n, k, fp8
+        self.gather = gather
         self.m, self.group = (112, 16) if tall else (64, 32)
 
     def get_name(self) -> str:
-        suffix = "_long" if self.m == 112 else ""
+        suffix = ("_long" if self.m == 112 else "") + ("_gather" if self.gather else "")
         return f"qwen4_expert_{self.e}_{self.n}_{self.k}_{'fp8' if self.fp8 else 'bf16'}{suffix}"
 
     @role(warps=range(WARPS))
@@ -78,6 +79,10 @@ class ExpertMM(WarpSpecialized):
             x = []
             for r in cutlass.range_constexpr(m // 8):
                 row = cutlass.min(start + g + r * 8, end - 1)
+                # Gate/up reads each routed row from the original prompt, avoiding
+                # a full top-k expansion. Down already receives expert-sorted rows.
+                if cutlass.const_expr(self.gather):
+                    row = p.source[row]
                 x.append([p.x[row, k + h * 4] for h in range(2)])
             if cutlass.const_expr(self.fp8):
                 scale = p.scale[e, col // BLOCK, t // (BLOCK // 16)]
@@ -104,9 +109,10 @@ class ExpertMM(WarpSpecialized):
                     )
 
     @cute.kernel
-    def kernel(self, x, w, scale, ends, y):
+    def kernel(self, x, w, scale, ends, y, source):
         self.begin_roles()
-        self.run_roles(SimpleNamespace(x=x, w=w, scale=scale, ends=ends, y=y), entry_sync=False)
+        args = SimpleNamespace(x=x, w=w, scale=scale, ends=ends, y=y, source=source)
+        self.run_roles(args, entry_sync=False)
 
     @cute.jit
     def __call__(
@@ -116,24 +122,28 @@ class ExpertMM(WarpSpecialized):
         scale: cute.Tensor | None,
         ends: cute.Tensor,
         y: cute.Tensor,
+        source: cute.Tensor | None,
         stream: cuda.CUstream,
     ):
         grid = (
             self.n // (N * WARPS) * self.group,
-            cute.ceil_div(x.shape[0] // self.m + self.e, self.group),
+            cute.ceil_div(y.shape[0] // self.m + self.e, self.group),
             1,
         )
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(x, w, scale, ends, y).launch(**self.launch_config(grid=grid), stream=stream)
+        self.kernel(x, w, scale, ends, y, source).launch(
+            **self.launch_config(grid=grid), stream=stream
+        )
 
 
 @jit_cache
 def compile_expert_mm(op: ExpertMM, gpu_arch: str):
     m = cute.sym_int()
+    tokens = cute.sym_int() if op.gather else m
     e, n, k = op.e, op.n, op.k
     return compile_tvm_ffi(
         op,
-        make_fake_compact_tensor(Int32, (m, k // 2), assumed_align=4),
+        make_fake_compact_tensor(Int32, (tokens, k // 2), assumed_align=4),
         make_fake_compact_tensor(
             Int16 if op.fp8 else Int32, (e, n, k // 2), assumed_align=2 if op.fp8 else 4
         ),
@@ -142,6 +152,7 @@ def compile_expert_mm(op: ExpertMM, gpu_arch: str):
         else None,
         make_fake_compact_tensor(Int32, (e,), assumed_align=4),
         make_fake_compact_tensor(Int32, (m, n // 2), assumed_align=4),
+        make_fake_compact_tensor(Int32, (m,), assumed_align=4) if op.gather else None,
         gpu_arch=gpu_arch,
     )
 
@@ -149,13 +160,16 @@ def compile_expert_mm(op: ExpertMM, gpu_arch: str):
 def kernels(moe, arch: str) -> list[tuple]:
     """Compile both projection sizes, including the tile that short warmup misses."""
     calls = []
-    for weight, scale in ((moe.gate_up, moe.gate_up_scale), (moe.down, moe.down_scale)):
+    for weight, scale, gather in (
+        (moe.gate_up, moe.gate_up_scale, True),
+        (moe.down, moe.down_scale, False),
+    ):
         e, n, k = weight.shape
         fp8 = scale is not None
         if e > 256 or n % BLOCK or k % 16:
             continue
         for tall in (False, True) if fp8 and e == 256 else (False,):
-            op = ExpertMM.get_or_build(e, n, k, fp8, tall)
+            op = ExpertMM.get_or_build(e, n, k, fp8, tall, gather)
             calls.append((compile_expert_mm, op, arch))
     return calls
 
@@ -169,35 +183,42 @@ def _pairs(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def grouped_mm(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor | None, offsets: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scale: torch.Tensor | None,
+    offsets: torch.Tensor,
+    source: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Multiply expert-sorted rows; offsets must be nondecreasing and end at len(x)."""
+    """Multiply x[source] (or x) in expert order. The router supplies valid row indices
+    and nondecreasing offsets ending at the number of routed rows."""
     expected = torch.bfloat16 if scale is None else torch.float8_e4m3fn
     if x.dtype != torch.bfloat16 or weight.dtype != expected:
         raise ValueError("expected BF16 activations and BF16 or scaled E4M3 expert weights")
     if offsets.dtype != torch.int32 or (scale is not None and scale.dtype != torch.float32):
         raise ValueError("expected int32 expert offsets and FP32 scales")
+    if source is not None and (
+        source.ndim != 1 or source.dtype != torch.int32 or source.device != x.device
+    ):
+        raise ValueError("expected int32 source rows on the input device")
     experts, n, k = weight.shape
     # One K=16 MMA per step preserves the BF16 reduction order after FP8 unpacking.
     # A column tile spans exactly one quantization block.
     bn, bk = ref.FP8_BLOCK, 16
     if x.ndim != 2 or x.shape[1] != k or offsets.shape != (experts,) or not experts:
         raise ValueError("expected one end offset per expert and matching input widths")
+    rows = len(x) if source is None else source.numel()
     if scale is not None and (n % bn or k % bn or scale.shape != (experts, n // bn, k // bn)):
         raise ValueError("expected one scale per expert weight block")
-    if (
-        experts > 256
-        or n % bn
-        or k % bk
-        or max(weight.numel(), x.numel(), x.shape[0] * n) >= 2**32
-    ):
+    if experts > 256 or n % bn or k % bk or max(weight.numel(), x.numel(), rows * n) >= 2**32:
+        if source is not None:
+            x = x[source]
         matrix = ref.expert_matrix(weight, scale)
         return F.grouped_mm(x, matrix.transpose(1, 2), offs=offsets)
-    y = x.new_empty((x.shape[0], n))
+    y = x.new_empty((rows, n))
     if not y.numel():
         return y
-    tall = scale is not None and experts == 256 and x.shape[0] >= LONG_ROWS
-    op = ExpertMM.get_or_build(experts, n, k, scale is not None, tall)
+    tall = scale is not None and experts == 256 and rows >= LONG_ROWS
+    op = ExpertMM.get_or_build(experts, n, k, scale is not None, tall, source is not None)
     fn = compile_expert_mm(op, hardware(x.device).gpu_arch)
     fn(
         _pairs(x),
@@ -205,5 +226,6 @@ def grouped_mm(
         None if scale is None else scale.contiguous(),
         offsets.contiguous(),
         y.view(torch.int32),
+        None if source is None else source.contiguous(),
     )
     return y

@@ -56,8 +56,14 @@ class Reference:
         self.weights, self.cache = weights, cache
         self.gb10 = weights.embed.is_cuda and hardware(weights.embed.device).gb10
 
+    def expert_kernels(self) -> list[tuple]:
+        if not self.gb10:
+            return []
+        arch = hardware(self.weights.embed.device).gpu_arch
+        return prefill.prefill_moe.kernels(self.weights.layers[0].moe, arch)
+
     def kernels(self) -> list[tuple]:
-        return []
+        return self.expert_kernels()
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return ref.forward_tokens(self.weights, token, int(pos.item()), self.cache)
@@ -151,8 +157,8 @@ class StepPrefill(Reference):
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, width: int):
         super().__init__(weights, cache)
         if self.gb10:
-            # On GB10, parallel prefill overtakes graph replay around eight tokens.
-            self.BATCH_PREFILL_MIN_TOKENS = min(self.BATCH_PREFILL_MIN_TOKENS, 8)
+            # On GB10 replay at most two blocks (see docs/models/qwen4.md).
+            self.BATCH_PREFILL_MIN_TOKENS = min(self.BATCH_PREFILL_MIN_TOKENS, 2 * width + 1)
         self.prompt_tokens = cache.tokens.new_zeros(width)
         self.prompt_pos = cache.tokens.new_zeros(1, dtype=torch.int32)
         self.prompt_graph: tuple[torch.cuda.CUDAGraph, torch.Tensor] | None = None
@@ -204,7 +210,7 @@ class Megakernel(StepPrefill):
             self.reserve_steps = self.runner.epochs.reserve_steps
 
     def kernels(self) -> list[tuple]:
-        return self.runner.kernels()
+        return self.runner.kernels() + self.expert_kernels()
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         return self.runner.step(token, pos)
@@ -239,7 +245,7 @@ class MegakernelSpec(SpecBackend, StepPrefill):
             drafter,
             max_replay_steps=1,
             compile_accept=True,
-            kernel_sources=(target.kernels, drafter.kernels),
+            kernel_sources=(target.kernels, drafter.kernels, self.expert_kernels),
             weights=weights,
             cache=cache,
             width=width,
@@ -481,15 +487,16 @@ class Qwen4ChatModel:
             # Load both tile sizes in this process. The warm prompt alone is too
             # short to exercise the long FP8 tile, even after disk precompilation.
             weights = self.backend.weights
-            arch = hardware(weights.embed.device).gpu_arch
-            for compile_fn, op, target in prefill.prefill_moe.kernels(weights.layers[0].moe, arch):
-                compile_fn(op, target)
-            end = min(self.max_len, self.backend.weights.config.index_budget + 64)
+            with prefill.compile_scope(weights, prefill.SPARK_KERNELS):
+                for compile_fn, op, target in self.backend.expert_kernels():
+                    compile_fn(op, target)
+            end = min(self.max_len, weights.config.index_budget + 64)
             # Solo-to-batch handoff refeeds one anchor. Warm its single-row projections
             # and, when capacity permits, the sparse-only indexer at a live prefix.
             if end > 1:
                 self.backend.batched_prefill([0] * (end - 1), 0)
             logits = self.backend.batched_prefill([0], end - 1)
+            prefill.prefill_attention.warm_spark_splits(weights.config, self.backend.cache, end)
             if isinstance(self.backend, StepPrefill):
                 return self.prefill([0], 0)
             return logits
