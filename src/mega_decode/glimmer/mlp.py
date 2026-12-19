@@ -36,6 +36,7 @@ from cutlass import BFloat16, Float32, Int32, cute
 
 from mega_decode.glimmer import layer_norm, layer_quant, modelopt
 from mega_decode.glimmer.dflash import DFlash2Weights
+from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.layer_params import ProjectionParams
 from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.megakernel.constants import (
@@ -337,17 +338,25 @@ def compile_projection(op: WarpSpecialized, gpu_arch: str):
     )
 
 
+def context_supported(config: DFlash2Config, rows: int) -> bool:
+    """Whether ``CommitContext`` projects ``rows`` context rows of this assistant: tiled
+    widths, and offsets into its FC weight and rows that fit int32."""
+    h = config.hidden_size
+    k = len(config.target_layer_ids) * h
+    return rows >= 1 and h % TILE_K == 0 and k % TILE_K == 0 and max(h, rows) * k < 2**31
+
+
 class CommitContext:
     """Project the verifier's [tokens, taps, hidden] into reusable normalized BF16 rows."""
 
     def __init__(self, model: DFlash2Weights, tokens: int, *, sequences: int = 1):
         rows = sequences * tokens
         config = model.config
+        if not context_supported(config, rows):
+            raise ValueError("DFlash context projection requires tiled widths and int32 offsets")
         h = config.hidden_size
         taps = len(config.target_layer_ids)
         k = taps * h
-        if rows < 1 or h % TILE_K or k % TILE_K or max(h, rows) * k >= 2**31:
-            raise ValueError("DFlash context projection requires tiled widths and int32 offsets")
         device = model.fc.device
         self.norm = model.hidden_norm
         if self.norm.device != device or self.norm.data_ptr() % 16:

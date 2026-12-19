@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
-from mega_decode.glimmer import draft_selector, head_sm100, modelopt, ref
+from mega_decode.glimmer import commit_kv, draft_selector, head_sm100, mlp, modelopt, ref
 from mega_decode.glimmer.dflash import (
     CandidateSelector,
     DFlash,
@@ -574,10 +574,14 @@ def test_candidate_selector_triton_matches_cpu(requires_cuda, batch_size, num_dr
     assert ((q > 0).sum(-1) <= top_k).all()
 
 
+@pytest.mark.parametrize("head_dim", [128, 64])
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("tokens", [2, 16])
 @torch.no_grad()
-def test_graph_replays_commit_rejection_and_rewind(requires_cuda, tmp_path, quantized, tokens):
+def test_graph_replays_commit_rejection_and_rewind(
+    requires_cuda, tmp_path, record_compiles, quantized, tokens, head_dim
+):
+    """The fused commit, or PyTorch's for heads it does not take, across graph replays."""
     torch.manual_seed(23)
     h = 256
     vocab = 192
@@ -605,7 +609,7 @@ def test_graph_replays_commit_rejection_and_rewind(requires_cuda, tmp_path, quan
         num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=2,
-        head_dim=128,
+        head_dim=head_dim,
         vocab_size=vocab,
         mask_token_id=vocab - 1,
         sliding_window=19,
@@ -619,6 +623,10 @@ def test_graph_replays_commit_rejection_and_rewind(requires_cuda, tmp_path, quan
 
     capacity = 4096
     draft = DFlash(tmp_path, target_weights, capacity, tokens)
+    builders = (commit_kv.compile_commit_kv, mlp.compile_projection)
+    commits = {call for call in draft.kernels() if call[0] in builders}
+    assert bool(commits) == (head_dim == 128)
+    compiled = record_compiles(commit_kv, mlp)
     window = draft_cfg.sliding_window
     anchor = torch.zeros(1, device="cuda", dtype=torch.long)
     positions = torch.arange(tokens, device="cuda")
@@ -677,6 +685,8 @@ def test_graph_replays_commit_rejection_and_rewind(requires_cuda, tmp_path, quan
         # against the high-precision oracle when scores are not near-tied.
         assert ((q > 0).sum(-1) <= draft_cfg.selector_top_k).all()
         assert precise_drafts.shape == proposals.shape
+    # The commit kernels listed for precompilation are the ones that ran.
+    assert compiled == commits
 
 
 def full_head_draft(path: Path, max_len: int, tokens: int, *, quantized_head: bool) -> DFlash:

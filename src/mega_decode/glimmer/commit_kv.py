@@ -35,7 +35,14 @@ from cutlass.cute.nvgpu import cpasync
 
 from mega_decode.glimmer import layer_attention, layer_quant, ref
 from mega_decode.glimmer.dflash import DFlash2Weights
-from mega_decode.glimmer.mlp import _nvfp4_tile64, _row_block, bind_commit, projection_signature
+from mega_decode.glimmer.dflash_config import DFlash2Config
+from mega_decode.glimmer.mlp import (
+    _nvfp4_tile64,
+    _row_block,
+    bind_commit,
+    context_supported,
+    projection_signature,
+)
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -54,6 +61,16 @@ from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import box_layout, load_boxes
 
 MAX_TOKENS = 16
+
+
+def supported(config: DFlash2Config, tokens: int) -> bool:
+    """Whether ``CommitKV`` and ``mlp.CommitContext`` take this assistant's verifier blocks of
+    ``tokens`` rows. Other assistants commit in PyTorch (``dflash.prefill_context``)."""
+    return (
+        2 <= tokens <= MAX_TOKENS
+        and config.head_dim == HEAD_DIM
+        and context_supported(config, tokens)
+    )
 
 
 @dataclass(frozen=True)

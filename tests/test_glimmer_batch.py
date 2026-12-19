@@ -47,7 +47,9 @@ from .test_glimmer_layer import _graph_names, hybrid, mixed_weights  # noqa: F40
 from .test_glimmer_ref import tiny_model  # noqa: F401
 
 
-def _make_dflash2_dir(tmp_path, weights: ref.Weights, *, quantized: bool = False):
+def _make_dflash2_dir(
+    tmp_path, weights: ref.Weights, *, quantized: bool = False, head_dim: int = 128
+):
     tc = weights.config
     cfg = DFlash2Config(
         hidden_size=tc.hidden_size,
@@ -55,7 +57,7 @@ def _make_dflash2_dir(tmp_path, weights: ref.Weights, *, quantized: bool = False
         num_hidden_layers=2,
         num_attention_heads=4,
         num_key_value_heads=2,
-        head_dim=128,
+        head_dim=head_dim,
         vocab_size=tc.vocab_size,
         mask_token_id=tc.vocab_size - 1,
         sliding_window=24,
@@ -65,7 +67,7 @@ def _make_dflash2_dir(tmp_path, weights: ref.Weights, *, quantized: bool = False
         selector_rank=32,
         selector_top_k=8,
     )
-    out = tmp_path / ("dflash2_nvfp4" if quantized else "dflash2_bf16")
+    out = tmp_path / f"dflash2_{'nvfp4' if quantized else 'bf16'}_{head_dim}"
     save_dflash2_checkpoint(out, cfg, quantized=quantized)
     return out
 
@@ -418,20 +420,26 @@ def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
         assert batch.positions.tolist() == lengths
 
 
-@pytest.mark.parametrize("quantized_draft", [False, True])
+# 64-wide heads commit in PyTorch: the commit kernels take only 128-wide ones.
+@pytest.mark.parametrize(
+    "quantized_draft,head_dim", [(False, 128), (True, 128), (False, 64)], ids=["bf16", "w4", "d64"]
+)
 @pytest.mark.parametrize("lengths", [[3, 8, 13], [3, 8, 13, 16]])
 @torch.no_grad()
 def test_mixed_dflash_at_gb10_grid_limit(
     tmp_path,
     mixed_weights,  # noqa: F811
     quantized_draft,
+    head_dim,
     lengths,
 ):
     """Check every target and DFlash-2 draft row across multiple batch slots."""
     weights = mixed_weights
     device = weights.embed.device
     steps, capacity = 16, 32
-    assistant_dir = _make_dflash2_dir(tmp_path, weights, quantized=quantized_draft)
+    assistant_dir = _make_dflash2_dir(
+        tmp_path, weights, quantized=quantized_draft, head_dim=head_dim
+    )
     drafts = [DFlash(assistant_dir, weights, capacity, steps) for _ in lengths]
     batch = DecodeBatch(weights, len(lengths), capacity, draft=drafts[0])
     targets = []

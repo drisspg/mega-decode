@@ -160,8 +160,10 @@ class BatchDFlash:
         self.slot_bases = (torch.arange(width, device=device, dtype=torch.long) * capacity)[
             :, None
         ]
-        self.context = CommitContext(self.weights, steps, sequences=width)
-        self.kv = CommitKV(self.weights, self.cache, steps)
+        self.context = self.kv = None
+        if draft.kv is not None:
+            self.context = CommitContext(self.weights, steps, sequences=width)
+            self.kv = CommitKV(self.weights, self.cache, steps)
         self.layers = None
         if draft_fast_path(config, self.cache):
             # Weights the layer kernel cannot bind denoise in PyTorch, as other shapes do.
@@ -211,4 +213,8 @@ class BatchDFlash:
         # Write the whole verifier block before acceptance advances each anchor. The
         # next denoise overwrites rejected rows before its attention reads any of them.
         positions = start[:, None].long() + self.offsets
+        if self.kv is None:
+            for i, rows in enumerate(features.split(len(self.offsets))):
+                prefill_context(self.weights, self.cache.slot(i), rows, positions[i])
+            return
         self.kv(self.context(features), positions.flatten())

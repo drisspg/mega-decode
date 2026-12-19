@@ -947,13 +947,13 @@ class ReferenceDFlash:
 
 
 class DFlash(ReferenceDFlash):
-    """GPU DFlash-2 drafter with fused context/KV commit, one launch per denoising layer where
-    ``layer.draft_fast_path`` selects it and, on B200, the ``DraftHead``: no dense logits when
-    the NVFP4 ``VocabHead`` supplies its top-16 lists."""
+    """GPU DFlash-2 drafter with fused context/KV commit where ``commit_kv.supported`` takes the
+    assistant, one launch per denoising layer where ``layer.draft_fast_path`` selects it and, on
+    B200, the ``DraftHead``: no dense logits when the NVFP4 ``VocabHead`` supplies its top-16
+    lists."""
 
     def _init_layers(self, config: DFlash2Config, device: torch.device) -> None:
-        from . import heads
-        from .commit_kv import CommitKV
+        from . import commit_kv, heads
         from .head_sm100 import VocabHead
         from .mlp import CommitContext
 
@@ -961,8 +961,10 @@ class DFlash(ReferenceDFlash):
         # import this module for its weights, must not pick up every layer kernel's sources.
         layer = importlib.import_module(".layer", __package__)
         tokens = self.num_drafts + 1
-        self.context = CommitContext(self.weights, tokens)
-        self.kv = CommitKV(self.weights, self.cache, tokens)
+        self.context = self.kv = None
+        if commit_kv.supported(config, tokens):
+            self.context = CommitContext(self.weights, tokens)
+            self.kv = commit_kv.CommitKV(self.weights, self.cache, tokens)
         self.layers = None
         if layer.draft_fast_path(config, self.cache):
             # Weights the layer kernel cannot bind denoise in PyTorch, as other shapes do.
@@ -989,8 +991,8 @@ class DFlash(ReferenceDFlash):
                 )
 
     def kernels(self) -> list[tuple]:
-        calls = self.context.kernels() + self.kv.kernels()
-        for stage in (self.layers, self.vocab, self.head):
+        calls = []
+        for stage in (self.context, self.kv, self.layers, self.vocab, self.head):
             if stage is not None:
                 calls += stage.kernels()
         return calls
@@ -1017,6 +1019,6 @@ class DFlash(ReferenceDFlash):
     ) -> None:
         # Prefill chunks have arbitrary lengths. SpecStep always supplies a full block
         # and a device-side accepted index; never read it back to size the launch.
-        if last is None:
+        if last is None or self.kv is None:
             return super().commit(features, positions)
         self.kv(self.context(features), positions)

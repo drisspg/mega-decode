@@ -4,7 +4,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mega_decode.glimmer import modelopt, ref
+from mega_decode.glimmer import commit_kv, modelopt, ref
 from mega_decode.glimmer.commit_kv import CommitKV
 from mega_decode.glimmer.dflash import (
     DFlash2Config,
@@ -33,6 +33,15 @@ def single_head(requires_cuda):
         selector_top_k=8,
     )
     return dflash2_weights_from_state_dict(config, make_dflash2_state(config, device="cuda"))
+
+
+@pytest.mark.parametrize("taps", [48, 49])
+def test_fc_beyond_int32_offsets_commits_in_pytorch(taps):
+    """A 6656-wide FC over 49 taps has more than 2**31 elements: the commit kernels refuse it
+    before any weights exist, so the drafter commits in PyTorch."""
+    config = DFlash2Config(head_dim=128, target_layer_ids=tuple(range(taps)))
+    assert config.hidden_size == 6656
+    assert commit_kv.supported(config, 16) == (taps == 48)
 
 
 @torch.no_grad()
