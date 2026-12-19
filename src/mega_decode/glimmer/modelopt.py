@@ -214,7 +214,13 @@ class NVFP4:
         """BF16 [rows, K]: each code's E2M1 value times its block scale, exact, without the
         tensor scale. The codes and scales are NVFP4 KV storage's (``kv_cache``) with a
         nonunit global scale."""
-        return dequantize_nvfp4_kv(NVFP4Planes(self.weight[rows], self.weight_scale[rows]))
+        if isinstance(rows, slice):
+            planes = NVFP4Planes(self.weight[rows], self.weight_scale[rows])
+        else:  # index_select raises on the negative ids that indexing would wrap around
+            planes = NVFP4Planes(
+                self.weight.index_select(0, rows), self.weight_scale.index_select(0, rows)
+            )
+        return dequantize_nvfp4_kv(planes)
 
     def has_valid_storage(self) -> bool:
         w, blocks, scale, act = (

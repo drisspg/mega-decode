@@ -490,6 +490,13 @@ def test_nvfp4_embedding_parity_cpu(seed_cpu):
     torch.testing.assert_close(table.embedding(ids_2d), full[ids_2d], rtol=0, atol=0)
     empty = torch.empty(0, dtype=torch.long)
     assert table.embedding(empty).shape == (0, 128)
+    with pytest.raises(IndexError):
+        table.embedding(torch.tensor([3, -1]))  # not row 63
+    # Shape inference on a meta table never reads the ids.
+    meta = modelopt.NVFP4(
+        *(t.to("meta") for t in (table.weight, table.weight_scale)), torch.empty((), device="meta")
+    )
+    assert meta.embedding(torch.empty(1, 2, dtype=torch.long, device="meta")).shape == (1, 2, 128)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
