@@ -296,13 +296,28 @@ class Scheduler:
         request.start = perf_counter() - reply.decode_s
         request.prefill_s = reply.prefill_s
         request.mapped = 0
-        self._prefill(self.batch, 0, request)
+        self._handoff(request)
         if self.histories.dynamic:
             self.histories.resize(self.solo_prefix(64), reset=True)
+        return request.future.done()
+
+    def _handoff(self, request: _Request) -> None:
+        """Advance slot zero once before admitting the waiting prompt."""
+        batch = self.batch
+        offset = 0
+        if self.solo_prefix is not None:
+            # Transfer only the committed prefix before the emitted anchor, never the
+            # speculative suffix left in the drained solo graph's buffers.
+            offset = len(request.ids) + len(request.tokens) - 1
+            transfer(self.solo_prefix(offset), batch.session_tensors(0, offset), self.histories)
+            if batch.decode_handoff:
+                batch.tokens[0] = request.tokens[-1]
+                batch.positions[0] = offset
+                self._tick(batch, [request] + [None] * (len(batch.slots) - 1))
+                return
+        self._prefill(batch, 0, request, offset=offset)
         if request.future.done():
-            self._park(self.batch, 0, request)
-            return True
-        return False
+            self._park(batch, 0, request)
 
     def _prefill(
         self,
@@ -310,18 +325,14 @@ class Scheduler:
         index: int,
         request: _Request,
         slots: list[_Request | None] | None = None,
+        *,
+        offset: int | None = None,
     ) -> None:
         start = perf_counter()
         ids = request.ids + request.tokens if request.tokens else request.ids
         chunk = min(batch.prefill_chunk or ADMISSION_CHUNK, ADMISSION_CHUNK)
         prefix = partial(batch.session_tensors, index)
-        if request.tokens:
-            # Refeed the emitted anchor to get the next distribution, not the
-            # speculative suffix left in the drained solo graph's buffers.
-            offset = len(ids) - 1 if self.solo_prefix is not None else 0
-            if offset:
-                transfer(self.solo_prefix(offset), prefix(offset), self.histories)
-        else:
+        if offset is None:
             offset = request.cached = len(self.histories.resume(ids, prefix))
         self._grow(request, prefix, len(ids))
         while True:

@@ -42,6 +42,10 @@ def check_spec_width(width: int, block_size: int, sms: int) -> None:
 
 
 class DecodeBatch(batch.DecodeBatch[ref.Cache]):
+    # The transferred K/V is the entire state. Prefilling the anchor alone would round
+    # its K/V differently from the block verifier and can change later greedy tokens.
+    decode_handoff = True
+
     def __init__(
         self,
         weights: ref.Weights,

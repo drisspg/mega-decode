@@ -22,6 +22,7 @@ class FakeBatch:
     """Greedy replies count up from the last prompt ID. Idle positions start stale."""
 
     prefill_chunk = None
+    decode_handoff = False
     wider = None
     output = None
 
@@ -577,7 +578,9 @@ def test_auto_handoff_preserves_stream_and_returns_to_solo(case):
         assert batch.replays[0] == [3, 1]
 
 
-@pytest.mark.parametrize("capacity, handoff", [(6, False), (7, False), (8, True)])
+@pytest.mark.parametrize(
+    "capacity, handoff", [(6, None), (7, None), (8, "prefill"), (8, "decode")]
+)
 def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
     """A four-row graph may run with only one token left. The final two rows need slack."""
     ready = Event()
@@ -596,6 +599,7 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
         return Reply(out, len(ids), 0.01, 0.2, False)
 
     batch = Verified()
+    batch.decode_handoff = handoff == "decode"
     batch.cache = torch.zeros(2, capacity, dtype=torch.long)
     for slot in batch.slots:
         slot.max_len = capacity
@@ -610,9 +614,54 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
         ready.set()
         assert len(first.result(timeout=5).tokens) == 5
         assert len(second.result(timeout=5).tokens) == 3
-    assert batch.prefills == ([(0, [4]), (1, [6])] if handoff else [])
+    if handoff == "decode":
+        assert first.result().tokens == [3, 4, 5, 6, 7]
+        assert batch.replays[0] == [2, 0]  # Feed 4 after [1, 3], with the other slot idle.
+        assert batch.prefills == [(1, [6])]
+    else:
+        assert batch.prefills == ([(0, [4]), (1, [6])] if handoff else [])
     if handoff:
         assert torch.equal(batch.cache[0, :2], source)
+
+
+@pytest.mark.parametrize("stopped", [False, True], ids=["cap", "stop"])
+def test_decode_handoff_finishes_on_first_tick(stopped):
+    batch = StatefulBatch()
+    batch.decode_handoff = True
+    source = torch.tensor([1, 3])
+    streamed = []
+
+    def generate(ids, cap, sampling, on_token, *, on_prefill):
+        nonlocal peer
+        if ids == [6]:
+            return Reply([6], 1, 0.01, 0.1, False)
+        peer = scheduler.submit([6], 1, lambda *_: None)
+        out = [3, 4]
+        assert on_token(out, 0.1) is False
+        return Reply(out, 1, 0.01, 0.1, False)
+
+    peer = None
+    solo = SimpleNamespace(
+        model=SimpleNamespace(device=batch.tokens.device), generate=generate, cached=[]
+    )
+    with closing(
+        Scheduler(
+            batch,
+            {5} if stopped else set(),
+            sampling.GREEDY,
+            solo=solo,
+            solo_prefix=lambda n: (source[:n],),
+        )
+    ) as scheduler:
+        first = scheduler.submit([1], 5 if stopped else 3, lambda out, _: streamed.append(out[:]))
+        reply = first.result(timeout=5)
+        assert peer.result(timeout=5).tokens == [6]
+    assert reply.stopped is stopped
+    assert reply.tokens == ([3, 4] if stopped else [3, 4, 5])
+    assert streamed == [[3, 4], reply.tokens]
+    assert batch.replays == [[2, 0]]
+    assert batch.cache[0, :3].tolist() == [1, 3, 4]
+    assert not batch.prefills  # Slot zero was freed, so the peer ran solo.
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode", "disconnect"])

@@ -19,6 +19,9 @@ class DecodeBatch[Slot](ABC):
 
     max_width: int | None = None
     prefill_chunk: int | None = None
+    # Can the graph consume the emitted anchor immediately after a solo history transfer?
+    # Some drafters need prefill to rebuild state not in session_tensors (Inkling's f_rnn).
+    decode_handoff = False
     # A wider graph can take over the same live target slots without re-prefill.
     wider: "DecodeBatch | None" = None
 

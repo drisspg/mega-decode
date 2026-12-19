@@ -439,19 +439,21 @@ def lifecycle(models, fmt, paged, checkpoint, monkeypatch, triton_compiles):
         }
         submit("d", resumed["a"], 24, (4, "e", ("e", resumed["b"], 16)))
         replies |= {name: futures[name].result(timeout=600) for name in "de"}
+        submit("solo", PROMPTS["a"], 48)
+        assert futures["solo"].result(timeout=600).tokens == replies["a"].tokens
     assert loaded_kernels() == warm
     assert not triton_compiles
     assert isinstance(scheduler.batch.layers.op, TargetKernel)
     prompts = PROMPTS | {"d": resumed["a"], "e": resumed["b"]}
     for name, reply in replies.items():
         assert_greedy(scheduler.batch.weights, fmt.kv, prompts[name], reply.tokens)
-    # A handoff refeeds one emitted anchor in slot 0; b and c start slot 1 afresh; e resumes b
-    # there from its parked history, feeding its anchor and one new token.
-    (first, a, one), *fresh, (zeroth, d, anchor), resume = log
-    assert (first, zeroth, one, anchor) == (0, 0, 1, 1)
-    assert a >= len(PROMPTS["a"]) + 7 and d >= len(resumed["a"]) + 3
-    assert fresh == [(1, 0, len(PROMPTS["b"])), (1, 0, len(PROMPTS["c"]))]
-    assert resume == (1, len(resumed["b"]) - 2, 2)
+    # The handoffs in slot 0 need no prefill. Slot 1 starts b and c afresh, then e resumes
+    # b from its parked history, feeding its anchor and one new token.
+    assert log == [
+        (1, 0, len(PROMPTS["b"])),
+        (1, 0, len(PROMPTS["c"])),
+        (1, len(resumed["b"]) - 2, 2),
+    ]
     assert replies["d"].prompt_tokens == 3 and replies["e"].prompt_tokens == 2
     return [reply.tokens for reply in replies.values()]
 
@@ -462,8 +464,9 @@ def test_conversations_share_slots_through_the_scheduler(
     models, fmt, tmp_path, monkeypatch, triton_compiles
 ):
     """Solo, handoff, slot reuse over poisoned rows, park and resume between solo and slots,
-    with ordinary and dynamically paged K/V: each reply is the oracle's greedy continuation,
-    both allocations reply alike, and no request compiles or loads a kernel."""
+    with ordinary and dynamically paged K/V: a promoted reply matches uninterrupted solo
+    decode, each reply follows the greedy oracle, both allocations reply alike, and no
+    request compiles or loads a kernel."""
     fmt = FORMATS[fmt]
     replies = [
         lifecycle(models, fmt, paged, tmp_path, monkeypatch, triton_compiles)
