@@ -155,6 +155,7 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(ref, "quantize_nvfp4_kv", "kv_write")
         mark(ref, "_write", "kv_write")
         mark(ref.Cache, "dequantized", "kv_read")
+        mark(prefill, "fa4", lambda q, k, v, left, **kw: "full" if left < 0 else "sliding")
         mark(
             ref,
             "varlen_attn",

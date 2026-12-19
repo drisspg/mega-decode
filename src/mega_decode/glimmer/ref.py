@@ -493,6 +493,9 @@ class _Block:
     sliding: torch.Tensor
 
 
+Attention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, int], torch.Tensor]
+
+
 def attention(
     config: MuseGlimmerTextConfig,
     layer_idx: int,
@@ -505,6 +508,7 @@ def attention(
     *,
     rotary: tuple[torch.Tensor, torch.Tensor] | None = None,
     eager: bool = False,
+    kernel: Attention | None = None,
 ) -> torch.Tensor:
     """Write projected KV and return gated attention, before the output projection.
 
@@ -524,8 +528,7 @@ def attention(
     if fmt == NVFP4:
         k, v = quantize_nvfp4_kv(k), quantize_nvfp4_kv(v)
 
-    # Flash's left extent excludes the query itself. Clip the prefix at the first
-    # row's oldest key and let the kernel advance the window for successive rows.
+    # Flash's left extent excludes the query itself.
     local = config.layer_types[layer_idx] == "sliding_attention"
     left = config.sliding_window - 1 if local else -1
     if isinstance(start, _Block):
@@ -543,6 +546,11 @@ def attention(
         _write(values, slice(start, end), v)
         if fmt == NVFP4:
             keys, values = cache.dequantized(keys, values, end)
+        if kernel is not None and q.is_cuda and not eager:
+            # The chunk kernel owns the live lengths and takes full-capacity K/V.
+            out = kernel(q, keys, values, left)
+            return out.flatten(1) * gate.sigmoid()
+        # The reference clips the prefix at the first row's oldest key.
         first = max(0, start - left) if local else 0
         keys, values = keys[first:end], values[first:end]
         if eager or not q.is_cuda:
@@ -563,9 +571,10 @@ def linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
 
 @dataclass(frozen=True)
 class Kernels:
-    """Projections inside the target layers and the DFlash context encoder."""
+    """Shared projections and optional CUDA target attention bound to one prefill chunk."""
 
     linear: Callable[[torch.Tensor, modelopt.Projection], torch.Tensor] = linear
+    attention: Attention | None = None
 
 
 REFERENCE = Kernels()
@@ -659,6 +668,7 @@ def _forward(
             linear(y, layer.gate),
             rotary=rotary,
             eager=eager,
+            kernel=kernels.attention,
         )
         x = x + centered_norm(linear(out, layer.o), layer.post_attn_norm, config.post_norm_eps)
         y = centered_norm(x, layer.pre_ffn_norm, config.rms_norm_eps)

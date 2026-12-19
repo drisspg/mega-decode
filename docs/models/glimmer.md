@@ -33,7 +33,7 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 serve --max-len 26
 - **Context:** The cache defaults to 131,072 tokens. Set `--max-len` after the command for up to 1,048,576 tokens (the pinned checkpoints' `max_position_embeddings`), subject to available GPU memory.
 - **Verification width:** The default is `16`; use `--verify-tokens` to pick `2` to `16`. A smaller width reduces target work, though [DFlash-2](../../src/mega_decode/glimmer/dflash.py) still processes all 16 positions. Both assistants use grouped dynamic convolutions and a low-rank candidate selector that scores each candidate in the context of its predecessor. They share the target's token embeddings and vocabulary head.
 - **KV cache:** `--kv-cache` (before the command) is `auto` (default), `bf16` or `nvfp4`. `auto` is `bf16` for now; `nvfp4` needs the NVFP4 checkpoint and stores its full-attention layers in [NVFP4](#nvfp4-kv-cache). A local checkpoint with any FP8 text projection, or no quantized text projections, cannot use `--kv-cache nvfp4` ("nvfp4 needs NVFP4 weights, and this checkpoint's text projections are fp8", or `bf16`). The pinned checkpoint's mixture of W4A16 and W4A4 is supported.
-- **Warm-up:** Startup compiles every kernel the backend lists and runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. At width 16 on B200-class GPUs, a PyTorch/Triton-only prefill can run during Warpdrive compilation; a prefill using Warpdrive waits for its kernels to compile. Both finish before decode graph capture. The logged warm-up time then includes kernel preparation, so do not add the two times. Ctrl-C interrupts compilation but waits for any running prefill warm-up before releasing its KV pages. This can take the remainder of a full cold prefill (about 36 seconds on a GB300). A second Ctrl-C interrupts the join and can release KV pages while the worker is still writing to them. No request compiles a Triton kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below. With dynamic [`--paged-kv`](../usage.md#streaming-http-server), prefill warm-up backs the startup chat's first `min(--max-len, 2064)` positions (2,048 + 15 + 1) before writing them. Batch slots are allocated afterwards and grow on demand.
+- **Warm-up:** Startup compiles every kernel the backend lists and runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. The loading thread first imports and prepares both [FA4 variants](#prefill-attention) so no worker needs the CuTeDSL compiler. At width 16 on B200-class GPUs, prefill without Warpdrive projections can then run during Warpdrive compilation; a prefill using Warpdrive waits for its kernels to compile. Both finish before decode graph capture. The logged warm-up time then includes kernel preparation, so do not add the two times. Ctrl-C interrupts compilation but waits for any running prefill warm-up before releasing its KV pages. This can take the remainder of a full cold prefill (about 36 seconds on a GB300). A second Ctrl-C interrupts the join and can release KV pages while the worker is still writing to them. No request compiles a Triton or FA4 kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below. With dynamic [`--paged-kv`](../usage.md#streaming-http-server), prefill warm-up backs the startup chat's first `min(--max-len, 2064)` positions (2,048 + 15 + 1) before writing them. Batch slots are allocated afterwards and grow on demand.
 
 ## What a Speculative Step Launches
 
@@ -286,9 +286,39 @@ GB300, synthetic inputs at the checkpoint's shapes, CUDA-graph replay medians in
 - **Commit rows:** at `edf1cf5`, after the context projection's work items were bounded and each K/V head was split over a cluster of CTAs. Median of six alternating rounds of ten timed replays, four calls per replay, on reused buffers. The `CommitContext` runs had the GPU to themselves.
 - **‡** Another user's process ran on the GPU for every `CommitKV` timing, so read these as an interleaved comparison with the kernel they replaced (48 and 110 µs BF16, 53 and 120 µs NVFP4), not as absolute latencies. The cluster split is used on a B200-class GPU with the 30B assistant's shapes for up to 32 rows in total, or four or more slots with up to 64; other cases keep one CTA per slot and head.
 
+### Prefill attention
+
+[Target prefill](../../src/mega_decode/glimmer/prefill.py) uses FlashAttention-4 (FA4) on SM100 and SM103. Glimmer chat still requires [supported decode hardware](#hardware-coverage). On other GPUs, including GB10, or if importing FA4 raises `ImportError` or `OSError`, prefill keeps PyTorch's `varlen_attn`. Startup reports the choice and, for fallback, the GPU capability or import error. Other failures, including a compile or launch failure while preparing FA4, stop startup. The [reference forward](../../src/mega_decode/glimmer/ref.py), DFlash and decode do not switch.
+
+We call `flash_attn.cute.flash_attn_varlen_func` directly. Activating FA4 in PyTorch replaces ATen kernels process-wide, including calls from Qwen4, DFlash SDPA and other threads. With `seqused_k`, PyTorch also prefers cuDNN for full causal attention. In an isolated GB300 test with 2,048 queries and keys (the `5fd0681` attention call with FA4 installed), the activated PyTorch call took 162 µs of host time versus 78 µs direct, repeated 52 times per chunk. These are median enqueue times over nine rotating rounds of five calls on fixed inputs, with no other GPU process observed.
+
+All layers share device offsets `[0, rows]` and `[0, end]`. FA4 sees full-capacity K/V and visits only live tiles, including for the 2,048-token sliding window. Keeping the key origin fixed and using one KV split made the same inputs bitwise invariant to chunk boundaries in tests. Clipping the sliding prefix changed rounding and saved at most about 1 µs of graph time on the 982-row tail. **This does not make whole-model prefill split-invariant.** Before warm-up runs on a worker, one-row probes with the real cache capacity load or compile both FA4 kernels, full and sliding: head dimension 128, 32:2 GQA and BF16 even for an NVFP4 cache. A fixed query bound and disabled scheduler metadata avoid specializing on short suffixes (under 16 rows). See [installation and caching](../development.md#glimmer-prefill-dependency).
+
+#### Numerical comparison
+
+On a 152-SM GB300, the same 982 real query rows after a 30,720-token prefix gave FA4 vs stock relative L2 of 0.00110–0.00113 on full layers and 0.00080–0.00082 on sliding layers, max absolute difference 0.0625. Stock was slightly closer to FP64 on all 52 layers of both checkpoints: on full layers relative L2 was 0.00166 vs 0.00170 with BF16 weights and 0.00170 vs 0.00174 with NVFP4 weights.
+
+The table compares each change with stock: final-logit relative L2 / max absolute difference / first divergent greedy token (one-based; — means all 256 matched). The control changes only stock chunking, feeding the first 15 tokens separately. BF16 KV, high reasoning effort, width-16 DFlash. The first token was unchanged throughout.
+
+| Weights / prompt tokens | FA4 | Stock split after 15 |
+| --- | --- | --- |
+| BF16 / 169 | 0.005 / 0.30 / 242 | 0.006 / 0.41 / — |
+| BF16 / 2,048 | 0.018 / 1.30 / 158 | 0.010 / 0.75 / 140 |
+| BF16 / 31,702 | 0.019 / 0.84 / 253 | 0.024 / 0.97 / — |
+| NVFP4 / 169 | 0.039 / 2.19 / 27 | 0.069 / 4.31 / 25 |
+| NVFP4 / 2,048 | 0.066 / 3.72 / 130 | 0.082 / 5.27 / 69 |
+| NVFP4 / 31,702 | 0.170 / 7.72 / 102 | 0.072 / 4.41 / 207 |
+
+Across 24 paired prompts (eight each of chat, code and long documents; 169–31,702 tokens), no systematic change in committed tokens per DFlash step was apparent. Each arm generated 256 greedy tokens per prompt. First tokens agreed on all 48 pairs; entire outputs matched on 4/24 BF16 and 0/24 NVFP4 pairs. Each prompt has equal weight; intervals resample the 24 paired differences 20,000 times. This measures acceptance, not answer quality.
+
+| Weights | Mean stock → FA4 | Paired difference ± SD | 95% bootstrap interval |
+| --- | --- | --- | --- |
+| BF16 | 3.722 → 3.731 | +0.009 ± 0.277 | −0.100 to +0.119 |
+| NVFP4 | 3.580 → 3.597 | +0.016 ± 0.414 | −0.147 to +0.180 |
+
 ### Prefill replay and benchmark
 
-Solo chat and batch slots bind target and DFlash context projections together in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py); [`ref.py`](../../src/mega_decode/glimmer/ref.py) stays the oracle. On SM100 and SM103, [Warpdrive GEMM](../../src/mega_decode/glimmer/prefill_gemm.py) streams the Meta NVFP4 checkpoint's packed codes and block scales into BF16 tensor memory. The MLP quantizes the live activations before the GEMM. The dot product accumulates in FP32 in ascending K16 order, applies the tensor scales, then rounds to BF16.
+Solo chat and batch slots select target attention and shared target/DFlash context projections in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py); [`ref.py`](../../src/mega_decode/glimmer/ref.py) stays the oracle. On SM100 and SM103, [Warpdrive GEMM](../../src/mega_decode/glimmer/prefill_gemm.py) streams the Meta NVFP4 checkpoint's packed codes and block scales into BF16 tensor memory. The MLP quantizes the live activations before the GEMM. The dot product accumulates in FP32 in ascending K16 order, applies the tensor scales, then rounds to BF16.
 
 The grid covers 2,048 rows for both solo and batched prefill, even when a slot feeds fewer tokens. A device count stops empty tiles, clips activation loads and narrows the last MMA to a multiple of eight rows; stores never reach padding. The eager loop still selects the original small tile for chunks of at most 16 rows to preserve its rounding. GB10 keeps its original path. A mixed checkpoint uses the original path for each unsupported projection, including FP8.
 
@@ -299,7 +329,7 @@ gpu-run auto -- uv run --locked python -m examples.replay_glimmer_prefill
 gpu-run auto -- uv run --locked python -m examples.bench_glimmer_prefill prefill.json
 ```
 
-The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes at `ab6376c` of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Each of thirteen prompt splits has its own hashes: this checks for changes **at the same split**, not that all splits round alike. Replay checks the recorded revisions and library versions and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
+The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Its `src_tree` identifies the recorded source (`git rev-parse HEAD:src`), not the commit that happened to run the recorder. Replay compares the outputs, not the source ID. Each of thirteen prompt splits has its own hashes: this checks for changes **at the same split**, not that all splits round alike. The FA4 switch changed all 416 hashes across the 52 cases, not necessarily every element. Replay requires FA4, checks the recorded revisions and library versions (including FA4 and CuTeDSL) and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
 
 The benchmark repeats or truncates the first `tools.verify real` prompt at low reasoning effort. Both commands exercise both weight formats with both target cache formats. BF16 weights with NVFP4 KV are a cost control only, **not** a supported serving combination.
 
@@ -307,7 +337,7 @@ The benchmark keeps both checkpoints resident. Use `--length 512 --length 1024 -
 
 ### Prefill timings
 
-For the current implementation and both KV formats, run the [prefill benchmark](#prefill-replay-and-benchmark). The following timings are historical.
+On a 152-SM GB300 (`sm_103a`), switching the `5fd0681` prefill to FA4 reduced BF16 prefill with BF16 KV from 127 to 120 ms at 2,048 tokens, 2,342 to 1,989 ms at 32,768 and 12,926 to 8,756 ms at 131,072. At 32,768 tokens Meta NVFP4 went from 4,859 to 4,472 ms with BF16 KV and 5,007 to 4,613 ms with NVFP4 KV. These are [benchmark](#prefill-replay-and-benchmark) medians over seven alternating warmed PyTorch/FA4 pairs per arm and length, using a 131,072-token cache, with no other GPU process observed at sample boundaries. These measurements predate the Warpdrive NVFP4 projections (`68b05f9`), which reduced NVFP4 totals. Run the [prefill benchmark](#prefill-replay-and-benchmark) for current numbers. The following timings are historical.
 
 GB300, real pinned checkpoints and assistants, BF16 KV cache, 131,072-token cache, 2,048-token chunks: one prompt repeated or truncated to each length and prefilled from an empty cache. Median synchronized wall time of three sweeps after a warm-up at that length, including the token upload, every assistant context commit, the last logits and a greedy first token; excluding startup, tokenization and decode. Measured at `afd747a`, before the warm-up change in `4fbd0fe` made the NVFP4 projection kernels' row count a runtime value. An interleaved comparison of that change (ten rounds) put NVFP4 at 89 ms for 512 tokens, 284 ms for 2,048 and 1,157 ms for 8,192, with BF16 unchanged.
 

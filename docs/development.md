@@ -10,6 +10,12 @@
 
 To port a new model family, follow the [adding-megakernel-model skill](../.agents/skills/adding-megakernel-model/SKILL.md).
 
+## Glimmer prefill dependency
+
+`uv sync --locked` installs `flash-attn-4[cu13]==4.0.0b44`, the CuTeDSL package, on Linux aarch64 and x86-64. Do not install the classic `flash-attn` wheel. The explicit beta pin lets uv resolve this prerelease without opting unrelated dependencies into prereleases. FA4 requires `nvidia-cutlass-dsl>=4.6.2`; this repo pins CuTeDSL 4.8.1.
+
+[Glimmer prefill](models/glimmer.md#prefill-attention) enables FA4's own persistent cache before importing it, under `fa4/` in the Warpdrive cache (`WARPDRIVE_CACHE_DIR`, otherwise `$XDG_CACHE_HOME/warpdrive` or `~/.cache/warpdrive`). These environment defaults are process-wide. Tests and `tools.verify` share that cache with the server. To override them set `FLASH_ATTENTION_CUTE_DSL_CACHE_DIR` or `FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=0` **before** importing `flash_attn.cute`. With caching off or an unwritable directory, a fresh process compiles again during model loading. FA4 kernels are not Warpdrive builds: `tools.verify ptx` covers the decoder, not the third-party attention kernels. Use the [GB300 replay](models/glimmer.md#prefill-replay-and-benchmark) for the numerical check. After an approved change to prefill rounding, commit the sources locally before recording a new fixture. Compare the changed planes and logits, fold the fixture into the same change, then replay it. Its `src_tree` must match `git rev-parse HEAD:src` when recorded; later source changes need only replay successfully.
+
 ## Local Verification
 
 There is no hosted CI. Run checks locally from the repository root ([AGENTS.md](../AGENTS.md) lists all subcommands):

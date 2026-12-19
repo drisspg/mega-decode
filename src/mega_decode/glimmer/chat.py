@@ -219,6 +219,7 @@ class GlimmerChatModel:
         )
         self.device = self.weights.embed.device
         self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device, kv=kv)
+        prefill.prepare_attention(self.weights, self.cache, self.prefill_chunk)
         self.drafter = None
         if options.backend == "megakernel-spec":
             from .dflash import DFlash
@@ -245,8 +246,9 @@ class GlimmerChatModel:
 
     @property
     def independent_prefill(self) -> bool:
-        # A Warpdrive prefill must wait for its inventory to compile. GB10
-        # shares its memory with the CPU workers, so keep that serial too.
+        # FA4 is already prepared on the loading thread. A Warpdrive prefill
+        # must wait for its inventory to compile. GB10 shares its memory with
+        # the CPU workers, so keep that serial too.
         return (
             self.drafter is not None and self.target.fast_head and self.target.projections is None
         )

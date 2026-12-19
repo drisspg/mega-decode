@@ -9,8 +9,7 @@ import torch
 import typer
 
 from examples.bench_glimmer_prefill import REVISIONS, Arm, digest, load, repeat
-from mega_decode.glimmer import chat
-from mega_decode.megakernel.bench_support import source_metadata
+from mega_decode.glimmer import chat, prefill
 from mega_decode.megakernel.device import current_device
 
 FIXTURE = Path(__file__).with_name("glimmer_prefill_gb300.json")
@@ -53,7 +52,8 @@ def replay(arm: Arm, ids: list[int], chunks: tuple[int, ...]) -> dict[str, str]:
 
 
 def main(record: bool = typer.Option(False, "--record", help="Replace the checked-in fixture.")):
-    gpu = torch.cuda.get_device_properties(current_device())
+    device = current_device()
+    gpu = torch.cuda.get_device_properties(device)
     if "GB300" not in gpu.name or gpu.multi_processor_count != 152:
         raise ValueError(
             f"Expected a 152-SM GB300, got {gpu.name} ({gpu.multi_processor_count} SMs)"
@@ -62,7 +62,17 @@ def main(record: bool = typer.Option(False, "--record", help="Replace the checke
         ["git", "status", "--porcelain", "--", ":/src"], cwd=Path(chat.__file__).parent
     ):
         raise ValueError("Commit the changes under src/ before recording a fixture")
-    packages = ("torch", "triton", "nvidia-cuda-runtime", "nvidia-cublas", "nvidia-cudnn-cu13")
+    if prefill.flash_attention(device) is None:
+        raise ValueError("The GB300 prefill fixture requires FlashAttention-4")
+    packages = (
+        "torch",
+        "triton",
+        "nvidia-cuda-runtime",
+        "nvidia-cublas",
+        "nvidia-cudnn-cu13",
+        "nvidia-cutlass-dsl",
+        "flash-attn-4",
+    )
     metadata = {
         "gpu": gpu.name,
         "sms": gpu.multi_processor_count,
@@ -80,7 +90,10 @@ def main(record: bool = typer.Option(False, "--record", help="Replace the checke
     if record:
         fixture = {
             **metadata,
-            "commit": source_metadata(Path(chat.__file__))["commit"],
+            # Stable when the fixture and the source change are committed together.
+            "src_tree": subprocess.check_output(
+                ["git", "rev-parse", "HEAD:src"], cwd=Path(chat.__file__).parent, text=True
+            ).strip(),
             "prompt_ids": prompt,
             "hashes": {name: {} for name in arms},
         }

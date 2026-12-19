@@ -19,7 +19,7 @@ from transformers import (
 from typer.testing import CliRunner
 
 from mega_decode import cli, runtime
-from mega_decode.glimmer import chat, dflash, modelopt, ref, runner, serve
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, ref, runner, serve
 from mega_decode.glimmer.dflash import DFlash2Config
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.spec import greedy_host_loop
@@ -350,6 +350,10 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
         placed["cache"] = device
         return SimpleNamespace(k=SimpleNamespace(device=device))
 
+    def prepare_attention(weights, cache, chunk_size):
+        assert weights.embed.device == cache.k.device
+        placed["attention"] = cache.k.device
+
     def snapshot_download(repo, *, revision, **_):
         downloads.append((repo, revision))
         snapshot = tmp_path / "assistant-snapshot"
@@ -361,6 +365,7 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(ref, "load_weights", load_weights)
     monkeypatch.setattr(ref.Cache, "empty", empty)
+    monkeypatch.setattr(prefill, "prepare_attention", prepare_attention)
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(
         dflash,
@@ -382,7 +387,7 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)
     model = chat.load_chat_model(tmp_path, options, device=device)
     assert model.device == device
-    assert placed == {"weights": device, "packing": device, "cache": device}
+    assert placed == {"weights": device, "packing": device, "cache": device, "attention": device}
     assert downloads == [expected_assistant]
 
 

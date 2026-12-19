@@ -1,8 +1,10 @@
-"""Glimmer warm-up: no Triton compilation for a new prompt length afterwards, and no write
+"""Glimmer warm-up: no Triton or FA4 compilation for a new prompt length afterwards, and no write
 through a dynamic page it has not reserved."""
 
 import sys
 from dataclasses import replace
+from functools import cache
+from threading import get_ident
 
 import pytest
 import torch
@@ -17,6 +19,42 @@ from mega_decode.megakernel.paging import checked
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_layer import _nvfp4_matrix
+
+
+def test_fa4_loads_before_the_prefill_worker(checkpoint, monkeypatch, requires_blackwell):  # noqa: F811
+    device = current_device()
+    assert prefill.flash_attention(device) is not None
+    from flash_attn.cute.interface import _flash_attn_fwd
+
+    main = get_ident()
+    launches = set()
+    load = prefill._load_fa4.__wrapped__
+
+    @cache
+    def on_main(*args):
+        assert get_ident() == main, "FA4 imported on the prefill worker"
+        return load(*args)
+
+    class ColdCache(dict):
+        def __setitem__(self, key, value):
+            # Both a fresh compile and a disk load populate this cache.
+            assert get_ident() == main, "FA4 kernel prepared on the prefill worker"
+            super().__setitem__(key, value)
+
+        def __getitem__(self, key):
+            launches.add(get_ident())
+            return super().__getitem__(key)
+
+    monkeypatch.setattr(prefill, "_load_fa4", on_main)
+    kernels = ColdCache()
+    monkeypatch.setattr(_flash_attn_fwd.compile_cache, "cache", kernels)
+    # The tiny model does not have the production vocabulary head that opts in.
+    monkeypatch.setattr(chat.GlimmerChatModel, "independent_prefill", True)
+    options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)
+    model = chat.load_chat_model(checkpoint, options, device=device)
+    driver.prepare(driver.Chat(model), driver.GREEDY)
+    assert len(kernels) == 2
+    assert launches - {main}
 
 
 def test_prefill_reuses_warm_kernels(
@@ -59,10 +97,17 @@ def test_prefill_reuses_warm_kernels(
     assert triton_compiles["_w4a16"]
     misses = {fn: fn.cache_info().misses for fn, *_ in expected}
     triton_compiles.clear()
+    loaded = {}
+    if prefill.flash_attention(model.device) is not None:
+        from flash_attn.cute.interface import _flash_attn_fwd
+
+        loaded = _flash_attn_fwd.compile_cache.cache
+    warmed = set(loaded)
     for start, rows in ((0, 64), (0, 53), (53, 15), (68, 16), (84, 1)):
         model.prefill(list(range(rows)), start)
         assert not triton_compiles, (start, rows, triton_compiles)
         assert all(fn.cache_info().misses == count for fn, count in misses.items())
+        assert set(loaded) == warmed
 
 
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])

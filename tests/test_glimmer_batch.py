@@ -491,25 +491,24 @@ def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
     names = _graph_names(graph)
     assert sum("glimmer_layer_target" in name for name in names) == len(weights.layers)
 
-    def prefill(i: int, length: int, first_token: int) -> None:
+    def feed_slot(i: int, length: int, first_token: int) -> None:
         ids = list(range(first_token, first_token + length))
         last = batch.prefill(i, ids)
-        start = 0
-        for chunk in batch.tokens.new_tensor(ids).split(chat.CHUNK):
-            expected, _ = ref.forward_tokens(weights, solos[i].cache, chunk, start, last_only=True)
-            start += len(chunk)
-        torch.testing.assert_close(last, expected[0], rtol=0, atol=0)
+        expected = prefill.prompt(
+            weights, solos[i].cache, ids, 0, chunk_size=chat.CHUNK, taps=(), commit=None
+        )
+        torch.testing.assert_close(last, expected, rtol=0, atol=0)
         batch.tokens[i] = last.argmax()
         batch.positions[i] = length
         for cache in (batch.slots[i].k, batch.slots[i].v):
             cache[:, length:].fill_(torch.nan)
 
     for i, length in enumerate(lengths):
-        prefill(i, length, 11 * i + 1)
+        feed_slot(i, length, 11 * i + 1)
     for step in range(4):
         if step == 2:
             lengths[2] = 3
-            prefill(2, lengths[2], 101)
+            feed_slot(2, lengths[2], 101)
         graph.replay()
         expected = torch.stack(
             [
@@ -558,12 +557,16 @@ def test_mixed_dflash_at_gb10_grid_limit(
         last = batch.prefill(i, ids)
         cache = ref.Cache.empty(weights.config, capacity, device=device)
         targets.append(Target(weights, cache, steps, draft.taps))
-        tokens = batch.tokens.new_tensor(ids)
-        logits, taps = ref.forward_tokens(
-            weights, cache, tokens, 0, taps=draft.taps, last_only=True
+        logits = prefill.prompt(
+            weights,
+            cache,
+            ids,
+            0,
+            chunk_size=chat.CHUNK,
+            taps=draft.taps,
+            commit=prefill.context(draft.weights, draft.cache),
         )
-        torch.testing.assert_close(last, logits[0], rtol=0, atol=0)
-        draft.commit(taps, torch.arange(length, device=device))
+        torch.testing.assert_close(last, logits, rtol=0, atol=0)
         batch.positions[i] = length
         batch.tokens[i] = last.argmax()
 
@@ -1018,6 +1021,9 @@ def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv)
     # Which checkpoints may store NVFP4 is kv_format's test; this one tests the pages.
     monkeypatch.setattr(chat, "kv_format", lambda _, kv_cache: kv_cache)
     device = current_device()
+    if hardware(device).tcgen05:
+        # Do not let an unavailable FA4 installation hide a paged-KV regression.
+        assert prefill.flash_attention(device) is not None
     max_len = 2 * CHECKPOINT  # whole pages a row, of the target and of a 16-token drafter
     options = driver.ChatOptions("megakernel-spec", max_len=max_len, verify_tokens=16, kv_cache=kv)
     first_prompt, second_prompt = list(range(20, 60)), list(range(100, 130))
