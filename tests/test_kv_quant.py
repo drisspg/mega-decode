@@ -25,6 +25,7 @@ from mega_decode.megakernel.kv_quant import (
     nvfp4_kv_words16,
     prefetch_nvfp4_row,
     store_dequant_rows,
+    store_nvfp4_block,
 )
 
 THREADS = 128
@@ -182,7 +183,8 @@ def test_host_decode_matches_the_oracle():
 def block_kernel(lanes: cutlass.Constexpr, x: cute.Tensor, codes: cute.Tensor,
                  scales: cute.Tensor):  # fmt: skip
     """Thread t holds channels ``n p .. n p + n - 1`` (``n = 16 / lanes``, ``p = t % lanes``)
-    of block ``t // lanes`` and writes what ``nvfp4_kv_block`` returned to it."""
+    of block ``t // lanes`` and writes what ``nvfp4_kv_block`` returned to it: as words, or
+    with ``store_nvfp4_block`` into the byte planes of whole rows."""
     n = 16 // lanes
     total = x.shape[0] * lanes
     t = cute.arch.block_idx()[0] * THREADS + cute.arch.thread_idx()[0]
@@ -192,9 +194,13 @@ def block_kernel(lanes: cutlass.Constexpr, x: cute.Tensor, codes: cute.Tensor,
         v[k] = Float32(x[(first + k) // 16, (first + k) % 16])
     words, byte = nvfp4_kv_block(v, lanes)
     if t < total:
-        for j in cutlass.range_constexpr(2):
-            codes[t, j] = words[j]
-        scales[t] = byte
+        if cutlass.const_expr(scales.element_type == Uint8):
+            r, b = t // scales.shape[1], t % scales.shape[1]
+            store_nvfp4_block(codes[r, None], scales[r, None], 16 * b, words, byte)
+        else:
+            for j in cutlass.range_constexpr(2):
+                codes[t, j] = words[j]
+            scales[t] = byte
 
 
 @cute.jit
@@ -347,17 +353,20 @@ def test_tile_staging_matches_the_oracle(first, end):
 
 @pytest.mark.usefixtures("requires_sm100_or_sm121", "release_cuda_memory")
 def test_quantized_round_trip_on_the_device():
-    """Codes the device quantizer wrote decode on the device to the oracle's values."""
+    """``store_nvfp4_block`` stores the device quantizer's blocks as the oracle's bytes, which
+    decode on the device to the oracle's values."""
     x = blocks().cuda()
     x = torch.cat([x, x.new_zeros(-x.shape[0] % (HEADS * HEAD_DIM // 16), 16)])  # whole rows
-    codes = torch.empty(x.shape[0], 2, device="cuda", dtype=torch.int32)
-    scales = torch.empty(x.shape[0], device="cuda", dtype=torch.int32)
+    rows = x.numel() // (HEADS * HEAD_DIM)
+    codes = x.new_empty((rows, HEADS * HEAD_DIM // 2), dtype=torch.uint8)
+    scales = x.new_empty((rows, HEADS * HEAD_DIM // 16), dtype=torch.uint8)
     run(run_block, 1, (x, codes, scales))
-    codes = codes.view(torch.uint8).view(-1, HEADS * HEAD_DIM // 2)
-    scales = scales.to(torch.uint8).view(codes.shape[0], -1)
-    out = torch.empty(codes.shape[0], HEADS * HEAD_DIM // 2, device="cuda", dtype=torch.int32)
+    want_codes, want_scales = quantize(x.view(rows, -1))
+    assert torch.equal(codes, want_codes)
+    assert torch.equal(scales, want_scales)
+    out = torch.empty(rows, HEADS * HEAD_DIM // 2, device="cuda", dtype=torch.int32)
     run(run_decode, 16, (codes, scales, out))
-    expected = dequantize(*quantize(x.view(codes.shape[0], -1)))
+    expected = dequantize(want_codes, want_scales)
     torch.testing.assert_close(
         out.view(torch.bfloat16).cpu().view(torch.int16),
         expected.view(torch.int16),
