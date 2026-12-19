@@ -9,7 +9,7 @@ All eight run the non-matrix phases.
 While warp 0 hands results to the activation loader, warps 1..7 can prefetch weights.
 Warp 11 warms the instruction stream on selected CTAs, or streams NVFP4
 weights to the decode warps when the checkpoint needs W4A16 (target_sm100_quant).
-A W4 target on an NVFP4 cache, which has no warp 11, warms from warp 9 (load_activations).
+W4 targets warm the second binary of a stack from warp 9 (load_activations).
 """
 
 from dataclasses import dataclass
@@ -374,12 +374,12 @@ class TargetKernel(WarpSpecialized):
     @role(warps=9)
     @cute.jit
     def load_activations(self, p: Params, *, b: Producer):
-        # An NVFP4-KV kernel is a second binary among its stack's BF16-KV sliding layers, cold
-        # at each launch: the same code under another name costs a full-attention layer 6 us.
-        # A W4 target has no idle warp for ``warm``, so this one streams the text while it waits
-        # for the input norm (GB300 16-token step over 4K, 32K and 128K keys: 1.8%, 2.4% and
-        # 1.2% faster).
-        if cutlass.const_expr(self.warm is None and self.kv == NVFP4 and not self.checked):
+        # Full layers with a separate split or NVFP4-KV binary start cold after the
+        # sliding layers. Warp 11 loads W4 weights, so stream the text from this warp
+        # while it waits for the input norm.
+        if cutlass.const_expr(
+            self.warm is None and (self.full or self.kv == NVFP4) and not self.checked
+        ):
             rank = cute.arch.grid_dim()[0] - 1 - cute.arch.block_idx()[0]
             prefetch_code(rank, warps=1, stride=8, replicas=2, first_warp=False)
         for i in PROJECTIONS:

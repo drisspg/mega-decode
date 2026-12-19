@@ -28,6 +28,7 @@ from mega_decode.glimmer.target_sm100 import (
     split_wide,
 )
 from mega_decode.glimmer.target_sm100_quant import CODES, SCALES, W4OnlyTarget, W4Target
+from mega_decode.megakernel._prefetch_cubin import _TAB_PREFIX
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import quantize_nvfp4_kv
@@ -811,14 +812,18 @@ def test_nvfp4_kv_t16_target(recipe, full, oversized, monkeypatch):
 
 
 @pytest.mark.usefixtures("requires_b200")
-@pytest.mark.parametrize("full", [False, True])
-def test_nvfp4_kv_w4_target_streams_its_text(full, gpu_hardware, tmp_path, monkeypatch):
-    """A W4 target has no warp for ``warm``, yet its NVFP4-KV kernel is a second binary in the
-    stack: the object it ships relocates a prefetch table to the extent of its own text."""
+@pytest.mark.parametrize("kv, full", [(NVFP4, False), (NVFP4, True), (BF16, True), (BF16, False)])
+def test_w4_target_streams_only_its_second_binary(kv, full, gpu_hardware, tmp_path, monkeypatch):
+    """The second W4 binary relocates a prefetch table to the extent of its own text."""
     monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
     # Norm epsilons no other test compiles, so this build is not already in memory.
     recipe = (4,) * 5 + (5,) * 3
-    op = W4OnlyTarget(3e-6, 3e-6, 1.0, packing=recipe, full=full, kv=NVFP4, alias_check="strict")
+    op = W4OnlyTarget(3e-6, 3e-6, 1.0, packing=recipe, full=full, kv=kv, alias_check="strict")
     compile_layer(op, gpu_hardware.gpu_arch)
     (obj,) = tmp_path.rglob("*.o")
-    _check_prefetch_images(_embedded_cubin(obj.read_bytes()))
+    cubin = _embedded_cubin(obj.read_bytes())
+    if kv == BF16 and not full:
+        symbols = cubin.get_section_by_name(".symtab").iter_symbols()
+        assert not any(symbol.name.startswith(_TAB_PREFIX) for symbol in symbols)
+    else:
+        _check_prefetch_images(cubin)
