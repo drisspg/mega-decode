@@ -129,15 +129,17 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 --kv-cache nvfp4 s
 - **Kernels:** The format is a compile-time choice: the portable, batched and B200 target kernels each have a `_kvnvfp4` variant that quantizes the BF16 row it would have stored and decodes cached rows in registers. The BF16 kernels' PTX is unchanged. Attention over an NVFP4 cache is bitwise equal to the BF16 kernel run on the decoded cache; replies can still differ from a BF16 cache, which holds unquantized rows. Prefill dequantizes one layer's prefix at a time into a BF16 workspace.
 - **Serving:** Batch slots use the solo cache's format, and [`--paged-kv`](../usage.md#streaming-http-server) pages code and scale planes like BF16 rows. A shared 8,192-token checkpoint shares only the BF16 layers' pages; the NVFP4 planes are copied.
 
-**Speed (GB300):** the target's 16-token verification pass on the real NVFP4 checkpoint over a random synthetic history, as CUDA-graph replays with BF16 and NVFP4 interleaved in one run (median of 6 rounds of 10 replays). Lower is better.
+**Speed (GB300, SM103, 152 SMs):** the target's 16-token verification pass on the real NVFP4 checkpoint over a random synthetic history. BF16 and NVFP4 caches replay as CUDA graphs interleaved in one process: median of 30 alternating rounds of 20 replays. "Context" counts the cached keys including the block, so the 4,096 row's block starts at 4,080 and runs unsplit, while the other two start past 4,096 and run the [split stack](#meta-nvfp4-checkpoint). Lower is better.
 
 | Context | Pass, BF16 → NVFP4 (ms) | Change | One full-attention layer, BF16 → NVFP4 (µs) |
 | --- | --- | --- | --- |
-| 4,096 (unsplit) | 5.40 → 5.52 | +2.1% | 115 → 120 |
-| 32,768 (split) | 6.45 → 6.42 | −0.4% | 186 → 184 |
-| 131,072 (split) | 9.61 → 9.52 | −0.9% | 430 → 424 |
+| 4,096 (unsplit) | 5.37 → 5.38 | +0.0% | 115 → 112 |
+| 32,768 (split) | 6.44 → 6.25 | −3.0% | 185 → 171 |
+| 131,072 (split) | 9.63 → 9.37 | −2.6% | 429 → 412† |
 
-**Quality:** the real NVFP4 checkpoint teacher-forced on this repository's text for 129 steps through the one-token decode kernels, comparing next-token distributions of a BF16 and an NVFP4 cache holding the same prompt. This is one document per length, not a benchmark suite.
+Source: the change that became `7d8f877`, which makes the W4 kernels of an NVFP4 cache prefetch their own instructions at entry, measured in a build whose kernels match that commit apart from their names. Only passes with no other process on the GPU are used. † was profiled after another user's job had started there. Two reruns of `7d8f877` itself shared the GPU with that job, which doubled the pass times, so they confirm only the per-layer device times: 115–116 → 112, 186 → 173–174 and 430–431 → 416 µs. Before the change, NVFP4 took 5.48 ms at 4,096 (+1.9%). The harness is not in the repository.
+
+**Quality:** the real NVFP4 checkpoint teacher-forced on this repository's text for 129 steps through the one-token decode kernels, comparing next-token distributions of a BF16 and an NVFP4 cache holding the same prompt. This is one document per length, not a benchmark suite. It was measured on a GB300 on the NVFP4 KV change before it merged in `26b7fd3`, with a script that is not in the repository, and has not been repeated since.
 
 | Prompt tokens | Mean KL (max) | Same top token | Mean NLL, BF16 → NVFP4 |
 | --- | --- | --- | --- |
@@ -177,9 +179,45 @@ uv run --locked python -m mega_decode.glimmer.bench
 
 The [benchmark](../../src/mega_decode/glimmer/bench.py) loads the BF16 checkpoints on a B200-class GPU and times one batch-1 greedy step with 16-token verification (draft, verify, accept, and cache updates) as a CUDA-graph replay at each prefix: its 159-token rendered prompt, then by default 2,048, 8,192 and 16,384 tokens of it repeated. It prefills each prefix, checks the committed tokens against a host loop, and prints the median step time in ms over 8 rounds of 7 replays. `--context N` (repeatable) replaces the repeated prefixes, and `--rounds`, `--iters` and `--seed` set the timing rounds, replays per round and seed; run it on an idle, reserved GPU.
 
-It also prints a "useful BF16 TB/s" figure: matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the step time. This is not a DRAM counter, a per-token rate, or a performance guarantee. The December 2026 B200 result of **about 83% of the nominal 8 TB/s** was for the previous BF16 release, not Glimmer 1.5.
+It also prints a "useful BF16 TB/s" figure: matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the step time. This is not a DRAM counter, a per-token rate, or a performance guarantee. No result of this benchmark is recorded for Glimmer 1.5.
 
-No B200 or GB200 step time exists for Glimmer 1.5. The GB300 measurements below time parts of a step, each in isolation, and do not add up to a step time or a tokens-per-second rate.
+Every number below is from a GB300 (SM103, compiled for `sm_103a`, 152 SMs) and names the revision it was measured at. The harnesses are not in the repository, so each caption gives the method. What does not exist:
+
+- **Other hardware:** no B200, GB200 or GB10 has run this code ([hardware coverage](#hardware-coverage)).
+- **A batched fixed-grid `tcgen05` target at `3eda285`:** batch slots used the portable `mma.sync` target rather than the solo fixed-grid `tcgen05` schedule. At the two measured prefixes, one four-slot NVFP4 step took 4.3 to 4.6 times as long as one solo step (below).
+- **Optimised prefill:** prompts go through the chunked PyTorch path, and NVFP4 prefill takes about twice as long as BF16 ([prefill timings](#prefill-timings)).
+- **Tokens per second:** every server run of the final code was either a short `tools.verify real` conversation or shared its GPU with other jobs, so no rate is quoted.
+
+### Whole step
+
+One speculative step with 16-token verification on the real pinned checkpoints, BF16 KV cache, at `3eda285`. Each configuration is one CUDA graph that resets its token and position, so every replay does the same work from a fixed prefilled prefix: median of 120 replays (6 rounds of 20, graph order rotated each round), timed with CUDA events and so excluding host launch latency. Prefix is the number of cached tokens in the solo history or the longest batch slot; successive slots have three fewer cached tokens. Stages are separate graphs of the calls the step makes. Drafter head and selector time is proposal time minus denoising time. Target head time includes embedding and normalization: target time minus layer time and, for batches, minus commit time. These differences use the respective graph medians. Launches are the kernels of one profiled replay. At each solo prefix the replayed step committed the tokens of an eager draft and target argmax. Times in µs, greedy.
+
+| Configuration | Prefix | Step | Drafter: 5 layers, head and selector | Target: 52 layers, head | Commit | Kernel launches |
+| --- | --- | --- | --- | --- | --- | --- |
+| NVFP4 pair, solo | 64 | 5,397 | 712, 165 | 4,257, 153 | 88 | 73 |
+| NVFP4 pair, solo | 2,048 | 6,278 | 772, 165 | 5,089, 135 | 88 | 73 |
+| BF16 pair, solo | 64 | 9,347 | 1,080, 481 | 7,265, 395 | 108 | 90 |
+| BF16 pair, solo | 2,048 | 10,341 | 1,138, 488 | 8,187, 406 | 108 | 90 |
+| NVFP4 pair, 4 batch slots | 64 | 25,092 | 919, 242 | 23,145, 519 | 228 | 109 |
+| NVFP4 pair, 4 batch slots | 2,048 | 27,152 | 1,166, 236 | 24,941, 522 | 225 | 109 |
+
+- **Sampling** adds about 0.2 ms: 5,620 and 6,480 µs for the solo NVFP4 pair (100 launches), 9,537 and 10,530 µs for BF16 (115), 25,309 and 27,389 µs for four slots (127).
+- **Shared GPUs:** other processes held memory on both GPUs during these runs. The six round medians of each step above differ by at most 0.8%. Left out because theirs differed by 29% to 170%: the NVFP4 KV cache step at `be5c0a3` and the BF16 width-8 batch at `3eda285`.
+- **BF16 batches** need a width below 16. One run at `f4bd506`, before the commit kernels were retuned, measured a four-slot width-8 step at 16,799 µs after a 2,048-token prefix (round medians within 0.2%; the 64-token case spread by 19% and is left out).
+- **Before the portable W4A4 layer was fixed** (`5ec366b`), the four-slot NVFP4 step took 209.1 and 211.6 ms at `4fbd0fe`, measured the same way on a reserved GPU.
+
+### Portable and batched target layer
+
+At `5ec366b`, the row-major [layer kernel](../../src/mega_decode/glimmer/layer.py) ran the NVFP4 target at verification widths below 16, on GPUs without the fixed grid, and for every batch. Until that commit it quantized each W4A4 projection's input again for every output tile; it now quantizes each shared input once. One layer of the pinned NVFP4 checkpoint (layer 0, seeded synthetic K/V, 64 cached tokens in the first history, three fewer in each successive slot) as a CUDA graph, median of seven alternating rounds of 21 launches, in µs. "W4A16" runs the same packed weights without activation quantization, and "BF16" the same weights expanded to BF16.
+
+| Rows | Before | After | W4A16 | BF16 |
+| --- | --- | --- | --- | --- |
+| 8, solo | 460 | 152 | 145 | 188 |
+| 16, solo (portable forced) | 851 | 187 | 181 | 210 |
+| 32, batch | 1,852 | 253 | 280 | 261 |
+| 64, batch | 3,905 | 423 | 458 | 411 |
+
+Another user's GPU context was resident during this run; its medians agreed with earlier runs on an idle GPU. Outputs, feature taps and K/V were bitwise identical before and after on real weights.
 
 ### Drafter layer timings
 
@@ -189,10 +227,12 @@ All five denoising layers on a GB300 with the pinned assistants, a prefix prefil
 | --- | --- | --- |
 | BF16, solo | 1,069 / 1,564 | 1,130 / 1,818 |
 | BF16, 4 batch slots | 1,133 / 1,611 | 1,415 / 1,867 |
-| NVFP4, solo | 756 / 1,443 | 813 / 1,688 |
-| NVFP4, 4 batch slots | 922 / 2,390 | 1,163 / 2,532 |
+| NVFP4, solo | 709 / 1,569 | 767 / 1,700 |
+| NVFP4, 4 batch slots | 883 / 2,507 | 1,127 / 2,640 |
 
-The portable kernel, forced on the same GB300 (not a measurement of a GB10 or a smaller SM100 GPU): solo BF16 1,392 / 1,566 and 1,540 / 1,817; solo NVFP4 1,423 / 1,447 and 1,517 / 1,698; four BF16 slots 2,520 / 1,738 and 3,237 / 1,870, which is why portable batches keep the PyTorch path.
+Both sets were measured on the drafter kernels before they merged in `8598473`. The NVFP4 rows are of the final `W4DraftKernel`, on a shared machine (load average 40 to 60); a second run on another GPU agreed within 1.3%. The [whole-step](#whole-step) drafter column, which adds the embedding and final norm, agrees with the three rows it covers.
+
+The portable kernel, forced on the same GB300 (not a measurement of a GB10 or a smaller SM100 GPU), from the same BF16 run and an earlier NVFP4 one: solo BF16 1,392 / 1,566 and 1,540 / 1,817; solo NVFP4 1,423 / 1,447 and 1,517 / 1,698; four BF16 slots 2,520 / 1,738 and 3,237 / 1,870, which is why portable batches keep the PyTorch path.
 
 ### Drafter head and commit timings
 
@@ -203,14 +243,18 @@ GB300, synthetic inputs at the checkpoint's shapes, CUDA-graph replay medians in
 | Top-16 NVFP4 head, 15 rows per history | 121 | 208 |
 | Head and greedy selector | 154 | 235 |
 | Head and sampling selector | 169 | 247 |
-| Commit of a 16-row block, BF16 assistant (context projection, K/V) | 118 (71, 46) | 314 (206, 107) |
-| Commit of a 16-row block, NVFP4 assistant (context projection, K/V) | 121 (73, 47) | 292 (183, 114) |
+| `CommitContext`, 16 rows per history, BF16 assistant | 73 | 191 |
+| `CommitContext`, 16 rows per history, NVFP4 assistant | 59 | 158 |
+| `CommitKV`, 16 rows per history, BF16 assistant‡ | 35 | 76 |
+| `CommitKV`, 16 rows per history, NVFP4 assistant‡ | 30 | 63 |
 
-Head rows are medians of five alternating rounds. Commit rows are per commit, from medians of 100 replays of eight commits; the two launches were also timed alone (in parentheses).
+- **Head rows:** medians of five alternating rounds, measured on the selector and batched-head change before it merged in `4fbd0fe`. The [whole-step](#whole-step) head and selector on real checkpoints agrees: 165 µs solo, 236 to 242 µs for four slots.
+- **Commit rows:** at `edf1cf5`, after the context projection's work items were bounded and each K/V head was split over a cluster of CTAs. Median of six alternating rounds of ten timed replays, four calls per replay, on reused buffers. The `CommitContext` runs had the GPU to themselves.
+- **‡** Another user's process ran on the GPU for every `CommitKV` timing, so read these as an interleaved comparison with the kernel they replaced (48 and 110 µs BF16, 53 and 120 µs NVFP4), not as absolute latencies. The cluster split is used on a B200-class GPU with the 30B assistant's shapes for up to 32 rows in total, or four or more slots with up to 64; other cases keep one CTA per slot and head.
 
 ### Prefill timings
 
-GB300, real pinned checkpoints and assistants, BF16 KV cache, 131,072-token cache, 2,048-token chunks: one prompt repeated or truncated to each length and prefilled from an empty cache. Median synchronized wall time of three sweeps after a warm-up at that length, including the token upload, every assistant context commit, the last logits and a greedy first token; excluding startup, tokenization and decode. These predate the warm-up change that made the NVFP4 projection kernels' row count a runtime value.
+GB300, real pinned checkpoints and assistants, BF16 KV cache, 131,072-token cache, 2,048-token chunks: one prompt repeated or truncated to each length and prefilled from an empty cache. Median synchronized wall time of three sweeps after a warm-up at that length, including the token upload, every assistant context commit, the last logits and a greedy first token; excluding startup, tokenization and decode. Measured at `afd747a`, before the warm-up change in `4fbd0fe` made the NVFP4 projection kernels' row count a runtime value. An interleaved comparison of that change (ten rounds) put NVFP4 at 89 ms for 512 tokens, 284 ms for 2,048 and 1,157 ms for 8,192, with BF16 unchanged.
 
 | Prompt tokens | NVFP4 (ms) | NVFP4 (tokens/s) | BF16 (ms) | BF16 (tokens/s) |
 | --- | --- | --- | --- | --- |
@@ -224,7 +268,7 @@ NVFP4 prefill is slower than BF16 because its PyTorch-path projections expand th
 
 ### Warm-up timings
 
-GB300, real pinned checkpoints, 16-token verification, greedy, `--reasoning-effort low`, BF16 KV cache, recorded HTTP requests replayed against a new server process, in seconds. Warm-up is the server's prefill and decode warm-up, excluding checkpoint loading and Warpdrive compilation. The request columns are the prompt processing time the server reports for the first request and for the resumed turn that follows it.
+GB300, real pinned checkpoints, 16-token verification, greedy, `--reasoning-effort low`, BF16 KV cache, recorded HTTP requests replayed against a new server process, in seconds. Warm-up is the server's prefill and decode warm-up, excluding checkpoint loading and Warpdrive compilation. The request columns are the prompt processing time the server reports for the first request and for the resumed turn that follows it. Measured on the warm-up change before it merged in `4fbd0fe`, by replaying the requests of a `tools.verify real` conversation; each row with a cold driver cache is a single run with an empty `CUDA_CACHE_PATH` and `TRITON_CACHE_DIR`.
 
 | Checkpoint, disk caches | Warm-up | First request, 1,974 prompt tokens | Resumed turn, 15 new tokens |
 | --- | --- | --- | --- |

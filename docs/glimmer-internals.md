@@ -12,7 +12,7 @@ Run the [inspector](../examples/inspect_glimmer_layer.py) from the repo root on 
 timeout -k 5s 20m uv run --locked python -m examples.inspect_glimmer_layer glimmer-traces --capture
 ```
 
-Each IKET capture checks its output, cache, and scratch against its own unmarked run. For speed comparisons, use the unmarked graph timings (input restore plus layer), which alternate which schedule runs first each round: on a GB300 (SM103, 152 SMs) they are 207 µs for the row-major layer on 136 CTAs and 148 µs for the packed layer on 148 CTAs (median of six rounds' medians of 41 replays). Waits overlap across warps and instrumentation changes timing, so do not sum waits as savings.
+Each IKET capture checks its output, cache, and scratch against its own unmarked run. For speed comparisons, use the unmarked graph timings (input restore plus layer), which alternate which schedule runs first each round: on a GB300 (SM103, 152 SMs) they are 207 µs for the row-major layer on 136 CTAs and 148 µs for the packed layer on 148 CTAs (median of six rounds' medians of 41 replays, from `python -m examples.trace_glimmer_layer --output-dir DIR --mode bench` at `1d4c532`). Waits overlap across warps and instrumentation changes timing, so do not sum waits as savings.
 
 ## Exploring `waits.html`
 
