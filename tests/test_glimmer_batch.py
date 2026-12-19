@@ -495,7 +495,14 @@ def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
         ids = list(range(first_token, first_token + length))
         last = batch.prefill(i, ids)
         expected = prefill.prompt(
-            weights, solos[i].cache, ids, 0, chunk_size=chat.CHUNK, taps=(), commit=None
+            weights,
+            solos[i].cache,
+            ids,
+            0,
+            chunk_size=chat.CHUNK,
+            taps=(),
+            commit=None,
+            projections=batch.projections,
         )
         torch.testing.assert_close(last, expected, rtol=0, atol=0)
         batch.tokens[i] = last.argmax()
@@ -565,6 +572,7 @@ def test_mixed_dflash_at_gb10_grid_limit(
             chunk_size=chat.CHUNK,
             taps=draft.taps,
             commit=prefill.context(draft.weights, draft.cache),
+            projections=batch.projections,
         )
         torch.testing.assert_close(last, logits, rtol=0, atol=0)
         batch.positions[i] = length
@@ -692,6 +700,7 @@ def test_paired_dflash_replay(tmp_path, monkeypatch, checkpoint, quantized_draft
             chunk_size=chat.CHUNK,
             taps=source.taps,
             commit=prefill.context(solo_drafts[i].weights, solo_drafts[i].cache),
+            projections=batch.projections,
         )
         torch.testing.assert_close(last, expected, rtol=0, atol=0)
         lengths[i] = start + len(ids)

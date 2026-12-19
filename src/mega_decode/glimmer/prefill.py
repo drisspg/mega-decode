@@ -116,8 +116,7 @@ def for_chunk(
 ) -> ref.Kernels:
     """Bind the same device offsets to every attention layer in this chunk."""
     kernels = KERNELS
-    # Preserve the distinct rounding of NVFP4.linear's small tile for short resumes.
-    if projections is not None and rows > 16:
+    if projections is not None:
         projections.live.fill_(rows)
         kernels = replace(kernels, linear=projections.linear)
     varlen = flash_attention(device)

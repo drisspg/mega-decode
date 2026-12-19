@@ -320,7 +320,7 @@ Across 24 paired prompts (eight each of chat, code and long documents; 169–31,
 
 Solo chat and batch slots select target attention and shared target/DFlash context projections in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py); [`ref.py`](../../src/mega_decode/glimmer/ref.py) stays the oracle. On SM100 and SM103, [Warpdrive GEMM](../../src/mega_decode/glimmer/prefill_gemm.py) streams the Meta NVFP4 checkpoint's packed codes and block scales into BF16 tensor memory. The MLP quantizes the live activations before the GEMM. The dot product accumulates in FP32 in ascending K16 order, applies the tensor scales, then rounds to BF16.
 
-The grid covers 2,048 rows for both solo and batched prefill, even when a slot feeds fewer tokens. A device count stops empty tiles, clips activation loads and narrows the last MMA to a multiple of eight rows; stores never reach padding. The eager loop still selects the original small tile for chunks of at most 16 rows to preserve its rounding. GB10 keeps its original path. A mixed checkpoint uses the original path for each unsupported projection, including FP8.
+The grid covers 2,048 rows for both solo and batched prefill, even when a slot feeds fewer tokens. A device count stops empty tiles, clips activation loads and narrows the last MMA to a multiple of eight rows; stores never reach padding. Every chunk length, down to one token, uses this kernel, so a row's projection bits do not depend on how many rows share its chunk. GB10 keeps its original path. A mixed checkpoint uses the original path for each unsupported projection, including FP8.
 
 Run from the repo root on one reserved 152-SM GB300, with the pinned targets and assistants in the Hugging Face cache:
 

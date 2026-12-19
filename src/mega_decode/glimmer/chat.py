@@ -284,7 +284,8 @@ class GlimmerChatModel:
     def warm_prefill(self) -> torch.Tensor:
         chunk = min(self.prefill_chunk, self.max_len)
         # Resume past the sliding window when possible. Short suffixes also select
-        # small-index BF16 embedding and the small NVFP4 projection tile.
+        # small-index BF16 embedding and, without Warpdrive projections, the small
+        # NVFP4 projection tile.
         short = min(15, self.max_len - 2)
         start = min(chunk, self.max_len - short - 1)
         pool = current_pool.get()

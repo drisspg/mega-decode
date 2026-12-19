@@ -94,7 +94,8 @@ def test_prefill_reuses_warm_kernels(
     observed = record_compiles(*(sys.modules[fn.__module__] for fn, *_ in calls))
     model.warm_prefill()
     assert observed == expected
-    assert triton_compiles["_w4a16"]
+    # This fixture has a BF16 vocabulary head. Only the fallback needs Triton.
+    assert bool(triton_compiles["_w4a16"]) == (projections is None)
     misses = {fn: fn.cache_info().misses for fn, *_ in expected}
     triton_compiles.clear()
     loaded = {}

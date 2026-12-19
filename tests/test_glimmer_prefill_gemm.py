@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from mega_decode.glimmer import modelopt, prefill_gemm
+from mega_decode.glimmer import chat, modelopt, prefill, prefill_gemm
 from mega_decode.megakernel.device import capture_graph, current_device, hardware
 
 from .test_glimmer_layer import _nvfp4_matrix
@@ -49,12 +49,12 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act):
         return projections.linear(x, weight)
 
     graph, out = capture_graph(device, project, project)
-    for count in (1, 17, 1024):
+    for count in (1, 15, 16, 17, 1024):
         live.fill_(count)
         short = projections.linear(x[:count], weight)
         assert torch.equal(short.view(torch.int16), reference[:count])
     assert calls == observed
-    for count in (capacity, 0, 1, 16, 17, 64, 257, 1025, 1217, 2047):
+    for count in (capacity, 0, 1, 15, 16, 17, 64, 257, 1025, 1217, 2047):
         live.fill_(count)
         out.fill_(torch.nan)
         for _ in range(10):
@@ -73,6 +73,25 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act):
         graph.replay()
         assert torch.equal(out[count - 1].view(torch.int16), reference[0])
         x[count - 1].fill_(-torch.inf)
+
+
+def test_short_resumes_use_full_chunk_rounding(seed_torch):
+    device = current_device()
+    weight = _nvfp4_matrix(4096, 6656, device=device)
+    live = torch.empty(1, dtype=torch.int32, device=device)
+    projections = prefill_gemm.Projections([weight], live)
+    x = torch.randn((chat.CHUNK, 6656), dtype=torch.bfloat16, device=device)
+
+    def project(rows):
+        kernels = prefill.for_chunk(projections, device, 0, rows, chat.CHUNK)
+        return kernels.linear(x[:rows], weight)
+
+    full = project(chat.CHUNK)
+    precise = (x[:17].double() @ weight.block_values().double().T) * weight.weight_scale_2.double()
+    for rows in (1, 15, 16, 17):
+        short = project(rows)
+        assert torch.equal(short.view(torch.int16), full[:rows].view(torch.int16))
+        assert_projection_accuracy(short, precise[:rows])
 
 
 @pytest.mark.parametrize("input_scale", [1.0, 0.017, 0.043])
