@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from mega_decode.glimmer import commit_kv, modelopt, ref
-from mega_decode.glimmer.commit_kv import CommitKV
+from mega_decode.glimmer.commit_kv import CommitKV, CommitKVKernel
 from mega_decode.glimmer.dflash import (
     DFlash2Config,
     _rms_norm,
@@ -83,23 +83,35 @@ def test_commit_kv_long_context(single_head):
 @pytest.mark.usefixtures("requires_cuda", "fp32_bf16_matmul_reductions")
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize(
-    "h,heads,layers,tokens,sequences",
+    "h,heads,layers,tokens,sequences,stripes",
     [
-        (256, 2, 2, 16, None),  # Exactly one 128-byte box per packed weight row.
-        (512, 2, 1, 2, None),
-        (512, 2, 5, 7, None),
-        (512, 2, 5, 7, 3),
-        (6656, 8, 5, 16, None),
-        (6656, 8, 5, 9, 2),
-        (6656, 8, 5, 16, 3),  # One per-slot wave on B200.
-        (6656, 8, 5, 9, 4),  # W4 multicast with a partial final row block.
-        (6656, 8, 5, 16, 4),
-        (6656, 8, 5, 9, 9),
+        (256, 2, 2, 16, None, None),  # Exactly one 128-byte box per packed weight row.
+        (512, 2, 1, 2, None, None),
+        (512, 2, 5, 7, None, None),
+        (512, 2, 5, 7, 3, None),
+        (6656, 8, 5, 16, None, None),
+        # Four CTAs a head, no W4 pairing: each takes its own tiles and block scales.
+        (6656, 8, 5, 16, None, 4),
+        (6656, 8, 5, 9, 2, None),
+        (6656, 8, 5, 16, 3, None),  # One per-slot wave on B200.
+        (6656, 8, 5, 9, 4, None),  # W4 multicast with a partial final row block.
+        (6656, 8, 5, 16, 4, None),
+        (6656, 8, 5, 9, 9, None),
     ],
 )
 @torch.no_grad()
-def test_commit_kv_replay(quantized, h, heads, layers, tokens, sequences):
+def test_commit_kv_replay(
+    request, monkeypatch, quantized, h, heads, layers, tokens, sequences, stripes
+):
     torch.manual_seed(14)
+    if stripes is not None:
+        request.getfixturevalue("requires_b200")  # The only grid that splits heads.
+        build = CommitKVKernel.get_or_build
+        monkeypatch.setattr(
+            CommitKVKernel,
+            "get_or_build",
+            lambda *args, **kw: build(*args, **kw | {"stripes": stripes}),
+        )
     config = DFlash2Config(
         hidden_size=h,
         intermediate_size=256,

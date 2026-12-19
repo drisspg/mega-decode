@@ -231,7 +231,7 @@ class CommitKVKernel(WarpSpecialized):
             else:
                 for q in cutlass.range(self.tiles, unroll=1):
                     w = layer_quant.quant_tile(
-                        w, x, buf, q, self.groups, params, self.factor, db, self.sync, me
+                        w, x, buf, first + q, self.groups, params, self.factor, db, self.sync, me
                     )
         if cutlass.const_expr(self.cluster.size == 1):
             self.sync.sync()
