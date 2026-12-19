@@ -14,6 +14,7 @@ from mega_decode.glimmer import (
     mlp,
     modelopt,
     packing,
+    prefill_gemm,
     ref,
 )
 from mega_decode.glimmer.batch import DecodeBatch
@@ -214,13 +215,19 @@ def nvfp4_batch(tmp_path) -> DecodeBatch:
 def test_batch_inventory_covers_greedy_and_sampled_steps(nvfp4_batch, record_compiles):
     batch = nvfp4_batch
     inventory = set(batch.kernels())
-    calls = record_compiles(layer, head_sm100, draft_selector, mlp, commit_kv)
+    prefill = set(batch.projections.kernels())
+    calls = record_compiles(layer, head_sm100, draft_selector, mlp, commit_kv, prefill_gemm)
+    batch.prefill(0, list(range(17)))
+    assert calls == prefill
+    assert prefill <= inventory
+    calls.clear()
+
     logits, _, _ = batch._verify(GREEDY)
     committed = batch.step(GREEDY)
     assert torch.equal(committed[:, 1:], logits.argmax(-1))
     assert any(isinstance(op, head_sm100.WinnerKernel) for _, op, *_ in calls)
     batch.step(Sampling(0.7))
-    assert calls == inventory
+    assert calls == inventory - prefill
 
 
 @on_b200
