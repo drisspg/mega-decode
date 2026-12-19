@@ -225,10 +225,14 @@ def test_batch_inventory_covers_greedy_and_sampled_steps(nvfp4_batch, record_com
 
 @on_b200
 @torch.no_grad()
-def test_fused_greedy_step_matches_logits_per_slot(nvfp4_batch):
+def test_fused_greedy_step_matches_logits_per_slot(nvfp4_batch, monkeypatch):
     batch = nvfp4_batch
     anchors = batch.tokens.new_tensor([13, 37, 153])
     starts = batch.positions.new_tensor([2, 19, 41])
+    cuts = anchors.new_tensor([0, 2, 15])
+    drafts = anchors.new_zeros((3, 15))
+    monkeypatch.setattr(batch.drafter, "propose", lambda *_: (drafts, None))
+    batch.capture(GREEDY)
     for i in range(3):
         for plane in batch.session_tensors(i, 64):
             plane.normal_()
@@ -236,7 +240,14 @@ def test_fused_greedy_step_matches_logits_per_slot(nvfp4_batch):
     # committed prefixes are disjoint from those writes and stay unchanged.
     batch.tokens.copy_(anchors)
     batch.positions.copy_(starts)
-    expected, _ = batch.accept(*batch._verify(GREEDY), GREEDY)
+    # Plant each causal winner in turn, forcing a mismatch at a different row per slot.
+    # Random proposals would let all three reject immediately even if swapped.
+    for j in range(drafts.shape[1]):
+        logits, _, _ = batch._verify(GREEDY)
+        winner = logits[:, j].argmax(-1)
+        drafts[:, j] = (winner + (cuts == j)) % logits.shape[-1]
+    expected, accepted = batch.accept(*batch._verify(GREEDY), GREEDY)
+    assert torch.equal(accepted, cuts)
     tokens, positions = batch.tokens.clone(), batch.positions.clone()
     assert len(set(tokens.tolist())) == len(anchors)
     batch.tokens.copy_(anchors)
