@@ -44,12 +44,12 @@ At the default width a step drafts 15 tokens after the current one, verifies the
 | Draft: 5 denoising layers | One cooperative launch per layer | [Chosen per device and batch](#drafter-layers); otherwise PyTorch and Triton |
 | Draft: head | On the fused route, one top-16 launch and one cooperative selector launch | [Chosen per device and `lm_head` format](#drafter-head) |
 | Target: 52 layers | One cooperative launch per layer | [Packed, mixed or portable layer](#bf16-decode-vs-prefill) |
-| Target: head | Final RMSNorm, then the vocabulary projection | For solo verification at width 16 on a B200-class GPU, [`VocabHead`](../../src/mega_decode/glimmer/head_sm100.py) for an NVFP4 `lm_head`; otherwise the Triton NVFP4 projection for an NVFP4 `lm_head` and a PyTorch projection for a BF16 one |
+| Target: head | Final RMSNorm, then the vocabulary projection | At width 16 on a B200-class GPU (solo or up to four slots), [`VocabHead`](../../src/mega_decode/glimmer/head_sm100.py) for an NVFP4 `lm_head`; otherwise the Triton NVFP4 projection for an NVFP4 `lm_head` and a PyTorch projection for a BF16 one |
 | Commit | Two launches for the whole block | [`CommitContext`](../../src/mega_decode/glimmer/mlp.py) projects the tapped target features and normalizes them; [`CommitKV`](../../src/mega_decode/glimmer/commit_kv.py) writes K and V of all five assistant layers (and of every batch slot) |
 
 A CUDA graph replays the whole step. For solo greedy decode at width 16 with the pinned checkpoints on a B200-class GPU, [the draft entry](../../src/mega_decode/glimmer/block.py) embeds the anchor and masks and writes the block positions in one launch. The target entry embeds the anchor and drafts and applies input RMSNorm in one launch. The draft has **no** separate input RMSNorm. Each head still takes a separately normalized input.
 
-The greedy target uses a lookup table for the four BF16 softcap roundings. The NVFP4 head writes partial winners directly; a BF16 projection takes one extra launch to produce them. [One CTA](../../src/mega_decode/glimmer/head_sm100.py) merges the winners, accepts the matching prefix and advances the token and position. No Inductor graphs are needed for this step. Sampling still uses full target logits and draws noise.
+The solo greedy target uses a lookup table for the four BF16 softcap roundings. The NVFP4 head writes partial winners directly; a BF16 projection takes one extra launch to produce them. [One CTA](../../src/mega_decode/glimmer/head_sm100.py) merges the winners, accepts the matching prefix and advances the token and position. The batched NVFP4 head shares the projection across slots, then launches the same winner CTA once per slot. No Inductor graphs are needed for this step. Sampling still uses full target logits and draws noise.
 
 This gives 67 launches for solo NVFP4 greedy decode: 52 target layers, 5 drafter layers, 2 heads, the selector, 2 commit kernels, 2 entries, 2 final norms and the winner reduction. The [GB300 step benchmark](#step-benchmark) predates this fusion: a profiled replay then launched 73 kernels when greedy and 100 when sampling.
 
@@ -97,6 +97,16 @@ The fixed target first requests 148 CTAs and can retry with 136 if the driver re
 
 To inspect the row-major and packed layer schedules with Warpdrive IKET traces, see [Inside a Glimmer layer](../glimmer-internals.md).
 
+### Batched verification
+
+```bash
+uv run --locked mega-decode --model glimmer --backend megakernel-spec serve --batch-size 4 --verify-tokens 16
+```
+
+On B200-class GPUs, packed BF16 and Meta NVFP4 targets verify one to four independent 16-token blocks in one cooperative launch per layer. Each weight tile feeds 16, 32, 48 or 64 rows. Each slot has its own position, causal mask and cache. The 2,048-token sliding window includes the query itself. Full attention uses the solo verifier's 17-way split from 4,096 committed tokens **per slot**. A short history keeps its unsplit reduction even if a peer is long. One graph handles every mix of lengths.
+
+Other verification widths, smaller GPUs and larger NVFP4 batches use the row-major schedule. Packed BF16 cannot use that schedule; choose `--verify-tokens 8` to load row-major weights for more than four BF16 slots.
+
 ## Meta NVFP4 Checkpoint
 
 The target uses ModelOpt `MIXED_PRECISION`:
@@ -110,13 +120,13 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 pi
 uv run --locked mega-decode --model glimmer --precision nvfp4 --temperature 0 chat
 ```
 
-For solo verification at width 16 on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy target selection into the projection instead of writing full logits. Other widths and GPUs, including GB10 and smaller SM100 parts, use the [portable layer](../../src/mega_decode/glimmer/layer.py) on the same packed weights. Portable and B200 reductions can round differently.
+For solo verification or up to four slots at width 16 on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy target selection into the projection instead of writing full logits. Other widths and GPUs, including GB10 and smaller SM100 parts, use the [portable layer](../../src/mega_decode/glimmer/layer.py) on the same packed weights. Portable and B200 reductions can round differently.
 
 The [SM100 target schedule](../../src/mega_decode/glimmer/target_sm100.py) keeps attention, normalization and the MLP in one launch per layer:
 
 - [Two groups of warps](../../src/mega_decode/glimmer/target_sm100_quant.py) expand NVFP4 weights directly into tensor memory for BF16 tensor cores.
-- MLP gate and up share one matrix multiply. Warp 8 reuses the direct-weight ring to stream activations for the down projection.
-- In full-attention layers, a separate variant splits the block's keys over 136 CTAs once the block starts at 4,096 or more keys: 8 units (a K/V head and 4 tokens) times 17 splits of 32-key tiles. Each split keeps its own FP32 online softmax, and one warp per token and head merges the splits' log2 states. This changes the reduction order, so long greedy continuations can diverge. The host picks the split stack per graph replay from the block's starting position, the number of keys already cached: a block that starts at 4,095 runs unsplit even though it attends to more than 4,096 keys by its last token. Chat captures a graph for each stack, and builds the split one only when the cache can hold a block starting at 4,096.
+- MLP gate and up share one matrix multiply. Solo, warp 8 reuses the direct-weight ring to stream activations for the down projection. In a batch, warp 9 multicasts all activations, including those for the down projection, to each pair of CTAs.
+- In full-attention layers, a separate variant splits the block's keys over 136 CTAs once the block starts at 4,096 or more keys: 8 units (a K/V head and 4 tokens) times 17 splits of 32-key tiles. Each split keeps its own FP32 online softmax, and one warp per token and head merges the splits' log2 states. This changes the reduction order, so long greedy continuations can diverge. For a solo conversation the host picks the split stack per graph replay from the block's starting position, the number of keys already cached: a block that starts at 4,095 runs unsplit even though it attends to more than 4,096 keys by its last token. Chat captures a graph for each stack, and builds the split one only when the cache can hold a block starting at 4,096.
 
 **Custom recipe constraints:** Gate and up must use matching formats. Within each shared input group (Q/K/V/attention gate or MLP gate/up), if any projection uses W4A4 or FP8, all must use that format with the same input scale. Otherwise the fused runner raises `layer_quant.UnsupportedRecipe`; use `ref.ReferenceTarget` for unfused verification.
 
@@ -168,7 +178,7 @@ This is the project's own contract, not a copy of one ModelOpt build, whose kern
 
 ## Hardware Coverage
 
-Glimmer 1.5 support was developed and run on GB300 (SM103, compiled for `sm_103a`). Those GPUs report 152 SMs, so every B200-class path above ran on real hardware there: the packed and mixed targets with and without split keys, the 136-CTA grids, the fused heads and selector, the fixed-grid drafter layers, the commit kernels and the NVFP4 KV cache. The row-major layer kernel ran there too, for other widths and for batches, with its SM100 settings (six ring stages, split KV). The portable drafter kernel ran on GB300 only where a test or benchmark forced it.
+Glimmer 1.5 support was developed and run on GB300 (SM103, compiled for `sm_103a`). Those GPUs report 152 SMs, so every B200-class path above ran on real hardware there: the packed and mixed targets with and without split keys, the 136-CTA grids, the one- to four-slot batched targets and NVFP4 vocabulary head, the fused heads and selector, the fixed-grid drafter layers, the commit kernels and the NVFP4 KV cache. The row-major layer kernel ran there too, for other widths and for batches, with its SM100 settings (six ring stages, split KV). The portable drafter kernel ran on GB300 only where a test or benchmark forced it.
 
 Not run on real hardware:
 
@@ -185,10 +195,9 @@ The [benchmark](../../src/mega_decode/glimmer/bench.py) loads the BF16 checkpoin
 
 It also prints a "useful BF16 TB/s" figure: matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the step time. This is not a DRAM counter, a per-token rate, or a performance guarantee. No result of this benchmark is recorded for Glimmer 1.5.
 
-Every number below is from a GB300 (SM103, compiled for `sm_103a`, 152 SMs) and names the revision it was measured at. The harnesses are not in the repository, so each caption gives the method. What does not exist:
+Every number below is from a GB300 (SM103, compiled for `sm_103a`, 152 SMs). The harnesses are not in the repository, so each caption gives the method. What does not exist:
 
 - **Other hardware:** no B200, GB200 or GB10 has run this code ([hardware coverage](#hardware-coverage)).
-- **A batched fixed-grid `tcgen05` target at `3eda285`:** batch slots used the portable `mma.sync` target rather than the solo fixed-grid `tcgen05` schedule. At the two measured prefixes, one four-slot NVFP4 step took 4.3 to 4.6 times as long as one solo step (below).
 - **Optimised prefill:** prompts go through the chunked PyTorch path, and NVFP4 prefill takes about twice as long as BF16 ([prefill timings](#prefill-timings)).
 - **Tokens per second:** every server run of the final code was either a short `tools.verify real` conversation or shared its GPU with other jobs, so no rate is quoted.
 
@@ -202,13 +211,34 @@ One speculative step with 16-token verification on the real pinned checkpoints, 
 | NVFP4 pair, solo | 2,048 | 6,278 | 772, 165 | 5,089, 135 | 88 | 73 |
 | BF16 pair, solo | 64 | 9,347 | 1,080, 481 | 7,265, 395 | 108 | 90 |
 | BF16 pair, solo | 2,048 | 10,341 | 1,138, 488 | 8,187, 406 | 108 | 90 |
-| NVFP4 pair, 4 batch slots | 64 | 25,092 | 919, 242 | 23,145, 519 | 228 | 109 |
-| NVFP4 pair, 4 batch slots | 2,048 | 27,152 | 1,166, 236 | 24,941, 522 | 225 | 109 |
+| NVFP4 pair, 4 slots, portable target | 64 | 25,092 | 919, 242 | 23,145, 519 | 228 | 109 |
+| NVFP4 pair, 4 slots, portable target | 2,048 | 27,152 | 1,166, 236 | 24,941, 522 | 225 | 109 |
 
 - **Sampling** adds about 0.2 ms: 5,620 and 6,480 µs for the solo NVFP4 pair (100 launches), 9,537 and 10,530 µs for BF16 (115), 25,309 and 27,389 µs for four slots (127).
 - **Shared GPUs:** other processes held memory on both GPUs during these runs. The six round medians of each step above differ by at most 0.8%. Left out because theirs differed by 29% to 170%: the NVFP4 KV cache step at `be5c0a3` and the BF16 width-8 batch at `3eda285`.
-- **BF16 batches** need a width below 16. One run at `f4bd506`, before the commit kernels were retuned, measured a four-slot width-8 step at 16,799 µs after a 2,048-token prefix (round medians within 0.2%; the 64-token case spread by 19% and is left out).
+- **BF16 batches** needed a width below 16 before [batched verification](#batched-verification). One run at `f4bd506`, before the commit kernels were retuned, measured a four-slot width-8 step at 16,799 µs after a 2,048-token prefix (round medians within 0.2%; the 64-token case spread by 19% and is left out).
 - **Before the portable W4A4 layer was fixed** (`5ec366b`), the four-slot NVFP4 step took 209.1 and 211.6 ms at `4fbd0fe`, measured the same way on a reserved GPU.
+
+### Shared target weights
+
+The same pinned NVFP4 pair and BF16 KV cache with the fixed-grid `tcgen05` batch target and NVFP4 vocabulary head, in µs. The measured build had the same NVFP4 target PTX as this change on `511ba38`, before `3390de6` and `7dde4d1`. Same prefix and timing method as above, but 40 replays (4 rounds of 10) per graph. The GPU was shared; the round medians of the steps shown differed by less than 0.3%. These are separate runs from the portable results, not a simultaneous comparison.
+
+| Slots | Longest prefix | Greedy step | Sampled step | Target: 52 layers |
+| --- | --- | --- | --- | --- |
+| 2 | 64 | 6,059 | 6,258 | 4,746 |
+| 2 | 2,048 | 7,072 | 7,267 | 5,663 |
+| 2 | 32,768 | 10,106 | 10,294 | 8,689 |
+| 4 | 64 | 7,293 | 7,539 | 5,705 |
+| 4 | 2,048 | 9,496 | 9,727 | 7,619 |
+| 4 | 120,000 | 31,257 | 31,516 | 29,406 |
+
+The table predates the per-slot winner CTA. A profiled replay of the new step on `8df9c9c` plus this change (same pair, 64 keys in the longest slot, shared GB300) launched **80 kernels for two slots and 82 for four** when greedy, down from 90. Sampling still launched 109 in both cases. Counts exclude copies and memsets.
+
+For **packed BF16**, the previous alternative was to run the conversations serially. With the pinned BF16 pair and BF16 KV on a shared GB300, before `3390de6` and `7dde4d1`, one four-slot greedy step took **11.55 ms vs 37.35 ms** for four serial solo steps at 64 cached tokens per slot, and **20.03 ms vs 61.13 ms** at 32,768. These are CUDA-event medians of eight alternating rounds of nine graph replays, including token and position reset. All slots used the same prefilled prefix. Another job shared the GPU throughout; a second was present at 32,768, where the batch round medians ranged from 19.50 to 45.74 ms. These are comparisons, not idle-GPU latency estimates.
+
+At **120,000 keys per slot**, the four-slot **Meta NVFP4** pair with BF16 KV on `7dde4d1` plus the batched target was compared with four serial solo steps and with the portable batch, in alternating rounds of five replays while another user's job held the same GPU. The replays fell into two groups, and all three paths slowed in the same rounds. Undisturbed, a batch step took 31.2 to 31.3 ms (the table's 31,257 µs), four serial steps about 38.8 ms and the portable batch about 56.1 ms; the batch was the fastest in each of the three rounds where all three were undisturbed. Slowed replays took about 73.5 ms, 75 to 95 ms and 95 to 122 ms. The medians mix the two groups (73.54 ms vs 57.61 ms serial over six rounds, then 73.50 ms vs 94.53 ms serial and 121.60 ms portable over twelve), so they do not compare the paths.
+
+A fixed one-slot batch is not the solo graph. At 64 tokens the eight-round comparison took 9.80 vs 9.33 ms (fixed vs solo) for BF16, and 5.81 vs 5.36 ms for NVFP4 on another GB300 shared with two processes. In automatic mode a single 64-token reply to a 64-token prompt used 29 solo graph replays for BF16 and 19 for NVFP4, with no batch replays. An explicit `--batch-size` instead selects a fixed graph.
 
 ### Portable and batched target layer
 
