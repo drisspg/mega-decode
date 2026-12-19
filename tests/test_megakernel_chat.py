@@ -224,6 +224,25 @@ def test_positive_temperature_draws_from_the_policys_distribution(monkeypatch):
 
 
 @needs_cuda
+def test_scheduled_first_top_k_token_reuses_the_warm_draw():
+    """Above 512 words a top-k draw is compiled. prepare warms it, and the scheduler, which
+    runs under no_grad, draws each request's first token with it without compiling."""
+    logits = torch.randn(4099, device="cuda")  # a vocabulary no other test compiles
+    sampling = Sampling(0.8, 40)
+    chat = Chat.__new__(Chat)
+    chat.model = SimpleNamespace(
+        backend=SimpleNamespace(kernels=list), warm_prefill=lambda: logits
+    )
+    chat.decoder = lambda sampling: None
+    chat.pos = torch.zeros(1, device="cuda", dtype=torch.int32)
+    chat_module.prepare(chat, sampling)
+    graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    with torch.no_grad(), torch._dynamo.config.patch(error_on_recompile=True):
+        assert 0 <= chat_module.sample(logits, sampling).item() < len(logits)
+    assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
+
+
+@needs_cuda
 def test_stop_incremental_prefill_and_graph_rebuild():
     model = FakeModel(stop_at=12)
     chat = Chat(model)

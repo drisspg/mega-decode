@@ -609,8 +609,10 @@ def _fork_rng(device: torch.device):
     return torch.random.fork_rng(devices=[device] if device.type == "cuda" else [])
 
 
+@torch.no_grad()
 def sample(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
-    """The next token as a one-element device tensor: no host sync."""
+    """The next token as a one-element device tensor: no host sync. Always without gradients,
+    so a compiled draw that warm-up prepared serves the scheduler's no_grad requests."""
     if sampling.temperature <= 0:
         return logits.argmax().reshape(1)
     token, _ = sample_logits(logits, sampling)
