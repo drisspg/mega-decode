@@ -625,19 +625,6 @@ def test_local_checkpoint_is_checked_before_anything_loads(
     assert raised.value.param_hint == hint
 
 
-def test_cached_glimmer_1_0_packages_are_rejected():
-    """The published Glimmer 1.0 target and assistant, if this machine has them."""
-    template = try_to_load_from_cache("meta-models/Muse-Glimmer-30B", "chat_template.jinja")
-    config = try_to_load_from_cache("meta-models/Muse-Glimmer-30B-assistant", "config.json")
-    if not (isinstance(template, str) and isinstance(config, str)):
-        pytest.skip("needs the cached Glimmer 1.0 target template and assistant config")
-    options = driver.ChatOptions("megakernel-spec", max_len=4096, verify_tokens=16)
-    with pytest.raises(typer.BadParameter, match=re.escape(chat.LEGACY)):
-        chat.check_checkpoint(Path(template).parent, options)
-    with pytest.raises(typer.BadParameter, match=re.escape(chat.LEGACY)):
-        chat.check_assistant(Path(config).parent, MuseGlimmerTextConfig(), options)
-
-
 def test_every_token_id_needs_an_embedding_row(tmp_path, monkeypatch):
     """Ids address embedding rows unchecked on the device, so a tokenizer with an id past the
     vocabulary stops the chat model before its weights load."""

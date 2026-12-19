@@ -109,8 +109,9 @@ exec uv lock --check --project "$1"
 def host(workers: Workers = 6, transformers_src: TransformersSrc = None) -> None:
     """The lockfile, lint, formatting and every CPU test, with GPUs hidden. A skip fails unless
     `pytest --help` lists it under --fail-on-skip for host, or for host-parity given
-    --transformers-src. Its tests need each family's tokenizer files in the Hugging Face cache.
-    Run before each commit."""
+    --transformers-src. Its tests need each family's tokenizer files in the Hugging Face cache
+    and, of Glimmer 1.5, the NVFP4 config and QAT spec and both targets' safetensors indexes
+    and embedding shards (docs/development.md). Run before each commit."""
     python = sys.executable
     env = gate_environment(ROOT, CUDA_VISIBLE_DEVICES="", **parity_path(transformers_src))
     policy = "host" if transformers_src is None else "host-parity"
@@ -148,8 +149,9 @@ def device(
     ] = False,
 ) -> None:
     """Run tests on one reserved SM100 GPU. A skip fails unless `pytest --help` lists it under
-    --fail-on-skip for device. A full run needs --transformers-src and each family's tokenizer
-    files in the Hugging Face cache."""
+    --fail-on-skip for device. A full run needs --transformers-src and, in the Hugging Face
+    cache, each family's tokenizer files and what host needs of Glimmer 1.5; on a B200-class
+    GPU also Glimmer's NVFP4 assistant, in ~/.cache/huggingface/hub (docs/development.md)."""
     options = ("-n", str(workers), "-q", "--fail-on-skip=device")
     pytest = pytest_command(*options, *([] if tests else ["--check-rows"]), tests=tests or ())
     command = on_one_gpu(pytest, minutes, reserve)

@@ -20,7 +20,7 @@ uv run --locked python -m tools.verify device --transformers-src DIR   # all GPU
 ```
 
 - **Hardware:** Fused Qwen4 tests run on SM100, SM103 or GB10; some staged tests require SM100. Only skips for other hardware (GB10, a B200-class GPU with 148+ SMs, or a second GPU) are allowed under `device`.
-- **Test prerequisites:** Full `host` and `device` runs require each family's tokenizer and chat template in the local Hugging Face cache. Qwen4 Hugging Face parity tests require Transformers `src` at revision `cff9901b` (`--transformers-src`; optional for `host`, required for a full `device` run). CLI tests need neither, nor real weights.
+- **Test prerequisites:** Full `host` and `device` runs require each family's tokenizer and chat template in the local Hugging Face cache. Glimmer's tests also read, at the pinned 1.5 revisions, the NVFP4 target's `config.json` and `qat_quantization_spec.json` and, from both targets, `model.safetensors.index.json` and the weight shard that holds the token embedding; a full `device` run on a B200-class GPU reads the NVFP4 assistant as well, and looks for it in `~/.cache/huggingface/hub` even when the cache is elsewhere. Qwen4 Hugging Face parity tests require Transformers `src` at revision `cff9901b` (`--transformers-src`; optional for `host`, required for a full `device` run). CLI tests need neither, nor any weights.
 - **Real-checkpoint smoke tests:** Run `uv run --locked python -m tools.verify real --model qwen4` (default), `--model inkling`, `--model glimmer` (BF16), `--model glimmer-nvfp4` (`--precision nvfp4`) or `--model glimmer-nvfp4-kv` (that checkpoint with `--kv-cache nvfp4`).
 
 For model-specific fixture replays and benchmarks, see:
