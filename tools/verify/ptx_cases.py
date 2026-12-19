@@ -297,9 +297,9 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                             embed, norm, c.rms_norm_eps, draft=draft
                         ).kernels()
                 calls = runner.Target(weights, cache).kernels()
-                # Older --revision trees use Triton for every NVFP4 projection.
+                # Older --revision trees have no Warpdrive prefill projections.
                 if find_spec("mega_decode.glimmer.prefill_gemm") is not None:
-                    yield from glimmer_prefill(weights, arch)
+                    yield from glimmer_prefill(weights, assistant, arch)
                 yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)
                 if not layer.b200_block(c, glimmer_chat.BLOCK, META):
@@ -359,7 +359,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                             yield fn, op.with_settings(packing=factors, kv=kv), gpu_arch
 
 
-def glimmer_prefill(weights, arch: str) -> Iterator[tuple]:
+def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
     from mega_decode.glimmer import prefill, prefill_gemm
     from tests.test_glimmer_layer import _nvfp4_matrix
 
@@ -369,24 +369,32 @@ def glimmer_prefill(weights, arch: str) -> Iterator[tuple]:
 
         yield from prefill_rows.kernels(arch)
 
-    matrices = {
+    fields = glimmer_ref._projections(weights.config).values()
+    quant = {
         field: _nvfp4_matrix(
             n, k, device=META, input_scale=0.01 if field.endswith("_proj") else None
         )
-        for field, n, k in glimmer_ref._projections(weights.config).values()
+        for field, n, k in fields
     }
-    target = replace(weights, layers=(replace(weights.layers[0], **matrices),))
-    # The synthetic planes have nonnegative scales and equal gate/up input
-    # scales. Don't read their meta storage; older snapshots lack this check.
-    with patch.object(
-        prefill_gemm, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
+    packed = {field: bf16(*packing.packed_shape(n, k)) for field, n, k in fields}
+    for matrices, draft in (
+        (quant, glimmer_assistant(quantized=True)),
+        (packed, assistant),
+        ({}, None),  # Unpacked target when decoding fewer than 16 rows.
     ):
-        binding = prefill.bind(target, glimmer_assistant(quantized=True))
-    if encoder := getattr(binding, "encoder", None):
-        yield prefill_gemm.compile_activations, encoder, arch
-    # Older revisions returned the projections directly.
-    projections = getattr(binding, "projections", binding)
-    if projections is not None:
+        target = replace(weights, layers=(replace(weights.layers[0], **matrices),))
+        # The synthetic planes have nonnegative scales and equal gate/up input
+        # scales. Don't read their meta storage; older snapshots lack this check.
+        with patch.object(
+            prefill_gemm, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
+        ):
+            binding = prefill.bind(target, draft)
+        if encoder := getattr(binding, "encoder", None):
+            yield prefill_gemm.compile_activations, encoder, arch
+        # Older revisions returned the projections directly.
+        projections = getattr(binding, "projections", binding)
+        if projections is None:
+            continue
         yield from projections.kernels()
         if getattr(projections, "native_scales", None):
             # Signed scales still require BF16 products at these sizes.

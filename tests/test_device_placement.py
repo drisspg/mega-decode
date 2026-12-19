@@ -443,12 +443,17 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native,
     # Fake tensors have no scale data. The device tests exercise this check.
     monkeypatch.setattr(prefill_gemm, "_native_scales", lambda ws: {weight: 1.0} if native else {})
     with on_gpu1():
-        projections = prefill_gemm.Projections([weight], live)
+        plain = torch.empty(256, 512, dtype=torch.bfloat16, device=GPU0)
+        packed = packing.pack_projection(plain)
+        projections = prefill_gemm.Projections([weight, plain, packed], live)
         assert compiler(projections.kernels()) == [
             ("NativeGemm" if native else "Gemm", "sm_100a"),
+            ("Dense", "sm_100a"),
+            ("Dense", "sm_100a"),
             ("Activations", "sm_100a"),
         ]
-        assert projections.linear(x, weight).device == GPU0
+        for w in (weight, plain, packed):
+            assert projections.linear(x, w).device == GPU0
     assert set(gpus_apart) == {GPU0}
     assert misplaced(projections) == {}
 
@@ -458,6 +463,8 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native,
 @pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
 def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypatch):
     monkeypatch.setattr(prefill, "flash_attention", lambda _: None)
+    reports = []
+    monkeypatch.setattr(prefill, "_report_projections", reports.append)
     config, layers, _ = glimmer_target_layer(packed=False)
     with torch.device(GPU0):
 
@@ -476,7 +483,10 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
         draft = SimpleNamespace(fc=torch.empty(6656, 33280, dtype=torch.bfloat16), layers=())
     layer = dataclasses.replace(layers[0], k=fp8, v=short)
     weights = glimmer_ref.Weights(config, x, x, (layer,), x[0])
-    binding = prefill.bind(weights, draft)
+    unsupported = {field: short for field, _, _ in glimmer_ref._projections(config).values()}
+    unsupported["k"] = fp8
+    only_fallback = dataclasses.replace(layer, **unsupported)
+    binding = prefill.bind(dataclasses.replace(weights, layers=(only_fallback,)), None)
     assert binding.rows is not None and binding.projections is None
     mixed = dataclasses.replace(weights, layers=(dataclasses.replace(layer, q=q),))
     with on_gpu1():
@@ -487,7 +497,10 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
             assert binding.projections is None
             assert compiler(binding.kernels()) == [(name, "sm_121a") for name in names]
         else:
-            assert compiler(binding.kernels()) == [(name, "sm_103a") for name in ["Gemm", *names]]
+            assert "8 matrices use the reference projection" in reports[0]
+            assert "2 matrices use the reference projection" in reports[1]
+            expected = ["Gemm", *(["Dense"] * 5), *names]
+            assert compiler(binding.kernels()) == [(name, "sm_103a") for name in expected]
         assert misplaced(binding) == {}
         # FakeTensorMode cannot pin the host descriptor, so call the bound rows directly.
         assert binding.rows.centered_norm(x, x[0], config.rms_norm_eps).device == GPU0
@@ -497,8 +510,9 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
         fallback = MagicMock(return_value=x)
         monkeypatch.setattr(glimmer_ref, "linear", fallback)
         assert projections.linear(x, q).shape == (17, 4096)
+        assert projections.linear(x.new_empty(17, 33280), draft.fc).shape == (17, 6656)
         fallback.assert_not_called()
-        for weight in (short, fp8, draft.fc):
+        for weight in (short, fp8):
             assert projections.linear(x, weight) is x
             fallback.assert_called_with(x, weight)
 

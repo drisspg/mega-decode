@@ -7,9 +7,9 @@ import pytest
 import torch
 from transformers import MuseGlimmerTextConfig
 
-from mega_decode.glimmer import chat, modelopt, prefill, prefill_gemm, ref
+from mega_decode.glimmer import chat, modelopt, packing, prefill, prefill_gemm, ref
 from mega_decode.megakernel import kv_cache
-from mega_decode.megakernel.device import capture_graph, current_device, hardware
+from mega_decode.megakernel.device import Hardware, capture_graph, current_device, hardware
 
 from .test_glimmer_layer import _graph_names, _nvfp4_matrix
 from .test_glimmer_modelopt import assert_projection_accuracy
@@ -67,16 +67,70 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act, native):
     if native:
         assert_native_accuracy(x, weight, full)
     else:
-        # Check BF16 products against FP64 over two complete feature tiles.
+        # Check BF16 products against FP64 over all feature tiles.
         operand = x[:17]
         scale = weight.weight_scale_2.double()
         if weight.input_scale is not None:
             operand = modelopt.quantize_nvfp4_activations(operand, weight.input_scale)
             scale = scale * weight.input_scale.double()
-        precise = (operand.double() @ weight.block_values(slice(-256, None)).double().T) * scale
-        assert_projection_accuracy(full[:17, -256:], precise)
+        precise = (operand.double() @ weight.block_values().double().T) * scale
+        assert_projection_accuracy(full[:17], precise)
         # The large tile uses the same ascending K order, unlike the short tile.
         assert torch.equal(full.view(torch.int16), weight.linear(x).view(torch.int16))
+    check_live_prefix(projections, weight, x, full, record_compiles)
+
+
+def test_bf16_binding_requires_whole_aligned_tiles(monkeypatch):
+    # Real CPU storage makes pointer alignment observable, unlike FakeTensor.
+    monkeypatch.setattr(prefill_gemm, "hardware", lambda _: Hardware((10, 3), 152, 232448))
+    plain = torch.empty(256, 6656, dtype=torch.bfloat16)
+    packed = packing.pack_projection(plain)
+    invalid = [
+        plain.T,
+        plain[:, :-256],
+        plain.new_empty(plain.numel() + 1)[1:].view_as(plain),
+        plain.half(),
+        plain.to("meta"),
+        plain.new_empty(256, 6656 + 64),
+        plain[:64],
+        packed.view(26, 4, 128, 128),
+    ]
+    live = torch.zeros(1, dtype=torch.int32)
+    bound = prefill_gemm.Projections([plain, packed, *invalid], live)
+    assert set(bound.args) == {plain, packed}
+
+
+@pytest.mark.parametrize("storage", ["plain", "packed"])
+@pytest.mark.parametrize(
+    "n,k",
+    [
+        (4096, 6656),
+        (256, 6656),
+        (6656, 4096),
+        (19968, 6656),
+        (6656, 19968),
+        (6656, 33280),
+        (1024, 6656),
+    ],
+)
+def test_bf16_live_prefix(seed_torch, record_compiles, n, k, storage):
+    device = current_device()
+    capacity = prefill_gemm.CAPACITY
+    plain = torch.randn((n, k), device=device, dtype=torch.bfloat16)
+    weight = packing.pack_projection(plain) if storage == "packed" else plain
+    live = torch.full((1,), capacity, dtype=torch.int32, device=device)
+    projections = prefill_gemm.Projections([weight], live)
+    x = torch.randn((capacity, k), dtype=torch.bfloat16, device=device)
+    full = projections.linear(x, weight)
+    assert_projection_accuracy(full[:17], x[:17].double() @ plain.double().T)
+    if storage == "packed":
+        unpacked = prefill_gemm.Projections([plain], live).linear(x, plain)
+        assert torch.equal(full.view(torch.int16), unpacked.view(torch.int16))
+    check_live_prefix(projections, weight, x, full, record_compiles)
+
+
+def check_live_prefix(projections, weight, x, full, record_compiles):
+    device, capacity, live = x.device, len(x), projections.live
     reference = full.view(torch.int16)
     calls = set(projections.kernels())
     observed = record_compiles(prefill_gemm)
@@ -157,9 +211,11 @@ def test_gate_and_up_share_one_encoding_only_for_equal_scales(seed_torch, record
         weights, cache, list(range(17)), 0, chunk_size=17, taps=(), commit=None, binding=binding
     )
     assert logits.isfinite().all()
-    assert calls == observed
     kernels = binding.begin(0, 1)
     x = torch.randn((1, config.hidden_size), dtype=torch.bfloat16, device=device)
+    # The target-only prompt above does not launch the BF16 assistant projection.
+    assert kernels.linear(x, embed).isfinite().all()
+    assert calls == observed
 
     def mlp():
         gate, up = kernels.gate_up(x, layer)

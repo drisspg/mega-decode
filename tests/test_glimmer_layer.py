@@ -573,8 +573,11 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
         stack = layer.Layers(
             model.weights.config, model.weights.layers, model.cache, other_width, target.taps
         )
-        assert stack.kernels() == target.kernels()
+        assert stack.kernels() == target.layers.kernels()
     listed = set(model.backend.kernels())
+    binding = target.prefill_binding
+    prefill = set(binding.kernels()) if binding is not None else set()
+    assert prefill <= listed
     calls = record_compiles(layer, mlp, commit_kv)
     cursor = pos.int()
 
@@ -590,7 +593,7 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
     with torch.cuda.stream(stream):
         step()
     torch.cuda.current_stream().wait_stream(stream)
-    assert calls == listed
+    assert calls == listed - prefill
     g = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(g):
         logits, taps, proposal = step()

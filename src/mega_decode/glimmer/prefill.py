@@ -73,14 +73,15 @@ class Binding:
     def __init__(
         self,
         device: torch.device,
-        matrices: list[modelopt.NVFP4],
+        matrices: list[modelopt.Projection],
         varlen: Varlen | None,
         inv: torch.Tensor | None = None,
         *,
         encoder: prefill_gemm.Activations | None = None,
     ):
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
-        self.projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
+        projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
+        self.projections = projections if projections and projections.args else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         # On Spark, preserve the eager reduction tree for short prompt tails.
         self.min_live = 16 if hardware(device).gb10 else 0
@@ -204,13 +205,14 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         elif device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
             _report_projections("portable NVFP4 (no tcgen05)")
         return Binding(device, [], varlen, inv, encoder=encoder) if fused else None
-    supported = [w for w in matrices if prefill_gemm.supports(w, device)]
-    binding = Binding(device, supported, varlen, inv)
-    if device.type == "cuda" and binding.projections is not None:
-        path = "BF16 products"
-        if binding.projections.native_scales:
-            path = "native FP4 for unsigned-scale W4A4, BF16 products otherwise"
-        _report_projections(f"Warpdrive NVFP4 ({path})")
+    binding = Binding(device, matrices, varlen, inv)
+    if device.type == "cuda":
+        bound = binding.projections.args if binding.projections is not None else {}
+        paths = sorted({m.op.description for m in bound.values()})
+        report = [f"Warpdrive {', '.join(paths)}"] if paths else []
+        if count := sum(w not in bound for w in matrices):
+            report.append(f"{count} matrices use the reference projection")
+        _report_projections("; ".join(report))
     return binding
 
 

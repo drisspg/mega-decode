@@ -34,10 +34,11 @@ def test_row_dispatch_preserves_short_spark_reductions() -> None:
     assert binding.begin(15, 16).centered_norm == binding.rows.centered_norm
 
 
+@pytest.mark.parametrize("weights", ["bf16", "nvfp4"])
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
-def test_nvfp4_prefill_hashes_are_split_invariant(kv: str) -> None:
+def test_prefill_hashes_are_split_invariant(weights: str, kv: str) -> None:
     fixture = Path(__file__).parents[1] / "examples" / "glimmer_prefill_gb300.json"
-    cases = json.loads(fixture.read_text())["hashes"][f"nvfp4/{kv}"]
+    cases = json.loads(fixture.read_text())["hashes"][f"{weights}/{kv}"]
     assert cases["1+2048"] == cases["2048+1"]
     assert cases["1024+1024"] == cases["2048"]
 
