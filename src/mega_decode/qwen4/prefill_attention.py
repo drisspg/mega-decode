@@ -146,6 +146,25 @@ def sparse_attention(config, cache: Qwen4Cache, slot: int, q, groups, end: int) 
     )
 
 
+def warm_spark_splits(config: Qwen4Config, cache: Qwen4Cache, end: int) -> None:
+    """Warm Attention Gym's sparse split and merge variants on already populated KV."""
+    available = end - dense_positions(config)
+    if not config.attention_layers or available < 2:
+        return
+    # GB10, two KV heads and a 2048-token budget: these lengths cover 16-, 8-,
+    # 4- and 2-way merge tiles and the unsplit kernel. The warm prompt covers one row.
+    lengths = (2, 3, 5, 10, 18)
+    rows = min(available, lengths[-1])
+    q = cache.k.new_zeros(rows, config.num_q_heads, config.head_dim)
+    groups = torch.arange(
+        config.index_budget // config.index_group, device=q.device, dtype=torch.int32
+    )
+    groups = groups.repeat(rows, 1)
+    for n in lengths:
+        if n <= rows:
+            sparse_attention(config, cache, 0, q[:n], groups[:n], end)
+
+
 def indexed_attention(
     config: Qwen4Config,
     w: IndexedAttention,

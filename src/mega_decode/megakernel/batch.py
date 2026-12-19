@@ -22,8 +22,6 @@ class DecodeBatch[Slot](ABC):
     # Can the graph consume the emitted anchor immediately after a solo history transfer?
     # Some drafters need prefill to rebuild state not in session_tensors (Inkling's f_rnn).
     decode_handoff = False
-    # A wider graph can take over the same live target slots without re-prefill.
-    wider: "DecodeBatch | None" = None
 
     @classmethod
     def check_width(cls, width: int) -> None:
@@ -34,10 +32,20 @@ class DecodeBatch[Slot](ABC):
 
     slots: list[Slot]
 
-    def __init__(self, device: torch.device, width: int):
+    def __init__(
+        self, device: torch.device, width: int, max_len: int, wider: "DecodeBatch | None"
+    ):
         self.check_width(width)
-        self.tokens = torch.zeros(width, device=device, dtype=torch.int64)
-        self.positions = torch.zeros(width, device=device, dtype=torch.int32)
+        self.wider = wider
+        if wider is None:
+            self.tokens = torch.zeros(width, device=device, dtype=torch.int64)
+            self.positions = torch.zeros(width, device=device, dtype=torch.int32)
+        else:
+            # Every graph in the chain must see the same live anchors and cache rows.
+            if width >= len(wider.slots) or max_len != wider.slots[0].max_len:
+                raise ValueError("shared slots need a wider batch at the same capacity")
+            self.tokens = wider.tokens[:width]
+            self.positions = wider.positions[:width]
 
     def step(self, sampling: Sampling) -> torch.Tensor | None:
         """Update every anchor and position. A verifier also returns its committed prefixes."""
@@ -85,6 +93,10 @@ class DecodeBatch[Slot](ABC):
     @abstractmethod
     def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
         """Prefix views in the solo server's order: target first, then optional draft state."""
+
+    def live_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
+        """State required to continue without a new prefill."""
+        return self.session_tensors(index, length)
 
     @abstractmethod
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:

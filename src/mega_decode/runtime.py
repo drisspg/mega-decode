@@ -90,25 +90,22 @@ class Profile(ABC):
             # GB10 shares RAM with the host. Leave a quarter for scratch, prefill and the OS.
             free, _ = torch.cuda.mem_get_info(self.device)
             budget = free * 3 // 4
-            if self.provider == "glimmer":
-                width = min(AUTO_WIDTH, budget // (slot_bytes + draft_bytes))
-                if width >= 2:
-                    try:
-                        return create(width, capacity, draft=draft)
-                    except torch.OutOfMemoryError:
-                        pass
-                # Packed panels need the full verifier; retrying without the draft
-                # would report an unsupported layout instead of the memory limit.
-                if draft is not None and target.weights.packed:
-                    raise UnsupportedBatch(
-                        "Not enough free memory for a packed Glimmer batch with its draft"
-                    )
-
+            packed = self.provider == "glimmer" and getattr(target.weights, "packed", False)
             length = capacity
             width = min(AUTO_WIDTH, budget // slot_bytes)
             drafts = 0
             pair_create = wide_create = create
-            if self.provider == "inkling":
+            if self.provider == "glimmer":
+                speculative = min(AUTO_WIDTH, budget // (slot_bytes + draft_bytes))
+                if draft and speculative >= 2:
+                    drafts = width = speculative
+                elif packed:
+                    raise UnsupportedBatch(
+                        "Not enough free memory for a packed Glimmer batch with its draft"
+                    )
+                elif width < 2:
+                    raise UnsupportedBatch("Not enough free memory for two full contexts")
+            elif self.provider == "inkling":
                 sampled = sampling.temperature > 0
                 # Preserve a useful context before trading rows for extra drafters.
                 floor = max(inkling_chat.BLOCK, min(target.cache.max_len // 2, 8192))
@@ -143,26 +140,40 @@ class Profile(ABC):
                 elif width * slot_bytes + 2 * draft_bytes <= budget:
                     drafts = 2
 
+            # Build from the largest allocation. All narrower graphs share its
+            # leading rows, but have private launch epochs and scratch.
             wide = None
-            if width > 2 and drafts == width:
-                try:
-                    wide = wide_create(width, length, draft=draft)
-                except torch.OutOfMemoryError:
-                    pass
-            if width > 2 and wide is None:
-                try:
-                    wide = create(width, length)
-                except torch.OutOfMemoryError:
-                    pass
-            if drafts:
-                # Both graphs share the live target histories, and draft histories if present.
-                try:
-                    return pair_create(2, length, draft=draft, wider=wide)
-                except torch.OutOfMemoryError:
-                    pass
-            if wide is not None:
-                return wide
-            return create(2, length)
+            for size in range(width, 1, -1):
+                factory = pair_create if size == 2 else wide_create
+                use_draft = draft if size <= drafts else None
+                # Leave the exception handler before retrying: the traceback owns
+                # any tensors allocated by a partially constructed batch.
+                attempts = (
+                    (use_draft, None)
+                    if wide is None and use_draft and not packed
+                    else (use_draft,)
+                )
+                for candidate in attempts:
+                    try:
+                        build_batch = factory if candidate is use_draft else create
+                        wide = build_batch(size, length, draft=candidate, wider=wide)
+                    except (torch.OutOfMemoryError, UnsupportedBatch) as error:
+                        if (
+                            packed
+                            and wide is None
+                            and size == 2
+                            and isinstance(error, torch.OutOfMemoryError)
+                        ):
+                            raise UnsupportedBatch(
+                                "Not enough free memory for a packed Glimmer batch with its draft"
+                            ) from error
+                        if wide is None and size == 2 and candidate is attempts[-1]:
+                            raise
+                        continue
+                    if candidate is not use_draft:
+                        drafts = 2 if size > 2 and self.provider != "glimmer" else 0
+                    break
+            return wide
 
         if self.batch_size is None:
             print("Preparing concurrent decode graphs...", file=sys.stderr)

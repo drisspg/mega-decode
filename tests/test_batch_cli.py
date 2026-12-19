@@ -2,6 +2,7 @@ from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import Mock
+from weakref import ref
 
 import pytest
 import torch
@@ -151,10 +152,8 @@ def test_paired_batch_reuses_the_loaded_draft(monkeypatch, fake_gpu, cache, mode
     )
 
 
-@pytest.mark.parametrize("model, width", [("glimmer", 4), ("inkling", 2)])
-def test_auto_uses_draft_with_resident_grid_and_memory_budget(
-    monkeypatch, fake_gpu, cache, model, width
-):
+@pytest.mark.parametrize("model", ["glimmer", "inkling"])
+def test_auto_uses_draft_with_resident_grid_and_memory_budget(monkeypatch, fake_gpu, cache, model):
     fake_gpu((12, 1))
     monkeypatch.setattr(
         runtime, "available_hardware", lambda _: SimpleNamespace(sms=48, gb10=True)
@@ -171,13 +170,13 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
     monkeypatch.setattr(runtime, "Scheduler", Mock())
     runtime.profile(model).batch_server()
-    assert factory.call_args.args[1] == width
-    assert factory.call_args.kwargs["draft"] is draft
+    assert [call.args[1] for call in factory.call_args_list] == [4, 3, 2]
+    assert all(call.kwargs["draft"] is draft for call in factory.call_args_list)
     if model == "inkling":
         assert factory.call_args.kwargs["verify_tokens"] == 4
         assert factory.call_args.kwargs["wider"] is factory.return_value
-        wide, pair = factory.call_args_list
-        assert wide.args[1] == 4 and pair.args[1] == 2
+        wide, triple, _ = factory.call_args_list
+        assert triple.kwargs["verify_tokens"] == 2
         assert wide.kwargs["verify_tokens"] == 2 and wide.kwargs["draft"] is draft
 
 
@@ -201,8 +200,8 @@ def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu,
     assert factory.call_args_list[0].args[1] == 4
     assert 256 <= factory.call_args_list[0].args[2] <= 512
     if budget == 294:
-        assert "draft" not in factory.call_args_list[0].kwargs
-        assert "draft" in factory.call_args.kwargs
+        assert factory.call_args_list[0].kwargs["draft"] is None
+        assert factory.call_args.kwargs["draft"] is loaded.backend.drafter
 
 
 @pytest.mark.parametrize("budget, draft_slots", [(294, 2), (360, 4)])
@@ -245,12 +244,37 @@ def test_auto_packed_glimmer_oom_keeps_solo_without_retrying_draftless(
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
     runtime.profile("glimmer").batch_server()
-    factory.assert_called_once()
+    assert factory.called and all(
+        c.kwargs["draft"] is backend.drafter for c in factory.call_args_list
+    )
     assert scheduler.call_args.args[0] is None and scheduler.call_args.kwargs["solo"] is chat
     assert "Not enough free memory" in capsys.readouterr().err
 
 
-def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache):
+def test_speculative_capture_releases_allocations_before_retry(monkeypatch, fake_gpu, cache):
+    fake_gpu((12, 1))
+    draft = SimpleNamespace(context=SimpleNamespace(cache=cache))
+    backend = SimpleNamespace(weights=object(), cache=cache, drafter=draft)
+    loaded = SimpleNamespace(stops=set(), tokenizer=None, backend=backend)
+    allocations = []
+
+    def capture(weights, width, length, **kwargs):
+        if kwargs.get("draft") is draft:
+            scratch = torch.empty(1)
+            allocations.append(ref(scratch))
+            raise torch.OutOfMemoryError
+        assert allocations and allocations[-1]() is None
+        return width
+
+    scheduler = Mock()
+    monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
+    monkeypatch.setattr(runtime, "batch_driver", lambda _: capture)
+    monkeypatch.setattr(runtime, "Scheduler", scheduler)
+    runtime.profile("qwen4").batch_server()
+    assert scheduler.call_args.args[0] == 3
+
+
+def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache, capsys):
     fake_gpu((12, 1))
     backend = SimpleNamespace(weights=object(), cache=cache, drafter=None)
     loaded = SimpleNamespace(stops=set(), tokenizer=None, backend=backend)
@@ -261,12 +285,12 @@ def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache):
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
     runtime.profile("qwen4", backend="megakernel").batch_server()
-    assert factory.called
+    assert "continuing serially" in capsys.readouterr().err
     assert scheduler.call_args.args[0] is None
     assert scheduler.call_args.kwargs["solo"] is chat
 
 
-@pytest.mark.parametrize("slots, speculative", [(4, []), (6, [2]), (8, [4, 2])])
+@pytest.mark.parametrize("slots, speculative", [(4, []), (6, [2]), (8, [4, 3, 2])])
 def test_auto_qwen_fits_draft_histories(monkeypatch, fake_gpu, cache, slots, speculative):
     fake_gpu((12, 1))
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (slots * 107, 2048))

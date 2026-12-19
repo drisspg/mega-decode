@@ -1,5 +1,6 @@
 """Replacing one decode slot must leave its neighbors on their own histories."""
 
+from contextlib import closing
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ import torch
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.history import transfer
 from mega_decode.megakernel.sampling import GREEDY, Sampling
+from mega_decode.megakernel.scheduler import Scheduler
 from mega_decode.qwen4 import chat, mtp, prefill, ref
 from mega_decode.qwen4.batch import DecodeBatch
 from mega_decode.qwen4.mtp_kernel import MTPMegakernel
@@ -78,6 +80,32 @@ def test_resume_swapped_slots_via_solo(model):  # noqa: F811
         ref.forward_tokens(model, next_id, a + 1, batch.slots[0]),
         ref.forward_tokens(model, next_id, a + 1, solo.cache),
     )
+
+
+@torch.no_grad()
+def test_sibling_fork_restores_recurrent_and_draft_state(requires_qwen4_gpu, monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 8)
+    (solo,) = make_backends(2, copies=1)
+    batch = DecodeBatch(solo.weights, 2, 64, draft=solo.drafter)
+    common = list(range(19))  # Neither a ring boundary nor a complete MTP index group.
+    tail = [42, 43, 44]
+    with closing(Scheduler(batch, set(), GREEDY)) as scheduler:
+        for last in (31, 32):
+            scheduler.submit(common + [last], 4, lambda *_: None).result(timeout=60)
+        reply = scheduler.submit(common + tail, 1, lambda *_: None).result(timeout=60)
+    assert reply.prompt_tokens == len(tail)
+
+    # Replay the same prefill boundaries without the intervening sibling's decode.
+    solo.batched_prefill(common[:8], 0)
+    solo.batched_prefill(common[8:], 8)
+    expected = solo.batched_prefill(tail, len(common))
+    assert reply.tokens == [expected.argmax().item()]
+    end = len(common) + len(tail)
+    row = (end - 1) % solo.cache.state.shape[1]
+    torch.testing.assert_close(
+        batch.slots[0].state[:, row], solo.cache.state[:, row], rtol=0, atol=0
+    )
+    assert_mtp_prefix_close(batch.drafter.contexts[0], solo.prefill_context, end)
 
 
 @torch.no_grad()

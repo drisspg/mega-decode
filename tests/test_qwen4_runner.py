@@ -215,13 +215,13 @@ def test_plain_step_consumes_batched_prefill_at_a_cached_prefix(monkeypatch):
 
 
 @torch.no_grad()
-def test_plain_short_prompt_matches_decode_steps_across_the_batch_threshold(monkeypatch):
-    monkeypatch.setattr(chat.Megakernel, "BATCH_PREFILL_MIN_TOKENS", 5)
+def test_plain_short_prompt_matches_decode_steps_across_the_batch_threshold():
     cfg = ref.KERNEL_TEST_CONFIG
     weights = ref.random_weights(cfg, device="cuda")
     live, control = (
         chat.Megakernel(weights, ref.Qwen4Cache.empty(cfg, 64, device="cuda")) for _ in range(2)
     )
+    live.BATCH_PREFILL_MIN_TOKENS = 5
     start = 0
     for ids, bad_start in (([], 0), ([2], -1), ([2, 3], 63)):
         with pytest.raises(ValueError, match="out-of-bounds prefill"):

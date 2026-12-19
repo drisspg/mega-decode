@@ -194,7 +194,139 @@ def test_tool_return_after_idle_replay_restores_only_the_fed_prefix():
             timeout=5
         )
         assert resumed.prompt_tokens == 2
-        assert batch.cache[0, :9].tolist() == [8, 9, 9, 10, 11, 12, 13, 14, 1]
+        assert batch.prefills[-1] == (1, [14, 1])
+        assert batch.cache[1, :9].tolist() == [8, 9, 9, 10, 11, 12, 13, 14, 1]
+
+
+@pytest.mark.parametrize("serial_fallback", [False, True])
+def test_solo_only_splits_short_prompts_after_a_repeated_prefix(serial_fallback):
+    common = [2] * 1024
+    cache = torch.empty(len(common) + 1, dtype=torch.long)
+    solo = SimpleNamespace(model=SimpleNamespace(device=cache.device), cached=[])
+    chunks = []
+
+    def prefill(ids):
+        start = len(solo.cached)
+        assert cache[:start].tolist() == ids[:start]
+        chunks.append(len(ids) - start)
+        cache[start : len(ids)] = torch.tensor(ids[start:])
+        solo.cached = ids
+
+    def generate(ids, cap, sampling, on_token, *, on_prefill):
+        prefill(ids)
+        return Reply([ids[-1]], len(ids), 0.01, 0.01, True)
+
+    solo.prefill = prefill
+    solo.generate = generate
+    with closing(
+        Scheduler(
+            None if serial_fallback else FakeBatch(),
+            set(),
+            sampling.GREEDY,
+            solo=solo,
+            solo_prefix=lambda n: (cache[:n],),
+        )
+    ) as scheduler:
+        for last, expected in [(3, 1025), (4, 1025), (5, 1025 if serial_fallback else 1)]:
+            reply = scheduler.submit(common + [last], 1, lambda *_: None).result(timeout=5)
+            assert reply.prompt_tokens == expected
+            assert cache.tolist() == common + [last]
+    assert chunks == ([1025] * 3 if serial_fallback else [1025, 1024, 1, 1])
+
+
+def test_two_families_keep_their_exact_forks_and_the_returning_parent(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    batch = StatefulBatch()
+    common = [2] * 4
+    first, second = common + [3] * 5, common + [4] * 7
+    parent = first + [1]
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+
+        def run(ids):
+            reply = scheduler.submit(ids, 2, lambda *_: None).result(timeout=5)
+            assert batch.cache[0, : len(ids)].tolist() == ids
+            return reply
+
+        reply = run(parent)
+        # Learn each deeper fork on a real prefill, not by rewinding a later state.
+        assert run(first + [5]).prompt_tokens == 6
+        assert run(second + [6]).prompt_tokens == 8
+        assert run(second + [7]).prompt_tokens == 8
+        assert run(first + [8]).prompt_tokens == 1
+        assert run(second + [9]).prompt_tokens == 1
+        assert run(parent + reply.tokens + [10]).prompt_tokens == 2
+
+
+def test_queued_siblings_reuse_the_branch_on_first_admission(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    batch = StatefulBatch()
+    ready = Event()
+    common = [3] * 11
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        parent = scheduler.submit([1], 12, lambda *_: None, on_prefill=lambda: ready.wait(5))
+        siblings = [scheduler.submit(common + [i], 2, lambda *_: None) for i in range(4, 10)]
+        ready.set()
+        assert [call.result(timeout=5).prompt_tokens for call in siblings] == [12, 1, 1, 1, 1, 1]
+        assert [call.result().tokens for call in siblings] == [[i, i + 1] for i in range(4, 10)]
+        assert parent.result(timeout=5).tokens == list(range(1, 13))
+
+
+def test_short_prompt_forks_keep_independent_suffixes():
+    batch = StatefulBatch()
+    batch.cache = torch.full((2, 1100), -1)
+    common = [2] * 1024
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        for last, expected in [(3, 1025), (4, 1), (5, 1)]:
+            reply = scheduler.submit(common + [last], 1, lambda *_: None).result(timeout=5)
+            assert reply.prompt_tokens == expected
+            assert reply.tokens == [last]
+            assert batch.cache[0, :1025].tolist() == common + [last]
+
+
+@pytest.mark.parametrize("decode_handoff", [False, True])
+def test_live_tail_preserves_anchor_and_callbacks(decode_handoff):
+    batch = StatefulBatch()
+    batch.decode_handoff = decode_handoff
+    batch.output = torch.empty(2, 3)
+    ready = Event()
+    cache = torch.zeros(32, dtype=torch.long)
+    solo = SimpleNamespace(model=SimpleNamespace(device=cache.device), cached=[])
+    calls = []
+
+    def generate(ids, cap, sampling, on_token, *, on_prefill):
+        calls.append(ids)
+        if len(calls) == 1:
+            assert ready.wait(5)
+            cache[0] = ids[0]
+            assert on_prefill()
+            assert not on_token([2], 0.01)
+            return Reply([2], 1, 0.01, 0.01, False)
+        assert on_prefill is None
+        assert solo.cached == ids[:-1] == cache[: len(ids) - 1].tolist()
+        assert cap == 20 - (len(ids) - 1)
+        assert on_token([8], 0.005)
+        assert on_token([8, 9], 0.01)
+        return Reply([8, 9], 1, 0.01, 0.01, True)
+
+    solo.generate = generate
+    seen = []
+    starts = []
+    with closing(
+        Scheduler(batch, set(), sampling.GREEDY, solo=solo, solo_prefix=lambda n: (cache[:n],))
+    ) as scheduler:
+        first = scheduler.submit(
+            [1], 20, lambda tokens, _: seen.append(tokens[:]), on_prefill=lambda: starts.append(1)
+        )
+        second = scheduler.submit([6], 2, lambda *_: None)
+        ready.set()
+        reply = first.result(timeout=5)
+        assert second.result(timeout=5).tokens == [6, 7]
+    if decode_handoff:
+        assert len(calls) == 1 and reply.tokens == list(range(2, 22))
+        return
+    assert len(calls) == 2 and starts == [1]
+    assert reply.tokens == seen[-1] == seen[-2] + [9] == seen[-3] + [8, 9]
+    assert reply.stopped and reply.prompt_tokens == 1
 
 
 def test_prefix_selection_requires_the_whole_state_and_a_nonempty_suffix():
@@ -688,3 +820,53 @@ def test_interrupted_solo_does_not_reuse_abandoned_state_or_close_admission(phas
         assert not solo.cached
         assert scheduler.submit([7], 1, lambda *_: None).result(timeout=5).tokens == [9]
         assert solo.cached == [7, 9]
+
+
+def test_replacement_prefills_at_the_width_of_the_survivor_and_new_turn():
+    class Batch(FakeBatch):
+        live_tensors = FakeBatch.session_tensors
+
+    pair, wide = Batch(), Batch(4)
+    pair.wider = wide
+    pair.tokens, pair.positions = wide.tokens[:2], wide.positions[:2]
+    pair.prefill_chunk = wide.prefill_chunk = 2
+    ready = Event()
+    with closing(Scheduler(pair, set(), sampling.GREEDY, solo_prefix=lambda _: ())) as scheduler:
+        calls = [
+            scheduler.submit([i], cap, lambda *_: None, on_prefill=lambda: ready.wait(5))
+            for i, cap in enumerate([5, 4, 3, 8], 1)
+        ]
+        replacement = scheduler.submit([5, 6, 7], 2, lambda *_: None)
+        ready.set()
+        assert replacement.result(timeout=5).tokens == [7, 8]
+        assert calls[-1].result(timeout=5).tokens == list(range(4, 12))
+    assert [ids for _, ids in pair.prefills[-2:]] == [[5, 6], [7]]
+
+
+def test_shrink_moves_live_state_without_reactivating_a_draft():
+    class Batch(FakeBatch):
+        def live_tensors(self, index, length):
+            return (state[index],)
+
+    pair, triple, wide = map(Batch, (2, 3, 4))
+    pair.wider, triple.wider = triple, wide
+    state = torch.arange(4).view(4, 1)
+    for batch in (pair, triple):
+        batch.tokens = wide.tokens[: len(batch.slots)]
+        batch.positions = wide.positions[: len(batch.slots)]
+    wide.tokens.copy_(torch.arange(10, 14))
+    wide.positions.copy_(torch.arange(20, 24))
+    requests = [SimpleNamespace(ids=[i], tokens=[i]) for i in range(4)]
+    slots = [None, *requests[1:]]
+    with closing(Scheduler(pair, set(), sampling.GREEDY)) as scheduler:
+        assert scheduler._shrink(wide, slots, [1, 2, 3], None) == (triple, None)
+        assert slots == [requests[3], requests[1], requests[2]]
+        slots[1] = None
+        pair.output = torch.empty(2, 3)
+        assert scheduler._shrink(triple, slots, [0, 2], None) == (triple, None)
+        pair.output = None
+        assert scheduler._shrink(triple, slots, [0, 2], None) == (pair, None)
+        assert slots == [requests[3], requests[2]]
+        assert state[:2, 0].tolist() == [3, 2]
+        assert pair.tokens.tolist() == [13, 12]
+        assert pair.positions.tolist() == [23, 22]

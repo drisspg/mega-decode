@@ -6,7 +6,6 @@ from functools import cache, wraps
 import torch
 import torch.nn.functional as F
 
-from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.spec import check_rewind, verify_block
 
@@ -53,51 +52,68 @@ def compile_rows(fn: Callable) -> Callable:
 expand_experts = torch.compile(ref.expert_matrix, fullgraph=True, dynamic=False)
 
 
+def _combine(down: torch.Tensor, rows: torch.Tensor, gates: torch.Tensor) -> torch.Tensor:
+    # HF rounds each weighted contribution and each addition in expert order.
+    routed = down[rows[:, 0]] * gates[:, 0, None]
+    for i in range(1, rows.shape[1]):
+        routed = routed + down[rows[:, i]] * gates[:, i, None]
+    return routed
+
+
+_combine_rows = compile_rows(_combine)
+
+
+def _swiglu(pair: torch.Tensor) -> torch.Tensor:
+    gate, up = pair.chunk(2, dim=-1)
+    return F.silu(gate) * up
+
+
+_swiglu_rows = compile_rows(_swiglu)
+
+
 def grouped_moe(
-    config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor, *, grouped_mm: Callable = F.grouped_mm
+    config: ref.Qwen4Config, w: ref.Moe, x: torch.Tensor, *, grouped_mm: Callable | None = None
 ) -> torch.Tensor:
-    """Run routed experts. Only eager FP8 prefill compacts the active weight set."""
+    """Run routed experts in expert order, then combine in token order."""
     weights, experts = ref.route(config, w, x)
     tokens, k = experts.shape
     # Radix-sort IDs, not wide integers: one byte covers the checkpoint's 256 experts.
     key_dtype = torch.uint8 if config.num_experts <= 256 else torch.int32
     sorted_experts, order = experts.flatten().to(key_dtype).sort()
-    eager_fp8 = w.gate_up_scale is not None and not torch.compiler.is_compiling()
-    ids = None
-    if eager_fp8 and tokens * k < config.num_experts and x.is_cuda and hardware(x.device).gb10:
-        # GB10 short suffixes touch few experts. The dynamic count cannot run in a CUDA graph.
-        active, counts = sorted_experts.unique_consecutive(return_counts=True)
-        ids = active.long()
-        offsets = counts.cumsum(0, dtype=torch.int32)
+    offsets = torch.searchsorted(
+        sorted_experts,
+        torch.arange(config.num_experts, device=x.device, dtype=key_dtype),
+        right=True,
+        out_int32=True,
+    )
+    source = order // k
+    if grouped_mm is not None:
+        pair = grouped_mm(x, w.gate_up, w.gate_up_scale, offsets, source.int())
+        down = grouped_mm(_swiglu_rows(pair), w.down, w.down_scale, offsets)
     else:
-        # The end row of each expert's group (empty groups repeat the preceding offset).
-        offsets = torch.searchsorted(
-            sorted_experts,
-            torch.arange(config.num_experts, device=x.device, dtype=key_dtype),
-            right=True,
-            out_int32=True,
-        )
-    # In the compiled MoE the outer graph already fuses block scaling and BF16 rounding.
-    expand = expand_experts if eager_fp8 and ids is None else ref.expert_matrix
-    gate_up = expand(w.gate_up, w.gate_up_scale, ids)
-    gate, up = grouped_mm(x[order // k], gate_up.transpose(1, 2), offs=offsets).chunk(2, dim=-1)
-    down_proj = expand(w.down, w.down_scale, ids)
-    down = grouped_mm(F.silu(gate) * up, down_proj.transpose(1, 2), offs=offsets)
-    # HF rounds each contribution and adds them in ascending expert order. Sort the k
-    # slots of each token, not the expanded activation matrix, and fuse the gathers/sum.
+        # The outer compiled graph already fuses block scaling and BF16 rounding.
+        eager_fp8 = w.gate_up_scale is not None and not torch.compiler.is_compiling()
+        expand = expand_experts if eager_fp8 else ref.expert_matrix
+
+        def project(rows, weight, scale):
+            matrix = expand(weight, scale)
+            return F.grouped_mm(rows, matrix.transpose(1, 2), offs=offsets)
+
+        pair = project(x[source], w.gate_up, w.gate_up_scale)
+        down = project(_swiglu(pair), w.down, w.down_scale)
     if tokens == 1:
         contributions = (down * weights.flatten()[order, None]).view(1, k, -1).unbind(1)
+        routed = contributions[0]
+        for contribution in contributions[1:]:
+            routed = routed + contribution
     else:
         inverse = torch.empty_like(order).scatter_(
             0, order, torch.arange(order.numel(), device=x.device)
         )
-        # The row order within each token is also its expert order in the grouped GEMM.
+        # Grouped row indices also encode expert order within each token.
         rows, slots = inverse.view_as(experts).sort(dim=1)
-        gates = weights.gather(1, slots)
-        contributions = [down[rows[:, i]] * gates[:, i, None] for i in range(k)]
-    routed = contributions[0]
-    for contribution in contributions[1:]:
-        routed = routed + contribution
+        combine = _combine_rows if grouped_mm is not None else _combine
+        routed = combine(down, rows, weights.gather(1, slots))
     return routed + ref.shared_expert(w, x)
 
 

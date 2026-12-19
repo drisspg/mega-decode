@@ -29,7 +29,7 @@ from mega_decode.megakernel.chat import (
     prepare,
     run_turn,
 )
-from mega_decode.qwen4 import chat, fast, geometry, mtp, mtp_kernel, prefill, ref
+from mega_decode.qwen4 import chat, fast, geometry, mtp, mtp_kernel, prefill, prefill_moe, ref
 
 from .qwen4_tiny import (
     assert_mtp_prefix_close,
@@ -646,7 +646,7 @@ def test_batched_moe_rounding_is_independent_of_first_compile_shape(requires_sm1
 
 
 @torch.no_grad()
-def test_prepared_chat_prefills_new_turns_without_compiling(requires_sm100):
+def test_prepared_chat_prefills_new_turns_without_compiling(requires_qwen4_gpu, triton_compiles):
     # Start with cold Dynamo guards even if a previous test ran the same model geometry.
     torch.compiler.reset()
     model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
@@ -660,13 +660,19 @@ def test_prepared_chat_prefills_new_turns_without_compiling(requires_sm100):
     conversation = Chat(model)
     prepare(conversation, chat.driver.Sampling())
     graphs = torch._dynamo.utils.counters["stats"]["unique_graphs"]
+    triton_compiles.clear()
     ids = [i % cfg.vocab_size for i in range(5001)]
     with torch.compiler.set_stance("fail_on_recompile"):
-        # Large MoE row count, sparse-only singleton, then restart below the dense boundary
-        # (2051 rows) and cross it inside the resumed suffix.
+        # Cross the dense boundary (2051 rows), then vary the number of sparse queries
+        # independently of the cache length. These lengths exercise different split counts.
         for end, new in ((5000, 5000), (5001, 1), (2000, 2000), (2100, 100)):
             logits, fed = conversation.prefill(ids[:end])
             assert fed == new and logits.isfinite().all()
+        if model.backend.gb10:
+            for new in (2, 4, 8, 11, 24, 128):
+                logits, fed = conversation.prefill(ids[: len(conversation.cached) + new])
+                assert fed == new and logits.isfinite().all()
+            assert not triton_compiles
     assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == graphs
 
 
@@ -710,6 +716,25 @@ def weights(requires_sm100):
 @torch.no_grad()
 def test_grouped_experts_keep_bf16_additions_in_expert_order(weights, grouped):
     """Small contributions between two large, cancelling experts round away in bf16."""
+    _check_expert_order(weights, grouped)
+
+
+@torch.no_grad()
+def test_spark_grouped_experts_keep_bf16_additions_in_expert_order(requires_gb10):
+    config = replace(tiny_weights().config, hidden_size=128)
+    _check_expert_order(
+        ref.random_weights(config, seed=123, device="cuda"), prefill.SPARK_KERNELS.moe
+    )
+
+
+def test_spark_swiglu_rounds_before_multiply(requires_gb10):
+    gate = torch.ones((8, 512), device="cuda", dtype=torch.bfloat16)
+    pair = torch.cat((gate, 9 * gate), dim=1)
+    # Without the intermediate BF16 rounding the product rounds to 6.59375.
+    assert torch.equal(fast._swiglu_rows(pair), torch.full_like(gate, 6.5625))
+
+
+def _check_expert_order(weights, grouped):
     h = weights.config.hidden_size
     config = replace(weights.config, experts_per_token=4, moe_intermediate_size=h)
     w = weights.layers[0].moe
@@ -776,6 +801,65 @@ def test_fast_greedy_decode_matches_oracle_and_graph_replay(requires_sm100_or_sm
             assert logits.argmax() == token[0], f"greedy token at position {t}"
 
 
+@pytest.mark.parametrize(("width", "groups"), [(127, 2), (128, 1)])
+def test_spark_grouped_mm_rejects_mismatched_expert_geometry(width, groups):
+    x = torch.empty((8, width), dtype=torch.bfloat16)
+    weight = torch.empty((2, 128, 128), dtype=x.dtype)
+    offsets = torch.full((groups,), len(x), dtype=torch.int32)
+    with pytest.raises(ValueError, match="expert"):
+        prefill_moe.grouped_mm(x, weight, None, offsets)
+
+
+def test_spark_grouped_mm_rejects_fp16_before_reinterpreting_pairs():
+    x = torch.empty(8, 128, dtype=torch.bfloat16)
+    weight = torch.empty(1, 128, 128, dtype=x.dtype)
+    offsets = torch.tensor([8], dtype=torch.int32)
+    for rows, matrix in [(x.half(), weight), (x, weight.half())]:
+        with pytest.raises(ValueError, match="BF16"):
+            prefill_moe.grouped_mm(rows, matrix, None, offsets)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [4095, 4096, 4097])
+@pytest.mark.parametrize("gather", [False, True])
+def test_spark_expert_tails_across_long_prefill_crossover(requires_gb10, tokens, gather):
+    # Independent exact sums for small integer inputs, including both sides
+    # of the partial-tile cutoff and of the next full tile.
+    counts = [0, 47, 48, 49, 111, 112, 113, 160, 161]
+    counts.append(tokens * 8 - sum(counts))
+    rows = tokens if gather else tokens * 8
+    x = torch.randint(-2, 3, (rows, 128), device="cuda").bfloat16()
+    source = (
+        torch.randperm(tokens * 8, device=x.device, dtype=torch.int32) // 8 if gather else None
+    )
+    offsets = torch.zeros(256, device=x.device, dtype=torch.int32)
+    offsets[: len(counts)] = offsets.new_tensor(counts)
+    offsets.cumsum_(0)
+    weights = torch.randint(-2, 3, (256, 128, 128), device=x.device).to(torch.float8_e4m3fn)
+    scales = torch.randint(1, 8, (256, 1, 1), device=x.device).float() / 16
+    actual = prefill_moe.grouped_mm(x, weights, scales, offsets, source)
+    routed = x[source] if gather else x
+    expected = torch.cat(
+        [
+            F.linear(rows.float(), weights[i].float() * scales[i])
+            for i, rows in enumerate(routed.split(counts))
+        ]
+    )
+    torch.testing.assert_close(actual, expected.bfloat16(), atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_spark_expert_scales_round_only_after_expansion(requires_gb10):
+    x = torch.randn(73, 256, device="cuda", dtype=torch.bfloat16)
+    weights = torch.randn(3, 256, 256, device=x.device).to(torch.float8_e4m3fn)
+    scales = torch.rand(3, 2, 2, device=x.device)
+    offsets = torch.tensor([8, 8, 73], device=x.device, dtype=torch.int32)
+    dense = ref.expert_matrix(weights, scales)
+    actual = prefill_moe.grouped_mm(x, weights, scales, offsets)
+    expected = prefill_moe.grouped_mm(x, dense, None, offsets)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @torch.no_grad()
 def test_spark_grouped_mm_reads_changed_offsets(requires_gb10):
     # Integer inputs make the BF16 result exact, even with a different reduction tree.
@@ -785,13 +869,47 @@ def test_spark_grouped_mm_reads_changed_offsets(requires_gb10):
         .expand(-1, 128)
         .contiguous()
     )
+    # A contiguous input can start halfway through a packed BF16 pair.
+    shifted = F.pad(x.flatten(), (1, 0))[1:].view_as(x)
     eye = torch.eye(128, dtype=x.dtype, device=x.device)
     w = torch.stack([eye, -eye, 2 * eye]).transpose(1, 2)
     offs = torch.empty(3, device=x.device, dtype=torch.int32)
     for ends in ([0, 17, 64], [33, 33, 64], [16, 64, 64]):
         offs.copy_(offs.new_tensor(ends))
-        actual = prefill.quack_grouped_mm(x, w, offs=offs)
+        actual = prefill_moe.grouped_mm(shifted, w.transpose(1, 2), None, offs)
         expected = torch.nn.functional.grouped_mm(x, w, offs=offs)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize(("n", "k"), [(1024, 2048), (2048, 512)])
+def test_spark_prefill_fp8_experts_on_odd_admission_tail(
+    requires_gb10, fp32_bf16_matmul_reductions, n, k
+):
+    # 2,609 prompt tokens after two live 1,024-token chunks. Exercise empty
+    # experts, both sides of a tile boundary, and an expert spanning many tiles.
+    rows = 561 * 8
+    x = torch.randint(-2, 3, (rows, k), device="cuda").bfloat16()
+    weights = torch.randint(-2, 3, (256, n, k), device="cuda", dtype=torch.int8).to(
+        torch.float8_e4m3fn
+    )
+    scales = torch.randint(1, 8, (256, n // 128, k // 128), device="cuda").float() / 16
+    offsets = torch.empty(256, dtype=torch.int32, device="cuda")
+    for counts in ([0, 63, 64, 65, 0, rows - 192], [rows - 192, 0, 65, 64, 63, 0]):
+        groups = [0, 1, 17, 80, 154, 255]
+        offsets.zero_()
+        offsets[groups] = offsets.new_tensor(counts)
+        offsets.cumsum_(0)
+        actual = prefill_moe.grouped_mm(x, weights, scales, offsets)
+        # Small dyadic inputs make every FP32 partial sum exact. Only the final
+        # BF16 rounding remains; the oracle never reads the kernel's offsets.
+        expected = torch.cat(
+            [
+                F.linear(chunk, ref.expert_matrix(weights, scales, expert))
+                for chunk, expert in zip(x.split(counts), groups, strict=True)
+                if chunk.numel()
+            ]
+        )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
@@ -814,6 +932,34 @@ def test_spark_chunked_prefill_resumes_into_decode(requires_gb10, monkeypatch):
         precise = ref.forward_tokens(fp32, chunk, first, high)
         metrics = compare_logits(actual, expected, precise)
         assert metrics["passed"], metrics
+
+
+@torch.no_grad()
+def test_spark_warmup_loads_long_experts_under_prefill_target(requires_gb10):
+    cfg = replace(
+        tiny_weights().config,
+        hidden_size=128,
+        moe_intermediate_size=128,
+        num_experts=256,
+        experts_per_token=8,
+    )
+    source = ref.random_weights(cfg, device="cuda")
+    weights = replace(source, layers=tuple(map(fp8_layer, source.layers)))
+    model = chat.Qwen4ChatModel.__new__(chat.Qwen4ChatModel)
+    model.max_len = 4096
+    model.backend = chat.Spark(weights, ref.Qwen4Cache.empty(cfg, model.max_len, device="cuda"))
+    prefill_moe.compile_expert_mm.cache_clear()
+    for fn, *args in model.backend.kernels():
+        fn(*args)
+    compiled = prefill_moe.compile_expert_mm.cache_info()
+    model.warm_prefill()
+    warmed = prefill_moe.compile_expert_mm.cache_info()
+    assert compiled.currsize == warmed.currsize == 4  # short and tall gate/up and down
+    model.prefill([2] * model.max_len, 0)
+    after = prefill_moe.compile_expert_mm.cache_info()
+    # A disk hit still loads a new kernel into this process.
+    assert after.currsize == warmed.currsize and after.misses == warmed.misses
+    assert after.hits > warmed.hits
 
 
 @torch.no_grad()
