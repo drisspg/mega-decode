@@ -197,8 +197,8 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     assert {(op.draft, op.source) for op in ops if isinstance(op, BlockKernel)} == {
         (draft, source) for draft in (False, True) for source in ("bf16", "nvfp4", "norm")
     }
-    # Logits and argmax for the target; for the draft, top-16 lists of 15, 30 and, in two
-    # waves of CTAs, 60 rows. Each for the grids of a B200 and a GB300.
+    # Target logits and argmax cover 16, 32 and 64 rows (48 pads to 64). Draft top-16
+    # covers 15, 30 and, in two waves of CTAs, 60 rows. Test B200 and GB300 grids.
     assert {
         (op.greedy, op.topk, op.rows, op.ctas) for op in ops if isinstance(op, HeadKernel)
     } == (
@@ -208,6 +208,10 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
             for greedy, topk, rows, waves in (
                 (False, False, 16, 1),
                 (True, False, 16, 1),
+                (False, False, 32, 1),
+                (True, False, 32, 1),
+                (False, False, 64, 1),
+                (True, False, 64, 1),
                 (False, True, 16, 1),
                 (False, True, 32, 1),
                 (False, True, 64, 2),

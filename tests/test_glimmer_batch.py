@@ -165,7 +165,7 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
 
 
 def test_batch_is_not_a_b200_verification_block(monkeypatch):
-    """The B200 mixed target can only verify consecutive tokens, even at matching width."""
+    """A 16-slot one-token batch is not one consecutive B200 verify block."""
     monkeypatch.setattr(layer, "hardware", lambda device: Hardware((10, 0), 148, 232448))
     config = ref.MuseGlimmerTextConfig()
     with torch.device("meta"):
@@ -188,7 +188,18 @@ def test_batch_is_not_a_b200_verification_block(monkeypatch):
     assert all(isinstance(op, layer.LayerKernel) for _, op, _ in batch.kernels())
 
 
-def test_packed_solo_weights_cannot_be_reinterpreted_as_batch_weights():
+@pytest.mark.parametrize(
+    "slots,steps,kv",
+    [(5, 16, "bf16"), (2, 8, "bf16"), (2, None, "bf16"), (2, 16, "nvfp4")],
+)
+def test_packed_batch_requires_full_verify_blocks_and_bf16_kv(monkeypatch, slots, steps, kv):
+    for module in ("mega_decode.glimmer.batch", "mega_decode.glimmer.layer"):
+        monkeypatch.setattr(f"{module}.hardware", lambda device: Hardware((10, 3), 152, 232448))
+    draft = (
+        None
+        if steps is None
+        else SimpleNamespace(config=DFlash2Config(), num_drafts=steps - 1, taps=())
+    )
     config = ref.MuseGlimmerTextConfig()
     with torch.device("meta"):
         h = config.hidden_size
@@ -200,8 +211,8 @@ def test_packed_solo_weights_cannot_be_reinterpreted_as_batch_weights():
         layers = (ref.Layer(norm, norm, norm, norm, **matrices),)
         embed = torch.empty(config.vocab_size, h, dtype=torch.bfloat16)
         weights = ref.Weights(config, embed, embed, layers, norm)
-        with pytest.raises(UnsupportedBatch, match="row-major"):
-            DecodeBatch(weights, 2, 64)
+        with pytest.raises(UnsupportedBatch, match="BF16 KV"):
+            DecodeBatch(weights, slots, 64, draft=draft, kv=kv)
 
 
 def test_dflash_grid_needs_the_full_noise_block_per_slot(monkeypatch):

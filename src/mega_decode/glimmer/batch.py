@@ -5,7 +5,7 @@ from functools import partial
 
 import torch
 
-from mega_decode.glimmer import chat, modelopt, ref, serve
+from mega_decode.glimmer import chat, head_sm100, heads, modelopt, ref, serve
 from mega_decode.glimmer.commit_kv import CommitKV
 from mega_decode.glimmer.dflash import (
     DFlash,
@@ -18,6 +18,7 @@ from mega_decode.glimmer.layer import (
     DraftLayers,
     LayerCapacityError,
     Layers,
+    b200_block,
     draft_fast_path,
     row_capacity,
 )
@@ -58,20 +59,17 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             except LayerCapacityError as error:
                 raise batch.UnsupportedBatch(str(error)) from error
         super().__init__(device, width)
-        if weights.layers:
-            q = weights.layers[0].q
-            if isinstance(q, torch.Tensor) and q.ndim == 4:
-                # Packed panels cannot alias the portable kernel's row-major matrices.
-                # The packed kernel takes one position and one consecutive KV history.
-                raise batch.UnsupportedBatch(
-                    "Glimmer batches need row-major weights; use --verify-tokens below 16 "
-                    "for BF16 on B200"
-                )
+        steps, self.taps = (draft.num_drafts + 1, draft.taps) if draft is not None else (1, ())
+        if weights.packed and (
+            kv != BF16 or not b200_block(config, steps, device, sequences=width)
+        ):
+            raise batch.UnsupportedBatch(
+                "Packed Glimmer BF16 needs BF16 KV, a draft with 16 verify tokens and 1..4 slots "
+                "on B200-class GPUs. NVFP4 KV needs Meta NVFP4 weights. Use --verify-tokens 8 "
+                "for the portable row-major kernel."
+            )
         self.weights = weights
         self.prefill_chunk = chat.CHUNK
-        steps, self.taps = 1, ()
-        if draft is not None:
-            steps, self.taps = draft.num_drafts + 1, draft.taps
         cache = ref.Cache.empty(config, max_len, device=device, sequences=width, kv=kv)
         self.slots = [cache.slot(i) for i in range(width)]
         try:
@@ -83,6 +81,17 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             self.layers = None
             self.solo = [Layers(config, weights.layers, slot, 1) for slot in self.slots]
         self.drafter = None if draft is None else BatchDFlash(draft, width, max_len)
+        self.vocab = self.greedy = None
+        if (
+            self.layers is not None
+            and isinstance(weights.lm_head, modelopt.NVFP4)
+            and config.final_logit_softcapping
+            and heads.supported(
+                self.layers.op.fixed_tokens, width * steps, weights.lm_head, slots=width
+            )
+        ):
+            self.vocab = head_sm100.VocabHead(weights.lm_head, config, slots=width)
+            self.greedy = head_sm100.GreedyHead(weights, self.vocab)
         self.capture(sampling)
 
     def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
@@ -103,9 +112,10 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             commit=commit,
         )
 
-    def _target(self, ids: torch.Tensor) -> torch.Tensor:
+    def _hidden(self, ids: torch.Tensor) -> torch.Tensor:
         w = self.weights
-        x = ref.rms_norm(modelopt.embedding(ids, w.embed), w.config.rms_norm_eps)
+        rms_norm = heads.rms_norm if self.vocab is not None else ref.rms_norm
+        x = rms_norm(modelopt.embedding(ids, w.embed), w.config.rms_norm_eps)
         if self.layers is not None:
             features = self.layers(x, self.positions)
             if self.drafter is not None:
@@ -114,7 +124,16 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             positions = self.positions.long().split(1)
             for layers, row, pos in zip(self.solo, x.split(1), positions, strict=True):
                 layers(row, pos)
-        return ref.logits(w, x)
+        return rms_norm(x, w.config.rms_norm_eps, w.norm) if self.vocab is not None else x
+
+    def _target(self, ids: torch.Tensor) -> torch.Tensor:
+        w = self.weights
+        x = self._hidden(ids)
+        if self.vocab is None:
+            return ref.logits(w, x)
+        return heads.softcap(
+            self.vocab(x), w.config.output_multiplier, w.config.final_logit_softcapping
+        )
 
     def project(self) -> torch.Tensor:
         if self.drafter is None:
@@ -122,19 +141,29 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         logits, _, _ = self._verify(GREEDY)
         return logits[:, 0]
 
-    def _verify(
+    def _propose(
         self, sampling: Sampling
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         proposals, q = self.drafter.propose(self.tokens, self.positions, sampling)
         ids = torch.cat((self.tokens[:, None], proposals), dim=1)
+        return ids, proposals, q
+
+    def _verify(
+        self, sampling: Sampling
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        ids, proposals, q = self._propose(sampling)
         logits = self._target(ids.flatten()).view(*ids.shape, -1)
         return logits, proposals, q
 
     def step(self, sampling: Sampling) -> torch.Tensor | None:
         if self.drafter is None:
             return super().step(sampling)
-        logits, proposals, q = self._verify(sampling)
-        out, _ = self.accept(logits, proposals, q, sampling)
+        if self.greedy is not None and sampling.temperature == 0:
+            ids, proposals, _ = self._propose(sampling)
+            out = self.tokens.new_empty(len(ids), ids.shape[1] + 1)
+            self.greedy(self._hidden(ids.flatten()), proposals, self.tokens, self.positions, out)
+            return out
+        out, _ = self.accept(*self._verify(sampling), sampling)
         return out
 
 

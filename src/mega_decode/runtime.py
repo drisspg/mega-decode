@@ -97,6 +97,12 @@ class Profile(ABC):
                         return create(width, capacity, draft=draft)
                     except torch.OutOfMemoryError:
                         pass
+                # Packed panels need the full verifier; retrying without the draft
+                # would report an unsupported layout instead of the memory limit.
+                if draft is not None and target.weights.packed:
+                    raise UnsupportedBatch(
+                        "Not enough free memory for a packed Glimmer batch with its draft"
+                    )
 
             length = capacity
             width = min(AUTO_WIDTH, budget // slot_bytes)

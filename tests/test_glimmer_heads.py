@@ -34,6 +34,10 @@ def test_only_full_width_specialized_heads():
             torch.ones(()),
         )
     assert heads.supported(16, 16, packed)
+    with pytest.raises(ValueError, match="1..4 target slots"):
+        VocabHead(packed, c, slots=5)
+    with pytest.raises(ValueError, match="one draft slot"):
+        VocabHead(packed, slots=2)
     assert not heads.supported(None, 16, packed)
     assert not heads.supported(16, 8, packed)
     small = modelopt.NVFP4(packed.weight[:128], packed.weight_scale[:128], packed.weight_scale_2)
@@ -402,3 +406,36 @@ def test_triton_launches_follow_input_device():
         assert torch.equal(matrix, w)
         assert torch.equal(norm, ref.rms_norm(x, c.rms_norm_eps))
         assert torch.equal(logits, ref.softcap(x, *args))
+
+
+@pytest.mark.usefixtures("seed_torch", "requires_b200", "release_cuda_memory")
+@pytest.mark.parametrize("slots", [2, 3, 4])
+@torch.no_grad()
+def test_batch_head_matches_independent_blocks(slots, record_compiles):
+    c = ref.MuseGlimmerTextConfig()
+    w = random_head(c)
+    batch = head_sm100.VocabHead(w, c, slots=slots)
+    solo = head_sm100.VocabHead(w, c)
+    x = torch.randn(16 * slots, c.hidden_size, device=w.device, dtype=torch.bfloat16)
+    listed = set(batch.kernels())
+    calls = record_compiles(head_sm100)
+
+    def project():
+        y = heads.rms_norm(x, c.rms_norm_eps)
+        return batch(y), head_sm100._winners(batch.project(y, greedy=True))[: len(y)]
+
+    captured = capture(project, 1, device=x.device)
+    assert listed == calls
+    logits, verified = captured.output
+    for ties in (False, True):
+        x.normal_()
+        if ties:
+            # All logits in the first row of each slot tie. A NaN in the last
+            # row of one slot must not affect any other row or the padded tail.
+            x[::16].zero_()
+            x[-1, 0] = torch.nan
+        captured.graph.replay()
+        expected = torch.cat([solo(heads.rms_norm(row, c.rms_norm_eps)) for row in x.split(16)])
+        assert torch.equal(logits.view(torch.int16), expected.view(torch.int16))
+        capped = ref.softcap(expected, c.output_multiplier, c.final_logit_softcapping)
+        assert torch.equal(verified, capped.argmax(-1))

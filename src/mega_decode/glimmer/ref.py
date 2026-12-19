@@ -65,6 +65,15 @@ class Weights:
     layers: tuple[Layer, ...]
     norm: torch.Tensor
 
+    @property
+    def packed(self) -> bool:
+        """Whether the BF16 projections are panels only the fixed target can read."""
+        return (
+            bool(self.layers)
+            and isinstance(self.layers[0].q, torch.Tensor)
+            and self.layers[0].q.ndim == 4
+        )
+
 
 def _projections(config: MuseGlimmerTextConfig) -> dict[str, tuple[str, int, int]]:
     """Map packable checkpoint names to their Layer fields and logical shapes."""

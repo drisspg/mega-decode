@@ -113,11 +113,17 @@ def warp_top16(keys: cute.Tensor, lane: Int32) -> Int32:
 class HeadKernel(WarpSpecialized):
     def __init__(self, ctas: int, greedy: bool, topk: bool = False, rows: int = T):
         self.ctas, self.greedy, self.topk = ctas, greedy, topk
-        assert rows == T or (topk and rows in (2 * T, 4 * T))
+        assert rows in (T, 2 * T, 4 * T)
         self.rows = rows
         self.tile = (M, rows, K)
         self.capacity = rows // T * (T - 1)
-        if rows == 4 * T:
+        if greedy and rows > T:
+            # Each lane now keeps one running winner per row beside the FP32 tile.
+            self.roles = {
+                "finish": RoleConfig(warps=range(4), regs=168),
+                "decode": RoleConfig(warps=DECODE_GROUPS, regs=64, shared_body=True),
+            }
+        elif rows == 4 * T:
             # The epilogue holds 64 FP32 accumulators before conversion.
             self.roles = {
                 "finish": RoleConfig(warps=range(4), regs=104),
@@ -128,7 +134,9 @@ class HeadKernel(WarpSpecialized):
         codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         b = self.smem_plan.buffer("B", BFloat16, align=1024)
-        raw_stages, b_stages = 5, 8
+        # Without a shared score strip the larger target heads can keep four
+        # 36 KiB raw stages beside up to 80 KiB of activation tiles.
+        raw_stages, b_stages = (5, 8) if rows == T else (4, min(8, (80 << 10) // (rows * K * 2)))
         if topk:
             # Larger N shares each weight pass but needs room for more activations
             # and scores. At N=64, two waves keep the strip at <=6 tiles: 72 KiB
@@ -291,7 +299,7 @@ class HeadKernel(WarpSpecialized):
         part = tcgen05.make_tmem_copy(cute.make_copy_atom(load, Float32), p.acc).get_slice(me.tid)
         accs = cute.make_tensor(tmem.ptr("Acc"), p.acc_layout)
         shape = part.partition_D(cute.make_identity_tensor(p.acc.shape)).shape
-        best = cute.make_rmem_tensor(T, Int32)
+        best = cute.make_rmem_tensor(self.rows if self.greedy else T, Int32)
         best.fill(Int32(-2147483648))
         scale = p.scale[0]
         local = self.buffer("Scores") if cutlass.const_expr(self.topk) else None
@@ -307,20 +315,20 @@ class HeadKernel(WarpSpecialized):
                 if cutlass.const_expr(self.greedy):
                     bits = cute.recast_tensor(raw, Uint16)
                     offset = word - p.start * M
-                    for i in cutlass.range_constexpr(T):
+                    for i in cutlass.range_constexpr(self.rows):
                         key = p.keys[Int32(bits[i])] - offset
                         best[i] = cutlass.max(best[i], key)
                 elif cutlass.const_expr(self.topk):
                     for i in cutlass.range_constexpr(self.capacity):
                         local[word - p.start * M, i] = raw[i]
                 else:
-                    for i in cutlass.range_constexpr(T):
+                    for i in cutlass.range_constexpr(self.rows):
                         p.out[i, word] = raw[i]
         if cutlass.const_expr(self.topk):
             self.ready.sync()
         if cutlass.const_expr(self.greedy):
             warp = me.warp
-            for i in cutlass.range_constexpr(T):
+            for i in cutlass.range_constexpr(self.rows):
                 winner = cute.arch.warp_redux_sync(best[i], "max")
                 if me.lane == 0:
                     p.out[i, cute.arch.block_idx()[0], warp] = winner
@@ -404,9 +412,9 @@ def compile_head(op: HeadKernel, gpu_arch: str):
         shape = (rows, op.ctas, TOP_K)
         out = (make_fake_compact_tensor(Int32, shape), make_fake_compact_tensor(BFloat16, shape))
     elif op.greedy:
-        out = make_fake_compact_tensor(Int32, (T, op.ctas, 4))
+        out = make_fake_compact_tensor(Int32, (op.rows, op.ctas, 4))
     else:
-        out = make_fake_compact_tensor(BFloat16, (T, VOCAB))
+        out = make_fake_compact_tensor(BFloat16, (op.rows, VOCAB))
     return compile_tvm_ffi(
         op,
         make_fake_compact_tensor(BFloat16, (rows, H)),
@@ -583,13 +591,21 @@ def compile_dense_keys(op: DenseKeys, gpu_arch: str):
 class VocabHead:
     """Project to full logits, split argmax keys, or the draft's per-CTA top 16."""
 
-    def __init__(self, head: NVFP4, config: ref.MuseGlimmerTextConfig | None = None):
+    def __init__(
+        self, head: NVFP4, config: ref.MuseGlimmerTextConfig | None = None, *, slots: int = 1
+    ):
+        if not 1 <= slots <= 4 or (config is None and slots != 1):
+            raise ValueError("VocabHead takes 1..4 target slots or one draft slot")
         device = self.device = head.weight.device
         hw = hardware(device)
         self.arch = hw.gpu_arch
         self.ctas = hw.sms
+        # As for the draft, TMA zero-fills the fourth block for three slots.
+        self.tokens = slots * T
+        self.rows = (4 if slots == 3 else slots) * T
         self.ops = tuple(
-            HeadKernel.get_or_build(self.ctas, greedy, **STRICT_CHECKS) for greedy in (False, True)
+            HeadKernel.get_or_build(self.ctas, greedy, rows=self.rows, **STRICT_CHECKS)
+            for greedy in (False, True)
         )
         self.topk_ops = ()
         if config is None and hw.b200_class:
@@ -631,13 +647,15 @@ class VocabHead:
         return out[0].view(shape), out[1].view(shape)
 
     def project(self, x: torch.Tensor, *, greedy: bool) -> torch.Tensor:
-        """Return 16 rows of per-warp argmax keys or dense BF16 logits."""
-        assert x.shape in ((T, H), (T - 1, H)) and x.dtype == torch.bfloat16 and x.is_contiguous()
+        """Return per-warp argmax keys or dense BF16 logits, including any padded rows."""
+        lengths = (T, T - 1) if self.tokens == T else (self.tokens,)
+        assert x.ndim == 2 and len(x) in lengths and x.shape[1] == H
+        assert x.dtype == torch.bfloat16 and x.is_contiguous()
         assert x.device == self.device and x.data_ptr() % 16 == 0
         out = (
-            x.new_empty((T, self.ctas, 4), dtype=torch.int32)
+            x.new_empty((self.rows, self.ctas, 4), dtype=torch.int32)
             if greedy
-            else x.new_empty((T, VOCAB))
+            else x.new_empty((self.rows, VOCAB))
         )
         compile_head(self.ops[greedy], self.arch)(x, *self.weights, self.keys, out)
         return out
@@ -647,7 +665,7 @@ class VocabHead:
 
 
 class GreedyHead:
-    """Project the target block and advance the speculative stream on device."""
+    """Project one or more target blocks and advance each speculative stream on device."""
 
     def __init__(self, weights: ref.Weights, vocab: VocabHead | None):
         self.head = weights.lm_head
@@ -680,7 +698,15 @@ class GreedyHead:
             raw = ref.linear(x, self.head)
             partials = raw.new_empty((T, B200_SMS, 4), dtype=torch.int32)
             compile_dense_keys(self.dense, self.arch)(raw, self.keys, partials)
-        last = token.new_empty(1)
-        state = drafts, token, pos, out[:1], last
-        compile_winners(self.winners, self.arch)(partials, out[1:], state)
+        # Share the vocabulary pass but keep each block's prefix and bonus independent.
+        # Only the real slots get a launch, even when the projection padded to four.
+        slots = token.numel()
+        last = token.new_empty(slots)
+        drafts = drafts.view(slots, T - 1)
+        out = out.view(slots, T + 1)
+        launch = compile_winners(self.winners, self.arch)
+        for i in range(slots):
+            slot = slice(i, i + 1)
+            state = drafts[i], token[slot], pos[slot], out[i, :1], last[slot]
+            launch(partials[i * T : (i + 1) * T], out[i, 1:], state)
         return last

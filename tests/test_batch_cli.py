@@ -226,6 +226,30 @@ def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     assert runtime.inkling_slots(cache, budget, 4 * block + 1) is None
 
 
+def test_auto_packed_glimmer_oom_keeps_solo_without_retrying_draftless(
+    monkeypatch, fake_gpu, cache, capsys
+):
+    fake_gpu((10, 3))
+    backend = SimpleNamespace(drafter=SimpleNamespace(cache=cache))
+    model = SimpleNamespace(
+        stops=set(),
+        tokenizer=None,
+        cache=cache,
+        weights=SimpleNamespace(packed=True),
+        backend=backend,
+    )
+    chat = SimpleNamespace(model=model)
+    factory = Mock(side_effect=torch.OutOfMemoryError)
+    scheduler = Mock()
+    monkeypatch.setattr(driver, "load_chat", Mock(return_value=chat))
+    monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
+    monkeypatch.setattr(runtime, "Scheduler", scheduler)
+    runtime.profile("glimmer").batch_server()
+    factory.assert_called_once()
+    assert scheduler.call_args.args[0] is None and scheduler.call_args.kwargs["solo"] is chat
+    assert "Not enough free memory" in capsys.readouterr().err
+
+
 def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache):
     fake_gpu((12, 1))
     backend = SimpleNamespace(weights=object(), cache=cache, drafter=None)

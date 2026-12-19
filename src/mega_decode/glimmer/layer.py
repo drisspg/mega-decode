@@ -438,12 +438,13 @@ class LayerKernel(WarpSpecialized):
         ).launch(**self.launch_config(grid=(ctas, 1, 1)), cooperative=True, stream=stream)
 
 
-def b200_block(config, tokens: int, device: torch.device | str) -> bool:
+def b200_block(config, tokens: int, device: torch.device | str, *, sequences: int = 1) -> bool:
     """Dispatch only the measured 30B and assistant shapes, not smaller local checkpoints,
     on a GPU that holds the B200 kernels' grids."""
     draft = isinstance(config, DFlash2Config)
     if not (
-        tokens == 16
+        1 <= sequences <= 4
+        and tokens == 16
         and config.head_dim == 128
         and config.hidden_size == 6656
         and config.intermediate_size == 19968
@@ -693,7 +694,7 @@ class Layers:
         # A single noise block has only 128 (token, KV head) tasks. Split
         # each task across the eight compute warps even on a smaller grid.
         split_kv = not independent if draft else hw.tcgen05
-        specialized = sequences <= 4 and b200_block(config, steps, device)
+        specialized = b200_block(config, steps, device, sequences=sequences)
         batch = sequences if independent else 0
         if (
             specialized

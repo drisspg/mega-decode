@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from torch.overrides import TorchFunctionMode
 
 from mega_decode.megakernel import chat as chat_module
+from mega_decode.megakernel.batch import DecodeBatch
 from mega_decode.megakernel.chat import SYNC_EVERY, CacheFull, Chat
 from mega_decode.megakernel.sampling import GREEDY, Sampling, categorical, probabilities
 from mega_decode.megakernel.spec import SpecStep, accept_drafts, accept_sampled, rejection_sample
@@ -395,8 +396,8 @@ def test_device_accept_matches_host_reference(graph, temperature, compile_accept
     assert drafter.last.item() == fed[-1]
 
 
-@pytest.mark.parametrize("sampled", [False, True])
-def test_independent_commit_lengths(sampled):
+@pytest.mark.parametrize("mode", ["sampled", "split", "batch-logits"])
+def test_independent_commit_lengths(mode):
     # One-hot draws pin every acceptance decision, including the all-accepted bonus.
     verified = torch.tensor([[8, 9, 10], [2, 7, 6], [3, 4, 5]])
     drafts = torch.tensor([[1, 7], [2, 5], [3, 4]])
@@ -404,13 +405,17 @@ def test_independent_commit_lengths(sampled):
     token = torch.zeros(3, dtype=torch.long)
     pos = torch.tensor([4, 31, 19], dtype=torch.int32)
     out = token.new_empty(3, 4)
-    if sampled:
+    if mode == "sampled":
         q = F.one_hot(drafts, 11).float()
         last = accept_sampled(logits, drafts, q, token, pos, out, Sampling(1, 1))
-    else:
+    elif mode == "split":
         last = accept_drafts(
             drafts, token, pos, out, torch.arange(1, 4), logits=logits, split=True
         )
+    else:
+        # Inkling, Qwen4 and Glimmer's unfused verifier share this batch path.
+        state = SimpleNamespace(tokens=token, positions=pos)
+        out, last = DecodeBatch.accept(state, logits, drafts, None, GREEDY)
     assert last.tolist() == [0, 1, 2]
     assert token.tolist() == [8, 7, 5]
     assert pos.tolist() == [5, 33, 22]

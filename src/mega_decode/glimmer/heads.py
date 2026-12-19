@@ -12,9 +12,11 @@ from triton.language.extra.cuda import libdevice
 from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H, Projection
 
 
-def supported(fixed_tokens: int | None, tokens: int, lm_head: Projection) -> bool:
+def supported(
+    fixed_tokens: int | None, tokens: int, lm_head: Projection, *, slots: int = 1
+) -> bool:
     # A shorter verifier still sends all 16 noise rows through the assistant layers.
-    if not fixed_tokens == tokens == 16:
+    if not fixed_tokens == tokens == 16 * slots or not 1 <= slots <= 4:
         return False
     if isinstance(lm_head, NVFP4):
         return (
@@ -71,9 +73,11 @@ def _rms_norm(X, Weight, Out, eps, H: tl.constexpr, DRAFT: tl.constexpr):
 
 
 def rms_norm(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:
-    """Normalize the 15 assistant mask rows or the 16 target rows."""
+    """Normalize the 15 assistant mask rows or one to four 16-row target blocks."""
     rows, h = x.shape
-    assert rows in (15, 16) and h == H and x.dtype == torch.bfloat16 and x.is_contiguous()
+    assert (
+        rows in (15, 16, 32, 48, 64) and h == H and x.dtype == torch.bfloat16 and x.is_contiguous()
+    )
     assert weight is None or (weight.shape == (h,) and weight.is_contiguous())
     out = torch.empty_like(x)
     with torch.cuda.device(x.device):

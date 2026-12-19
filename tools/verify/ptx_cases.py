@@ -310,6 +310,9 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                     with patch.object(props, "multi_processor_count", count):
                         # The draft adds per-CTA top-16 to the target's logits and argmax modes.
                         yield from VocabHead(head).kernels()
+                        if "slots" in signature(VocabHead).parameters:
+                            for slots in (2, 3, 4):
+                                yield from VocabHead(head, c, slots=slots).kernels()
                 # Below 148 SMs DFlash uses the portable context projection and the portable
                 # noise layers even at 16 rows.
                 with patch.object(props, "multi_processor_count", 132):

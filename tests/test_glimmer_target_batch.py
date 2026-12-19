@@ -7,11 +7,14 @@ import torch
 from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import layer, modelopt, packing, ref
+from mega_decode.glimmer.batch import DecodeBatch
 from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
 from mega_decode.megakernel.device import Hardware
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import planes
+from mega_decode.megakernel.sampling import GREEDY
 
+from .test_glimmer_dflash import full_head_draft
 from .test_glimmer_layer import _graph_names, _nvfp4_matrix, capture_layer_graph
 from .test_glimmer_mixed_sm100 import w4a4_weights
 from .test_glimmer_ref import assert_bf16_accuracy
@@ -182,6 +185,44 @@ def w4_layer(c: MuseGlimmerTextConfig, norm: torch.Tensor) -> ref.Layer:
         for key, n, k in ref._projections(c).values()
     }
     return ref.Layer(norm, norm, norm, norm, **projections)
+
+
+@pytest.fixture
+def nvfp4_batch(tmp_path) -> DecodeBatch:
+    draft = full_head_draft(tmp_path, 64, 16, quantized_head=True)
+    # Unlike the draft-only test, both target and drafter can now feed any token.
+    table = draft.embed = draft.lm_head
+    c = MuseGlimmerTextConfig(num_hidden_layers=1)
+    norm = torch.ones(c.hidden_size, dtype=torch.bfloat16, device=table.device)
+    weights = ref.Weights(c, table, table, (w4_layer(c, norm),), norm)
+    batch = DecodeBatch(weights, 3, 64, draft=draft)
+    assert batch.vocab is not None
+    return batch
+
+
+@on_b200
+@torch.no_grad()
+def test_fused_greedy_step_matches_logits_per_slot(nvfp4_batch):
+    batch = nvfp4_batch
+    anchors = batch.tokens.new_tensor([13, 37, 153])
+    starts = batch.positions.new_tensor([2, 19, 41])
+    for i in range(3):
+        for plane in batch.session_tensors(i, 64):
+            plane.normal_()
+    # Both paths overwrite tentative cache rows before reading them. The
+    # committed prefixes are disjoint from those writes and stay unchanged.
+    batch.tokens.copy_(anchors)
+    batch.positions.copy_(starts)
+    expected, _ = batch.accept(*batch._verify(GREEDY), GREEDY)
+    tokens, positions = batch.tokens.clone(), batch.positions.clone()
+    assert len(set(tokens.tolist())) == len(anchors)
+    batch.tokens.copy_(anchors)
+    batch.positions.copy_(starts)
+    batch.advance()
+    assert torch.equal(batch.output, expected)
+    assert torch.equal(batch.tokens, tokens)
+    assert torch.equal(batch.positions, positions)
+    assert batch.readout() == [row[1 : 1 + row[0]] for row in expected.tolist()]
 
 
 @on_b200
