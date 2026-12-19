@@ -462,6 +462,26 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+@pytest.mark.parametrize(
+    "capacity,kv,split", [(4111, "bf16", False), (4112, "bf16", True), (4112, "nvfp4", False)]
+)
+def test_packed_glimmer_long_stack_on_cache_gpu(launches, gpus_apart, capacity, kv, split):
+    with FakeTensorMode():
+        _, layers, _ = glimmer_target_layer()
+        config = glimmer_ref.MuseGlimmerTextConfig(
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            layer_rope_theta=[500000, 0],
+        )
+        cache = glimmer_ref.Cache.empty(config, capacity, device=GPU0, kv=kv)
+        with on_gpu1():
+            stack = glimmer_layer.Layers(config, layers * 2, cache, 16)
+    assert stack.split_from == (4096 if split else None)
+    assert [op.full for op in stack.split_ops] == ([False, True] if split else [])
+    assert misplaced(stack) == {}
+
+
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 def test_the_packed_glimmer_target_checks_its_operands_gpu_for_capture(
     launches, gpus_apart, monkeypatch
 ):

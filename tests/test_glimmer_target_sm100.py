@@ -13,7 +13,7 @@ from transformers import DynamicCache, MuseGlimmerTextConfig, MuseGlimmerTextMod
 
 from mega_decode.glimmer import layer, packing, ref, runner
 
-from .test_glimmer_layer import capture_layer_graph
+from .test_glimmer_layer import _graph_names, capture_layer_graph
 from .test_glimmer_ref import assert_bf16_accuracy
 
 TAPS = (1, 0)
@@ -120,7 +120,7 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monk
     # The final tap is the residual before the model's output norm.
     hf.norm = torch.nn.Identity()
     precise = copy.deepcopy(hf).double()
-    cache = ref.Cache.empty(config, 48, device="cuda")
+    cache = ref.Cache.empty(config, layer.SPLIT_MIN_KEYS + 32, device="cuda")
     ordinary = runner.Target(ref.weights_from_state_dict(config, state), cache, 16, TAPS)
     projection_names = [name for name in state if name.endswith("_proj.weight")]
     for name in projection_names:
@@ -136,7 +136,9 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monk
     packed = {state[name].data_ptr() for name in projection_names}
     assert {w.data_ptr() for w in matrices} == packed
     listed = set(target.kernels())
-    assert len(listed) == 1 and listed != set(ordinary.kernels())
+    assert stack.split_from == layer.SPLIT_MIN_KEYS
+    assert [op.full for op in stack.split_ops] == [False, True]
+    assert len(listed) == 2 and listed != set(ordinary.kernels())
 
     ids = torch.arange(16, device="cuda")
     x = hf.embed_tokens(ids)
@@ -158,7 +160,12 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monk
     listed = set(target.kernels())
     calls = record_compiles(layer)
     graph, features = capture_layer_graph(stack, x, pos)
+    stack.split = True
+    split_graph, split_features = capture_layer_graph(stack, x, pos)
+    stack.split = False
     assert calls == listed
+    launched = [n for n in _graph_names(split_graph) if "glimmer_layer_target" in n]
+    assert ["_full" in n for n in launched] == [False, True]
 
     cache.k.fill_(torch.nan)
     cache.v.fill_(torch.nan)
@@ -193,3 +200,26 @@ def test_t16_prefill_and_replay_after_rejection(record_compiles, oversized, monk
             assert_bf16_accuracy(now[:, start:end], low, exact)
             before[:, start:end] = now[:, start:end]
             torch.testing.assert_close(now, before, rtol=0, atol=0, equal_nan=True)
+
+    # Reuse the long graph on either side of the split and after a rewind. Only the
+    # second layer sees the whole prefix; the sliding layer uses the original kernel.
+    for start in (stack.split_from - 1, stack.split_from + 5, stack.split_from):
+        for store in (cache.k, cache.v):
+            store[:, :start].normal_()
+            store[:, start:].fill_(torch.nan)
+        x.copy_(hf.embed_tokens(ids))
+        eager = oracle(hf, x, cache, start)
+        high = oracle(precise, x, cache, start)
+        pos.fill_(start)
+        split_features.fill_(torch.nan)
+        stack.scratch[-1].fill_(torch.nan)
+        split_graph.replay()
+        assert stack.scratch[-1].isnan().all() == (start < stack.split_from)
+        assert_bf16_accuracy(split_features, eager[0], high[0])
+        if start < stack.split_from:
+            x.copy_(hf.embed_tokens(ids))
+            graph.replay()
+            assert torch.equal(features, split_features)
+        for now, low, exact in zip((cache.k, cache.v), eager[1:], high[1:], strict=True):
+            assert_bf16_accuracy(now[:, start : start + len(ids)], low, exact)
+            assert now[:, start + len(ids) :].isnan().all()

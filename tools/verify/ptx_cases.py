@@ -300,6 +300,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                     yield fn, op.compact(), gpu_arch
                     for grid in (op, op.compact()):
                         yield fn, grid.with_settings(kv=NVFP4), gpu_arch
+                        yield fn, grid.with_settings(full=True), gpu_arch
                 else:
                     yield fn, op.with_settings(kv=NVFP4), gpu_arch
                 for recipe in GLIMMER_RECIPES:

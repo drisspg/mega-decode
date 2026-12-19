@@ -652,7 +652,7 @@ class Layers:
     eagerly before capture: the first pass selects the resident grid for
     all recipes sharing the counters. Other widths need row-major weights.
 
-    A fully quantized B200 target whose cache holds a block starting at
+    A fixed-grid B200 target whose cache holds a block starting at
     ``SPLIT_MIN_KEYS`` also builds ``split_ops``: full-attention layers on the
     variant that splits keys over many CTAs. Setting ``split`` launches them
     (graphs keep the setting they captured). Both stacks are correct at any
@@ -822,14 +822,23 @@ class Layers:
             self.mixed_ops = tuple(variants.get(key, self.op) for key in settings)
             if draft:
                 self.op = self.mixed_ops[0]
-            if fixed and full and cache.max_len - tokens >= SPLIT_MIN_KEYS:
-                split = {
-                    (packing, kv): _mixed_target(config, packing, full=True, kv=kv)
-                    for packing, kv in {settings[i] for i in full}
-                }
-                self.split_ops = tuple(
-                    split[settings[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
-                )
+        if (
+            isinstance(self.op, TargetKernel)
+            and (recipes or NVFP4 not in kvs)
+            and full
+            and cache.max_len - tokens >= SPLIT_MIN_KEYS
+        ):
+            # Give the packed stack per-layer ops so kernels() lists both stacks
+            # and a grid retry compacts both.
+            if not self.mixed_ops:
+                self.mixed_ops = (self.op,) * len(layers)
+            split = {
+                (packing, kv): _mixed_target(config, packing, full=True, kv=kv)
+                for packing, kv in {settings[i] for i in full}
+            }
+            self.split_ops = tuple(
+                split[settings[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
+            )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
         # Size the scratch for the final kernels: a mixed stack replaces the portable one,

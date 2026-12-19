@@ -21,7 +21,7 @@ from mega_decode.inkling.head_kernel import InklingHeadKernel, compile_head_kern
 from mega_decode.inkling.multi_tc_kernel import InklingMultiTcVisitKernel
 from mega_decode.inkling.visit_kernel import InklingVisitKernel
 from mega_decode.megakernel.constants import SMEM_BYTES
-from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.qwen4.tma_mlp import TmaMlpKernel
 from mega_decode.qwen4.visit_kernel import IndexedVisitKernel
 from mega_decode.runtime import Model
@@ -211,7 +211,7 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     if sm100:
         for ctas in (136, 148):
             grid = [op for op in targets if op.ctas == ctas]
-            assert any(not op.mixed for op in grid)
+            assert {op.full for op in grid if not op.mixed and op.kv == BF16} == {False, True}
             assert {(recipe(op), op.full) for op in grid if op.kv == NVFP4} == {
                 ("", False),
                 *((name, full) for name in GLIMMER_KV_RECIPES for full in (False, True)),
