@@ -34,8 +34,8 @@ from mega_decode.glimmer import draft_conv, layer_attention, layer_norm, layer_q
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
-from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
-from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget, W4Target
+from mega_decode.glimmer.target_sm100 import META_RECIPE, SPLIT_MIN_KEYS, TargetKernel
+from mega_decode.glimmer.target_sm100_quant import BatchW4Target, W4OnlyTarget, W4Target
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch
 from mega_decode.megakernel.constants import (
     BOX,
@@ -515,13 +515,17 @@ def draft_fast_path(config: DFlash2Config, cache: ref.Cache) -> bool:
 
 
 def _mixed_target(
-    config: MuseGlimmerTextConfig, packing: tuple[int, ...], full: bool = False, kv: str = BF16
+    config: MuseGlimmerTextConfig,
+    packing: tuple[int, ...],
+    full: bool = False,
+    kv: str = BF16,
+    batch: int = 0,
 ) -> TargetKernel:
     # Warpdrive roles bind a fixed set of ring endpoints at compile time.
     if not any(layer_quant.is_w4(f) for f in packing):
         cls = TargetKernel
     elif all(layer_quant.is_w4(f) for f in packing):
-        cls = W4OnlyTarget
+        cls = BatchW4Target if batch else W4OnlyTarget
     else:
         cls = W4Target
     return cls.get_or_build(
@@ -531,6 +535,7 @@ def _mixed_target(
         packing=packing,
         full=full,
         kv=kv,
+        batch=batch,
         **STRICT_CHECKS,
     )
 
@@ -556,8 +561,8 @@ def _lookahead(i: int, op: WarpSpecialized, layers: list, mixed_ops: tuple) -> t
 def compile_layer(op: WarpSpecialized, gpu_arch: str):
     tokens = op.fixed_tokens or cute.sym_int()
     capacity = cute.sym_int()
-    if not isinstance(op, TargetKernel) and op.independent:
-        sequences = cute.sym_int()
+    if op.independent:
+        sequences = op.batch if isinstance(op, TargetKernel) else cute.sym_int()
         kv = (sequences, capacity, op.nkv * 128)
         pos = make_fake_compact_tensor(Int32, (sequences,), assumed_align=4)
     else:
@@ -645,19 +650,23 @@ class Layers:
 
     A sequence axis in the cache selects independent blocks. The rows of each
     block are consecutive, starting at its sequence's int32 position. Otherwise
-    an int64 scalar starts one block.
+    an int64 scalar starts one block. Callers keep every start in
+    ``[0, cache.max_len - steps]`` on every replay, including idle slots
+    (position zero). Device positions are not read back for a bounds check.
 
-    B200 uses a 16-row target schedule for packed BF16 and for ModelOpt
-    stacks with at least one quantized projection in each layer. Warm it
-    eagerly before capture: the first pass selects the resident grid for
-    all recipes sharing the counters. Other widths need row-major weights.
+    B200 verification uses a 16-row block per sequence. The fixed schedule
+    takes packed BF16 or ModelOpt stacks with at least one quantized projection
+    per layer. Independent batches take packed BF16 or META_RECIPE, up to four
+    slots. Warm it eagerly before capture: the first pass selects the resident
+    grid for all recipes sharing the counters. Other widths need row-major weights.
 
-    A fixed-grid B200 target whose cache holds a block starting at
+    A solo fixed-grid B200 target whose cache holds a block starting at
     ``SPLIT_MIN_KEYS`` also builds ``split_ops``: full-attention layers on the
     variant that splits keys over many CTAs. Setting ``split`` launches them
     (graphs keep the setting they captured). Both stacks are correct at any
     position; the split code slows a layer even when untaken, so callers set
-    ``split`` from ``split_from``, the block start where it pays off.
+    ``split`` from ``split_from``, the block start where it pays off. In a
+    batch, each full layer makes the decision on-device per slot.
 
     Layers that a cache stores in NVFP4 (``ref.Cache.empty(kv="nvfp4")``) run kernels
     specialized for its code and scale planes (``layer_attention``).
@@ -684,7 +693,8 @@ class Layers:
         # A single noise block has only 128 (token, KV head) tasks. Split
         # each task across the eight compute warps even on a smaller grid.
         split_kv = not independent if draft else hw.tcgen05
-        specialized = not independent and b200_block(config, tokens, device)
+        specialized = sequences <= 4 and b200_block(config, steps, device)
+        batch = sequences if independent else 0
         if (
             specialized
             and not draft
@@ -696,6 +706,7 @@ class Layers:
                 config.rms_norm_eps,
                 config.post_norm_eps,
                 config.qk_scale_factor,
+                batch=batch,
                 **STRICT_CHECKS,
             )
         else:
@@ -788,7 +799,7 @@ class Layers:
         self.split = False
         # A layer's kernel specializes for its weight packing and KV storage.
         settings = [(recipes.get(i, ()), kv) for i, kv in enumerate(kvs)]
-        fixed_draft = draft and not taps and sequences <= 4 and b200_block(config, steps, device)
+        fixed_draft = draft and not taps and specialized
         if fixed_draft and not recipes and independent:
             from .draft_sm100_tmem import BatchDraftKernel
 
@@ -805,8 +816,29 @@ class Layers:
             self.op = W4DraftKernel.get_or_build(
                 config.rms_norm_eps, sequences if independent else 0, **STRICT_CHECKS
             )
+        # GB300, 52 layers at a 64-token prefix, four slots, us/layer vs row-major:
+        # 110 vs 451 for Meta NVFP4, 172 vs 402 for packed BF16. At 120K, four
+        # Meta NVFP4 slots with BF16 KV took about 31.2 ms/step vs 38.8 serial
+        # and 56.1 portable in the rounds another job on the GPU left alone;
+        # docs/models/glimmer.md gives the slowed rounds and the method.
+        elif (
+            batch
+            and specialized
+            and not draft
+            and layers
+            and (
+                isinstance(self.op, TargetKernel)
+                or (len(recipes) == len(layers) and set(recipes.values()) == {META_RECIPE})
+            )
+        ):
+            can_split = cache.max_len - steps >= SPLIT_MIN_KEYS
+            self.mixed_ops = tuple(
+                _mixed_target(config, packing, full=can_split and i in full, kv=kv, batch=batch)
+                for i, (packing, kv) in enumerate(settings)
+            )
+            self.op = self.mixed_ops[0]
         elif recipes or NVFP4 in kvs:
-            fixed = specialized and not draft and len(recipes) == len(layers)
+            fixed = specialized and not independent and not draft and len(recipes) == len(layers)
             if fixed:
                 variants = {
                     (packing, kv): _mixed_target(config, packing, kv=kv)
@@ -823,7 +855,8 @@ class Layers:
             if draft:
                 self.op = self.mixed_ops[0]
         if (
-            isinstance(self.op, TargetKernel)
+            not independent
+            and isinstance(self.op, TargetKernel)
             and (recipes or NVFP4 not in kvs)
             and full
             and cache.max_len - tokens >= SPLIT_MIN_KEYS
@@ -843,7 +876,13 @@ class Layers:
             self.ctas = self.op.ctas
         # Size the scratch for the final kernels: a mixed stack replaces the portable one,
         # and each kernel takes a prefix of the widest kernel's scratch.
-        widths = max((op.widths for op in self.mixed_ops + self.split_ops or (self.op,)), key=len)
+        ops = self.mixed_ops + self.split_ops or (self.op,)
+        if isinstance(self.op, TargetKernel):
+            # Batch and solo reuse the same counter word for BATCH_QKV and KV_READY.
+            assert all(op.batch == batch for op in ops)
+            if batch and not self.op.mixed:
+                assert self.op.packed_smem <= hw.smem_bytes
+        widths = max((op.widths for op in ops), key=len)
         self.scratch = tuple(
             torch.empty((tokens, n), device=device, dtype=torch.bfloat16) for n in widths
         )

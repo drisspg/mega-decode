@@ -1,0 +1,264 @@
+"""A fixed B200 verify graph must follow each slot's mask, not the longest prefix."""
+
+from dataclasses import replace
+
+import pytest
+import torch
+from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
+
+from mega_decode.glimmer import layer, modelopt, packing, ref
+from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
+from mega_decode.megakernel.device import Hardware
+from mega_decode.megakernel.formats import BF16, NVFP4
+from mega_decode.megakernel.kv_cache import planes
+
+from .test_glimmer_layer import _graph_names, _nvfp4_matrix, capture_layer_graph
+from .test_glimmer_mixed_sm100 import w4a4_weights
+from .test_glimmer_ref import assert_bf16_accuracy
+from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
+
+on_b200 = pytest.mark.usefixtures(
+    "seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory", "requires_b200"
+)
+
+
+WINDOW = 2048
+
+
+def config(*types: str, vocab_size: int = 128, theta: float = 500000.0) -> MuseGlimmerTextConfig:
+    return MuseGlimmerTextConfig(
+        num_hidden_layers=len(types),
+        layer_types=list(types),
+        sliding_window=WINDOW,
+        layer_rope_theta=[theta if t == "sliding_attention" else 0 for t in types],
+        rope_parameters={"rope_type": "default", "rope_theta": theta},
+        vocab_size=vocab_size,
+        eos_token_id=1,
+        bos_token_id=2,
+    )
+
+
+def bf16_weights(hf: MuseGlimmerTextModel) -> tuple[ref.Weights, ref.Weights]:
+    """Row-major and packed BF16 weights of ``hf``, which becomes their FP64 oracle."""
+    state = hf.state_dict(prefix=ref.TEXT_PREFIX)
+    for name, weight in state.items():
+        if name.endswith("layernorm.weight"):
+            weight.normal_(0, 0.2)
+    state["lm_head.weight"] = hf.embed_tokens.weight.roll(1, dims=0)
+    row_major = ref.weights_from_state_dict(hf.config, state)
+    for name, weight in state.items():
+        if name.endswith("_proj.weight"):
+            state[name] = packing.pack_projection(weight)
+    packed = ref.weights_from_state_dict(hf.config, state, packed=True)
+    # The output tap, before the learned final RMSNorm.
+    hf.norm = torch.nn.Identity()
+    hf.double()
+    return row_major, packed
+
+
+@pytest.mark.parametrize(
+    "arch,sms,slots,steps,fixed",
+    [
+        pytest.param((10, 0), 148, 4, 16, True, id="b200-four"),
+        pytest.param((10, 3), 152, 1, 16, True, id="gb300-one"),
+        pytest.param((10, 3), 152, 5, 16, False, id="too-many-slots"),
+        pytest.param((10, 3), 152, 2, 8, False, id="short-block"),
+        pytest.param((10, 0), 147, 4, 16, False, id="small-grid"),
+        pytest.param((12, 1), 48, 4, 16, False, id="gb10"),
+    ],
+)
+def test_meta_recipe_batch_dispatch(monkeypatch, arch, sms, slots, steps, fixed):
+    c = config("sliding_attention", "full_attention")
+    norm = torch.empty(c.hidden_size, dtype=torch.bfloat16)
+    projections = {
+        key: modelopt.NVFP4(
+            torch.empty(n, k // 2, dtype=torch.uint8),
+            torch.empty(n, k // 16, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+            torch.ones(()) if key.endswith("_proj") else None,
+        )
+        for key, n, k in ref._projections(c).values()
+    }
+    blocks = (ref.Layer(norm, norm, norm, norm, **projections),) * 2
+    hw = Hardware(arch, sms, 232448 if arch[0] == 10 else 101376)
+    monkeypatch.setattr(layer, "hardware", lambda device: hw)
+    cache = ref.Cache.empty(c, SPLIT_MIN_KEYS + 16, device="cpu", sequences=slots, kv=NVFP4)
+    stack = layer.Layers(c, blocks, cache, slots * steps)
+    assert stack.split_from is None  # One graph handles every set of starts.
+    ops = [op for _, op, _ in stack.kernels()]
+    assert [op.kv for op in ops] == [BF16, NVFP4]
+    if fixed:
+        assert all(isinstance(op, TargetKernel) and op.fixed_tokens == slots * steps for op in ops)
+        assert [op.full for op in ops] == [False, True]
+    else:
+        assert all(isinstance(op, layer.LayerKernel) for op in ops)
+
+
+def test_fixed_batch_rejects_unsupported_width_or_recipe():
+    c = config("full_attention")
+    with pytest.raises(ValueError, match="1..4 independent slots"):
+        layer._mixed_target(c, (), batch=5)
+    with pytest.raises(ValueError, match="packed BF16 or Meta NVFP4"):
+        layer._mixed_target(c, (4,) * 8, batch=2)
+    with pytest.raises(ValueError, match="BF16 KV"):
+        layer._mixed_target(c, (), kv=NVFP4, batch=2)
+
+
+@on_b200
+@pytest.mark.parametrize("packed", [False, True], ids=["w4a4", "packed"])
+@torch.no_grad()
+def test_mixed_length_verify_replay(packed, record_compiles, monkeypatch):
+    c = config("sliding_attention", "full_attention")
+    with torch.device("cuda"):
+        hf = MuseGlimmerTextModel._from_config(
+            c, dtype=torch.bfloat16, attn_implementation="eager"
+        ).eval()
+    weights = bf16_weights(hf)[1] if packed else w4a4_weights(hf)
+    precise = replace(weights, lm_head=weights.lm_head.double())
+    cache = ref.Cache.empty(c, 4113, device="cuda", sequences=4)
+    stack = layer.Layers(c, weights.layers, cache, 64, TAPS)
+    assert isinstance(stack.op, TargetKernel) and stack.op.fixed_tokens == 64
+    pos = torch.zeros(4, device="cuda", dtype=torch.int32)
+    x = weights.embed.new_zeros(64, c.hidden_size)
+    # Retry the second layer only: the first layer already advanced the counters.
+    with monkeypatch.context() as patch:
+        if packed:
+            reject_full_grid(stack, patch, rejected=stack.mixed_ops[1])
+        stack(x, pos)
+    assert stack.ctas == (136 if packed else 148)
+    inventory = set(stack.kernels())
+    calls = record_compiles(layer)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        taps = stack(x, pos)
+    graph.instantiate()
+    assert calls == inventory
+    names = _graph_names(graph)
+    assert len(names) == 2 and all("_batch_n64" in name for name in names)
+    assert "_full" not in names[0] and "_full" in names[1]
+
+    cache.k.normal_()
+    cache.v.normal_()
+    # Change both slot contents and which tasks use split partials. Overwrite
+    # part of the first block, then rewind across both mask boundaries.
+    for starts in ((40, 2047, 4095, 4096), (48, 2049, 4097, 4097), (7, 2048, 4096, 2049)):
+        ids = torch.randint(3, c.vocab_size, (4, 16), device=x.device)
+        x.copy_(ref.rms_norm(weights.embed[ids.flatten()], c.rms_norm_eps))
+        pos.copy_(pos.new_tensor(starts))
+        expected = []
+        for slot, start in enumerate(starts):
+            history = cache.slot(slot)
+            target = ref.ReferenceTarget(weights, history, 16, TAPS)
+            high, keys, values = oracle(hf, x[16 * slot : 16 * (slot + 1)], history, start)
+            scores, features = target(ids[slot], pos[slot : slot + 1])
+            appends = [
+                (plane[:, start : start + 16].clone(), exact)
+                for plane, exact in ((history.k, keys), (history.v, values))
+            ]
+            expected.append((scores, features, high, appends))
+            for plane in (history.k, history.v):
+                plane[:, start:].fill_(torch.nan)
+        for scratch in stack.scratch:
+            scratch.fill_(torch.nan)
+        taps.fill_(torch.nan)
+        graph.replay()
+        assert torch.equal(x.view(torch.int16), taps[:, 0].view(torch.int16))
+        logits = ref.logits(weights, x)
+        for slot, start in enumerate(starts):
+            scores, features, high, appends = expected[slot]
+            rows = slice(16 * slot, 16 * (slot + 1))
+            assert_bf16_accuracy(taps[rows], features, high)
+            assert_bf16_accuracy(logits[rows], scores, ref.logits(precise, high[:, 0]))
+            for plane, (low, exact) in zip((cache.k, cache.v), appends, strict=True):
+                assert torch.isnan(plane[:, slot, start + 16 :]).all()
+                assert_bf16_accuracy(plane[:, slot, start : start + 16], low, exact)
+
+
+def w4_layer(c: MuseGlimmerTextConfig, norm: torch.Tensor) -> ref.Layer:
+    projections = {
+        key: _nvfp4_matrix(
+            n, k, device=norm.device, input_scale=0.009 if key.endswith("_proj") else None
+        )
+        for key, n, k in ref._projections(c).values()
+    }
+    return ref.Layer(norm, norm, norm, norm, **projections)
+
+
+@on_b200
+@pytest.mark.parametrize(
+    "slots,kv,packed,sliding,compact",
+    [
+        (1, BF16, False, False, False),
+        (2, NVFP4, False, False, False),
+        (3, BF16, False, False, False),
+        (4, NVFP4, False, False, False),
+        (4, BF16, False, False, False),
+        (4, NVFP4, False, False, True),
+        (4, BF16, False, False, True),
+        (4, NVFP4, False, True, True),
+        (4, BF16, True, True, False),
+        *((slots, BF16, True, False, False) for slots in range(1, 5)),
+    ],
+)
+@torch.no_grad()
+def test_batch_matches_solo_bytes(slots, kv, packed, sliding, compact, monkeypatch):
+    """Poison the shared workspace and every pending append before replay, including scales."""
+    c = config("sliding_attention" if sliding else "full_attention")
+    norm = torch.randn(c.hidden_size, device="cuda", dtype=torch.bfloat16) * 0.1
+    if packed:
+        projections = {
+            key: packing.pack_projection(norm.new_empty(n, k).normal_(std=0.012))
+            for key, n, k in ref._projections(c).values()
+        }
+        blocks = (ref.Layer(norm, norm, norm, norm, **projections),)
+    else:
+        blocks = (w4_layer(c, norm),)
+    cache = ref.Cache.empty(c, 120016, device=norm.device, sequences=slots, kv=kv)
+    stack = layer.Layers(c, blocks, cache, 16 * slots, (0,))
+    assert isinstance(stack.op, TargetKernel) and stack.op.full == (not sliding)
+    assert stack.op.kv == (BF16 if sliding else kv)
+    pos = torch.zeros(slots, device=norm.device, dtype=torch.int32)
+    x = norm.new_empty(16 * slots, c.hidden_size).normal_()
+    with monkeypatch.context() as patch:
+        if compact:
+            reject_full_grid(stack, patch)
+        graph, taps = capture_layer_graph(stack, x, pos)
+    assert stack.ctas == (136 if compact else 148)
+    _, keys, values = cache.layer(0)
+    data = (*planes(keys), *planes(values))
+    for t in data:
+        if t.dtype == torch.bfloat16:
+            t.normal_()
+        elif t.dtype == torch.uint8:
+            t.random_(0, 256)
+        else:
+            t.view(torch.uint8).random_(32, 56)
+    # One slot uses the last legal block and an idle slot rewrites position zero.
+    starts = (cache.max_len - 16, 0, 32768, SPLIT_MIN_KEYS - 1)[:slots]
+    pos.copy_(pos.new_tensor(starts))
+    x.normal_()
+    # Reuse the same histories, but never let a solo append prime the batch.
+    expected = x.clone()
+    saved = []
+    for i, start in enumerate(starts):
+        solo = layer.Layers(c, blocks, cache.slot(i), 16)
+        solo.split = solo.split_from is not None and start >= solo.split_from
+        solo(expected[16 * i : 16 * (i + 1)], pos[i : i + 1].long())
+        saved.append([t[i, start : start + 16].clone() for t in data])
+    original = x.clone()
+    for boundary in (-8, 2**31 - 8):
+        stack.state.fill_(boundary)
+        x.copy_(original)
+        for t in data:
+            for i, start in enumerate(starts):
+                t[i, start:].view(torch.uint8).fill_(255)
+        for scratch in stack.scratch:
+            scratch.fill_(torch.nan)
+        graph.replay()
+        assert torch.equal(x.view(torch.int16), expected.view(torch.int16))
+        assert torch.equal(taps[:, 0].view(torch.int16), expected.view(torch.int16))
+        for i, start in enumerate(starts):
+            for t, before in zip(data, saved[i], strict=True):
+                after = t[i, start : start + 16].view(torch.uint8)
+                assert torch.equal(after, before.view(torch.uint8))
+                assert (t[i, start + 16 :].view(torch.uint8) == 255).all()

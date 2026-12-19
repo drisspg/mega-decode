@@ -219,7 +219,17 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     targets = [op for op in ops if isinstance(op, TargetKernel)]
     if sm100:
         for ctas in (136, 148):
-            grid = [op for op in targets if op.ctas == ctas]
+            assert {
+                (op.batch, recipe(op), op.kv, op.full)
+                for op in targets
+                if op.ctas == ctas and op.independent
+            } == {
+                (slots, name, kv, full)
+                for slots in range(1, 5)
+                for name, kv in (("", BF16), ("44444555", BF16), ("44444555", NVFP4))
+                for full in (False, True)
+            }
+            grid = [op for op in targets if op.ctas == ctas and not op.independent]
             assert {op.full for op in grid if not op.mixed and op.kv == BF16} == {False, True}
             assert {(recipe(op), op.full) for op in grid if op.kv == NVFP4} == {
                 ("", False),

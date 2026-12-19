@@ -1,7 +1,7 @@
-"""B200 verification of a 16-token Glimmer block, one cooperative launch per layer.
+"""B200 verification of one to four 16-token Glimmer blocks, one cooperative launch per layer.
 
 Warp 8 streams direct weights across phase boundaries, then reuses that
-ring for W4 Down activations. Warp 9 multicasts all other activations.
+ring for solo W4 Down activations. Warp 9 multicasts all other activations.
 Both wait for the grid to publish their inputs. Warp 10 multiplies in
 ascending K order, accumulating BF16 or FP8 products in FP32 tensor memory. The first
 four compute warps read those tiles, joined by the other four for W4 gate/up.
@@ -23,6 +23,7 @@ from attn_gym.warpdrive import (
     NamedBarrier,
     Producer,
     Ring,
+    RoleConfig,
     SmemPlan,
     StageView,
     Tma,
@@ -55,6 +56,8 @@ from mega_decode.megakernel.constants import (
     COMPUTE_WARPS,
     EVICT_FIRST,
     HEAD_DIM,
+    SMEM_BYTES,
+    SMEM_HEADROOM,
     STRICT_CHECKS,
 )
 from mega_decode.megakernel.device import B200_SMS
@@ -84,6 +87,8 @@ SHIFT = FULL_CTAS - MLP_CTAS
 SHARED_CTAS = MLP_CTAS - SHIFT
 OWNERS = tuple(min(rows, H) // M for rows, _ in SHAPES)
 ACC_NAMES = ("gate0", "up0", "gate1", "up1", "gate2", "up2")
+PAIR_NAMES = tuple(f"pair{j}" for j in range(I // H))
+META_RECIPE = (4,) * 5 + (5,) * 3  # W4A16 attention, W4A4 MLP.
 # Split-KV attention units: 2 KV heads x 4 parts of the block. Units interleave over
 # the first UNITS * splits CTAs; their FP32 partials sit in a final scratch.
 PARTS = T // layer_attention.UNIT_TOKENS
@@ -118,20 +123,30 @@ SPLIT_MIN_KEYS = 4096
 
 # Each edge uses a separate word in each cohort's cache line. All CTAs
 # arrive once per edge, but only consumers wait, and only for the producers.
-# Q_READY and SPLIT_DONE advance only in split-KV layers.
-INPUT, ATTENTION, OUTPUT, FFN_INPUT, ACTIVATION, DOWN, Q_READY, SPLIT_DONE = range(8)
-HANDOFFS = (
-    (T, QKVG_CTAS),  # input norm -> Q/K/V/gate
-    (ATTENTION_TASKS, MLP_CTAS),  # 16 tokens x 4 attention tasks -> O
-    (MLP_CTAS, T),  # O -> residual
-    (T, MLP_CTAS),  # pre-FFN norm -> gate/up
-    (MLP_CTAS, MLP_CTAS),  # SwiGLU -> down
-    (MLP_CTAS, T),  # down -> residual
-)
+# SPLIT_DONE advances only for split-KV work. Q_READY advances on every batch
+# layer, but only in split-KV layers for a solo history.
+INPUT, ATTENTION, OUTPUT, FFN_INPUT, ACTIVATION, DOWN, Q_READY, SPLIT_DONE, BATCH_QKV = range(9)
+
+
+def handoffs(rows: int, ctas: int) -> tuple[tuple[int, int], ...]:
+    tasks = min(rows * (ATTENTION_TASKS // T), ctas)
+    return (
+        (rows, QKVG_CTAS),  # input norm -> Q/K/V/gate
+        (tasks, MLP_CTAS),  # four attention tasks per token -> O
+        (MLP_CTAS, rows),  # O -> residual
+        (rows, MLP_CTAS),  # pre-FFN norm -> gate/up
+        (MLP_CTAS, MLP_CTAS),  # SwiGLU -> down
+        (MLP_CTAS, rows),  # down -> residual
+        (ctas, ctas),  # prepared Q and appended KV -> attention
+        (UNITS * SPLITS, tasks),  # partials -> merge
+        (QKVG_CTAS, ctas),  # Q/K/V/gate -> preparation
+    )
+
+
 assert QKVG_CTAS % COHORT_SIZE == MLP_CTAS % COHORT_SIZE == 0
 assert FULL_CTAS % COHORT_SIZE == COHORT_SIZE // 2
 assert all(count % 2 == 0 for count in OWNERS)  # Multicast pairs need two active CTAs.
-assert len(HANDOFFS) == Q_READY and SPLIT_DONE < KV_READY < PROJECTED < COUNTER_STRIDE
+assert BATCH_QKV < PROJECTED < COUNTER_STRIDE  # BATCH_QKV and solo KV_READY share a word.
 
 
 def pairs(start, window):
@@ -208,6 +223,20 @@ class Params:
     packed: tuple
 
 
+def token_mma(rows: int, tokens: int, source, major=OperandMajorMode.K) -> cute.TiledMma:
+    return cute.make_tiled_mma(
+        tcgen05.MmaF16BF16Op(
+            BFloat16,
+            Float32,
+            (rows, tokens, 16),
+            tcgen05.CtaGroup.ONE,
+            source,
+            major,
+            OperandMajorMode.K,
+        )
+    )
+
+
 def fp8_operand(buffer):
     # recast_tensor drops the pointer swizzle. UMMA and TMA must use the same 128-byte boxes.
     ptr = cute.recast_ptr(buffer.iterator, cute.make_swizzle(3, 4, 3), Float8E4M3FN)
@@ -240,7 +269,20 @@ class TargetKernel(WarpSpecialized):
         packing: tuple[int, ...] = (),
         full: bool = False,
         kv: str = BF16,
+        batch: int = 0,
     ):
+        if not 0 <= batch <= 4:
+            raise ValueError("Glimmer targets take batch=0 for solo or 1..4 independent slots")
+        if batch and packing != (() if self.direct_stages else META_RECIPE):
+            raise ValueError("Batched Glimmer targets require packed BF16 or Meta NVFP4 weights")
+        if batch and not packing and kv != BF16:
+            raise ValueError(
+                "Packed BF16 batches require BF16 KV; NVFP4 KV needs Meta NVFP4 weights"
+            )
+        self.batch = batch
+        self.independent = batch != 0
+        n = self.fixed_tokens = T * max(1, batch)
+        self.handoffs = handoffs(n, ctas)
         # Only full-attention layers carry the split-KV path: even untaken, its code
         # slows the rest of the layer.
         self.full = full
@@ -271,35 +313,62 @@ class TargetKernel(WarpSpecialized):
             ctas if self.waves and i in (5, 6) else n for i, n in enumerate(OWNERS)
         )
         # Pairs consume identical activations in the same order. Each CTA
-        # issues half for B, but fetches all of W4 Down on its local ring.
+        # issues half for B; only solo W4 Down has its own activation ring.
         self.cluster = Cluster(2, 1)
-        self.tile = (M, T, K)
+        self.tile = (M, n, K)
         self.eps, self.post_eps, self.scale = eps, post_eps, scale
         self.smem_plan = SmemPlan()
-        self.w4_down = layer_quant.is_w4(self.factors[7])
+        self.w4_down = layer_quant.is_w4(self.factors[7]) and not batch
         self.down_tile = (M, T, DOWN_K)
-        a = self.smem_plan.buffer("A", BFloat16, align=1024)
-        buffers = {"A": a}
-        if self.w4_down:
-            # Keep one cursor: each empty barrier protects the last direct
-            # MMA's read before the first Down activation reuses that slot.
-            buffers["Down"] = self.smem_plan.buffer("Down", BFloat16, align=1024, overlaps=a)
-        self.w = Ring(
-            self.direct_stages, Tma(M * K * 2), Umma, buffer=buffers, wait=self.direct_wait
-        )
+        if batch and self.direct:
+            # The split loop outlives the local accumulator cursor. Donate spare
+            # loader registers or ptxas spills it on the compact SM100 grid.
+            self.roles = {
+                "compute": RoleConfig(range(8), regs=184),
+                "load_weights": RoleConfig(8, regs=128),
+                "load_activations": RoleConfig(9, regs=128),
+                "mma": RoleConfig(10, regs=128),
+                "warm": RoleConfig(11, regs=128, raw=True),
+            }
+            # Budget both rings beside the attention DB. Barriers and TMEM
+            # bookkeeping precede the first 1024-byte-aligned ring.
+            fixed = (
+                SMEM_HEADROOM
+                + layer_attention.SPLIT_FLOATS * 4
+                + self.activation_stages * n * K * 2
+            )
+            stage_bytes = M * K * 2
+            self.direct_stages = min(self.direct_stages, (SMEM_BYTES - fixed) // stage_bytes)
+            self.packed_smem = fixed + self.direct_stages * stage_bytes
+        if self.direct_stages:
+            a = self.smem_plan.buffer("A", BFloat16, align=1024)
+            buffers = {"A": a}
+            if self.w4_down:
+                # Keep one cursor: each empty barrier protects the last direct
+                # MMA's read before the first Down activation reuses that slot.
+                buffers["Down"] = self.smem_plan.buffer("Down", BFloat16, align=1024, overlaps=a)
+            self.w = Ring(
+                self.direct_stages, Tma(M * K * 2), Umma, buffer=buffers, wait=self.direct_wait
+            )
         b = self.smem_plan.buffer("B", BFloat16, align=1024)
         self.smem_plan.buffer("DB", Float32, align=16)
         self.b = Ring(
             self.activation_stages,
-            Tma(T * K * 2, multicast="m"),
+            Tma(n * K * 2, multicast="m"),
             Umma,
             buffer={"B": b},
             wait=self.activation_wait,
         )
-        self.acc = Ring(2, Umma, Warps, release_fence="tmem_load")
+        # Each M128 W4 gate/up pair shares one accumulator. Decoded weights
+        # occupy 256 more TMEM columns. Beyond two slots only one stage fits;
+        # the second cursor also spills on the narrower W4 split kernels.
+        paired_acc = self.independent and self.waves is not None
+        self.acc_names = PAIR_NAMES if paired_acc else ACC_NAMES
+        depth = 1 if paired_acc or batch > 2 else 2
+        self.acc = Ring(depth, Umma, Warps, release_fence="tmem_load")
         self.tmem_plan = TmemPlan()
-        for name in ACC_NAMES:
-            self.tmem_plan.region(name, T, 2)
+        for name in self.acc_names:
+            self.tmem_plan.region(name, n, self.acc.n)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
         self.ready = NamedBarrier(threads=64)  # compute warp 0 and warp 9
         if self.w4_down:
@@ -315,11 +384,14 @@ class TargetKernel(WarpSpecialized):
             packing=self.factors if self.mixed else (),
             full=self.full,
             kv=self.kv,
+            batch=self.batch,
             **STRICT_CHECKS,
         )
 
     def get_name(self) -> str:
         storage = "mixed_" + "".join(map(str, self.factors)) if self.mixed else "packed"
+        if self.independent:
+            storage += f"_batch_n{self.fixed_tokens}"
         full = "_full" if self.full else ""
         if self.kv != BF16:
             full += f"_kv{self.kv}"
@@ -527,9 +599,9 @@ class TargetKernel(WarpSpecialized):
 
     @cute.jit
     def handoff(self, p: Params, me: Local, stage: cutlass.Constexpr):
-        writers, readers = HANDOFFS[stage]
+        writers, readers = self.handoffs[stage]
         split = stage == ACTIVATION and self.waves is not None
-        publish = stage not in (OUTPUT, DOWN)
+        publish = stage in (INPUT, ATTENTION, FFN_INPUT, ACTIVATION)
         t = cute.arch.block_idx()[0]
         # Every writer orders its stores before the TMA proxy reads them.
         if cutlass.const_expr(publish):
@@ -615,12 +687,33 @@ class TargetKernel(WarpSpecialized):
                     for n in cutlass.range_constexpr(I // H):
                         row = self.waves.tile(tile, n)
                         if (me.warp // 4 == n % 2) & ((n < 2) | self.waves.third(tile)):
-                            self.store_tile(p, t2r, thr, transposed, accs, h.index, row, n, i)
+                            if cutlass.const_expr(self.tile[1] > T):
+                                self.store_blocks(p, me, transposed, accs, h.index, row, n)
+                            else:
+                                self.store_tile(p, t2r, thr, transposed, accs, h.index, row, n, i)
                 elif me.warp < 4:
                     for n in cutlass.range_constexpr(I // H if i == 5 else 1):
                         row = tile + n * MLP_CTAS
                         self.store_tile(p, t2r, thr, transposed, accs, h.index, row, n, i)
         return acc
+
+    @cute.jit
+    def store_blocks(self, p: Params, me: Local, out, accs, slot, row, n: cutlass.Constexpr):
+        # The M128 accumulator's gate and up halves both have contiguous columns.
+        # Drain 16 at a time: keep only eight SwiGLU activations per thread live
+        # across the W4A4 block reduction, independent of the number of slots.
+        block = token_mma(M, T, tcgen05.OperandSource.SMEM)
+        shape = block.partition_shape_C((M, T))
+        layout = self.accumulator_layout(block, shape)
+        t2r = tcgen05.make_tmem_copy(
+            cute.make_copy_atom(tcgen05.Ld16x64bOp(tcgen05.Repetition.x8), Float32),
+            block.make_fragment_C(shape),
+        ).get_slice(me.tmem_row % 128)
+        for b in cutlass.range(self.batch, unroll=1):
+            dst = cute.local_tile(out, (out.shape[0], T), (0, b))
+            column = cute.assume(b * T, divby=T)
+            src = [cute.make_tensor(a.iterator + column, layout) for a in accs]
+            self.store_tile(p, t2r, block.get_slice(0), dst, src, slot, row, n, 5)
 
     @cute.jit
     def store_tile(
@@ -635,7 +728,7 @@ class TargetKernel(WarpSpecialized):
         n: cutlass.Constexpr,
         i: cutlass.Constexpr,
     ):
-        c = cute.local_tile(transposed, self.tile[:2], (row, 0))
+        c = cute.local_tile(transposed, (M, transposed.shape[1]), (row, 0))
         dst = t2r.partition_D(thr.partition_C(c))
         value = cute.make_rmem_tensor(dst.shape, Float32)
         other = cute.make_rmem_tensor(dst.shape, Float32)
@@ -678,6 +771,16 @@ class TargetKernel(WarpSpecialized):
                 if cutlass.const_expr(factor == 2):
                     values[j] = values[j] * scales[0][0]
                 values[j] = values[j] * scales[1][0]
+
+    @cute.jit
+    def prepare_batch(self, p: Params, me: Local):
+        self.handoff(p, me, BATCH_QKV)
+        q, k, v = p.scratch[2:5]
+        layer_attention.prepare(
+            me, q, k, v, p.keys, p.values, p.pos, p.freq, None, None,
+            self.nq, self.nkv, self.fixed_tokens, self.eps, self.scale, p.rope,
+        )  # fmt: skip
+        self.handoff(p, me, Q_READY)
 
     @cute.jit
     def prepare(self, p: Params, me: Local, token, start, rotation):
@@ -811,6 +914,102 @@ class TargetKernel(WarpSpecialized):
             )  # fmt: skip
 
     @cute.jit
+    def attend_batch(self, p: Params, me: Local):
+        """Keep each sequence's reduction tree independent of its peers' lengths.
+
+        A full layer can take one 136-CTA wave per long slot. Its 17 splits
+        never depend on the batch size. After a single join, one CTA per
+        (token, eight heads) either merges its slot's splits or attends directly.
+        """
+        q, gate, out = p.scratch[2], p.scratch[5], p.scratch[6]
+        db = self.buffer("DB")
+        if cutlass.const_expr(not self.full):
+            layer_attention.attend(
+                me, q, p.keys, p.values, p.pos, gate, out, self.nq, self.nkv,
+                self.fixed_tokens, p.window, False, db, self.sync.sync,
+            )  # fmt: skip
+            return
+        t = cute.arch.block_idx()[0]
+        partials = cute.make_tensor(
+            cute.recast_ptr(p.scratch[8].iterator, dtype=Float32),
+            cute.make_layout((layer_attention.PARTIAL_ROW, layer_attention.GROUP,
+                              layer_attention.UNIT_TOKENS, SPLITS, UNITS, self.batch)),
+        )  # fmt: skip
+        # One graph must handle every mix of positions. Only the join is collective:
+        # a short slot must not change its reduction when a peer grows. On GB300
+        # the untaken path cost 0.6 us (110.4 to 111.0 us for a four-slot full
+        # Meta NVFP4 layer, BF16 KV, 64 cached keys).
+        longest = p.pos[0]
+        for slot in cutlass.range_constexpr(1, self.batch):
+            longest = cutlass.max(longest, p.pos[slot])
+        if split_wide(longest, p.window):
+            if t < UNITS * SPLITS:
+                unit, split = t % UNITS, t // UNITS
+                kv, part = unit // PARTS, unit % PARTS
+                for slot in cutlass.range(self.batch, unroll=1):
+                    start = p.pos[slot]
+                    if split_wide(start, p.window):
+                        first, end = layer_attention.split_keys(
+                            start, part, p.window, split, SPLITS
+                        )
+                        layer_attention.attend_split(
+                            me, cute.local_tile(q, (T, Q), (slot, 0)),
+                            layer_attention._rows(p.keys, slot), layer_attention._rows(p.values, slot),
+                            start, p.window, kv, part, first, end, db,
+                            partials[None, None, None, split, unit, slot], self.sync.sync, True,
+                        )  # fmt: skip
+            self.handoff(p, me, SPLIT_DONE)
+        for task in cutlass.range(t, ATTENTION_TASKS * self.batch, self.ctas, unroll=1):
+            slot, token = task // ATTENTION_TASKS, task // 4
+            if split_wide(p.pos[slot], p.window):
+                head = (task % 4) * 8 + me.warp
+                unit = (
+                    head // layer_attention.GROUP * PARTS
+                    + token % T // layer_attention.UNIT_TOKENS
+                )
+                layer_attention.merge_splits(
+                    me.lane, partials[None, None, None, None, unit, slot], SPLITS, token, head,
+                    gate[token, None], out[token, None], None,
+                )  # fmt: skip
+            else:
+                layer_attention.attend(
+                    me, q, p.keys, p.values, p.pos, gate, out, self.nq, self.nkv,
+                    self.fixed_tokens, p.window, False, db, self.sync.sync, single_task=task,
+                )  # fmt: skip
+
+    @cute.jit
+    def prepare_inputs(self, p: Params, me: Local, t):
+        # Compute the rotation while MMA is still producing QKV. The 64 Q
+        # owners prepare one head per warp; the next four append K and V.
+        token = cutlass.select_(t < ATTENTION_TASKS, t // 4, (t % 2) * 8 + me.warp)
+        start = Int32(p.pos[0])
+        # Nested: a sliding layer's kernel must not trace the split path at all.
+        if cutlass.const_expr(self.full):
+            if split_wide(start, p.window):
+                # Warm NVFP4 rows while QKV is in flight. The BF16 split fetches
+                # its tiles on demand with cp.async instead of walking the history.
+                if cutlass.const_expr(self.kv == NVFP4):
+                    splits = layer_attention.split_count(start, p.window, PARTS, SPLITS)
+                    if t < UNITS * splits:
+                        first, end = layer_attention.split_keys(
+                            start, t % PARTS, p.window, t // UNITS, splits
+                        )
+                        layer_attention.prefetch_split(
+                            p.keys, p.values, (t % UNITS) // PARTS, first,
+                            cutlass.min(end, start), me.tid,
+                        )  # fmt: skip
+            else:
+                self.warm_window(p, me, t, token, start)
+        else:
+            self.warm_window(p, me, t, token, start)
+        rotation = cute.make_rmem_tensor((2, 2), Float32)
+        if (p.rope != 0) & (t < FIRST_HELPER):
+            for j in cutlass.range_constexpr(2):
+                c, s = layer_attention.rope_pair(start + token, p.freq, me.lane, j)
+                rotation[j, 0], rotation[j, 1] = c, s
+        return token, start, rotation
+
+    @cute.jit
     def warm_window(self, p: Params, me: Local, t, token, start):
         # Warm the first 16-row stripe of each split while QKV is in flight.
         # Two tasks share a KV head; each pair of lanes covers one cache row.
@@ -892,7 +1091,7 @@ class TargetKernel(WarpSpecialized):
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
     def compute(self, p: Params, *, acc: Consumer, tmem: Tmem, me: Local):
-        accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in ACC_NAMES]
+        accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in self.acc_names]
         db = self.buffer("DB")
         t = cute.arch.block_idx()[0]
         norm, proj, q, _, _, gate, attn, act = p.scratch[:8]
@@ -909,10 +1108,15 @@ class TargetKernel(WarpSpecialized):
         else:
             saved = None
         with self.trace_region("input.norm"):
-            if t < T:
-                residual.store(layer_norm.stripe(p.x[t, None], me).load())
-                pre.store(layer_norm.stripe(before, me).load())
-                self.normalize(p, residual, pre, norm, t, db, me, 0)
+            if t < self.fixed_tokens:
+                if cutlass.const_expr(self.independent):
+                    # Leave the residual in x; carrying 26 channels through the
+                    # mixed-length attention loop would spill them to local memory.
+                    layer_norm.normalize(p.x, norm, before, self.eps, True, t, db, self.sync, me)
+                else:
+                    residual.store(layer_norm.stripe(p.x[t, None], me).load())
+                    pre.store(layer_norm.stripe(before, me).load())
+                    self.normalize(p, residual, pre, norm, t, db, me, 0)
                 # Carry the same BF16 stripe in 13 registers instead of spilling
                 # scalar residuals across the paired attention loop.
                 if cutlass.const_expr(paired):
@@ -923,45 +1127,27 @@ class TargetKernel(WarpSpecialized):
         with self.trace_region("handoff"):
             self.handoff(p, me, INPUT)
         with self.trace_region("qkv.gate"):
-            # Compute the rotation while MMA is still producing QKV. The 64 Q
-            # owners prepare one head per warp; the next four append K and V.
-            token = cutlass.select_(t < ATTENTION_TASKS, t // 4, (t % 2) * 8 + me.warp)
-            start = Int32(p.pos[0])
-            # Nested: a sliding layer's kernel must not trace the split path at all.
-            if cutlass.const_expr(self.full):
-                if split_wide(start, p.window):
-                    # Warm NVFP4 rows while QKV is in flight. The BF16 split fetches
-                    # its tiles on demand with cp.async instead of walking the history.
-                    if cutlass.const_expr(self.kv == NVFP4):
-                        splits = layer_attention.split_count(start, p.window, PARTS, SPLITS)
-                        if t < UNITS * splits:
-                            first, end = layer_attention.split_keys(
-                                start, t % PARTS, p.window, t // UNITS, splits
-                            )
-                            layer_attention.prefetch_split(
-                                p.keys, p.values, (t % UNITS) // PARTS, first,
-                                cutlass.min(end, start), me.tid,
-                            )  # fmt: skip
-                else:
-                    self.warm_window(p, me, t, token, start)
+            if cutlass.const_expr(self.independent):
+                token, start, rotation = None, None, None
             else:
-                self.warm_window(p, me, t, token, start)
-            rotation = cute.make_rmem_tensor((2, 2), Float32)
-            if (p.rope != 0) & (t < FIRST_HELPER):
-                for j in cutlass.range_constexpr(2):
-                    c, s = layer_attention.rope_pair(start + token, p.freq, me.lane, j)
-                    rotation[j, 0], rotation[j, 1] = c, s
+                token, start, rotation = self.prepare_inputs(p, me, t)
             for i in cutlass.range_constexpr(4):
                 acc = self.store(p, me, acc, accs, p.scratch[i + 2], i)
         with self.trace_region("qkv.prepare"):
-            q_goal = self.prepare(p, me, token, start, rotation)
+            if cutlass.const_expr(self.independent):
+                self.prepare_batch(p, me)
+                q_goal = None
+            else:
+                q_goal = self.prepare(p, me, token, start, rotation)
         with self.trace_region("attention"):
             if cutlass.const_expr(self.factors[4] == 2):
                 attn = layer_quant.fp8_view(attn)
                 attn_scale = p.scales[4][0]
             else:
                 attn_scale = None
-            if cutlass.const_expr(self.full):
+            if cutlass.const_expr(self.independent):
+                self.attend_batch(p, me)
+            elif cutlass.const_expr(self.full):
                 if split_wide(start, p.window):
                     self.attend_split(p, me, q_goal, start, attn, attn_scale)
                 else:
@@ -979,16 +1165,20 @@ class TargetKernel(WarpSpecialized):
         if cutlass.const_expr(paired):
             residual = cute.recast_tensor(saved, BFloat16)
         with self.trace_region("out.proj"):
-            if t < T:
+            if t < self.fixed_tokens:
+                if cutlass.const_expr(self.independent):
+                    residual.store(layer_norm.stripe(p.x[t, None], me).load())
                 post.store(layer_norm.stripe(after, me).load())
             acc = self.store(p, me, acc, accs, proj, 4)
         with self.trace_region("handoff"):
             self.handoff(p, me, OUTPUT)
         with self.trace_region("residual.norm"):
-            if t < T:
+            if t < self.fixed_tokens:
                 pre.store(layer_norm.stripe(ffn, me).load())
                 self.add(residual, post, proj, t, db, me)
                 self.normalize(p, residual, pre, norm, t, db, me, 5)
+                if cutlass.const_expr(self.independent):
+                    layer_norm.stripe(p.x[t, None], me).store(residual.load())
         with self.trace_region("handoff"):
             self.handoff(p, me, FFN_INPUT)
         with self.trace_region("mlp.gate_up"):
@@ -996,13 +1186,15 @@ class TargetKernel(WarpSpecialized):
         with self.trace_region("handoff"):
             self.handoff(p, me, ACTIVATION)
         with self.trace_region("mlp.down"):
-            if t < T:
+            if t < self.fixed_tokens:
                 post.store(layer_norm.stripe(final, me).load())
             acc = self.store(p, me, acc, accs, proj, 7)
         with self.trace_region("handoff"):
             self.handoff(p, me, DOWN)
         with self.trace_region("residual.out"):
-            if t < T:
+            if t < self.fixed_tokens:
+                if cutlass.const_expr(self.independent):
+                    residual.store(layer_norm.stripe(p.x[t, None], me).load())
                 self.add(residual, post, proj, t, db, me)
                 layer_norm.stripe(p.x[t, None], me).store(residual.load())
                 if p.tap >= 0:
@@ -1055,7 +1247,7 @@ class TargetKernel(WarpSpecialized):
         packed,
     ):
         layouts = {
-            "A": a_layout,
+            **({"A": a_layout} if self.direct_stages else {}),
             "B": b_layout,
             "DB": cute.make_layout(layer_attention.SPLIT_FLOATS),
             **self.extra_layouts(),
@@ -1175,18 +1367,16 @@ class TargetKernel(WarpSpecialized):
             matrices, scales = weights
         else:
             matrices, scales = weights, ()
-        mma = cute.make_tiled_mma(
-            tcgen05.MmaF16BF16Op(
-                BFloat16,
-                Float32,
-                (M, T, 16),
-                tcgen05.CtaGroup.ONE,
-                tcgen05.OperandSource.SMEM,
-                OperandMajorMode.K if self.mixed else OperandMajorMode.MN,
-                OperandMajorMode.K,
-            )
+        mma = token_mma(
+            M,
+            self.fixed_tokens,
+            tcgen05.OperandSource.SMEM,
+            OperandMajorMode.K if self.mixed else OperandMajorMode.MN,
         )
-        a = sm100.make_smem_layout_a(mma, self.tile, BFloat16, self.w.n)
+        if cutlass.const_expr(self.direct_stages):
+            a = sm100.make_smem_layout_a(mma, self.tile, BFloat16, self.w.n)
+        else:
+            a = None
         b = sm100.make_smem_layout_b(mma, self.tile, BFloat16, self.b.n)
         op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         a_parts = []

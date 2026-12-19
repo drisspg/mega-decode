@@ -7,6 +7,7 @@ runs: the compilers get CuTe fake tensors or bound Triton signatures.
 
 from collections.abc import Iterator
 from dataclasses import fields, is_dataclass, replace
+from inspect import signature
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
@@ -296,6 +297,14 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 calls = target.kernels() + draft.kernels()
             if packed:
                 yield from DraftSelector(assistant.candidate_selector).kernels()
+                # Older --revision snapshots have only a solo fixed-grid target.
+                if "batch" in signature(layer._mixed_target).parameters:
+                    meta = layer.META_RECIPE
+                    recipes = (((), BF16), (meta, BF16), (meta, NVFP4))
+                    for slots, full, (factors, kv) in product(range(1, 5), (False, True), recipes):
+                        op = layer._mixed_target(c, factors, full, kv=kv, batch=slots)
+                        yield layer.compile_layer, op, arch
+                        yield layer.compile_layer, op.compact(), arch
                 props = torch.cuda.get_device_properties(META)
                 for count in (148, 152):
                     with patch.object(props, "multi_processor_count", count):

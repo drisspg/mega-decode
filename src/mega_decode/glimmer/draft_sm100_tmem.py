@@ -29,7 +29,7 @@ from attn_gym.warpdrive import (
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
-from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
+from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from mega_decode.glimmer import draft_conv, layer_norm
 from mega_decode.glimmer.draft_sm100 import (
@@ -63,6 +63,7 @@ from mega_decode.glimmer.target_sm100 import (
     Operands,
     Params,
     TargetKernel,
+    token_mma,
 )
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST
 
@@ -81,20 +82,6 @@ QKV_CTAS = QUERY_CTAS + 2 * KV_CTAS
 FIRST_CTA = {KEY: QUERY_CTAS, VALUE: QUERY_CTAS + KV_CTAS}
 assert SHAPES[GATE] == SHAPES[UP] == (I, H) and SHAPES[DOWN] == (H, I)
 assert all(rows % M == 0 and cols % K == 0 for rows, cols in SHAPES)
-
-
-def token_mma(rows: int, tokens: int, source) -> cute.TiledMma:
-    return cute.make_tiled_mma(
-        tcgen05.MmaF16BF16Op(
-            BFloat16,
-            Float32,
-            (rows, tokens, 16),
-            tcgen05.CtaGroup.ONE,
-            source,
-            OperandMajorMode.K,
-            OperandMajorMode.K,
-        )
-    )
 
 
 class TmemDraft(DraftAttention):

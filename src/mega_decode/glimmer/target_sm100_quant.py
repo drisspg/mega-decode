@@ -31,19 +31,18 @@ from attn_gym.warpdrive import (
     role,
 )
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, cute
-from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
+from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from mega_decode.glimmer import layer_quant
 from mega_decode.glimmer.target_sm100 import (
-    ACC_NAMES,
     DOWN_STEPS,
     FULL_CTAS,
     PROJECTIONS,
     K,
     M,
     Params,
-    T,
     TargetKernel,
+    token_mma,
 )
 from mega_decode.megakernel.constants import EVICT_FIRST
 from mega_decode.megakernel.formats import BF16
@@ -86,8 +85,9 @@ class W4Target(TargetKernel):
         packing: tuple[int, ...] = (),
         full: bool = False,
         kv: str = BF16,
+        batch: int = 0,
     ):
-        super().__init__(eps, post_eps, scale, ctas, packing, full, kv)
+        super().__init__(eps, post_eps, scale, ctas, packing, full, kv, batch)
         codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         self.raw = Ring(
@@ -133,7 +133,7 @@ class W4Target(TargetKernel):
         # M64 TMEM-source MMA requires the same datapaths for A and D.
         # Double-buffer in columns instead of flipping the 16-row half.
         return cute.append(
-            mma.make_fragment_C(shape).layout, cute.make_layout(self.acc.n, stride=T)
+            mma.make_fragment_C(shape).layout, cute.make_layout(self.acc.n, stride=self.tile[1])
         )
 
     def tile_counts(self, i: int) -> tuple[int, ...]:
@@ -251,17 +251,7 @@ class W4Target(TargetKernel):
     @cute.jit
     def multiply_packed(self, p: Params, decoded, inputs, acc, accs, i: cutlass.Constexpr, tmem):
         rows = 2 * M if i == 5 else M
-        mma = cute.make_tiled_mma(
-            tcgen05.MmaF16BF16Op(
-                BFloat16,
-                Float32,
-                (rows, self.tile[1], 16),
-                tcgen05.CtaGroup.ONE,
-                tcgen05.OperandSource.TMEM,
-                OperandMajorMode.K,
-                OperandMajorMode.K,
-            )
-        )
+        mma = token_mma(rows, self.tile[1], tcgen05.OperandSource.TMEM)
         shape = mma.partition_shape_A((rows, K))
         # make_fragment_A chooses a layout at TMEM column zero. Apply the
         # planned column offset afterwards (two BF16 weights per column).
@@ -274,7 +264,7 @@ class W4Target(TargetKernel):
                 cute.append(mma.partition_shape_C((rows, self.tile[1])), self.acc.n)
             ).layout
             accs = [cute.make_tensor(a.iterator, layout) for a in accs]
-        # The draft's batches (draft_sm100_quant) stream packed Down's activations on B.
+        # Target and draft batches stream packed Down's activations on B.
         direct = i == 7 and self.w4_down
         if cutlass.const_expr(direct):
             inputs = inputs.views(Down=p.down.fragment)
@@ -337,7 +327,7 @@ class W4Target(TargetKernel):
     def mma(
         self, p: Params, *, w: Consumer, decoded: Consumer, b: Consumer, acc: Producer, tmem: Tmem
     ):
-        accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in ACC_NAMES]
+        accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in self.acc_names]
         for i in PROJECTIONS:
             if cutlass.const_expr(i == 7 and self.w4_down):
                 decoded, w, acc = self.multiply_packed(p, decoded, w, acc, accs, i, tmem)
@@ -361,3 +351,30 @@ class W4OnlyTarget(W4Target):
         "load_packed": RoleConfig(11, regs=48),
         "decode": RoleConfig(DECODE_GROUPS, regs=64, shared_body=True),
     }
+
+
+class BatchW4Target(W4OnlyTarget):
+    """Multicast every activation, including Down, to both CTAs of a pair.
+
+    Six K128 stages fit even at 64 rows. A second loader and a separate Down
+    ring would reduce that to three and cut the number of Down stages to two.
+    """
+
+    direct_stages = 0
+    load_weights = None
+    roles: ClassVar[dict[str, RoleConfig]] = {
+        # The split attention loop needs 160. Keep 48 in the loader group:
+        # NVBit injection faults after a donation down to 32.
+        "compute": RoleConfig(range(8), regs=160),
+        "load_activations": RoleConfig(9, regs=48),
+        "load_packed": RoleConfig(11, regs=48),
+        "decode": RoleConfig(DECODE_GROUPS, regs=56, shared_body=True),
+    }
+
+    @role(warps=10, regs=48)
+    @cute.jit
+    def mma(self, p: Params, *, decoded: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
+        accs = [cute.make_tensor(tmem.ptr(name), p.acc_layout) for name in self.acc_names]
+        for i in PROJECTIONS:
+            decoded, b, acc = self.multiply_packed(p, decoded, b, acc, accs, i, tmem)
+        return decoded, b, acc

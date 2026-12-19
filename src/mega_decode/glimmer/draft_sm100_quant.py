@@ -55,12 +55,12 @@ from mega_decode.glimmer.draft_sm100_tmem import (
     UP,
     VALUE,
     TmemDraft,
-    token_mma,
 )
 from mega_decode.glimmer.layer_sync import COUNTER_STRIDE, join_groups
 from mega_decode.glimmer.target_sm100 import (
     DOWN_K,
     DOWN_STEPS,
+    PAIR_NAMES,
     GateWaves,
     H,
     I,
@@ -68,6 +68,7 @@ from mega_decode.glimmer.target_sm100 import (
     M,
     Params,
     T,
+    token_mma,
 )
 from mega_decode.glimmer.target_sm100_quant import (
     CODES,
@@ -103,7 +104,7 @@ class W4DraftKernel(TmemDraft, WarpSpecialized):
     mixed = True
     factors = (4,) * len(PACKED)
     # Three M128 gate/up pairs need an accumulator each; every other tile uses the first.
-    acc_names = tuple(f"pair{j}" for j in range(I // H))
+    acc_names = PAIR_NAMES
     roles: ClassVar[dict[str, RoleConfig]] = {
         # The loader/MMA group donates registers to the decode groups, as in W4OnlyTarget.
         "load_packed": RoleConfig(11, regs=48),

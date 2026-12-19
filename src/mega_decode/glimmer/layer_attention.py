@@ -31,10 +31,12 @@ from mega_decode.megakernel.attention import (
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.flash_tile import (
     CHUNKS,
+    fetch_rows,
     query_words,
     ring_tiles,
     softmax_row,
     stage_rows,
+    store_rows,
     tile_accumulate,
     tile_layout,
     tile_scores,
@@ -442,7 +444,8 @@ def _merge(
 @cute.jit
 def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
            nkv: cutlass.Constexpr, tokens, window, draft: cutlass.Constexpr, db,
-           sync: cutlass.Constexpr, scale_out=None, pair: KVPair | None = None):  # fmt: skip
+           sync: cutlass.Constexpr, scale_out=None, pair: KVPair | None = None,
+           single_task=None):  # fmt: skip
     """Target counts the query in its window. Draft includes distance window on both sides."""
     # With split KV each CTA owns a task and all compute warps enter the
     # same barriers. Otherwise deal one task to each warp, CTA first.
@@ -456,7 +459,11 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
     tiles = (group + 7) // 8
     start, steps = _blocks(keys, pos, tokens)
     g, c = me.lane // 4, me.lane % 4
-    for i in cutlass.range(task, tokens * nkv * tiles, stride, unroll=1):
+    limit = tokens * nkv * tiles
+    if cutlass.const_expr(single_task is not None):
+        # The mixed-length batch has already assigned this CTA one unsplit task.
+        task, limit = single_task, single_task + 1
+    for i in cutlass.range(task, limit, stride, unroll=1):
         t, kvh = i // (nkv * tiles), (i // tiles) % nkv
         head0 = kvh * group + (i % tiles) * 8
         stop = (kvh + 1) * group
@@ -599,12 +606,29 @@ def _stage_tile(kc, vc, ring, layout, first, end, tile, tid):
 
 
 @cute.jit
+def _fetch(cache, first, end, frag, tid):
+    if cutlass.const_expr(_nvfp4(cache)):
+        fetch_nvfp4_rows(*cache, first, end, frag, tid, COMPUTE_THREADS)
+    else:
+        fetch_rows(cache, first, end, frag, tid, COMPUTE_THREADS)
+
+
+@cute.jit
+def _store_fragment(frag, tile, tid):
+    if cutlass.const_expr(frag.element_type == Int32):
+        store_dequant_rows(frag, tile, tid, COMPUTE_THREADS)
+    else:
+        store_rows(frag, tile, tid, COMPUTE_THREADS)
+
+
+@cute.jit
 def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end, smem,
-                 partial, sync: cutlass.Constexpr):  # fmt: skip
+                 partial, sync: cutlass.Constexpr, registers: cutlass.Constexpr = False):  # fmt: skip
     """Publish this CTA's partial states of keys ``[first, end)`` into ``partial``.
 
     ``partial`` is (PARTIAL_ROW, GROUP, UNIT_TOKENS) FP32. ``smem`` holds
     KV_STAGE_FLOATS. Every compute warp enters; an empty chunk publishes empty states.
+    ``registers`` stages BF16 through registers instead of cp.async, as NVFP4 always does.
     """
     g, c = me.lane // 4, me.lane % 4
     local, dims = me.warp % UNIT_TOKENS, me.warp // UNIT_TOKENS * UNIT_DIMS
@@ -624,15 +648,24 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
     tile_elems = cute.cosize(layout)
     nvfp4 = _nvfp4(keys)
     if cutlass.const_expr(nvfp4):
-        # Decode through registers, one tile ahead: no cp.async (megakernel/AGENTS.md).
         kc, vc = _head_planes(keys, kv), _head_planes(values, kv)
-        copies = SPLIT_TILE * CHUNKS // COMPUTE_THREADS
-        kf = cute.make_rmem_tensor((copies, 2), Int32)
-        vf = cute.make_rmem_tensor((copies, 2), Int32)
     else:
         rows = cute.make_layout((keys.shape[0], HEAD_DIM), stride=(keys.layout.stride[0], 1))
         kc = cute.make_tensor(keys.iterator + kv * HEAD_DIM, rows)
         vc = cute.make_tensor(values.iterator + kv * HEAD_DIM, rows)
+    # A batch can run short tasks alongside long splits. Use registers for both
+    # formats to avoid cp.async's cost on untaken paths (megakernel/AGENTS.md).
+    staged_in_regs = nvfp4 or registers
+    if cutlass.const_expr(staged_in_regs):
+        copies = SPLIT_TILE * CHUNKS // COMPUTE_THREADS
+        if cutlass.const_expr(nvfp4):
+            shape, dtype = (copies, 2), Int32
+        else:
+            # Keep each fetched BF16x8 together until its vector store. An
+            # interleaved register fragment spills on SM100 at 32 rows.
+            shape, dtype = cute.make_ordered_layout((copies, 8), order=(1, 0)), BFloat16
+        kf = cute.make_rmem_tensor(shape, dtype)
+        vf = cute.make_rmem_tensor(shape, dtype)
 
     maximum = cute.make_rmem_tensor((2,), Float32)
     total = cute.make_rmem_tensor((2,), Float32)
@@ -641,25 +674,32 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
     total.fill(0.0)
     out.fill(0.0)
     tiles = (end - first + SPLIT_TILE - 1) // SPLIT_TILE
-    if cutlass.const_expr(nvfp4):  # noqa: SIM102
-        # Stage tile 0 up front. Then iteration i fetches tile i + 1's K while scoring tile i,
-        # and its V while accumulating, holding one plane's registers at a time.
+    if cutlass.const_expr(staged_in_regs):  # noqa: SIM102
+        # Stage tile 0 up front. Then iteration i stages tile i + 1, keeping
+        # only one plane's registers at a time.
         if first < end:
             k_next, v_next = ring_tiles(ring, layout, 0, KV_STAGES)
             for cache, frag, tile in ((kc, kf, k_next), (vc, vf, v_next)):
-                fetch_nvfp4_rows(*cache, first, end, frag, me.tid, COMPUTE_THREADS)
-                store_dequant_rows(frag, tile, me.tid, COMPUTE_THREADS)
+                _fetch(cache, first, end, frag, me.tid)
+                _store_fragment(frag, tile, me.tid)
     # Iteration i stages tile i and scores tile i - KV_STAGES + 1, from one call site.
-    for i in cutlass.range(0 if nvfp4 else -(KV_STAGES - 1), tiles, unroll=1):
+    for i in cutlass.range(0 if staged_in_regs else -(KV_STAGES - 1), tiles, unroll=1):
         if i >= 0:
-            if cutlass.const_expr(not nvfp4):
+            if cutlass.const_expr(not staged_in_regs):
                 cute.arch.cp_async_wait_group(KV_STAGES - 2)
             # Publishes tile i and retires every reader of the slot tile i + 1 reuses.
             sync()
-        if cutlass.const_expr(nvfp4):
+        if cutlass.const_expr(staged_in_regs):
             staged = first + (i + 1) * SPLIT_TILE
             if staged < end:
-                fetch_nvfp4_rows(*kc, staged, end, kf, me.tid, COMPUTE_THREADS)
+                _fetch(kc, staged, end, kf, me.tid)
+                # BF16 planes spill across the score and value MMAs with 160
+                # compute registers. Stage both before the score instead.
+                if cutlass.const_expr(not nvfp4):
+                    k_next, v_next = ring_tiles(ring, layout, i + 1, KV_STAGES)
+                    _store_fragment(kf, k_next, me.tid)
+                    _fetch(vc, staged, end, vf, me.tid)
+                    _store_fragment(vf, v_next, me.tid)
         else:
             _stage_tile(kc, vc, ring, layout, first, end, i + KV_STAGES - 1, me.tid)
         if i >= 0:
@@ -667,11 +707,11 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
             kb = first + i * SPLIT_TILE
             scores = tile_scores(qa, cute.make_tensor(slot, layout), me.lane)
             if cutlass.const_expr(nvfp4):
-                # Every reader of the slot tile i + 1 reuses retired at this barrier.
+                # Smaller NVFP4 planes overlap K with scoring and V with accumulation.
                 k_next, v_next = ring_tiles(ring, layout, i + 1, KV_STAGES)
                 if staged < end:
-                    store_dequant_rows(kf, k_next, me.tid, COMPUTE_THREADS)
-                    fetch_nvfp4_rows(*vc, staged, end, vf, me.tid, COMPUTE_THREADS)
+                    _store_fragment(kf, k_next, me.tid)
+                    _fetch(vc, staged, end, vf, me.tid)
             probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
             for h in cutlass.range_constexpr(2):
                 logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
@@ -685,9 +725,9 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
             tile_accumulate(probs, values_tile, out, me.lane, dims)
             if cutlass.const_expr(nvfp4):  # noqa: SIM102
                 if staged < end:
-                    store_dequant_rows(vf, v_next, me.tid, COMPUTE_THREADS)
+                    _store_fragment(vf, v_next, me.tid)
     # The next user of this shared memory may write it once every warp is done.
-    if cutlass.const_expr(not nvfp4):
+    if cutlass.const_expr(not staged_in_regs):
         cute.arch.cp_async_wait_group(0)
     sync()
     for h in cutlass.range_constexpr(2):
