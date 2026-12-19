@@ -891,6 +891,24 @@ def test_batch_with_nvfp4_embed_tokens(tmp_path, checkpoint):  # noqa: F811
     assert all(0 <= t < v for r in replies for t in r)
 
 
+def build_scheduler(
+    model_dir: Path, options: driver.ChatOptions, *, device: torch.device, paged: bool
+) -> Scheduler:
+    """One prepared solo chat and a two-slot batch sharing its weights, not its histories."""
+    with dynamic_kv(device) if paged else nullcontext() as pool:
+        model = chat.load_chat_model(model_dir, options, device=device)
+        solo = driver.Chat(model)
+        driver.prepare(solo, GREEDY)
+        server = serve.GlimmerServer(solo, GREEDY)
+        if paged:
+            pool.reset(server.session_tensors(64))
+        assert model.cache.kv_format == options.kv_cache
+        batch = DecodeBatch(
+            model.weights, 2, options.max_len, draft=model.drafter, kv=options.kv_cache
+        )
+        return Scheduler(batch, set(), GREEDY, solo=solo, solo_prefix=server.session_tensors)
+
+
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @torch.no_grad()
 def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv):  # noqa: F811
@@ -909,18 +927,7 @@ def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv)
     sibling = long_prompt[:CHECKPOINT] + list(range(9, 29))
 
     def replies(paged: bool) -> list[driver.Reply]:
-        with dynamic_kv(device) if paged else nullcontext() as pool:
-            model = chat.load_chat_model(checkpoint, options, device=device)
-            solo = driver.Chat(model)
-            driver.prepare(solo, GREEDY)
-            server = serve.GlimmerServer(solo, GREEDY)
-            if paged:
-                pool.reset(server.session_tensors(64))
-            assert model.cache.kv_format == kv
-            batch = DecodeBatch(model.weights, 2, max_len, draft=model.drafter, kv=kv)
-            scheduler = Scheduler(
-                batch, set(), GREEDY, solo=solo, solo_prefix=server.session_tensors
-            )
+        scheduler = build_scheduler(checkpoint, options, device=device, paged=paged)
         second = []
 
         def admit(tokens: list[int], elapsed: float) -> None:
