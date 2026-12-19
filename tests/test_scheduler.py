@@ -130,7 +130,7 @@ def test_dynamic_slots_share_prompt_but_not_draft_or_continuation(requires_cuda)
 
 def test_handoff_moves_pages_before_growing_destination(requires_cuda, monkeypatch):
     device = current_device()
-    ready = Event()
+    started, ready = Event(), Event()
     with dynamic_kv(device) as pool:
         n = pool.size // 256
         source = pool.allocate((1, n * 4, 128), axis=1, dtype=torch.bfloat16)
@@ -140,6 +140,7 @@ def test_handoff_moves_pages_before_growing_destination(requires_cuda, monkeypat
         solo = SimpleNamespace(model=SimpleNamespace(device=device), cached=[])
 
         def generate(ids, cap, sampling, on_token, *, on_prefill):
+            started.set()
             assert ready.wait(5)
             source[:, : len(ids)].fill_(7)
             assert not on_token([3], 0.1)
@@ -168,6 +169,7 @@ def test_handoff_moves_pages_before_growing_destination(requires_cuda, monkeypat
     monkeypatch.setattr(pool, "ensure", check)
     with closing(scheduler):
         first = scheduler.submit([1] * (n + 1), 6, lambda *_: None)
+        assert started.wait(5)
         second = scheduler.submit([2], 2, lambda *_: None)
         ready.set()
         first.result(timeout=10)
@@ -271,6 +273,37 @@ def test_queued_siblings_reuse_the_branch_on_first_admission(monkeypatch):
         assert parent.result(timeout=5).tokens == list(range(1, 13))
 
 
+def test_queued_group_shares_the_earlier_fork(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    batch = StatefulBatch()
+    common = [3] * 11
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        with scheduler._ready:
+            calls = [
+                scheduler.submit(common + suffix, 2, lambda *_: None)
+                for suffix in ([4, 7], [4, 8], [5, 9])
+            ]
+        replies = [call.result(timeout=5) for call in calls]
+    assert [r.prompt_tokens for r in replies] == [13, 2, 2]
+    assert [r.tokens for r in replies] == [[7, 8], [8, 9], [9, 10]]
+
+
+def test_idle_pair_starts_together_without_solo_replay():
+    batch = StatefulBatch()
+    batch.output = torch.empty(2, 3)
+    cache = torch.zeros(32, dtype=torch.long)
+    solo = SimpleNamespace(model=SimpleNamespace(device=cache.device), cached=[])
+    with closing(
+        Scheduler(batch, set(), sampling.GREEDY, solo=solo, solo_prefix=lambda n: (cache[:n],))
+    ) as scheduler:
+        with scheduler._ready:
+            first = scheduler.submit([3, 4], 3, lambda *_: None)
+            second = scheduler.submit([5], 3, lambda *_: None)
+        assert first.result(timeout=5).tokens == [4, 5, 6]
+        assert second.result(timeout=5).tokens == [5, 6, 7]
+    assert batch.replays[0] == [2, 1]
+
+
 def test_short_prompt_forks_keep_independent_suffixes():
     batch = StatefulBatch()
     batch.cache = torch.full((2, 1100), -1)
@@ -288,7 +321,7 @@ def test_live_tail_preserves_anchor_and_callbacks(decode_handoff):
     batch = StatefulBatch()
     batch.decode_handoff = decode_handoff
     batch.output = torch.empty(2, 3)
-    ready = Event()
+    started, ready = Event(), Event()
     cache = torch.zeros(32, dtype=torch.long)
     solo = SimpleNamespace(model=SimpleNamespace(device=cache.device), cached=[])
     calls = []
@@ -296,6 +329,7 @@ def test_live_tail_preserves_anchor_and_callbacks(decode_handoff):
     def generate(ids, cap, sampling, on_token, *, on_prefill):
         calls.append(ids)
         if len(calls) == 1:
+            started.set()
             assert ready.wait(5)
             cache[0] = ids[0]
             assert on_prefill()
@@ -317,6 +351,7 @@ def test_live_tail_preserves_anchor_and_callbacks(decode_handoff):
         first = scheduler.submit(
             [1], 20, lambda tokens, _: seen.append(tokens[:]), on_prefill=lambda: starts.append(1)
         )
+        assert started.wait(5)
         second = scheduler.submit([6], 2, lambda *_: None)
         ready.set()
         reply = first.result(timeout=5)
@@ -715,7 +750,7 @@ def test_auto_handoff_preserves_stream_and_returns_to_solo(case):
 )
 def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
     """A four-row graph may run with only one token left. The final two rows need slack."""
-    ready = Event()
+    started, ready = Event(), Event()
 
     class Verified(FakeBatch):
         output = torch.empty(2, 5, dtype=torch.long)  # [count, token, token, token, token]
@@ -724,6 +759,7 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
             yield self.cache[index, :length]
 
     def generate(ids, cap, sampling, on_token, *, on_prefill):
+        started.set()
         assert ready.wait(5)
         out = [3, 4]
         if on_token(out, 0.1) is not False:
@@ -742,6 +778,7 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
         Scheduler(batch, set(), sampling.GREEDY, solo=solo, solo_prefix=lambda n: (source[:n],))
     ) as scheduler:
         first = scheduler.submit([1], 5, lambda *_: None)
+        assert started.wait(5)
         second = scheduler.submit([6], 3, lambda *_: None)
         ready.set()
         assert len(first.result(timeout=5).tokens) == 5

@@ -120,23 +120,23 @@ class Histories:
             return
         self.saved.insert(0, _History(ids, state, cost, shared, slot))
 
-    def branch_point(self, ids: list[int], minimum: int, waiting: list[int] | None) -> int:
+    def branch_point(self, ids: list[int], minimum: int, waiting: list[list[int]]) -> int:
         """Where to save state during prefill, never where to rewind an existing state."""
         if len(ids) <= minimum:
             return 0
-        others = [history.ids for history in self.saved]
-        if waiting is not None:
-            others.append(waiting)
         prefix = ids[:minimum]
-        best = 0
-        for other in others:
+
+        def fork(other: list[int]) -> int:
             if len(other) <= minimum or other[:minimum] != prefix:
-                continue
+                return 0
             for i in range(minimum, min(len(ids), len(other))):
                 if ids[i] != other[i]:
-                    best = max(best, i)
-                    break
-        return best
+                    return i
+            return 0
+
+        # A deeper snapshot learned from one sibling cannot serve an earlier split.
+        shared = min(filter(None, map(fork, waiting)), default=0)
+        return shared or max((fork(h.ids) for h in self.saved), default=0)
 
     def preferred_slot(self, ids: list[int], free: list[int]) -> int:
         """Prefer the longest matching snapshot's slot if free, otherwise the first hole."""

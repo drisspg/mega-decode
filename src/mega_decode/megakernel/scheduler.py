@@ -6,6 +6,7 @@ from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import islice
 from threading import Condition, Event, Thread
 from time import perf_counter
 
@@ -297,10 +298,14 @@ class Scheduler:
         # Don't introduce new prefill boundaries for rounding-sensitive verifiers.
         flexible = self.batch is not None and not self.batch.decode_handoff
         if flexible and len(ids) > cached + ADMISSION_CHUNK:
-            head = self._next()
-            fork = self.histories.branch_point(
-                ids, cached + ADMISSION_CHUNK, head.ids if head else None
-            )
+            # Snapshot just the next wave; compare long prefixes outside the queue lock.
+            with self._ready:
+                waiting = [
+                    r.ids
+                    for r in islice(self._pending, AUTO_WIDTH)
+                    if r.disconnected is None or not r.disconnected.is_set()
+                ]
+            fork = self.histories.branch_point(ids, cached + ADMISSION_CHUNK, waiting)
             if fork:
                 return fork
         if cached:
@@ -361,6 +366,17 @@ class Scheduler:
             self.solo.cached = self.histories.resume(
                 request.ids, self.solo_prefix, self.solo.cached
             )
+            # Parking the previous turn can let a whole wave arrive. Don't generate
+            # a solo anchor just to transfer it and prefill it again in slot zero.
+            if not self.solo.cached and self.batch is not None and not self.batch.decode_handoff:
+                head = self._next()
+                if (
+                    head is not None
+                    and self._fits(self.batch, request)
+                    and self._fits(self.batch, head)
+                ):
+                    self._handoff(request)
+                    return request.future.done()
         start = perf_counter()
         self._grow(request, self.solo_prefix, len(prompt))
         cached = len(self.solo.cached) if self.solo_prefix else 0
@@ -410,10 +426,10 @@ class Scheduler:
         return request.future.done()
 
     def _handoff(self, request: _Request) -> None:
-        """Advance slot zero once before admitting the waiting prompt."""
+        """Start or advance slot zero before admitting the waiting prompt."""
         batch = self.batch
-        offset = 0
-        if self.solo_prefix is not None:
+        offset = 0 if request.tokens else None
+        if request.tokens and self.solo_prefix is not None:
             # Transfer only the committed prefix before the emitted anchor, never the
             # speculative suffix left in the drained solo graph's buffers.
             offset = len(request.ids) + len(request.tokens) - 1
