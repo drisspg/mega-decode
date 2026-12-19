@@ -68,14 +68,20 @@ SCALES = (M, 16)
 DECODE_GROUPS = [range(i, i + 4) for i in (8, 12, 16, 20)]
 
 
-def grid(n: int, rows: int) -> tuple[int, int, int]:
-    return n // M, CAPACITY // rows, 1
-
-
 def panel(rows: int, *stages):
     """SW128 rows of K64 BF16 or K256 packed operands."""
     layout = cute.make_ordered_layout((rows, K, *stages), order=(1, 0, 2)[: 2 + len(stages)])
     return cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, layout)
+
+
+def _scale_layout(rows, *stages):
+    return cute.make_ordered_layout((rows, SCALES[1], *stages), order=(1, 0, 2)[: 2 + len(stages)])
+
+
+def _storage_box(tensor, rows, stages):
+    # TMA sees 64 BF16 storage words per row even when UMMA reads K256 E2M1.
+    ptr = cute.recast_ptr(tensor.iterator, dtype=BFloat16)
+    return StageView(cute.make_tensor(ptr, panel(rows, stages).outer), axis=2)
 
 
 @cute.jit
@@ -125,108 +131,63 @@ def issue_panel(a, b, acc, rows, accumulate, *, loc=None, ip=None):
     )
 
 
-class Gemm(WarpSpecialized):
+class Pipeline(WarpSpecialized):
+    """One token strip with source-specific operands and producer roles.
+
+    Declaration order determines the SMEM, barrier and TMEM offsets. The source
+    declares all its buffers, channels and regions first, then B, then Acc.
+    Each B stage stores 128 bytes per row, whatever the operand precision.
+
+    A source supplies weight_storage, x_stages, load_weights and any extra
+    producer roles. Its weight_tma, weight_layouts and weight_views describe
+    the operands for token_mma and issue. Override mma for extra dependencies.
+    The host ABI is get_name, __call__ and fake_weights; override fake_inputs
+    and input_tma when activations need more than one BF16 plane.
+    """
+
+    x_stages: int
+    fixed_rows = None
+    panel_k = K
+    x_dtype = BFloat16
+    x_planes = 1
+
     def __init__(self, n: int, k: int):
         self.n, self.k = n, k
         # K and V have only two (target) or eight (assistant) feature tiles.
         # Shorter strips spread them across more SMs without extra waves.
-        self.rows = 64 if n == 256 else 128 if n == 1024 else 256
-        self.tile = (M, self.rows, K)
-        self.slots = tma_slot_rows(1, self.rows, n // M)
+        self.rows = self.fixed_rows or (64 if n == 256 else 128 if n == 1024 else 256)
+        self.tile = (M, self.rows, self.panel_k)
+        self.slots = tma_slot_rows(self.x_planes, self.rows, n // M)
         self.smem_plan = SmemPlan()
-        codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
-        scales = self.smem_plan.buffer("Scales", Uint8, align=128)
-        b = self.smem_plan.buffer("B", BFloat16, align=1024)
-        self.raw = Ring(
-            5,
-            Tma(M * (CODES[1] * 2 + SCALES[1])),
-            Warps,
-            buffer={"Codes": codes, "Scales": scales},
-        )
-        self.decoded = Ring(
-            8, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
-        )
-        self.b = Ring(4, Tma(self.rows * K * 2), Umma, buffer={"B": b})
+        self.tmem_plan = TmemPlan()
+        self.weight_storage()
+        b = self.smem_plan.buffer("B", self.x_dtype, align=1024)
+        self.b = Ring(self.x_stages, Tma(self.rows * 128), Umma, buffer={"B": b})
         self.acc = Ring(1, Umma, Warps, release_fence="tmem_load")
-        self.tmem_plan = (
-            TmemPlan().region("Decoded", K // 2, self.decoded.n).region("Acc", self.rows)
-        )
-
-    def get_name(self) -> str:
-        return f"glimmer_prefill_nvfp4_{self.n}_{self.k}"
-
-    def fake_inputs(self, rows):
-        return make_fake_compact_tensor(BFloat16, (rows, self.k))
-
-    @role(warps=4, regs=56)
-    @cute.jit
-    def load_weights(self, p, *, raw: Producer):
-        wa, wt = p.codes
-        sa, st = p.scales
-        for k in cutlass.range(self.k // 256, unroll=1):
-            with raw.produce() as h:
-                wd, wg = tma_partition(wa, h.data["Codes"], wt, CODES)
-                sd, sg = tma_partition(sa, h.data["Scales"], st, SCALES)
-                cute.copy(wa, wg[None, p.tile, k], wd, tma_bar_ptr=h.barrier)
-                cute.copy(sa, sg[None, p.tile, k], sd, tma_bar_ptr=h.barrier)
-        return raw
+        self.tmem_plan.region("Acc", self.rows)
 
     @role(warps=5, regs=56)
     @cute.jit
     def load_x(self, p, *, b: Producer):
         # Only the first strip can need a private descriptor (live < rows).
         # In that strip one warp per feature tile owns its slot for this launch.
-        (desc,) = segment_descriptors((p.x,), p.start + p.rows, p.tile)
+        (desc,) = segment_descriptors((p.x[0],), p.start + p.rows, p.tile)
         b = b.views(B=p.box)
-        for k in cutlass.range(self.k // self.tile[2], unroll=1):
+        for k in cutlass.range(self.k // self.panel_k, unroll=1):
             with b.produce() as h:
-                ragged_load(p.x, h.view("B"), (p.start, p.rows), (k,), h.barrier, desc)
+                ragged_load(p.x[0], h.view("B"), (p.start, p.rows), (k,), h.barrier, desc)
         return b
-
-    @role(warps=DECODE_GROUPS, regs=88, shared_body=True)
-    @cute.jit
-    def decode(
-        self, p, *, raw: Consumer, decoded: Producer, me: Local, group: Instance, tmem: Tmem
-    ):
-        layout = cute.make_layout((M, K // 2, self.decoded.n), stride=(1 << 16, 1, K // 2))
-        target = cute.make_tensor(tmem.ptr("Decoded"), layout)
-        store = tcgen05.St32x32bOp(tcgen05.Repetition.x32, tcgen05.Unpack.NONE)
-        copy = tcgen05.make_tmem_copy(cute.make_copy_atom(store, Float32), target[None, None, 0])
-        part = copy.get_slice(me.tid)
-        shape = part.partition_S(cute.make_identity_tensor((M, K // 2))).shape
-        for _ in cutlass.range(self.k // 256, unroll=1):
-            with raw.consume() as packed:
-                row = packed.data["Codes"][me.tid, None]
-                words = [
-                    cute.recast_tensor(load_frag(row, group * 16 + offset, 8), Int32)
-                    for offset in (0, 8)
-                ]
-                scales = cute.recast_tensor(packed.data["Scales"][me.tid, None], Int32)
-                sf = scales[group]
-            regs = nvfp4_k64(words, sf, shape)
-            with decoded.produce() as ready:
-                dst = target[None, None, ready.index]
-                cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
-        return raw, decoded
 
     @role(warps=6, regs=56)
     @cute.jit
-    def mma(self, p, *, decoded: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
+    def mma(self, p, *, a: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
         dst = tmem.ptr("Acc").toint()
         b = b.views(B=p.fragment)
         with acc.produce():
-            for k in cutlass.range(self.k // K, unroll=1):
-                with decoded.consume() as a, b.consume() as x:
-                    weight = tmem.ptr("Decoded") + a.index * (K // 2)
-                    inputs = x.view("B", None, None, 0, read=True, by="umma")
-                    issue_panel(
-                        weight.toint(),
-                        tcgen05.smem_descriptor_to_int(inputs.iterator),
-                        dst,
-                        p.rows,
-                        k != 0,
-                    )
-        return decoded, b, acc
+            for k in cutlass.range(self.k // self.panel_k, unroll=1):
+                with a.consume() as w, b.consume() as x:
+                    self.issue(p, w, x, tmem, dst, k)
+        return a, b, acc
 
     @role(warps=range(4), regs=72)
     @cute.jit
@@ -251,45 +212,151 @@ class Gemm(WarpSpecialized):
         return acc
 
     @cute.kernel
-    def kernel(self, mma, codes, scales, x, b_layout, scale, live, out):
+    def kernel(self, mma, weights, x, b_layout, scale, live, out):
         tile, strip, _ = cute.arch.block_idx()
         start, rows = live_strip(live, out, strip, self.rows)
         if rows > 0:
-            self.begin_roles(
-                layouts={
-                    "Codes": panel(M, self.raw.n),
-                    "Scales": cute.make_ordered_layout((*SCALES, self.raw.n), order=(1, 0, 2)),
-                    "B": b_layout,
-                }
-            )
+            layouts = self.weight_layouts(mma, weights)
+            layouts["B"] = b_layout
+            self.begin_roles(layouts=layouts)
             b = self.buffer("B")
-            box = cute.make_tensor(b.iterator, panel(self.rows, self.b.n).outer)
             self.run_roles(
                 SimpleNamespace(
                     tile=tile,
                     start=start,
                     rows=rows,
-                    codes=codes,
-                    scales=scales,
+                    weights=self.weight_views(mma, weights),
                     x=x,
-                    box=StageView(box, axis=2),
+                    box=_storage_box(b, self.rows, self.b.n),
                     fragment=StageView(mma.make_fragment_B(b), axis=3),
                     scale=scale,
                     out=out,
                 )
             )
 
+    def fake_inputs(self, rows):
+        return make_fake_compact_tensor(BFloat16, (rows, self.k))
+
+    @cute.jit
+    def input_tma(self, op, x, slots):
+        return (activation_tma(op, x, slots, self.rows, self.n // M),)
+
+    @cute.jit
+    def launch(self, x, weight, scale, live, slots, out, stream):
+        mma = self.token_mma()
+        b_layout = sm100.make_smem_layout_b(mma, self.tile, self.x_dtype, self.b.n)
+        op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
+        inputs = self.input_tma(op, x, slots)
+        assert len(inputs) == self.x_planes
+        weights = self.weight_tma(mma, op, weight)
+        grid = (self.n // M, CAPACITY // self.rows, 1)
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel(mma, weights, inputs, b_layout, scale, live, out).launch(
+            **self.launch_config(grid=grid), stream=stream
+        )
+
+
+class Nvfp4(Pipeline):
+    """The same checkpoint ABI feeds both native and BF16-product kernels."""
+
+    x_stages = 4
+
+    @cute.jit
+    def weight_tma(self, mma, op, weight):
+        w, scales = weight
+        return cpasync.make_tiled_tma_atom(op, w, panel(M), CODES), tma_atom(scales, SCALES)
+
+    def weight_views(self, mma, weights):
+        codes, scales = weights
+        return SimpleNamespace(codes=codes, scales=scales)
+
+    def fake_weights(self):
+        return (
+            make_fake_compact_tensor(BFloat16, (self.n, self.k // 4)),
+            make_fake_compact_tensor(Uint8, (self.n, self.k // 16)),
+            make_fake_compact_tensor(Float32, (1,), assumed_align=4),
+        )
+
     @cute.jit
     def __call__(self, x, w, scales, scale, live, slots, out, stream: cuda.CUstream):
-        mma = token_mma(M, self.rows, tcgen05.OperandSource.TMEM)
-        b_layout = sm100.make_smem_layout_b(mma, self.tile, BFloat16, self.b.n)
-        op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
-        inputs = activation_tma(op, x, slots, self.rows, self.n // M)
-        codes = cpasync.make_tiled_tma_atom(op, w, panel(M), CODES)
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            mma, codes, tma_atom(scales, SCALES), inputs, b_layout, scale, live, out
-        ).launch(**self.launch_config(grid=grid(self.n, self.rows)), stream=stream)
+        self.launch(x, (w, scales), scale, live, slots, out, stream)
+
+
+class Gemm(Nvfp4):
+    """Expand each NVFP4 tile into four BF16 panels in a round-robin TMEM ring."""
+
+    def weight_storage(self) -> None:
+        codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
+        scales = self.smem_plan.buffer("Scales", Uint8, align=128)
+        self.raw = Ring(
+            5,
+            Tma(M * (CODES[1] * 2 + SCALES[1])),
+            Warps,
+            buffer={"Codes": codes, "Scales": scales},
+        )
+        self.a = Ring(
+            8, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
+        )
+        self.tmem_plan.region("Decoded", K // 2, self.a.n)
+
+    def get_name(self) -> str:
+        return f"glimmer_prefill_nvfp4_{self.n}_{self.k}"
+
+    @role(warps=4, regs=56)
+    @cute.jit
+    def load_weights(self, p, *, raw: Producer):
+        wa, wt = p.weights.codes
+        sa, st = p.weights.scales
+        for k in cutlass.range(self.k // 256, unroll=1):
+            with raw.produce() as h:
+                wd, wg = tma_partition(wa, h.data["Codes"], wt, CODES)
+                sd, sg = tma_partition(sa, h.data["Scales"], st, SCALES)
+                cute.copy(wa, wg[None, p.tile, k], wd, tma_bar_ptr=h.barrier)
+                cute.copy(sa, sg[None, p.tile, k], sd, tma_bar_ptr=h.barrier)
+        return raw
+
+    @role(warps=DECODE_GROUPS, regs=88, shared_body=True)
+    @cute.jit
+    def decode(self, p, *, raw: Consumer, a: Producer, me: Local, group: Instance, tmem: Tmem):
+        layout = cute.make_layout((M, K // 2, self.a.n), stride=(1 << 16, 1, K // 2))
+        target = cute.make_tensor(tmem.ptr("Decoded"), layout)
+        store = tcgen05.St32x32bOp(tcgen05.Repetition.x32, tcgen05.Unpack.NONE)
+        copy = tcgen05.make_tmem_copy(cute.make_copy_atom(store, Float32), target[None, None, 0])
+        part = copy.get_slice(me.tid)
+        shape = part.partition_S(cute.make_identity_tensor((M, K // 2))).shape
+        for _ in cutlass.range(self.k // 256, unroll=1):
+            with raw.consume() as packed:
+                row = packed.data["Codes"][me.tid, None]
+                words = [
+                    cute.recast_tensor(load_frag(row, group * 16 + offset, 8), Int32)
+                    for offset in (0, 8)
+                ]
+                scales = cute.recast_tensor(packed.data["Scales"][me.tid, None], Int32)
+                sf = scales[group]
+            regs = nvfp4_k64(words, sf, shape)
+            with a.produce() as ready:
+                dst = target[None, None, ready.index]
+                cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+        return raw, a
+
+    @cute.jit
+    def issue(self, p, w, x, tmem, dst, k):
+        weight = tmem.ptr("Decoded") + w.index * (K // 2)
+        inputs = x.view("B", None, None, 0, read=True, by="umma")
+        issue_panel(
+            weight.toint(), tcgen05.smem_descriptor_to_int(inputs.iterator), dst, p.rows, k != 0
+        )
+
+    @cute.jit
+    def weight_layouts(self, mma, weights):
+        return {
+            "Codes": panel(M, self.raw.n),
+            "Scales": _scale_layout(M, self.raw.n),
+        }
+
+    @cute.jit
+    def token_mma(self):
+        return token_mma(M, self.rows, tcgen05.OperandSource.TMEM)
 
 
 @cute.jit
@@ -321,24 +388,15 @@ def _store_scales(words, dst, tid):
     cute.copy(part, src, part.partition_D(target))
 
 
-def _code_box(tensor, rows, stages):
-    # The same SW128 bytes are K256 E2M1 to UMMA and 64 storage words to TMA.
-    ptr = cute.recast_ptr(tensor.iterator, dtype=BFloat16)
-    return StageView(cute.make_tensor(ptr, panel(rows, stages).outer), axis=2)
+class NativeGemm(Nvfp4):
+    """W4A4 with one K256 panel of codes and scales per ring step."""
 
+    panel_k = 256
+    x_dtype = Float4E2M1FN
+    x_planes = 2
+    fixed_rows = 256
 
-class NativeGemm(WarpSpecialized):
-    """W4A4 MLP. One copy of the checkpoint's codes and scales serves decode and prefill."""
-
-    load_x = Gemm.load_x
-    finish = Gemm.finish
-
-    def __init__(self, n: int, k: int):
-        self.n, self.k, self.rows = n, k, 256
-        self.tile = (M, self.rows, 256)
-        self.slots = tma_slot_rows(2, self.rows, n // M)
-        self.smem_plan = SmemPlan()
-        self.tmem_plan = TmemPlan()
+    def weight_storage(self) -> None:
         a = self.smem_plan.buffer("A", Float4E2M1FN, align=1024)
         sa = self.smem_plan.buffer("SA", Uint8, align=128)
         sb = self.smem_plan.buffer("SB", Uint8, align=128)
@@ -346,10 +404,6 @@ class NativeGemm(WarpSpecialized):
         self.raw = Ring(4, Tma((M + self.rows) * 16), Warps, buffer={"SA": sa, "SB": sb})
         self.prepared = Ring(4, Warps, Umma, commit_fence="tmem_store")
         self.tmem_plan.region("SA", 16, self.prepared.n).region("SB", 32, self.prepared.n)
-        b = self.smem_plan.buffer("B", Float4E2M1FN, align=1024)
-        self.b = Ring(4, Tma(self.rows * 128), Umma, buffer={"B": b})
-        self.acc = Ring(1, Umma, Warps, release_fence="tmem_load")
-        self.tmem_plan.region("Acc", self.rows)
 
     def get_name(self) -> str:
         return f"glimmer_prefill_w4a4_{self.n}_{self.k}"
@@ -363,9 +417,9 @@ class NativeGemm(WarpSpecialized):
     @role(warps=4, regs=56)
     @cute.jit
     def load_weights(self, p, *, a: Producer):
-        wa, wt = p.codes
-        a = a.views(A=p.weight_box)
-        for k in cutlass.range(self.k // 256, unroll=1):
+        wa, wt = p.weights.codes
+        a = a.views(A=p.weights.box)
+        for k in cutlass.range(self.k // self.panel_k, unroll=1):
             with a.produce() as h:
                 wd, wg = tma_partition(wa, h.view("A"), wt, CODES)
                 cute.copy(wa, wg[None, p.tile, k], wd, tma_bar_ptr=h.barrier)
@@ -374,19 +428,19 @@ class NativeGemm(WarpSpecialized):
     @role(warps=7, regs=56)
     @cute.jit
     def load_scales(self, p, *, raw: Producer):
-        sa, st = p.scales
-        (desc,) = segment_descriptors((p.x_scales,), p.start + p.rows, p.tile)
-        for k in cutlass.range(self.k // 256, unroll=1):
+        sa, st = p.weights.scales
+        (desc,) = segment_descriptors((p.x[1],), p.start + p.rows, p.tile)
+        for k in cutlass.range(self.k // self.panel_k, unroll=1):
             with raw.produce() as h:
                 sd, sg = tma_partition(sa, h.data["SA"], st, SCALES)
                 cute.copy(sa, sg[None, p.tile, k], sd, tma_bar_ptr=h.barrier)
-                ragged_load(p.x_scales, h.data["SB"], (p.start, p.rows), (k,), h.barrier, desc)
+                ragged_load(p.x[1], h.data["SB"], (p.start, p.rows), (k,), h.barrier, desc)
         return raw
 
     @role(warps=range(8, 12), regs=112)
     @cute.jit
     def transpose_scales(self, p, *, raw: Consumer, prepared: Producer, tmem: Tmem, me: Local):
-        for _ in cutlass.range(self.k // 256, unroll=1):
+        for _ in cutlass.range(self.k // self.panel_k, unroll=1):
             with raw.consume() as h:
                 weights = _scale_words(h.data["SA"], me.lane)
                 inputs = _scale_words(h.data["SB"], me.lane)
@@ -395,95 +449,75 @@ class NativeGemm(WarpSpecialized):
                 _store_scales(inputs, tmem.ptr("SB") + 32 * dst.index, me.tid)
         return raw, prepared
 
+    # Warpdrive needs the scale dependency in the role's static signature.
     @role(warps=6, regs=56)
     @cute.jit
     def mma(self, p, *, a: Consumer, b: Consumer, prepared: Consumer, acc: Producer, tmem: Tmem):
-        dest = cute.make_tensor(tmem.ptr("Acc"), p.acc_layout)
-        a, b = a.views(A=p.weights), b.views(B=p.inputs)
+        dest = cute.make_tensor(tmem.ptr("Acc"), p.weights.acc_layout)
+        a, b = a.views(A=p.weights.fragment), b.views(B=p.fragment)
         with acc.produce():
-            for k in cutlass.range(self.k // 256, unroll=1):
+            for k in cutlass.range(self.k // self.panel_k, unroll=1):
                 with a.consume() as w, b.consume() as x, prepared.consume() as s:
-                    sa = tmem.ptr("SA") + s.index * 16
-                    sb = tmem.ptr("SB") + s.index * 32
-                    for d in cutlass.range_constexpr(4):
-                        issue = p.mma.with_()
-                        issue.set(tcgen05.Field.ACCUMULATE, (k != 0) | (d != 0))
-                        issue.set(
-                            tcgen05.Field.SFA, cute.recast_ptr(sa + d * 4, dtype=Float8E4M3FN)
-                        )
-                        issue.set(
-                            tcgen05.Field.SFB, cute.recast_ptr(sb + d * 8, dtype=Float8E4M3FN)
-                        )
-                        cute.gemm(
-                            issue,
-                            dest,
-                            w.view("A", None, None, d, read=True, by="umma"),
-                            x.view("B", None, None, d, read=True, by="umma"),
-                            dest,
-                        )
+                    self.issue(p, w, x, tmem, dest, k, s)
         return a, b, prepared, acc
 
-    @cute.kernel
-    def kernel(self, mma, codes, scales, x, x_scales, scale, live, out):
-        tile, strip, _ = cute.arch.block_idx()
-        start, rows = live_strip(live, out, strip, self.rows)
-        if rows > 0:
-            self.begin_roles(
-                layouts={
-                    "A": sm100.make_smem_layout_a(mma, self.tile, Float4E2M1FN, self.a.n),
-                    "B": sm100.make_smem_layout_b(mma, self.tile, Float4E2M1FN, self.b.n),
-                    "SA": cute.make_ordered_layout((*SCALES, self.raw.n), order=(1, 0, 2)),
-                    "SB": cute.make_ordered_layout((self.rows, 16, self.raw.n), order=(1, 0, 2)),
-                }
-            )
-            a, b = self.buffer("A"), self.buffer("B")
-            self.run_roles(
-                SimpleNamespace(
-                    tile=tile,
-                    start=start,
-                    rows=rows,
-                    codes=codes,
-                    scales=scales,
-                    x=x,
-                    x_scales=x_scales,
-                    weight_box=_code_box(a, M, self.a.n),
-                    box=_code_box(b, self.rows, self.b.n),
-                    weights=StageView(mma.make_fragment_A(a), axis=3),
-                    inputs=StageView(mma.make_fragment_B(b), axis=3),
-                    acc_layout=mma.make_fragment_C(mma.partition_shape_C((M, self.rows))).layout,
-                    mma=mma,
-                    scale=scale,
-                    out=out,
-                )
+    @cute.jit
+    def issue(self, p, w, x, tmem, dest, k, s):
+        sa = tmem.ptr("SA") + s.index * 16
+        sb = tmem.ptr("SB") + s.index * 32
+        for d in cutlass.range_constexpr(4):
+            issue = p.weights.mma.with_()
+            issue.set(tcgen05.Field.ACCUMULATE, (k != 0) | (d != 0))
+            issue.set(tcgen05.Field.SFA, cute.recast_ptr(sa + d * 4, dtype=Float8E4M3FN))
+            issue.set(tcgen05.Field.SFB, cute.recast_ptr(sb + d * 8, dtype=Float8E4M3FN))
+            cute.gemm(
+                issue,
+                dest,
+                w.view("A", None, None, d, read=True, by="umma"),
+                x.view("B", None, None, d, read=True, by="umma"),
+                dest,
             )
 
     @cute.jit
-    def __call__(self, x, w, scales, scale, live, slots, out, stream: cuda.CUstream):
-        mma = cute.make_tiled_mma(
+    def weight_layouts(self, mma, weights):
+        return {
+            "A": sm100.make_smem_layout_a(mma, self.tile, Float4E2M1FN, self.a.n),
+            "SA": _scale_layout(M, self.raw.n),
+            "SB": _scale_layout(self.rows, self.raw.n),
+        }
+
+    def weight_views(self, mma, weights):
+        views = super().weight_views(mma, weights)
+        a = self.buffer("A")
+        views.box = _storage_box(a, M, self.a.n)
+        views.fragment = StageView(mma.make_fragment_A(a), axis=3)
+        views.acc_layout = mma.make_fragment_C(mma.partition_shape_C((M, self.rows))).layout
+        views.mma = mma
+        return views
+
+    @cute.jit
+    def token_mma(self):
+        return cute.make_tiled_mma(
             tcgen05.MmaMXF4NVF4Op(
                 Float8E4M3FN, (M, self.rows, 64), tcgen05.CtaGroup.ONE, tcgen05.OperandSource.SMEM
             )
         )
-        op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
+
+    @cute.jit
+    def input_tma(self, op, x, slots):
         inputs = activation_tma(op, x[0], slots, self.rows, self.n // M)
-        scale_box = cute.make_ordered_layout((self.rows, 16), order=(1, 0))
+        scale_box = _scale_layout(self.rows)
         x_scales = make_ragged_tma(op, x[1], scale_box, slots, self.n // M, index=1)
-        codes = cpasync.make_tiled_tma_atom(op, w, panel(M), CODES)
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(
-            mma, codes, tma_atom(scales, SCALES), inputs, x_scales, scale, live, out
-        ).launch(**self.launch_config(grid=grid(self.n, self.rows)), stream=stream)
+        return inputs, x_scales
 
 
 @jit_cache
-def compile_gemm(op: Gemm | NativeGemm, gpu_arch: str):
+def compile_gemm(op: Pipeline, gpu_arch: str):
     rows = cute.sym_int()
     return compile_tvm_ffi(
         op,
         op.fake_inputs(rows),
-        make_fake_compact_tensor(BFloat16, (op.n, op.k // 4)),
-        make_fake_compact_tensor(Uint8, (op.n, op.k // 16)),
-        make_fake_compact_tensor(Float32, (1,), assumed_align=4),
+        *op.fake_weights(),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
         make_fake_tma_slots(),
         make_fake_compact_tensor(BFloat16, (rows, op.n)),
@@ -625,13 +659,31 @@ def _native_scales(weights: list[modelopt.NVFP4]) -> dict[modelopt.NVFP4, float]
 
 @dataclass(frozen=True)
 class _Matrix:
-    weight: modelopt.NVFP4
-    op: Gemm | NativeGemm
-    codes: torch.Tensor
-    blocks: torch.Tensor
-    scale: torch.Tensor
-    act: torch.Tensor | None
-    encoder: Activations | None
+    op: Pipeline
+    operands: tuple[torch.Tensor, ...]
+    act: torch.Tensor | None = None
+    encoder: Activations | None = None
+
+
+def plan(weight: modelopt.NVFP4, native_scales: dict[modelopt.NVFP4, float]) -> _Matrix:
+    """Bind the weight views, tensor scale and activation encoder once at load."""
+    n, pairs = weight.weight.shape
+    native = weight in native_scales
+    kernel = NativeGemm if native else Gemm
+    op = kernel.get_or_build(n, pairs * 2, **STRICT_CHECKS)
+    scale = weight.weight_scale_2
+    act = weight.input_scale
+    encoder = None
+    if act is not None:
+        scale = scale * act
+        act = act.view(1)
+        encoder = Activations.get_or_build(native=native, **STRICT_CHECKS)
+    return _Matrix(
+        op,
+        (weight.weight.view(torch.bfloat16), weight.weight_scale.view(torch.uint8), scale.view(1)),
+        act,
+        encoder,
+    )
 
 
 Operand = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -656,28 +708,7 @@ class Projections:
         if not weights or not all(supports(w, live.device) for w in weights):
             raise ValueError("expected aligned NVFP4 tiles on the live count's device")
         self.native_scales = _native_scales([w for w in weights if w.input_scale is not None])
-        self.args = {}
-        for weight in weights:
-            n, pairs = weight.weight.shape
-            scale = weight.weight_scale_2
-            act = weight.input_scale
-            packed = weight in self.native_scales
-            kernel = NativeGemm if packed else Gemm
-            op = kernel.get_or_build(n, pairs * 2, **STRICT_CHECKS)
-            encoder = None
-            if act is not None:
-                scale = scale * act
-                act = act.view(1)
-                encoder = Activations.get_or_build(native=packed, **STRICT_CHECKS)
-            self.args[weight] = _Matrix(
-                weight,
-                op,
-                weight.weight.view(torch.bfloat16),
-                weight.weight_scale.view(torch.uint8),
-                scale.view(1),
-                act,
-                encoder,
-            )
+        self.args = {w: plan(w, self.native_scales) for w in weights}
         self.slots = new_tma_slots(max(m.op.slots for m in self.args.values()), live.device)
 
     def kernels(self) -> list[tuple]:
@@ -719,9 +750,7 @@ class Projections:
     def _project(self, x: Operand, matrix: _Matrix) -> torch.Tensor:
         data = x[0] if isinstance(x, tuple) else x
         out = data.new_empty((len(data), matrix.op.n))
-        compile_gemm(matrix.op, self.arch)(
-            x, matrix.codes, matrix.blocks, matrix.scale, self.live, self.slots, out
-        )
+        compile_gemm(matrix.op, self.arch)(x, *matrix.operands, self.live, self.slots, out)
         return out
 
     def linear(self, x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:

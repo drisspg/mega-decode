@@ -115,17 +115,23 @@ def repeat(ids: list[int], n: int) -> list[int]:
 @contextmanager
 def phases(weights: ref.Weights) -> Iterator[None]:
     """Annotate only the diagnostic run, not the timed path."""
+
+    # The first bound operand aliases the checkpoint's storage, even when
+    # the GEMM reads packed codes through a differently typed view.
+    def address(weight: modelopt.Projection) -> int:
+        return (weight if isinstance(weight, torch.Tensor) else weight.weight).data_ptr()
+
     projections = {
-        id(getattr(layer, field)): name
+        address(getattr(layer, field)): name
         for layer in weights.layers
         for name, (field, _, _) in ref._projections(weights.config).items()
     }
     linear = prefill.KERNELS.linear
 
     def projection(x: torch.Tensor, w: modelopt.Projection) -> torch.Tensor:
-        if id(w) not in projections:  # The draft projections belong to dflash_context.
+        if (name := projections.get(address(w))) is None:  # Draft belongs to dflash_context.
             return linear(x, w)
-        with torch.profiler.record_function(f"prefill/{projections[id(w)]}"):
+        with torch.profiler.record_function(f"prefill/{name}"):
             return linear(x, w)
 
     with ExitStack() as stack:
@@ -143,7 +149,7 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(
             prefill_gemm.Projections,
             "_project",
-            lambda _, x, matrix: projections.get(id(matrix.weight), "dflash_context"),
+            lambda _, x, matrix: projections.get(matrix.operands[0].data_ptr(), "dflash_context"),
         )
         mark(prefill, "spark_gate_up", "mlp.gate_up")
         mark(prefill, "spark_swiglu_down", "mlp.swiglu_down")
