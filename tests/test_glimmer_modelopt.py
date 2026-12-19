@@ -627,13 +627,23 @@ def test_w4a4_linear_and_nvfp4_embedding_cuda(requires_sm100_or_sm121):
 
     # Exercise both BLOCK_H = 128 (H = 256) and BLOCK_H = 512 (H = 6656) on CUDA.
     for h in (256, modelopt.H):
+        codes = torch.randint(256, (64, h // 2), dtype=torch.uint8, device="cuda", generator=rng)
+        scales = torch.rand(64, h // 16, device="cuda", generator=rng)
+        # Every row starts with 3 at block scale 1. With this global scale its FP32 product
+        # lies halfway between two BF16 values and rounds to 0.04736328125, while the FP64
+        # product rounds to 0.047607421875.
+        codes[:, 0] = 0x55
+        scales[:, 0] = 1
         embed = modelopt.NVFP4(
-            torch.randint(256, (64, h // 2), dtype=torch.uint8, device="cuda", generator=rng),
-            torch.rand(64, h // 16, device="cuda", generator=rng).to(torch.float8_e4m3fn),
-            torch.tensor(0.019, device="cuda"),
+            codes,
+            scales.to(torch.float8_e4m3fn),
+            torch.tensor(0.01582845114171505, device="cuda"),
         )
         ids = torch.randint(0, 64, (16,), device="cuda", generator=rng)
-        expected = (nvfp4_values(embed)[ids] * embed.weight_scale_2.double()).to(torch.bfloat16)
+        # The exact block values times the global scale in FP32, then BF16, as the kernel.
+        full = (nvfp4_values(embed).float() * embed.weight_scale_2).to(torch.bfloat16)
+        assert (full[:, :2] == 0.04736328125).all()
+        expected = full[ids]
         torch.testing.assert_close(embed.embedding(ids), expected, rtol=0, atol=0)
         # CUDA-graph capture and replay with updated ids.
         stream = torch.cuda.Stream()
@@ -646,8 +656,7 @@ def test_w4a4_linear_and_nvfp4_embedding_cuda(requires_sm100_or_sm121):
         torch.cuda.current_stream().wait_stream(stream)
         ids.random_(0, 64)
         graph.replay()
-        expected = (nvfp4_values(embed)[ids] * embed.weight_scale_2.double()).to(torch.bfloat16)
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        torch.testing.assert_close(out, full[ids], rtol=0, atol=0)
 
 
 @torch.no_grad()

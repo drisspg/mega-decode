@@ -449,12 +449,15 @@ def decoded(cache: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
 
 
 def nvfp4_history(rand, rows: tuple[int, ...], width: int, starts: list[int], steps: int):
-    """NVFP4 planes of random history: some empty and some large blocks, and NaN scales past
-    each sequence's block, which attention must never read."""
+    """NVFP4 planes of random history: some empty and some large blocks, some whose peak
+    passes 6 x 448 (the scale saturates and codes clip), and NaN scales past each sequence's
+    block, which attention must never read."""
     history = rand(*rows, width)
     history[..., ::7, :16] = 0
     history[..., 1::5, :] *= 300
+    history[..., 2::9, :16] *= 4000
     codes, scales = nvfp4_cache(history)
+    assert (scales == 0x7E).any()  # 448, the largest finite E4M3 scale
     for seq, start in enumerate(starts):
         scales.view(-1, *scales.shape[-2:])[seq, start + steps :] = NAN_SCALE
     return codes, scales
