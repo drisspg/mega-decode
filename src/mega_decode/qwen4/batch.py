@@ -6,6 +6,7 @@ import torch
 
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.launch import LaunchEpochs
 from mega_decode.megakernel.sampling import GREEDY, Sampling, sample_logits
 from mega_decode.qwen4 import mtp, prefill, serve
@@ -37,6 +38,7 @@ class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
         self.prefill_chunk = prefill.SPARK_CHUNK if hardware(device).gb10 else prefill.CHUNK
         if wider is None:
             cache = Qwen4Cache.empty(weights.config, max_len, device=device, sequences=width)
+            mark_append_only((cache.k, cache.v))
         else:
             # Validate the original contiguous stack, not an intermediate slice.
             cache = wider.storage

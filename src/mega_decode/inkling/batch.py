@@ -19,6 +19,7 @@ from mega_decode.inkling.ref import InklingCache, InklingWeights
 from mega_decode.inkling.spec import DecoderTargetBlock
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.constants import MMA_N
+from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.launch import LaunchEpochs
 from mega_decode.megakernel.ring import InsufficientSharedMemory
 from mega_decode.megakernel.sampling import GREEDY, Sampling
@@ -45,6 +46,7 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
         self.prompt = prompt
         if wider is None:
             self.cache = InklingCache.empty(config, max_len, device=device, sequences=width)
+            mark_append_only((self.cache.k, self.cache.v))
         else:
             # Each visit owns contiguous groups of heads and convolution rows.
             self.cache = InklingCache(

@@ -2,14 +2,14 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from weakref import WeakSet
+from weakref import WeakSet, ref
 
 import pytest
 import torch
 from cuda.bindings import driver as cu
 
 from mega_decode.megakernel.device import capture_graph, current_device
-from mega_decode.megakernel.dynamic import DynamicPool, dynamic_kv
+from mega_decode.megakernel.dynamic import DynamicPool, dynamic_kv, mark_append_only
 from mega_decode.megakernel.history import Histories, transfer
 from mega_decode.megakernel.kv_cache import NVFP4Planes, quantize_nvfp4_kv
 from mega_decode.megakernel.paging import (
@@ -50,9 +50,8 @@ def test_scale_plane_pages_only_as_its_own_dtype(monkeypatch):
     assert pool.page_bytes(scales.view(torch.uint8)) is None
 
 
-def test_unshareable_checkpoint_evicts_nothing_and_keeps_pages_writable(monkeypatch):
-    """NVFP4 K codes fill whole pages at a prefix where their scales fill part of one: a shared
-    checkpoint of both is skipped before it evicts a history or publishes the codes' pages."""
+def test_private_checkpoint_preserves_pages_and_obeys_budget(monkeypatch):
+    """Private planes stay writable regardless of alignment. An oversize save evicts nothing."""
     codes = torch.empty((1, 2, 32, 16), dtype=torch.uint8)
     scales = torch.empty((1, 2, 32, 2), dtype=torch.uint8)
     pool = host_pool(codes, monkeypatch, scales)
@@ -66,15 +65,17 @@ def test_unshareable_checkpoint_evicts_nothing_and_keeps_pages_writable(monkeypa
     )
     token = current_pool.set(pool)
     try:
-        histories = Histories(torch.device("cpu"), capacity=1)
+        histories = Histories(torch.device("cpu"))
     finally:
         current_pool.reset(token)
     histories.park([7], [torch.zeros(4)])
     n = 8
     views = [codes[:, :, :n], scales[:, :, :n]]
+    histories.budget = sum(t.nbytes for t in views) - 1
     histories.park([1] * n, views, shared=True)
     assert [h.ids for h in histories.saved] == [[7]]
-    histories.park([1] * n, views, shared=True, copy_only=True)
+    histories.budget += 1
+    histories.park([1] * n, views, shared=True)
     assert [h.ids for h in histories.saved] == [[1] * n]
     assert not published and set(pool.readonly) == {pool.zero}
     assert pool.share(views[1]) is None and pool.share(views[0]) is not None
@@ -218,7 +219,7 @@ def test_nvfp4_planes_move_between_slots_by_page(requires_cuda, monkeypatch):
         slots = NVFP4Planes.empty((1, 2, 2 * n, 2, 256), device, axis=2)
         solo = NVFP4Planes.empty((1, 2 * n, 2, 256), device, axis=1)
         bf16 = kv_alloc((1, 2 * n, 2, 128), torch.bfloat16, device, axis=1)
-        histories = Histories(device, 2)
+        histories = Histories(device)
     assert not slots.codes.count_nonzero()
     assert not slots.scales.view(torch.uint8).count_nonzero()
     length = n + 1
@@ -233,8 +234,9 @@ def test_nvfp4_planes_move_between_slots_by_page(requires_cuda, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(pool, "new_page", lambda: pytest.fail("copied instead of moving pages"))
         transfer(source, dest, histories)
-    # The slot's pages replace the solo's first page of codes and of scales.
-    assert pool.mapped_bytes == initial + (8 + 1 - 2) * pool.size
+        # The source inherits the solo graph's idle pages. Reset needs no replacement.
+        pool.reset([t[:, 1, :64] for t in (slots.codes, slots.scales)])
+    assert pool.mapped_bytes == initial + (8 + 1) * pool.size
     assert torch.equal(solo.codes[:, :length], written.codes)
     assert torch.equal(solo.scales[:, :length].view(torch.uint8), written.scales.view(torch.uint8))
     assert not slots.codes.count_nonzero()
@@ -247,15 +249,14 @@ def test_nvfp4_planes_move_between_slots_by_page(requires_cuda, monkeypatch):
 
 
 def test_shared_checkpoint_charges_the_bytes_it_keeps(requires_cuda):
-    """A shared checkpoint keeps target K and V as pages but copies a hybrid cache's further
-    planes, here NVFP4 scales an eighth of a page long, so a budget that holds those copies
-    holds the checkpoint."""
+    """A hybrid target shares full BF16 and code pages, but copies sub-page scales."""
     device = current_device()
     with dynamic_kv(device) as pool:
         n = pool.size // 256  # positions in a page of K, V or codes
         k, v = kv_pair((1, 8 * n, 1, 128), device, axis=1, zero=False)
         planes = NVFP4Planes.empty((1, 8 * n, 2, 256), device, axis=1)
-        histories = Histories(device, 2)
+        mark_append_only((k, v, planes.codes, planes.scales))
+        histories = Histories(device)
     views = [t[:, :n] for t in (k, v, planes.codes, planes.scales)]
     assert all(t.untyped_storage().data_ptr() in pool.regions for t in views)
     histories.resize(views)
@@ -267,7 +268,194 @@ def test_shared_checkpoint_charges_the_bytes_it_keeps(requires_cuda):
     histories.park([1] * n, views, shared=True)
     [saved] = histories.saved
     assert saved.nbytes == kept
-    assert [isinstance(t, torch.Tensor) for t in saved.state] == [False, False, True, True]
+    assert access(pool, planes.codes[0, 0]) == READ
+    assert access(pool, planes.scales[0, 0]) == WRITE
+    # The continuation owns a tail page per plane. The three shared pages
+    # must be charged only once for the checkpoint to survive for a sibling.
+    histories.budget += 4 * pool.size
+    continuation = [t[:, : n + 1] for t in (k, v, planes.codes, planes.scales)]
+    histories.resize(continuation)
+    for t in continuation:
+        t[:, -1].view(torch.uint8).fill_(2)
+
+    def prefix(length):
+        return [t[:, :length] for t in continuation]
+
+    current = [1] * n + [2]
+    assert histories.resume([1] * n + [3], prefix, current) == [1] * n
+    assert all((t.view(torch.uint8) == 1).all() for t in views)
+    assert histories.resume(current + [4], prefix) == current
+    assert all((t[:, -1].view(torch.uint8) == 2).all() for t in continuation)
+
+
+def test_exact_checkpoint_shares_whole_pages_and_restores_private_tail(requires_cuda, monkeypatch):
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        target = kv_pair((2, 3, 4 * n, 128), device, axis=2)
+        draft = kv_pair((1, 3, 4 * n, 128), device, axis=2)
+        mark_append_only(target)
+        histories = Histories(device)
+    rolling = torch.zeros((3, 2), device=device)
+    length = 2 * n + 7
+    ids = [1] * length
+
+    def views(slot, end):
+        return [rolling[slot], *(t[:, slot, :end] for t in (*target, *draft))]
+
+    source = views(0, length)
+    histories.resize(source)
+    for view in source:
+        view.fill_(7)
+    waits = []
+    sync = torch.cuda.Stream.synchronize
+
+    def record(stream):
+        waits.append(stream)
+        sync(stream)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda.Stream, "synchronize", record)
+        histories.park(ids, source, shared=True)
+    assert len(waits) == 1
+    for t in target:
+        assert access(pool, t[0, 0, n]) == READ
+        assert access(pool, t[0, 0, 2 * n]) == WRITE
+        t[:, 0, 2 * n : length].fill_(4)
+    rolling[0].fill_(4)
+    for t in draft:
+        t[:, 0, :length].fill_(4)
+    for slot in (1, 2):
+        assert histories.resume(ids + [slot], lambda end, slot=slot: views(slot, end)) == ids
+        assert all((t == 7).all() for t in views(slot, length))
+        for t in target:
+            assert access(pool, t[0, slot, 0]) == READ
+            assert access(pool, t[0, slot, 2 * n]) == WRITE
+            t[:, slot, 2 * n : length + 1].fill_(slot)
+        for t in draft:
+            t[:, slot, :length].fill_(slot)
+        rolling[slot].fill_(slot)
+    assert (target[0][:, 1, 2 * n : length + 1] == 1).all()
+    assert (draft[0][:, 1, :length] == 1).all()
+    assert (rolling[1] == 1).all()
+
+
+def test_park_leaves_private_idle_pages_or_keeps_the_live_turn(requires_cuda, monkeypatch):
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        planes = kv_pair((2, 3 * n, 128), device, axis=1)
+        pool.pin_last(planes)
+        histories = Histories(device)
+    ids = [1] * (2 * n + 1)
+
+    def prefix(slot, length):
+        return [t[slot, :length] for t in planes]
+
+    live = prefix(0, len(ids))
+    histories.resize(live)
+    for t in live:
+        t.fill_(7)
+
+    def full():
+        raise torch.OutOfMemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "new_page", full)
+        histories.park(ids, live)
+    assert not histories.saved and all((t == 7).all() for t in live)
+    histories.park(ids, live)
+    for t in planes:
+        assert access(pool, t[0, 0]) == access(pool, t[0, -1]) == WRITE
+        assert access(pool, t[0, n]) == READ and not t[0].count_nonzero()
+        # Replay can write both idle positions before another slot resumes the turn.
+        t[0, 0].fill_(4)
+        t[0, -1].fill_(4)
+    assert histories.resume(ids + [2], lambda length: prefix(1, length)) == ids
+    assert all((t == 7).all() for t in prefix(1, len(ids)))
+
+
+def test_park_reuses_reservation_past_the_last_committed_page(requires_cuda, monkeypatch):
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        planes = kv_pair((2, 2, 3 * n, 128), device, axis=2)
+        pool.pin_last(planes)
+        histories = Histories(device)
+    ids = [1] * n
+    histories.resize(t[:, 0, : n + 64] for t in planes)
+    for t in planes:
+        t[:, 0, : n + 64].fill_(7)
+        t[:, 0, -1].fill_(3)
+        t[:, 1, 0].fill_(4)
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "new_page", lambda: pytest.fail("discarded writable suffix"))
+        histories.park(ids, (t[:, 0, :n] for t in planes))
+        histories.resize((t[:, 0, :64] for t in planes), reset=True)
+    for t in planes:
+        assert access(pool, t[0, 0, 0]) == WRITE and access(pool, t[0, 0, n]) == READ
+        assert not t[:, 0, : 2 * n].count_nonzero()
+        assert (t[:, 0, -1] == 3).all() and (t[:, 1, 0] == 4).all()
+    assert histories.resume(ids + [2], lambda length: [t[:, 1, :length] for t in planes]) == ids
+    assert all((t[:, 1, :n] == 7).all() for t in planes)
+
+
+@pytest.mark.parametrize("needs_eviction", [False, True])
+def test_growth_reclaims_cached_tensor_storage(requires_cuda, monkeypatch, needs_eviction):
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        k = pool.allocate((1, 2 * n, 128), 1, torch.bfloat16)
+        histories = Histories(device)
+    dense = torch.ones(1, device=device)
+    histories.park([1], [dense])
+    snapshot = ref(histories.saved[0].state[0])
+    dense.zero_()
+    create = cu.cuMemCreate
+    empty = torch.cuda.empty_cache
+    reclaimed = False
+
+    def reclaim():
+        nonlocal reclaimed
+        empty()
+        # Some blocks only become available to the driver after LRU eviction.
+        reclaimed = not needs_eviction or snapshot() is None
+
+    def under_pressure(*args):
+        if not reclaimed:
+            return (cu.CUresult.CUDA_ERROR_OUT_OF_MEMORY,)
+        return create(*args)
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", reclaim)
+    monkeypatch.setattr(cu, "cuMemCreate", under_pressure)
+    histories.resize([k])
+    assert access(pool, k[0, n]) == WRITE
+    cached = histories.resume([1, 2], lambda _: [dense])
+    assert (cached, dense.item()) == (([], 0) if needs_eviction else ([1], 1))
+
+
+def test_interrupted_fork_recycles_its_private_suffix_under_pressure(requires_cuda, monkeypatch):
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        k = pool.allocate((1, 3 * n, 128), 1, torch.bfloat16)
+        mark_append_only([k])
+        histories = Histories(device)
+    histories.resize([k[:, : n + 2]])
+    k[:, : n + 2].fill_(3)
+    ids = [1] * (n + 1)
+    histories.park(ids, [k[:, : n + 1]], shared=True)
+    assert access(pool, k[0, 0]) == READ
+
+    def full():
+        raise torch.OutOfMemoryError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "new_page", full)
+        histories.resize([k[:, :64]], reset=True)
+    assert access(pool, k[0, 0]) == WRITE and not k.count_nonzero()
+    assert histories.resume(ids + [2], lambda end: [k[:, :end]]) == ids
+    assert (k[:, : n + 1] == 3).all()
 
 
 def test_unaligned_rows_stay_private_and_static(requires_cuda):

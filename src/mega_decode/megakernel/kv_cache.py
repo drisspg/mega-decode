@@ -250,8 +250,8 @@ class LayeredKV:
     def session_views(self, length: int) -> Iterator[torch.Tensor]:
         """Every backing tensor narrowed to the rows a ``length``-token history occupies: what
         a server saves to resume it (``serve.Server.session_tensors``). A ring that has wrapped
-        is live throughout, and a scheduler reserving rows ahead of a history
-        (``scheduler.Scheduler._grow``) may ask for more than a group holds."""
+        is live throughout, and reserving space for speculative writes may ask for
+        more rows than a group holds."""
         for group in self.groups:
             rows = min(length, group.rows)
             for tensor in (*planes(group.k), *planes(group.v)):

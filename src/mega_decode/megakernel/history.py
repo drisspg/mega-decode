@@ -1,4 +1,4 @@
-"""Move completed histories between the solo graph and independent batch slots.
+"""Bind request histories to the solo graph and independent batch slots.
 
 A slot is not a session: even idle rows get overwritten on every replay. Park a
 private prefix before the next tick. Only extend a complete saved prefix, never
@@ -6,13 +6,14 @@ rewind into it: the recurrent state belongs to its last fed token.
 """
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 import torch
 
+from .batch import DecodeBatch
 from .chat import extends
-from .dynamic import DynamicPool
-from .paging import DetachedPages, current_pool
+from .dynamic import DynamicPool, PageSpan, SharedPrefix
+from .paging import DetachedPages, Page, current_pool
 
 type Views = Iterable[torch.Tensor]
 type Prefix = Callable[[int], Views]
@@ -20,55 +21,80 @@ type Prefix = Callable[[int], Views]
 
 def transfer(source: Views, destination: Views, histories: "Histories | None" = None) -> None:
     """Move live solo state. A target-only destination omits the trailing draft views."""
-    pool = histories.dynamic if histories else None
     src = iter(source)
-    for dest in destination:
-        view = next(src)
-        if pool and pool.page_bytes(dest):
-            pages = pool.detach(view)
-            if pages is not None:
-                if pool.restore(dest, pages):
-                    continue
-                # A smaller destination can place a read-only page under its dummy write.
-                if not pool.restore(view, pages):
-                    raise RuntimeError("Cannot restore the original solo mapping")
-        if pool:
-            histories.resize([dest])
+    pairs = [(next(src), dest) for dest in destination]
+    if histories and histories.dynamic:
+        pairs = histories.dynamic.move(pairs)
+        histories.resize(dest for _, dest in pairs)
+    for view, dest in pairs:
         dest.copy_(view)
 
 
 @dataclass
 class _History:
     ids: list[int]
-    state: list[torch.Tensor | DetachedPages]
+    state: list[torch.Tensor | DetachedPages | SharedPrefix]
     nbytes: int
     shared: bool
     slot: int | None
+
+    def charge(self, charged: set[Page]) -> int:
+        """Bill each physical page once, even across several continuations of a fork."""
+        cost = self.nbytes
+        for part in self.state:
+            if isinstance(part, torch.Tensor):
+                continue
+            saved = part.pages if isinstance(part, SharedPrefix) else part
+            for page in saved.pages:
+                if page in charged:
+                    cost -= page.size
+                charged.add(page)
+        return cost
 
 
 class Histories:
     """Byte-bounded LRU. Only immutable prompt checkpoints can be reused across slots."""
 
-    def __init__(self, device: torch.device, capacity: int):
-        self.capacity = capacity
+    def __init__(self, device: torch.device):
         self.pool = current_pool.get()
         self.dynamic = self.pool if isinstance(self.pool, DynamicPool) else None
         self.saved: list[_History] = []
         # Leave half of post-capture free memory for prefill and temporary allocations.
         self.budget = torch.cuda.mem_get_info(device)[0] // 2 if device.type == "cuda" else 2**63
 
+    def _allocate[T](self, allocate: Callable[[], T]) -> T:
+        while True:
+            try:
+                return allocate()
+            except torch.OutOfMemoryError:
+                if not self.saved:
+                    raise
+                self.saved.pop()
+
     def resize(self, views: Views, *, reset: bool = False) -> None:
-        if not self.dynamic:
-            return
-        resize = self.dynamic.reset if reset else self.dynamic.ensure
-        live = list(views)
-        try:
-            resize(live)
-        except torch.OutOfMemoryError:
-            self.saved.clear()
-        else:
-            return
-        resize(live)
+        if self.dynamic:
+            resize = self.dynamic.reset if reset else self.dynamic.ensure
+            live = list(views)
+            self._allocate(lambda: resize(live))
+
+    def _make_room(
+        self, ids: list[int], cost: int, spans: list[PageSpan], restoring: _History | None
+    ) -> bool:
+        # The outgoing turn and the pinned incoming state can own some of the same pages.
+        charged = {page for span in spans for page in span.saved.pages}
+        remaining = self.budget - cost
+        if restoring:
+            remaining -= restoring.charge(charged)
+        if remaining < 0:
+            return False
+        # Release a superseded entry and any LRU victims before allocating replacements.
+        self.saved = [h for h in self.saved if h.ids != ids]
+        for i, entry in enumerate(self.saved):
+            remaining -= entry.charge(charged)
+            if remaining < 0:
+                del self.saved[i:]
+                break
+        return True
 
     def park(
         self,
@@ -77,46 +103,50 @@ class Histories:
         *,
         restoring: _History | None = None,
         shared: bool = False,
-        copy_only: bool = False,
         slot: int | None = None,
     ) -> None:
         live = list(views)
         if not ids or not live:
             return
         pool = self.pool
-        # Which views the snapshot keeps as whole pages; it copies the rest. A shared one
-        # keeps the first two pooled views, target K and V. Keep draft state private:
-        # Qwen's MTP suffix also writes the preceding row.
-        paged = range(len(live)) if pool else ()
-        if shared and (copy_only or not self.dynamic):
-            paged = ()
-        elif shared:
-            pooled = [
-                i for i, t in enumerate(live) if t.untyped_storage().data_ptr() in pool.regions
-            ]
-            paged = pooled[:2]
-            # Decide before evicting or making any page read-only.
-            if not all(self.dynamic.can_share(live[i]) for i in paged):
-                return
-        cost = sum(((i in paged) and pool.page_bytes(t)) or t.nbytes for i, t in enumerate(live))
-        # A solo swap needs both snapshots until the old state is parked.
-        available = self.budget - (restoring.nbytes if restoring else 0)
-        slots = self.capacity - int(restoring is not None and restoring.shared)
-        if not slots or cost > available:
+        dynamic = self.dynamic
+        plans = [dynamic.plan(t, shared=shared) if dynamic else None for t in live]
+        spans = [span for span in plans if span is not None]
+        cost = sum(t.nbytes for t in live)
+        if not shared and pool:
+            # Completed turns keep entire pages, including any unused bytes in the last.
+            if dynamic:
+                cost = sum(
+                    span.saved.nbytes if span else t.nbytes
+                    for t, span in zip(live, plans, strict=True)
+                )
+            else:
+                cost = sum(pool.page_bytes(t) or t.nbytes for t in live)
+        if not self._make_room(ids, cost, spans, restoring):
             return
-        self.saved = [h for h in self.saved if h.ids != ids]
-        while len(self.saved) >= slots or sum(h.nbytes for h in self.saved) + cost > available:
-            self.saved.pop()
+
+        def save(
+            view: torch.Tensor, span: PageSpan | None
+        ) -> torch.Tensor | DetachedPages | SharedPrefix:
+            if span:
+                return span.copy_tail(view) if shared else span.saved
+            if pool and not dynamic and not shared:
+                return pool.detach(view) or view.clone()
+            return view.clone()
+
         try:
-            state = []
-            for i, view in enumerate(live):
-                pages = None
-                if i in paged:
-                    pages = self.dynamic.share(view) if shared else pool.detach(view)
-                state.append(pages if pages is not None else view.clone())
+            if spans:
+                if shared:
+                    dynamic.publish(spans)
+                else:
+                    self._allocate(lambda: dynamic.detach_many(spans, idle_tokens=64))
+            # Retry only the plane under pressure. Earlier ones may already be detached.
+            state = [
+                self._allocate(lambda t=t, span=span: save(t, span))
+                for t, span in zip(live, plans, strict=True)
+            ]
         except torch.OutOfMemoryError:
-            # The outgoing slot is dead. Never advertise a partially saved history.
-            self.saved.clear()
+            # A completed slot can be discarded. Never advertise a partial snapshot.
             return
         self.saved.insert(0, _History(ids, state, cost, shared, slot))
 
@@ -147,6 +177,15 @@ class Histories:
         )
         return best.slot if best and best.slot in free else free[0]
 
+    def _compatible(
+        self, dest: torch.Tensor, src: torch.Tensor | DetachedPages | SharedPrefix
+    ) -> bool:
+        if isinstance(src, torch.Tensor):
+            return src.shape == dest.shape and src.dtype == dest.dtype
+        if isinstance(src, SharedPrefix):
+            return src.compatible(self.dynamic, dest)
+        return self.pool.compatible(dest, src)
+
     def _match(
         self, ids: list[int], prefix: Prefix, current: list[int] | None
     ) -> tuple[list[int], int | None]:
@@ -161,9 +200,7 @@ class Histories:
             if not views or len(views) > len(history.state):
                 continue
             if all(
-                (src.shape == dest.shape and src.dtype == dest.dtype)
-                if isinstance(src, torch.Tensor)
-                else self.pool.compatible(dest, src)
+                self._compatible(dest, src)
                 for dest, src in zip(views, history.state, strict=False)
             ):
                 best, incoming = history.ids, i
@@ -184,13 +221,75 @@ class Histories:
             if saved.shared:
                 self.saved.insert(0, saved)
             pairs = list(zip(prefix(len(best)), saved.state, strict=False))
-            self.resize(dest for dest, src in pairs if isinstance(src, torch.Tensor))
+            # Bind immutable pages before growing the tail. Reversing this would
+            # allocate a throwaway private copy of every page we just shared.
+            bindings = []
+            for dest, src in pairs:
+                if isinstance(src, SharedPrefix):
+                    bindings.append(src.binding(dest))
+                elif isinstance(src, DetachedPages):
+                    bindings.append((dest, src))
+            if bindings and not self.pool.restore_many(bindings):
+                raise RuntimeError("Incompatible KV pages after restore preflight")
+            self.resize(dest for dest, src in pairs if not isinstance(src, DetachedPages))
             for dest, src in pairs:
                 if isinstance(src, torch.Tensor):
                     dest.copy_(src)
-                else:
-                    if saved.shared:
-                        src = replace(src, pages=src.pages.copy())
-                    if not self.pool.restore(dest, src):
-                        raise RuntimeError("Incompatible KV pages after restore preflight")
+                elif isinstance(src, SharedPrefix):
+                    src.restore_tail(dest)
         return best
+
+
+@dataclass
+class RequestCache:
+    """One live history. Graphs lend it an address range until it moves or finishes."""
+
+    histories: Histories
+    solo: Prefix | None
+    batch: DecodeBatch | None = None
+    slot: int | None = None
+    reserved: int = 0
+
+    def views(self, length: int) -> Views:
+        if self.batch is not None:
+            return self.batch.session_tensors(self.slot, length)
+        return self.solo(length) if self.solo else ()
+
+    def bind(self, batch: DecodeBatch | None, slot: int | None, committed: int = 0) -> None:
+        """The same slot across widths aliases storage, but may drop the draft planes."""
+        if self.slot != slot:
+            if committed:
+                if self.batch is not None and batch is not None:
+                    # A live compaction also needs transient state rebuilt by prefill.
+                    source = self.batch.live_tensors(self.slot, committed)
+                    dest = batch.live_tensors(slot, committed)
+                else:
+                    source = self.views(committed)
+                    dest = (
+                        batch.session_tensors(slot, committed) if batch else self.solo(committed)
+                    )
+                transfer(source, dest, self.histories)
+                self.reset()
+            self.reserved = 0
+        elif self.histories.dynamic and self.batch is not batch:
+            # Wider graphs alias the leading target planes, not necessarily the draft.
+            target = sum(1 for _ in batch.session_tensors(slot, 64))
+            dropped = list(self.views(64))[target:]
+            if dropped:
+                self.histories.resize(dropped, reset=True)
+        self.batch, self.slot = batch, slot
+
+    def reserve(self, used: int) -> None:
+        # Include speculative writes and the next solo replay already in flight.
+        # Each plane clips to its own (possibly padded) capacity.
+        if self.histories.dynamic and used + 32 > self.reserved:
+            self.reserved = used + 64
+            self.histories.resize(self.views(self.reserved))
+
+    def reset(self) -> None:
+        if self.histories.dynamic:
+            self.histories.resize(self.views(64), reset=True)
+        self.reserved = 0
+
+    def save(self, ids: list[int], *, shared: bool = False) -> None:
+        self.histories.park(ids, self.views(len(ids)), shared=shared, slot=self.slot)

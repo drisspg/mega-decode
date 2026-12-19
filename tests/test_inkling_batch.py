@@ -14,8 +14,9 @@ from mega_decode.inkling.prefill_attention import flex_attend
 from mega_decode.inkling.spec import DecoderTargetBlock
 from mega_decode.megakernel.chat import SYNC_EVERY, SpecBackend
 from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.dynamic import dynamic_kv
 from mega_decode.megakernel.formats import NVFP4
-from mega_decode.megakernel.history import transfer
+from mega_decode.megakernel.history import Histories, RequestCache, transfer
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 
 from .test_inkling_megakernel_visit import (
@@ -102,6 +103,41 @@ def test_restore_solo_prefix_into_packed_slot(speculative):
     check(solo, *batch.slots)
     if speculative:
         check(draft, batch.drafters[0].cache, batch.drafters[1].cache)
+
+
+def test_live_compaction_keeps_dspark_state_until_target_only_promotion(requires_cuda):
+    device = current_device()
+    config = ref.InklingConfig(num_layers=2, num_passes=1, num_kv_heads=1, hidden_size=32)
+    dc = dspark.DSparkConfig(num_layers=1, num_kv_heads=1)
+    pair = DecodeBatch.__new__(DecodeBatch)
+    wide = DecodeBatch.__new__(DecodeBatch)
+    with dynamic_kv(device) as pool:
+        n = pool.size // (2 * dc.head_dim)
+        wide.slots = ref.InklingCache.empty(config, 4 * n, device=device, sequences=3).slots()
+        wide.drafters = []
+        pair.slots = wide.slots[:2]
+        pair.drafters = [
+            SimpleNamespace(
+                cache=dspark.DSparkCache.empty(dc, 4 * n, device=device),
+                f_rnn=torch.zeros(4, device=device),
+            )
+            for _ in pair.slots
+        ]
+        histories = Histories(device)
+
+    live = RequestCache(histories, None, pair, 1)
+    live.reserve(n + 1)
+    for i, view in enumerate(pair.live_tensors(1, n + 1)):
+        view.fill_(i + 1)
+    live.bind(pair, 0, n + 1)
+    for i, view in enumerate(pair.live_tensors(0, n + 1)):
+        assert (view == i + 1).all()
+    before = pool.mapped_bytes
+    live.bind(wide, 0, n + 1)
+    assert pool.mapped_bytes == before - 2 * pool.size
+    for i, view in enumerate(live.views(n + 1)):
+        assert (view == i + 1).all()
+    assert not pair.drafters[0].cache.k[:, :, n].count_nonzero()
 
 
 def test_replacement_convolution_ignores_stale_rows():

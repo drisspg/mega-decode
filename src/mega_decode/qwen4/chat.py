@@ -40,7 +40,7 @@ from mega_decode.megakernel.device import (
     current_device,
     hardware,
 )
-from mega_decode.megakernel.dynamic import DynamicPool
+from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
 from mega_decode.megakernel.paging import current_pool
 from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
@@ -442,6 +442,7 @@ class Qwen4ChatModel:
         spec.check_rewind(config, SYNC_EVERY)
         self.max_len, self.thinking = options.max_len, options.thinking
         cache = ref.Qwen4Cache.empty(config, self.max_len, device=self.device)
+        mark_append_only((cache.k, cache.v))
         if options.backend in SPEC_BACKENDS:
             draft_options = (
                 {"draft_token_ids": options.draft_token_ids}

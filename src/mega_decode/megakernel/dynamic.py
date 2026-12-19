@@ -8,6 +8,7 @@ The executor orders all writes and mapping changes on its current stream.
 import math
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from functools import partial
 from itertools import chain
 from typing import Literal
@@ -43,6 +44,48 @@ class _SparseRegion(Region):
 
 
 type _Rows = Iterable[tuple[Region, int, int]]  # region, row start, prefix end in bytes
+
+
+@dataclass
+class SharedPrefix:
+    """Immutable full pages and the exact, privately copied remainder of each KV row."""
+
+    pages: DetachedPages
+    axis: int
+    tail: torch.Tensor
+
+    def head(self, view: torch.Tensor) -> torch.Tensor:
+        return view.narrow(self.axis, 0, self.pages.shape[self.axis])
+
+    def compatible(self, pool: PagePool, view: torch.Tensor) -> bool:
+        shape = list(self.pages.shape)
+        shape[self.axis] += self.tail.size(self.axis)
+        return list(view.shape) == shape and pool.compatible(self.head(view), self.pages)
+
+    def binding(self, view: torch.Tensor) -> tuple[torch.Tensor, DetachedPages]:
+        # Restore consumes its page list. The checkpoint itself is reusable.
+        return self.head(view), replace(self.pages, pages=self.pages.pages.copy())
+
+    def restore_tail(self, view: torch.Tensor) -> None:
+        if self.tail.numel():
+            start = self.pages.shape[self.axis]
+            view.narrow(self.axis, start, self.tail.size(self.axis)).copy_(self.tail)
+
+
+@dataclass
+class PageSpan:
+    """A live plane's proposed snapshot. Valid only until the next mapping change."""
+
+    region: Region
+    addresses: list[int]
+    saved: DetachedPages
+
+    def copy_tail(self, view: torch.Tensor) -> SharedPrefix:
+        axis = view.ndim - len(self.region.inner_strides)
+        start = self.saved.shape[axis]
+        return SharedPrefix(
+            self.saved, axis, view.narrow(axis, start, view.size(axis) - start).clone()
+        )
 
 
 class DynamicPool(PagePool):
@@ -157,9 +200,16 @@ class DynamicPool(PagePool):
         """Prepare idle slots for writes from token zero, never through a shared alias."""
         self._resize(self._rows(views), "reset")
 
-    def _resize(self, rows: _Rows, mode: Literal["ensure", "trim", "reset"]) -> None:
+    def _resize(
+        self,
+        rows: _Rows,
+        mode: Literal["ensure", "trim", "reset"],
+        *,
+        parked: set[int] | frozenset[int] = frozenset(),
+    ) -> None:
         needed: set[int] = set()
         drop: PageTable = {}
+        spare: list[Page] = []
         with torch.cuda.device(self.device):
             for region, start, end in rows:
                 last = start + region.row_bytes - (self.size if region.pin_last else 0)
@@ -168,57 +218,129 @@ class DynamicPool(PagePool):
                         range(start, min(end, last), self.size), (last,) if region.pin_last else ()
                     ):
                         page = region.pages[addr]
-                        if page is self.zero or (mode == "reset" and page in self.readonly):
+                        if (
+                            page is self.zero
+                            or addr in parked
+                            or (mode == "reset" and page in self.readonly)
+                        ):
                             needed.add(addr)
                 if mode != "ensure":
                     stop = start + math.ceil((end - start) / self.size) * self.size
                     for addr in range(stop, last, self.size):
-                        if region.pages[addr] is not self.zero:
+                        page = region.pages[addr]
+                        if page is not self.zero:
                             drop[addr] = self.zero
-            # An OOM traceback must not hold partially allocated pages during an eviction retry.
-            fresh = {addr: self.new_page() for addr in needed}
+                            if (
+                                mode == "reset"
+                                and addr not in parked
+                                and page not in self.readonly
+                            ):
+                                spare.append(page)
+            # A disposable suffix can replace either a shared head or a parked one.
+            fresh = {addr: spare.pop() if spare else self.new_page() for addr in needed}
             self._remap(drop | fresh, fresh)
+
+    def plan(self, view: torch.Tensor, *, shared: bool = False) -> PageSpan | None:
+        """Select backing without changing ownership or allocating replacement storage."""
+        if shared:
+            region = self.regions.get(view.untyped_storage().data_ptr())
+            if region is None or not region.append_only or self.size % region.token_bytes:
+                return None
+            axis = view.ndim - len(region.inner_strides)
+            if axis < 0 or view.size(axis) * region.token_bytes >= region.row_bytes:
+                return None  # a full sliding ring may overwrite any position
+            width = self.size // region.token_bytes
+            length = view.size(axis)
+            view = view.narrow(axis, 0, length - length % width)
+        selection = self._selection(view)
+        if selection is None:
+            return None
+        region, addresses = selection
+        pages = [region.pages[a] for a in addresses]
+        if shared and self.zero in pages:
+            return None
+        saved = DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
+        return PageSpan(region, addresses, saved)
+
+    def move(
+        self, pairs: list[tuple[torch.Tensor, torch.Tensor]]
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Exchange live pages with idle backing in one remap. Return the dense copies."""
+        replacements: PageTable = {}
+        copies = []
+        for source, dest in pairs:
+            span = self.plan(source)
+            destination = self._selection(dest, span.saved) if span else None
+            if destination is None:
+                copies.append((source, dest))
+                continue
+            idle, targets = destination
+            for addr, target in zip(span.addresses, targets, strict=True):
+                replacements[addr] = idle.pages[target]
+                replacements[target] = span.region.pages[addr]
+        with torch.cuda.device(self.device):
+            self._remap(replacements, {})
+        return copies
 
     def detach(self, view: torch.Tensor) -> DetachedPages | None:
         """Park a prefix without allocating replacement storage. Reset before idle replay."""
-        selection = self._selection(view)
-        if selection is None:
+        span = self.plan(view)
+        if span is None:
             return None
-        region, addresses = selection
-        pages = [region.pages[addr] for addr in addresses]
         with torch.cuda.device(self.device):
-            self._remap(dict.fromkeys(addresses, self.zero), {})
-        return DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
+            self._remap(dict.fromkeys(span.addresses, self.zero), {})
+        return span.saved
 
-    def _shareable(self, view: torch.Tensor) -> tuple[Region, list[int], list[Page]] | None:
-        selection = self._selection(view)
-        if selection is None:
-            return None
-        region, addresses = selection
-        width = view.size(view.ndim - len(region.inner_strides)) * region.token_bytes
-        if width % self.size or width == region.row_bytes:
-            return None
-        pages = [region.pages[addr] for addr in addresses]
-        if self.zero in pages:
-            return None
-        return region, addresses, pages
+    def detach_many(self, spans: list[PageSpan], *, idle_tokens: int) -> None:
+        """Keep the committed pages, recycle the speculative suffix, and reset in one remap."""
+        rows = []
+        parked = set()
+        for span in spans:
+            region = span.region
+            width = min(region.row_bytes, idle_tokens * region.token_bytes)
+            for addr in span.addresses:
+                if (addr - region.base) % region.row_bytes == 0:
+                    rows.append((region, addr, addr + width))
+            parked.update(span.addresses)
+        self._resize(rows, "reset", parked=parked)
 
-    def can_share(self, view: torch.Tensor) -> bool:
-        """Whether ``share`` publishes this view: a mapped complete-page prefix of a row."""
-        return self._shareable(view) is not None
+    def publish(self, spans: list[PageSpan]) -> None:
+        """Protect all new immutable pages together, before copying any private tails."""
+        changes = []
+        for span in spans:
+            region = span.region
+            addrs = [a for a in span.addresses if region.pages[a] not in self.readonly]
+            if addrs:
+                changes.append((sorted(addrs), span.saved.pages))
+        if changes:
+            with torch.cuda.device(self.device), self._mapping():
+                for addresses, pages in changes:
+                    self._set_access(addresses, self.read)
+                    self.readonly.update(pages)
 
     def share(self, view: torch.Tensor) -> DetachedPages | None:
         """Publish a complete-page prefix. All owners must extend it, never rewind into it."""
-        selection = self._shareable(view)
-        if selection is None:
+        span = self.plan(view)
+        if span is None or self.zero in span.saved.pages:
             return None
-        region, addresses, pages = selection
-        with torch.cuda.device(self.device), self._mapping():
-            for addr, page in zip(addresses, pages, strict=True):
-                if page not in self.readonly:
-                    self.readonly.add(page)
-                    checked(cu.cuMemSetAccess(addr, self.size, [self.read], 1))
-        return DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
+        region = span.region
+        width = view.size(view.ndim - len(region.inner_strides)) * region.token_bytes
+        if width % self.size or width == region.row_bytes:
+            return None
+        self.publish([span])
+        return span.saved
+
+    def _set_access(self, addresses: list[int], access: cu.CUmemAccessDesc) -> None:
+        """Set permissions once per contiguous run within one reservation."""
+        if not addresses:
+            return
+        start = end = addresses[0]
+        for addr in addresses:
+            if addr != end:
+                checked(cu.cuMemSetAccess(start, end - start, [access], 1))
+                start = addr
+            end = addr + self.size
+        checked(cu.cuMemSetAccess(start, end - start, [access], 1))
 
     @contextmanager
     def _mapping(self) -> Iterator[torch.cuda.Stream]:
@@ -235,17 +357,31 @@ class DynamicPool(PagePool):
             return
         with self._mapping() as stream:
             for region in self.regions.values():
-                for addr in region.pages.keys() & replacements.keys():
+                changed = region.pages.keys() & replacements.keys()
+                if not changed:
+                    continue
+                readonly, writable = [], []
+                for addr in sorted(changed):
                     page = replacements[addr]
                     if region.pages[addr] is page:
                         continue
                     checked(cu.cuMemUnmap(addr, self.size))
                     del region.pages[addr]
                     region.map(addr, page)
-                    access = self.read if page in self.readonly else self.access
-                    checked(cu.cuMemSetAccess(addr, self.size, [access], 1))
+                    (readonly if page in self.readonly else writable).append(addr)
+                self._set_access(readonly, self.read)
+                self._set_access(writable, self.access)
             for addr in fresh:
                 checked(cu.cuMemsetD8Async(addr, 0, self.size, stream.cuda_stream))
+
+
+def mark_append_only(planes: Iterable[torch.Tensor]) -> None:
+    """Opt target KV planes into immutable checkpoint sharing at model construction."""
+    pool = current_pool.get()
+    if isinstance(pool, DynamicPool):
+        for plane in planes:
+            region = pool.regions[plane.untyped_storage().data_ptr()]
+            region.append_only = True
 
 
 @contextmanager

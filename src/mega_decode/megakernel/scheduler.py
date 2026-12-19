@@ -1,11 +1,10 @@
 """Continuous batching for a fixed-width decode graph, with optional speculative solo turns."""
 
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from functools import partial
 from itertools import islice
 from threading import Condition, Event, Thread
 from time import perf_counter
@@ -14,7 +13,7 @@ import torch
 
 from mega_decode.megakernel import chat
 from mega_decode.megakernel.batch import DecodeBatch
-from mega_decode.megakernel.history import Histories, Prefix, transfer
+from mega_decode.megakernel.history import Histories, Prefix, RequestCache
 from mega_decode.megakernel.sampling import Sampling
 
 
@@ -27,13 +26,14 @@ class _Request:
     on_token: Callable[[list[int], float], bool | None]
     on_prefill: Callable[[], bool | None] | None
     disconnected: Event | None
+    cache: RequestCache
     future: Future[chat.Reply] = field(default_factory=Future)
     tokens: list[int] = field(default_factory=list)
     prefill_s: float = 0.0
     start: float = 0.0
     cached: int = 0
     reusable: int = 0
-    mapped: int = 0
+    renders: tuple[object, ...] = ()
 
     @property
     def required(self) -> int:
@@ -46,6 +46,11 @@ class _Request:
             chat.Reply(self.tokens, len(self.ids) - self.cached, self.prefill_s, 0, False)
         )
         return True
+
+    def park(self) -> None:
+        if self.reusable:
+            self.cache.save((self.ids + self.tokens)[: self.reusable])
+        self.cache.reset()
 
     def emit(self, token: int, stops: set[int]) -> bool:
         """Keep the slot only while the caller wants more tokens."""
@@ -80,6 +85,8 @@ class _Request:
 AUTO_WIDTH = 4
 # Yield to active decoders between pieces, even if the model supports longer prefill.
 ADMISSION_CHUNK = 1024
+# Bound the wait for a sibling already rendering, never for a future arrival.
+RENDER_GRACE_S = 0.008
 # Whole 2 MiB pages for both 128- and 256-wide BF16 heads.
 CHECKPOINT = 8192
 # Heuristic: avoid a history transfer and anchor refeed for a short tail.
@@ -107,11 +114,10 @@ class Scheduler:
         self.solo, self.stops, self.sampling = solo, stops, sampling
         self.batch, self.solo_prefix = batch, solo_prefix
         device = solo.model.device if solo is not None else batch.tokens.device
-        # Leave room for the parent while helpers park both forks and replies.
-        width = max(AUTO_WIDTH, len(batch.slots) if batch else 0)
-        self.histories = Histories(device, 1 + 2 * width)
+        self.histories = Histories(device)
         self._pending: deque[_Request] = deque()
         self._ready = Condition()
+        self._rendering: dict[object, None] = {}
         self._closed = False
         self._worker = Thread(target=self._run, name="batch-decode")
         self._worker.start()
@@ -120,6 +126,19 @@ class Scheduler:
     def closed(self) -> bool:
         with self._ready:
             return self._closed
+
+    @contextmanager
+    def rendering(self) -> Iterator[None]:
+        """Track complete HTTP bodies until submission or rejection."""
+        ticket = object()
+        with self._ready:
+            self._rendering[ticket] = None
+        try:
+            yield
+        finally:
+            with self._ready:
+                del self._rendering[ticket]
+                self._ready.notify()
 
     def submit(
         self,
@@ -133,12 +152,16 @@ class Scheduler:
         """Enqueue without waiting, so prompt rendering and admission stay in FIFO order."""
         if not ids or cap <= 0:
             raise ValueError("expected a nonempty prompt and positive token limit")
-        request = _Request(ids, cap, on_token, on_prefill, disconnected)
+        cache = RequestCache(self.histories, self.solo_prefix)
+        request = _Request(ids, cap, on_token, on_prefill, disconnected, cache)
         with self._ready:
             if self._closed:
                 raise RuntimeError("scheduler is closed")
             # Cancellation is cooperative through the stream callbacks, not Future.cancel().
             request.future.set_running_or_notify_cancel()
+            # The current HTTP render is still in the cohort. Later arrivals cannot
+            # replace a peer that fails validation or disconnects before submission.
+            request.renders = tuple(islice(self._rendering, AUTO_WIDTH))
             self._pending.append(request)
             self._ready.notify()
         return request.future
@@ -182,14 +205,19 @@ class Scheduler:
                         incoming = None
                         candidate = batch if None in slots else batch.wider
                         admit = head is not None and (solo or self._fits(candidate, head))
-                        if admit and candidate is not batch:
-                            # Wider graphs share the leading live histories.
-                            batch = candidate
-                            slots.extend([None] * (len(batch.tokens) - len(slots)))
+                        widening = admit and candidate is not batch
+                        if widening:
+                            slots.extend([None] * (len(candidate.tokens) - len(slots)))
                         if admit and None in slots:
                             free = [i for i, slot in enumerate(slots) if slot is None]
                             incoming = 0 if solo else self.histories.preferred_slot(head.ids, free)
                             slots[incoming] = self._pending.popleft()
+                    if widening:
+                        # Releasing unused draft pages may synchronize the GPU. Don't hold
+                        # up submissions while rebinding the old graph's live rows.
+                        for i in range(len(batch.tokens)):
+                            slots[i].cache.bind(candidate, i)
+                        batch = candidate
                     if not solo and self.solo_prefix is not None:
                         live = [i for i, slot in enumerate(slots) if slot is not None]
                         # Returning to solo prefills the anchor alone. A decode-only
@@ -203,7 +231,7 @@ class Scheduler:
                             i = live[0]
                             request = slots[i]
                             if request.cap - len(request.tokens) >= SOLO_TAIL:
-                                self._to_solo(batch, i, request)
+                                self._to_solo(request)
                                 slots = [request]
                                 solo = True
                         if not solo:
@@ -218,7 +246,7 @@ class Scheduler:
                     if incoming is not None:
                         self._prefill(batch, incoming, slots[incoming], slots)
                         if slots[incoming].future.done():
-                            self._park(batch, incoming, slots[incoming])
+                            slots[incoming].park()
                             slots[incoming] = None
                     if any(slots):
                         self._tick(batch, slots)
@@ -231,15 +259,11 @@ class Scheduler:
                         request.future.set_exception(error)
                 self._pending.clear()
 
-    def _to_solo(self, batch: DecodeBatch, index: int, request: _Request) -> None:
+    def _to_solo(self, request: _Request) -> None:
         # The sampled anchor hasn't been fed. Refeed it once in Chat.generate.
         ids = request.ids + request.tokens[:-1]
-        transfer(
-            batch.session_tensors(index, len(ids)), self.solo_prefix(len(ids)), self.histories
-        )
+        request.cache.bind(None, None, len(ids))
         self.solo.cached = ids
-        request.mapped = 0
-        self.histories.resize(batch.session_tensors(index, 64), reset=True)
 
     def _shrink(
         self,
@@ -262,22 +286,21 @@ class Scheduler:
             return batch, incoming
         width = len(smaller.slots)
         for i in live:
+            request = slots[i]
             if i < width:
+                request.cache.bind(smaller, i)
                 continue
             dest = slots.index(None)
-            request = slots[i]
             if i == incoming:
                 # Count the new prompt when choosing width, but it has no live KV yet.
                 slots[dest], slots[i] = request, None
                 incoming = dest
                 continue
             used = len(request.ids) + len(request.tokens) - 1
-            transfer(batch.live_tensors(i, used), smaller.live_tensors(dest, used), self.histories)
+            request.cache.bind(smaller, dest, used)
             smaller.tokens[dest].copy_(batch.tokens[i])
             smaller.positions[dest].copy_(batch.positions[i])
             slots[dest], slots[i] = request, None
-            request.mapped = 0
-            self.histories.resize(batch.session_tensors(i, 64), reset=True)
         del slots[width:]
         return smaller, incoming
 
@@ -315,12 +338,22 @@ class Scheduler:
         # A batch already yields between chunks. Don't split an unseen solo prompt.
         return ADMISSION_CHUNK if flexible and not solo else 0
 
-    def _grow(self, request: _Request, prefix: Prefix, used: int) -> None:
-        # Cover speculative writes, including the next replay already in flight
-        # during a solo callback. Each view clips to its own (possibly padded) capacity.
-        if self.histories.dynamic and used + 32 > request.mapped:
-            request.mapped = used + 64
-            self.histories.resize(prefix(request.mapped))
+    def _start_in_batch(self, request: _Request) -> bool:
+        if self.batch is None or self.batch.decode_handoff or not self._fits(self.batch, request):
+            return False
+        with self._ready:
+            if len(request.renders) > 1 and len(request.ids) > ADMISSION_CHUNK:
+                # The first pair may share a longer prefix than the whole wave.
+                self._ready.wait_for(
+                    lambda: (
+                        len(self._pending) >= len(request.renders) - 1
+                        or self._rendering.keys().isdisjoint(request.renders)
+                        or self._closed
+                    ),
+                    timeout=RENDER_GRACE_S,
+                )
+            head = self._next()
+            return head is not None and self._fits(self.batch, head)
 
     def _solo(self, request: _Request) -> bool:
         """Yield only at a committed token boundary. Import or rebuild the emitted prefix."""
@@ -359,35 +392,31 @@ class Scheduler:
                 and self._fits(self.batch, head)
             )
             if not handoff:
-                self._grow(request, self.solo_prefix, len(request.ids) + len(tokens))
+                request.cache.reserve(len(request.ids) + len(tokens))
             return not handoff
 
         if self.solo_prefix is not None and not previous:
             self.solo.cached = self.histories.resume(
-                request.ids, self.solo_prefix, self.solo.cached
+                request.ids, request.cache.views, self.solo.cached
             )
             # Parking the previous turn can let a whole wave arrive. Don't generate
             # a solo anchor just to transfer it and prefill it again in slot zero.
-            if not self.solo.cached and self.batch is not None and not self.batch.decode_handoff:
-                head = self._next()
-                if (
-                    head is not None
-                    and self._fits(self.batch, request)
-                    and self._fits(self.batch, head)
-                ):
+            if not self.solo.cached:
+                paired = self._start_in_batch(request)
+                if request.finish_if_disconnected():
+                    return True
+                if paired:
                     self._handoff(request)
                     return request.future.done()
         start = perf_counter()
-        self._grow(request, self.solo_prefix, len(prompt))
+        request.cache.reserve(len(prompt))
         cached = len(self.solo.cached) if self.solo_prefix else 0
         fork = (
             self._checkpoint(prompt, cached, solo=True) if self.solo_prefix and not previous else 0
         )
         if fork:
             self.solo.prefill(prompt[:fork])
-            self.histories.park(
-                self.solo.cached, self.solo_prefix(fork), shared=True, copy_only=fork != CHECKPOINT
-            )
+            request.cache.save(self.solo.cached, shared=True)
         extra = perf_counter() - start
         reply = self.solo.generate(
             prompt,
@@ -400,7 +429,7 @@ class Scheduler:
             reply.prefill_s += extra
             reply.prompt_tokens = len(request.ids) - cached
             if interrupted:
-                self.histories.resize(self.solo_prefix(64), reset=True)
+                request.cache.reset()
         if previous:
             reply.tokens = previous + reply.tokens
             reply.decode_s = perf_counter() - request.start
@@ -419,10 +448,7 @@ class Scheduler:
         request.tokens = reply.tokens
         request.start = perf_counter() - reply.decode_s
         request.prefill_s = reply.prefill_s
-        request.mapped = 0
         self._handoff(request)
-        if self.histories.dynamic:
-            self.histories.resize(self.solo_prefix(64), reset=True)
         return request.future.done()
 
     def _handoff(self, request: _Request) -> None:
@@ -433,7 +459,7 @@ class Scheduler:
             # Transfer only the committed prefix before the emitted anchor, never the
             # speculative suffix left in the drained solo graph's buffers.
             offset = len(request.ids) + len(request.tokens) - 1
-            transfer(self.solo_prefix(offset), batch.session_tensors(0, offset), self.histories)
+            request.cache.bind(batch, 0, offset)
             if batch.decode_handoff:
                 batch.tokens[0] = request.tokens[-1]
                 batch.positions[0] = offset
@@ -441,7 +467,7 @@ class Scheduler:
                 return
         self._prefill(batch, 0, request, offset=offset)
         if request.future.done():
-            self._park(batch, 0, request)
+            request.park()
 
     def _prefill(
         self,
@@ -455,12 +481,12 @@ class Scheduler:
         start = perf_counter()
         ids = request.ids + request.tokens if request.tokens else request.ids
         chunk = min(batch.prefill_chunk or ADMISSION_CHUNK, ADMISSION_CHUNK)
-        prefix = partial(batch.session_tensors, index)
+        request.cache.bind(batch, index)
         fork = 0
         if offset is None:
-            offset = request.cached = len(self.histories.resume(ids, prefix))
+            offset = request.cached = len(self.histories.resume(ids, request.cache.views))
             fork = self._checkpoint(ids, offset)
-        self._grow(request, prefix, len(ids))
+        request.cache.reserve(len(ids))
         while True:
             interleave = slots is not None and any(
                 other for other in slots if other is not request
@@ -473,9 +499,7 @@ class Scheduler:
             batch.prefill(index, ids[offset:end], offset)
             offset = end
             if end == fork:
-                self.histories.park(
-                    ids[:end], prefix(end), shared=True, copy_only=fork != CHECKPOINT, slot=index
-                )
+                request.cache.save(ids[:end], shared=True)
             if not interleave:
                 continue
             # The shared replay must not reset this row to position zero. Feed the
@@ -495,16 +519,6 @@ class Scheduler:
             request.prefill_s = perf_counter() - start
         request.emit(first, self.stops)
 
-    def _park(self, batch: DecodeBatch, index: int, request: _Request) -> None:
-        if request.reusable:
-            ids = (request.ids + request.tokens)[: request.reusable]
-            self.histories.park(ids, batch.session_tensors(index, request.reusable), slot=index)
-
-        if self.histories.dynamic:
-            # A wider target-only graph may have stopped using the pair's draft.
-            owner = self.batch if index < len(self.batch.slots) else batch
-            self.histories.resize(owner.session_tensors(index, 64), reset=True)
-
     def _tick(
         self, batch: DecodeBatch, slots: list[_Request | None], paused: int | None = None
     ) -> None:
@@ -513,11 +527,7 @@ class Scheduler:
             if request is None:
                 batch.positions[index] = 0
             elif self.histories.dynamic and index != paused:
-                self._grow(
-                    request,
-                    partial(batch.session_tensors, index),
-                    len(request.ids) + len(request.tokens),
-                )
+                request.cache.reserve(len(request.ids) + len(request.tokens))
         batch.advance()
         for index, tokens in enumerate(batch.readout()):
             request = slots[index]
@@ -525,6 +535,6 @@ class Scheduler:
                 continue
             for token in tokens:
                 if not request.emit(token, self.stops):
-                    self._park(batch, index, request)
+                    request.park()
                     slots[index] = None
                     break

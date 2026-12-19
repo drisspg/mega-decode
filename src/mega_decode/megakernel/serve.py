@@ -27,7 +27,7 @@ from starlette.types import Message, Send
 from .chat import Chat, Reply, extends
 from .paging import PageTable, current_pool
 from .sampling import GREEDY, Sampling
-from .scheduler import Scheduler
+from .scheduler import AUTO_WIDTH, Scheduler
 
 IO_TIMEOUT_S = 60
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
@@ -86,7 +86,7 @@ class EchoedReply:
         return self.generated + ids[len(self.rendered) :]
 
 
-def retain_echo(recent: deque[EchoedReply], reply: EchoedReply) -> None:
+def retain_echo(recent: deque[EchoedReply], reply: EchoedReply, token_budget: int) -> None:
     """Keep one entry per lineage without mistaking a late sibling for its ancestor."""
     # A continuation may already have displaced the shorter reply. Its prefix
     # still witnesses a different tokenization of the same visible conversation.
@@ -106,6 +106,11 @@ def retain_echo(recent: deque[EchoedReply], reply: EchoedReply) -> None:
         recent.remove(previous)
         break
     recent.appendleft(reply)
+    # Echo restoration is host-only. Bound it independently of device KV eviction.
+    used = sum(len(e.generated) + len(e.rendered) for e in recent)
+    while used > token_budget and len(recent) > 1:
+        old = recent.pop()
+        used -= len(old.generated) + len(old.rendered)
 
 
 @dataclass
@@ -462,7 +467,9 @@ class Turn:
             )
             if recent is not None and echo is not None:
                 # A follow-up can arrive as soon as the client sees DONE.
-                retain_echo(recent, echo)
+                batch = self.scheduler.batch
+                width = max(AUTO_WIDTH, len(batch.tokens)) if batch is not None else AUTO_WIDTH
+                retain_echo(recent, echo, 2 * width * self.server.chat.model.max_len)
         yield b"data: [DONE]\n\n"
         self.delivered = True
         if recent is None:
@@ -497,7 +504,7 @@ def make_app(
         server.snapshot_budget = free // 2
 
     app = FastAPI(openapi_url=None)
-    recent = deque(maxlen=scheduler.histories.capacity) if scheduler is not None else None
+    recent = deque() if scheduler is not None else None
     serial = asyncio.Lock()
     admission = asyncio.Lock()
 
@@ -514,23 +521,30 @@ def make_app(
         async with serial if scheduler is None else nullcontext():
             if server.fatal_error or (scheduler is not None and scheduler.closed):
                 raise HTTPException(503, server.fatal_error or "Decode scheduler is closed")
-            loop = asyncio.get_running_loop()
-            work = loop.run_in_executor(
-                None, prepare, server, payload, recent.copy() if recent is not None else None
-            )
-            # Start renders concurrently, then submit in complete-body order.
-            async with admission:
-                try:
-                    prompt = await work
-                    if await request.is_disconnected():
-                        raise HTTPException(400, "client disconnected before admission")
-                    current = Turn(server, prompt, sessions, scheduler)
-                except (ValueError, TypeError, KeyError, OverflowError, TemplateError) as error:
-                    raise HTTPException(400, str(error)) from error
-                except RuntimeError as error:
-                    if scheduler is None or not scheduler.closed:
-                        raise
-                    raise HTTPException(503, "Decode scheduler is closed") from error
+            with scheduler.rendering() if scheduler is not None else nullcontext():
+                loop = asyncio.get_running_loop()
+                work = loop.run_in_executor(
+                    None, prepare, server, payload, recent.copy() if recent is not None else None
+                )
+                # Start renders concurrently, then submit in complete-body order.
+                async with admission:
+                    try:
+                        prompt = await work
+                        if await request.is_disconnected():
+                            raise HTTPException(400, "client disconnected before admission")
+                        current = Turn(server, prompt, sessions, scheduler)
+                    except (
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        OverflowError,
+                        TemplateError,
+                    ) as error:
+                        raise HTTPException(400, str(error)) from error
+                    except RuntimeError as error:
+                        if scheduler is None or not scheduler.closed:
+                            raise
+                        raise HTTPException(503, "Decode scheduler is closed") from error
             try:
                 yield current
             finally:

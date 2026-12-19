@@ -1,7 +1,7 @@
 """Exercise the continuous batch scheduler with a CPU graph that advances every row."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing, nullcontext
 from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
 from weakref import ref
@@ -12,8 +12,8 @@ import torch
 from mega_decode.megakernel import sampling
 from mega_decode.megakernel.chat import Reply
 from mega_decode.megakernel.device import current_device
-from mega_decode.megakernel.dynamic import dynamic_kv
-from mega_decode.megakernel.history import Histories, transfer
+from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only
+from mega_decode.megakernel.history import Histories, RequestCache, transfer
 from mega_decode.megakernel.paging import kv_pair
 from mega_decode.megakernel.scheduler import Scheduler
 
@@ -102,6 +102,7 @@ def test_dynamic_slots_share_prompt_but_not_draft_or_continuation(requires_cuda)
 
     with dynamic_kv(device) as pool:
         batch = PagedBatch()
+        mark_append_only((batch.k, batch.v))
         pool.pin_last([batch.draft])
         initial = pool.mapped_bytes
         scheduler = Scheduler(batch, set(), sampling.GREEDY)
@@ -304,6 +305,114 @@ def test_idle_pair_starts_together_without_solo_replay():
     assert batch.replays[0] == [2, 1]
 
 
+def test_idle_wave_waits_for_the_earliest_fork(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.RENDER_GRACE_S", 5)
+    batch = StatefulBatch()
+    batch.output = torch.empty(2, 3)
+    cache = torch.zeros(32, dtype=torch.long)
+    solo = SimpleNamespace(model=SimpleNamespace(device=cache.device), cached=[])
+    common = [3] * 11
+    waiting = Event()
+    with closing(
+        Scheduler(batch, set(), sampling.GREEDY, solo=solo, solo_prefix=lambda n: (cache[:n],))
+    ) as scheduler:
+        wait = scheduler._ready.wait_for
+
+        def signal_wait(predicate, timeout=None):
+            if timeout is not None and not predicate():
+                waiting.set()
+            return wait(predicate, timeout)
+
+        monkeypatch.setattr(scheduler._ready, "wait_for", signal_wait)
+        with scheduler.rendering():
+            with scheduler.rendering(), scheduler._ready:
+                with scheduler.rendering():
+                    first = scheduler.submit(common + [4, 7], 2, lambda *_: None)
+                second = scheduler.submit(common + [4, 8], 4, lambda *_: None)
+            assert waiting.wait(2)
+            third = scheduler.submit(common + [5, 9], 2, lambda *_: None)
+        replies = [call.result(timeout=2) for call in (first, second, third)]
+    assert [r.prompt_tokens for r in replies] == [13, 2, 2]
+    assert [r.tokens for r in replies] == [[7, 8], [8, 9, 10, 11], [9, 10]]
+
+
+def test_lone_render_never_waits_for_a_future_request(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.RENDER_GRACE_S", 10)
+    cache = torch.zeros(32, dtype=torch.long)
+    solo = SimpleNamespace(
+        model=SimpleNamespace(device=cache.device),
+        cached=[],
+        generate=lambda *args, **kwargs: Reply([8], 5, 0, 0, False),
+    )
+    with (
+        closing(
+            Scheduler(
+                StatefulBatch(),
+                set(),
+                sampling.GREEDY,
+                solo=solo,
+                solo_prefix=lambda n: (cache[:n],),
+            )
+        ) as scheduler,
+        scheduler.rendering(),
+    ):
+        request = scheduler.submit([3] * 5, 1, lambda *_: None)
+        assert request.result(timeout=2).tokens == [8]
+
+
+@pytest.mark.parametrize("accepted_peer", [False, True])
+def test_rejected_render_does_not_extend_the_wait_to_a_later_arrival(monkeypatch, accepted_peer):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.RENDER_GRACE_S", 10)
+    cache = torch.zeros(32, dtype=torch.long)
+    solo = SimpleNamespace(
+        model=SimpleNamespace(device=cache.device),
+        cached=[],
+        generate=lambda *args, **kwargs: Reply([8], 5, 0, 0, False),
+    )
+    with (
+        closing(
+            Scheduler(
+                StatefulBatch(),
+                set(),
+                sampling.GREEDY,
+                solo=solo,
+                solo_prefix=lambda n: (cache[:n],),
+            )
+        ) as scheduler,
+        ExitStack() as later,
+    ):
+        with scheduler._ready, scheduler.rendering():
+            with scheduler.rendering() if accepted_peer else nullcontext():
+                with scheduler.rendering():
+                    # Keep the first slot live until the peer can join the batch.
+                    request = scheduler.submit([3] * 5, 2, lambda *_: None)
+                if accepted_peer:
+                    peer = scheduler.submit([4], 1, lambda *_: None)
+            later.enter_context(scheduler.rendering())
+        if accepted_peer:
+            assert request.result(timeout=2).tokens == [3, 4]
+            assert peer.result(timeout=2).tokens == [4]
+        else:
+            assert request.result(timeout=2).tokens == [8]
+
+
+def test_history_survives_more_than_two_waves_when_memory_allows():
+    batch = StatefulBatch()
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+
+        def ask(ids):
+            return scheduler.submit(ids, 2, lambda *_: None).result(timeout=5)
+
+        for root in range(1, 13):
+            assert ask([root, 4]).tokens == [4, 5]
+        reply = ask([1, 4, 4, 5, 7])
+    assert reply.prompt_tokens == 2
+    assert reply.tokens == [7, 8]
+
+
 def test_short_prompt_forks_keep_independent_suffixes():
     batch = StatefulBatch()
     batch.cache = torch.full((2, 1100), -1)
@@ -365,7 +474,7 @@ def test_live_tail_preserves_anchor_and_callbacks(decode_handoff):
 
 
 def test_prefix_selection_requires_the_whole_state_and_a_nonempty_suffix():
-    histories = Histories(torch.device("cpu"), 4)
+    histories = Histories(torch.device("cpu"))
     target, draft = torch.arange(4), torch.arange(4) + 10
 
     def views(n):
@@ -387,7 +496,7 @@ def test_prefix_selection_requires_the_whole_state_and_a_nonempty_suffix():
 
 @pytest.mark.parametrize("handoff", [False, True])
 def test_restore_oom_can_release_last_inspected_history_before_retry(handoff):
-    histories = Histories(torch.device("cpu"), 3)
+    histories = Histories(torch.device("cpu"))
     cache = torch.arange(3)
     histories.park([2], (cache[:1],))
     evicted = ref(histories.saved[0].state[0])
@@ -399,9 +508,7 @@ def test_restore_oom_can_release_last_inspected_history_before_retry(handoff):
         if not attempts[-1]:
             raise torch.OutOfMemoryError
 
-    histories.dynamic = SimpleNamespace(
-        ensure=ensure, page_bytes=lambda dest: dest.nbytes, detach=lambda _: None
-    )
+    histories.dynamic = SimpleNamespace(ensure=ensure, move=lambda pairs: pairs)
     if handoff:
         dest = torch.full_like(cache, -1)
         transfer((cache,), (dest,), histories)
@@ -412,7 +519,7 @@ def test_restore_oom_can_release_last_inspected_history_before_retry(handoff):
 
 
 def test_solo_switch_and_eviction_never_alias_live_rows():
-    histories = Histories(torch.device("cpu"), 3)
+    histories = Histories(torch.device("cpu"))
     cache = torch.arange(5)
     histories.budget = cache.nbytes
 
@@ -893,9 +1000,14 @@ def test_shrink_moves_live_state_without_reactivating_a_draft():
         batch.positions = wide.positions[: len(batch.slots)]
     wide.tokens.copy_(torch.arange(10, 14))
     wide.positions.copy_(torch.arange(20, 24))
-    requests = [SimpleNamespace(ids=[i], tokens=[i]) for i in range(4)]
-    slots = [None, *requests[1:]]
     with closing(Scheduler(pair, set(), sampling.GREEDY)) as scheduler:
+        requests = [
+            SimpleNamespace(
+                ids=[i], tokens=[i], cache=RequestCache(scheduler.histories, None, wide, i)
+            )
+            for i in range(4)
+        ]
+        slots = [None, *requests[1:]]
         assert scheduler._shrink(wide, slots, [1, 2, 3], None) == (triple, None)
         assert slots == [requests[3], requests[1], requests[2]]
         slots[1] = None

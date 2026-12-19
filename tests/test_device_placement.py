@@ -1254,11 +1254,12 @@ def test_the_inkling_chat_model_keeps_its_cache_beside_its_weights(monkeypatch, 
     )
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: None)
     monkeypatch.setattr(inkling_chat, "load_inkling_weights", lambda *_, device: weights)
-    monkeypatch.setattr(
-        inkling_chat.InklingCache,
-        "empty",
-        lambda config, max_len, *, device: caches.append(device),
-    )
+
+    def allocate(config, max_len, *, device):
+        caches.append(device)
+        return SimpleNamespace(k=None, v=None)
+
+    monkeypatch.setattr(inkling_chat.InklingCache, "empty", allocate)
     monkeypatch.setattr(inkling_chat.ref, "stop_tokens", lambda _: set())
     backend = SimpleNamespace(quantized=False, from_options=lambda *_: None)
     monkeypatch.setitem(inkling_chat.BACKENDS, "megakernel", backend)

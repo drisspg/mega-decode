@@ -30,7 +30,7 @@ from mega_decode.megakernel import spec
 from mega_decode.megakernel.batch import UnsupportedBatch
 from mega_decode.megakernel.bench_support import capture
 from mega_decode.megakernel.device import Hardware, current_device, hardware
-from mega_decode.megakernel.dynamic import dynamic_kv
+from mega_decode.megakernel.dynamic import SharedPrefix, dynamic_kv
 from mega_decode.megakernel.history import transfer
 from mega_decode.megakernel.kv_cache import planes
 from mega_decode.megakernel.sampling import GREEDY, Sampling, categorical, probabilities
@@ -1038,20 +1038,24 @@ def build_scheduler(
 def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv):  # noqa: F811
     """On dynamic pages, a solo reply handed to a batch slot, a history resumed from that slot
     and a prompt that extends another's shared checkpoint emit the unpaged scheduler's tokens.
-    An NVFP4 layer's code planes grow by page beside scale planes of an eighth of a page a row,
-    which stay fully backed, and a shared checkpoint copies both."""
-    monkeypatch.setattr(chat, "CHUNK", 2048)  # CHECKPOINT ends a chunk, paged or not
+    Each NVFP4 code row shares its first complete page; the sub-page scales stay private."""
+    chunk = 2048
+    monkeypatch.setattr(chat, "CHUNK", chunk)  # Match prefill boundaries, paged or not.
     # Which checkpoints may store NVFP4 is kv_format's test; this one tests the pages.
     monkeypatch.setattr(chat, "kv_format", lambda _, kv_cache: kv_cache)
     device = current_device()
     if hardware(device).tcgen05:
         # Do not let an unavailable FA4 installation hide a paged-KV regression.
         assert prefill.flash_attention(device) is not None
-    max_len = 2 * CHECKPOINT  # whole pages a row, of the target and of a 16-token drafter
+    # Two 128-wide heads occupy 128 bytes per NVFP4 code row, 16 bytes per scale row.
+    max_len = (4 if kv == "nvfp4" else 2) * CHECKPOINT
+    # Keep a private tail on every shared target plane, not just the scales.
+    split = max_len // 2 + chunk
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.CHECKPOINT", split)
     options = driver.ChatOptions("megakernel-spec", max_len=max_len, verify_tokens=16, kv_cache=kv)
     first_prompt, second_prompt = list(range(20, 60)), list(range(100, 130))
-    long_prompt = [3 + i % 200 for i in range(CHECKPOINT + 20)]
-    sibling = long_prompt[:CHECKPOINT] + list(range(9, 29))
+    long_prompt = [3 + i % 200 for i in range(split + 20)]
+    sibling = long_prompt[:split] + list(range(9, 29))
 
     def replies(paged: bool) -> list[driver.Reply]:
         scheduler = build_scheduler(checkpoint, options, device=device, paged=paged)
@@ -1064,7 +1068,7 @@ def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv)
         with closing(scheduler):
             first = scheduler.submit(first_prompt, 40, admit).result(timeout=120)
             resumed = first_prompt + first.tokens + [7, 8]
-            return [
+            results = [
                 first,
                 second[0].result(timeout=120),
                 *(
@@ -1072,6 +1076,15 @@ def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv)
                     for ids in (resumed, long_prompt, sibling)
                 ),
             ]
+        if paged:
+            fork = next(h for h in scheduler.histories.saved if h.ids == sibling[:split])
+            shared = [p for p in fork.state if isinstance(p, SharedPrefix)]
+            expected = [torch.bfloat16] * 2
+            if kv == "nvfp4":
+                expected.extend([torch.uint8] * 2)
+            assert [p.pages.dtype for p in shared] == expected
+            assert all(p.tail.size(p.axis) == chunk for p in shared)
+        return results
 
     unpaged, paged = replies(False), replies(True)
     assert [reply.tokens for reply in paged] == [reply.tokens for reply in unpaged]

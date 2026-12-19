@@ -8,7 +8,8 @@ import pytest
 import torch
 
 from mega_decode.megakernel.device import current_device
-from mega_decode.megakernel.history import transfer
+from mega_decode.megakernel.dynamic import dynamic_kv
+from mega_decode.megakernel.history import Histories, RequestCache, transfer
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 from mega_decode.megakernel.scheduler import Scheduler
 from mega_decode.qwen4 import chat, mtp, prefill, ref
@@ -17,7 +18,7 @@ from mega_decode.qwen4.mtp_kernel import MTPMegakernel
 from mega_decode.qwen4.serve import Qwen4Server
 
 from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
-from .test_qwen4_spec import model  # noqa: F401
+from .test_qwen4_spec import CONFIG, model  # noqa: F401
 from .test_qwen4_spec_kernel import make_backends
 
 
@@ -48,9 +49,12 @@ def test_resume_swapped_slots_via_solo(model):  # noqa: F811
         prefill_mtp_oracle(model, prefix, 0, batch.slots[i], contexts[i])
         prefill_mtp_oracle(model, torch.tensor([91, 92]), len(prefix), batch.slots[i], contexts[i])
     a, b = map(len, prefixes)
-    transfer(batch.session_tensors(0, a), server.session_tensors(a))
-    transfer(batch.session_tensors(1, b), batch.session_tensors(0, b))
-    transfer(server.session_tensors(a), batch.session_tensors(1, a))
+    histories = Histories(torch.device("cpu"))
+    first = RequestCache(histories, server.session_tensors, batch, 0)
+    second = RequestCache(histories, server.session_tensors, batch, 1)
+    first.bind(None, None, a)
+    second.bind(batch, 0, b)
+    first.bind(batch, 1, a)
 
     def resume(
         cache: ref.Qwen4Cache, context: mtp.MTPDrafter, start: int
@@ -80,6 +84,35 @@ def test_resume_swapped_slots_via_solo(model):  # noqa: F811
         ref.forward_tokens(model, next_id, a + 1, batch.slots[0]),
         ref.forward_tokens(model, next_id, a + 1, solo.cache),
     )
+
+
+def test_target_only_promotion_returns_unused_mtp_pages(requires_cuda):
+    device = current_device()
+    config = replace(CONFIG, head_dim=256)
+    with dynamic_kv(device) as pool:
+        n = pool.size // (2 * config.head_dim)
+        target = ref.Qwen4Cache.empty(config, 4 * n, device=device, sequences=3)
+        draft = ref.Qwen4Cache.empty(config, 4 * n, device=device, sequences=2)
+        pool.pin_last([draft.k, draft.v])
+        histories = Histories(device)
+    wide, pair = (DecodeBatch.__new__(DecodeBatch) for _ in range(2))
+    wide.slots = [target.slot(i) for i in range(3)]
+    wide.drafter, wide.output = None, None
+    pair.slots = wide.slots[:2]
+    pair.output = torch.empty(2, 3)
+    contexts = [SimpleNamespace(cache=draft.slot(i), features=torch.zeros(8)) for i in range(2)]
+    pair.drafter = SimpleNamespace(contexts=contexts)
+    live = RequestCache(histories, None, pair, 1)
+    initial = pool.mapped_bytes
+    live.reserve(n + 1)
+    assert pool.mapped_bytes == initial + 4 * pool.size
+    pair.slots[1].k[:, :, n].fill_(3)
+    contexts[1].cache.k[:, :, n].fill_(4)
+    live.bind(wide, 1, n + 1)
+    assert pool.mapped_bytes == initial + 2 * pool.size
+    assert (wide.slots[1].k[:, :, n] == 3).all()
+    assert not contexts[1].cache.k[:, :, n].count_nonzero()
+    contexts[1].cache.k[:, :, -1].fill_(5)  # The idle pair still writes its predecessor.
 
 
 @torch.no_grad()

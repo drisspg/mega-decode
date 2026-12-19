@@ -83,6 +83,7 @@ from mega_decode.megakernel.chat import (
     download,
 )
 from mega_decode.megakernel.constants import BLOCK
+from mega_decode.megakernel.dynamic import mark_append_only
 
 DEFAULT_EFFORT = "low"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -444,6 +445,7 @@ class InklingChatModel:
             raise ValueError(f"CONV_RING {CONV_RING} is too short for SYNC_EVERY {SYNC_EVERY}")
         self.max_len = options.max_len
         self.cache = InklingCache.empty(self.weights.config, options.max_len, device=self.device)
+        mark_append_only((self.cache.k, self.cache.v))
         self.backend = backend.from_options(self.weights, self.cache, checkpoint, options)
         self.label = f"the {options.backend} backend"
         self.effort = reasoning_effort(options)

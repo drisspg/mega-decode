@@ -77,6 +77,7 @@ class Region:
         checked(cu.cuMemAddressFree(self.base, self.size))
 
     def bind(self, tensor: torch.Tensor, axis: int) -> None:
+        self.append_only = False
         self.dtype = tensor.dtype
         self.rows = math.prod(tensor.shape[:axis])
         self.token_shape = tensor.shape[axis + 1 :]
@@ -147,7 +148,14 @@ class PagePool:
         )
 
     def new_page(self) -> Page:
-        return Page(self.size, self.prop)
+        try:
+            return Page(self.size, self.prop)
+        except torch.OutOfMemoryError:
+            # cuMemCreate cannot reuse cached PyTorch blocks (including evicted tails).
+            # Retry only allocation, never a partially applied mapping change.
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
+                return Page(self.size, self.prop)
 
     def allocate(self, shape: tuple[int, ...], axis: int, dtype: torch.dtype) -> torch.Tensor:
         with (
@@ -228,13 +236,25 @@ class PagePool:
 
     def restore(self, view: torch.Tensor, saved: DetachedPages) -> bool:
         """Consume saved pages on success. An incompatible destination changes nothing."""
-        selection = self._selection(view, saved)
-        if selection is None:
-            return False
-        _, addresses = selection
+        return self.restore_many([(view, saved)])
+
+    def restore_many(self, bindings: list[tuple[torch.Tensor, DetachedPages]]) -> bool:
+        """Validate all planes before changing any mapping or consuming a page list."""
+        replacements: PageTable = {}
+        sources = set()
+        for view, saved in bindings:
+            selection = self._selection(view, saved)
+            if selection is None or id(saved.pages) in sources:
+                return False
+            sources.add(id(saved.pages))
+            _, addresses = selection
+            if replacements.keys() & set(addresses):
+                return False
+            replacements.update(zip(addresses, saved.pages, strict=True))
         with torch.cuda.device(self.device):
-            self._remap(dict(zip(addresses, saved.pages, strict=True)), {})
-        saved.pages.clear()
+            self._remap(replacements, {})
+        for _, saved in bindings:
+            saved.pages.clear()
         return True
 
     def exchange(self, outgoing: PageTable, incoming: PageTable) -> bool:

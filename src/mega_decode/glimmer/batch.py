@@ -26,6 +26,7 @@ from mega_decode.glimmer.mlp import CommitContext
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.chat import compile_kernels
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.formats import BF16
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 
@@ -77,6 +78,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         self.prefill_chunk = chat.CHUNK
         if wider is None:
             cache = ref.Cache.empty(config, max_len, device=device, sequences=width, kv=kv)
+            mark_append_only(serve.session_views(cache, None, max_len))
         else:
             if (draft is None) != (wider.drafter is None) or kv != wider.cache.kv_format:
                 raise ValueError("shared Glimmer slots require the same draft mode and KV format")

@@ -71,6 +71,7 @@ CAPTURES = {"torch.cuda.graph", "torch.cuda.CUDAGraph"}
 GUARDED = {
     "torch.profiler.profile",  # synchronizes the current device on exit
     "torch.cuda.is_current_stream_capturing",
+    "torch.cuda.empty_cache",
     "torch.cuda.MemPool.from_py_allocator",
 }
 # The functions that may call megakernel.device.current_device: each picks the GPU of a process
@@ -788,6 +789,8 @@ KERNELS = frozenset().union(*(triton_kernels(ast.parse(p.read_text())) for p in 
             "with torch.cuda.device(x.device):\n    with torch.profiler.profile():\n        pass",
             False,
         ),
+        ("torch.cuda.empty_cache()", True),
+        ("with torch.cuda.device(x.device):\n    torch.cuda.empty_cache()", False),
         ("capturing = torch.cuda.is_current_stream_capturing()", True),
         ("with torch.cuda.device(x.device):\n    torch.cuda.is_current_stream_capturing()", False),
         ("check = torch.cuda.is_current_stream_capturing\ncheck()", True),

@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import weakref
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection, RemoteDisconnected
@@ -22,7 +23,7 @@ from mega_decode.glimmer.serve import GlimmerServer
 from mega_decode.inkling.serve import Server as InklingServer
 from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
 from mega_decode.megakernel.scheduler import Scheduler
-from mega_decode.megakernel.serve import EchoedReply, make_app, template_messages
+from mega_decode.megakernel.serve import EchoedReply, make_app, retain_echo, template_messages
 from mega_decode.qwen4.serve import Qwen4Server
 
 
@@ -768,6 +769,15 @@ def test_interleaved_histories_restore_echo_and_cache_in_place(sessions):
             )
             with request(port, [{"role": "user", "content": "x" * 1024}]) as response:
                 assert response.status == 400
+
+
+def test_scheduled_echo_budget_counts_both_tokenizations():
+    recent = deque()
+    for i in range(12):
+        retain_echo(recent, EchoedReply([i], [i, i]), token_budget=36)
+    assert len(recent) == 12
+    retain_echo(recent, EchoedReply([77] * 10, [88] * 12), token_budget=36)
+    assert [e.rendered[0] for e in recent] == [77, 11, 10, 9, 8]
 
 
 def test_auto_sessions_bound_echo_only_histories():

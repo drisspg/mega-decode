@@ -116,6 +116,22 @@ def test_slot_to_solo_to_new_slot_under_graph_replay(requires_cuda, axis):
     assert (v == 9).all()
 
 
+def test_restore_rejects_invalid_bundles_without_consuming_any_plane(requires_cuda):
+    device = current_device()
+    with paged_kv(device) as pool:
+        k, v = kv_pair((2, pool.size // 256, 128), device, axis=1)
+    k[0].fill_(3)
+    v[0].fill_(7)
+    a, b = pool.detach(k[0]), pool.detach(v[0])
+    assert not pool.restore_many([(k[1], a), (v[1, :-1], b)])
+    assert not pool.restore_many([(k[1], a), (v[1], a)])
+    assert not pool.restore_many([(k[1], a), (k[1], b)])
+    assert not k.count_nonzero() and not v.count_nonzero()
+    assert pool.restore_many([(k[1], a), (v[1], b)])
+    assert (k[1] == 3).all() and (v[1] == 7).all()
+    assert not pool.restore(k[0], a) and not pool.restore(v[0], b)
+
+
 def test_detach_allocation_oom_keeps_all_slots_live(requires_cuda, monkeypatch):
     device = current_device()
     with paged_kv(device) as pool:
