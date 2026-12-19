@@ -18,7 +18,7 @@ Cache defaults apply to built-in Hub checkpoints; Pi defaults to 131,072 tokens 
 
 **Requirements:** Linux (x86-64 or Arm64) · **SM100** (B200 / GB200) or **DGX Spark** (GB10, SM121) · CUDA 13.2-compatible driver · Python 3.12–3.13 · Git, a C compiler, and [uv](https://docs.astral.sh/uv/). All three models support text and tool calls (no image or video) on one GPU (`CUDA_VISIBLE_DEVICES`).
 
-SM103 (GB300) selects the same schedules as SM100 and compiles for `sm_103a`. This dispatch is untested on real GB300 hardware.
+SM103 (GB300) selects the same schedules as SM100 and compiles for `sm_103a`. Glimmer 1.5 was developed and verified on GB300; its SM100 and GB10 kernels have only been compiled offline ([hardware coverage](docs/models/glimmer.md#hardware-coverage)).
 
 ## Quick Start
 
@@ -73,11 +73,11 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 
 | Topic | What's inside |
 | --- | --- |
-| **[Usage, Pi & HTTP Server](docs/usage.md)** | CLI flags, sampling & speculation, `--max-len`, Pi launcher details, HTTP model IDs & caveats |
+| **[Usage, Pi & HTTP Server](docs/usage.md)** | CLI flags, sampling & speculation, `--max-len`, `--kv-cache`, Pi launcher details, HTTP model IDs & caveats |
 | **[Inkling 2 Mini](docs/models/inkling.md)** | Default Pi adapter, reasoning effort, DSpark widths, parallel prefill, Varloop & GB200 replay |
-| **[Muse Glimmer 1.5 30B](docs/models/glimmer.md)** | BF16 or Meta NVFP4 target with matching DFlash-2 assistant, packed B200 schedule and context limits |
+| **[Muse Glimmer 1.5 30B](docs/models/glimmer.md)** | BF16 or Meta NVFP4 target with matching DFlash-2 assistant, what a speculative step launches, NVFP4 KV cache, context limits, hardware coverage & GB300 measurements |
 | **[Qwen4-35B-A3B](docs/models/qwen4.md)** | FP8 / BF16 checkpoints, thinking mode, MTP widths, prefill vs. decode numerics, draft vocab & benchmarks |
-| **[Inside a Glimmer Layer](docs/glimmer-internals.md)** | Capturing and inspecting Warpdrive IKET traces (`waits.html`, `roles.html`, Perfetto timelines) |
+| **[Inside a Glimmer Layer](docs/glimmer-internals.md)** | Capturing and inspecting Warpdrive IKET traces (`waits.html`, `roles.html`, Perfetto timelines); the DFlash-2 draft layer schedules |
 | **[Development](docs/development.md)** | Architecture, local verification (`tools.verify`), and [reusing CuTeDSL primitives](docs/development.md#reusing-decoder-primitives) |
 
 See [AGENTS.md](AGENTS.md) for the verification quick reference and [the shared megakernel notes](src/mega_decode/megakernel/AGENTS.md) for device and launch contracts.

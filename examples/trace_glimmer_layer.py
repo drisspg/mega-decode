@@ -22,7 +22,7 @@ from mega_decode.megakernel.bench_support import (
     graph_rounds,
     provenance,
 )
-from mega_decode.megakernel.constants import MMA_N
+from mega_decode.megakernel.constants import MMA_N, STRICT_CHECKS
 from mega_decode.megakernel.device import current_device
 
 CTAS = {"row": target.QKVG_CTAS, "packed": target.FULL_CTAS}
@@ -37,11 +37,14 @@ def config() -> MuseGlimmerTextConfig:
 
 
 def make_op(variant: str, mode: str) -> layer.LayerKernel | target.TargetKernel:
-    """Reconstruct the B200 Warpdrive plan offline, without initializing CUDA."""
+    """Reconstruct the B200 Warpdrive plan offline, without initializing CUDA.
+
+    ``get_or_build`` keys a kernel by its call, so these repeat ``layer.Layers``' calls.
+    """
     cfg = config()
     norms = cfg.rms_norm_eps, cfg.post_norm_eps, cfg.qk_scale_factor
     if variant == "packed":
-        op = target.TargetKernel.get_or_build(*norms, alias_check="strict")
+        op = target.TargetKernel.get_or_build(*norms, **STRICT_CHECKS)
     elif variant == "row":
         op = layer.LayerKernel.get_or_build(
             target.H,
@@ -54,7 +57,8 @@ def make_op(variant: str, mode: str) -> layer.LayerKernel | target.TargetKernel:
             6,
             4,
             True,
-            alias_check="strict",
+            independent=False,
+            **STRICT_CHECKS,
         )
     else:
         raise ValueError(variant)

@@ -13,7 +13,7 @@ Attention Gym examples or kernels from a sibling model. [Inkling](../../../src/m
 is the example for quantized experts and a DSpark drafter; [Qwen4](../../../src/mega_decode/qwen4)
 is the example for a hybrid Gated DeltaNet / indexed-attention model with MTP. See
 [Glimmer](../../../src/mega_decode/glimmer/layer.py) for a cooperative layer shared by a
-dense target and its DFlash assistant.
+dense target and its DFlash-2 assistant, a ModelOpt W4A4 recipe and an NVFP4 KV cache.
 
 ## Agree on the execution boundary
 
@@ -54,6 +54,13 @@ any remaining separate operations and distinguish unfinished paths from the ones
    as packing references. Check codes, scales and dequantized block values bitwise. Compare a
    kernel that decodes into BF16 blocks with its BF16 implementation on those exact blocks;
    a native block-scaled MMA can round differently. State and test its own error budget instead.
+5. **Quantized KV cache, when applicable.** Validate the checkpoint's declaration strictly before
+   honoring the option, as Glimmer's `modelopt.kv_cache_spec` does, and keep BF16 the default
+   until a long-context quality comparison passes. Build the cache as a `megakernel.kv_cache.LayeredKV`
+   and reuse `kv_quant` and `paging.kv_alloc` ([KV cache storage](../../../src/mega_decode/megakernel/AGENTS.md#kv-cache-storage)).
+   Compare attention over the quantized planes bitwise with the BF16 kernel on the decoded cache,
+   show that the BF16 kernels' PTX did not change, and report bytes per slot, step time at short
+   and long contexts and a teacher-forced quality comparison against the BF16 cache.
 
 ## Integrate the family
 
@@ -62,7 +69,10 @@ any remaining separate operations and distinguish unfinished paths from the ones
   required keyword `device` from `load_chat` and reports it as `ChatModel.device`; everything
   else allocates on it or on a tensor's device (`tests/test_cuda_device.py`). `kernels()` lists the
   actual `jit_cache` calls the backend precompiles; check the list with the `record_compiles`
-  fixture. Test prompt suffix reuse and a changed prefix against a fresh chat.
+  fixture. It must name every kernel a request can launch, and warm-up must reach each prefill
+  and decode shape class, so that no request compiles: count compiles after startup, as
+  `tests/test_glimmer_warmup.py` does. Test prompt suffix reuse and a changed prefix against a
+  fresh chat.
 - For a drafter, implement `DraftModel` and `TargetBlock` from `megakernel/spec.py` and expose
   `SpecStep` through `megakernel.chat.SpecBackend`. Compare eager and graph-replayed commits to
   `spec.greedy_host_loop` over the **same block verifier**: greedy block logits need not round
