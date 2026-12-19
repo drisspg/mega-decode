@@ -1,11 +1,10 @@
 """Independent Glimmer sequences in one launch per target layer, with DFlash-2 support."""
 
 from collections.abc import Iterator
-from functools import partial
 
 import torch
 
-from mega_decode.glimmer import chat, head_sm100, heads, modelopt, ref, serve
+from mega_decode.glimmer import chat, head_sm100, heads, modelopt, prefill, ref, serve
 from mega_decode.glimmer.commit_kv import CommitKV
 from mega_decode.glimmer.dflash import (
     DFlash,
@@ -126,8 +125,8 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
         commit = None
         if self.drafter is not None:
-            commit = partial(prefill_context, self.drafter.weights, self.drafter.cache.slot(index))
-        return chat.prefill(
+            commit = prefill.context(self.drafter.weights, self.drafter.cache.slot(index))
+        return prefill.prompt(
             self.weights,
             self.slots[index],
             ids,

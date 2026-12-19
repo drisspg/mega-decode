@@ -25,7 +25,7 @@ from huggingface_hub import constants
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 from mega_decode import runtime
-from mega_decode.glimmer import chat, dflash, modelopt, ref
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, ref
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
 from mega_decode.megakernel.device import current_device
@@ -51,13 +51,13 @@ class Arm:
     def feed(
         self, ids: list[int], start: int = 0, *, taps: list[torch.Tensor] | None = None
     ) -> torch.Tensor:
-        commit = self.draft.commit
+        commit = prefill.context(self.draft.weights, self.draft.cache)
 
         def observe(features: torch.Tensor, positions: torch.Tensor) -> None:
             taps.append(features)
             commit(features, positions)
 
-        logits = chat.prefill(
+        logits = prefill.prompt(
             self.weights,
             self.cache,
             ids,
@@ -115,7 +115,16 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         for layer in weights.layers
         for name, (field, _, _) in ref._projections(weights.config).items()
     }
+    linear = prefill.KERNELS.linear
+
+    def projection(x: torch.Tensor, w: modelopt.Projection) -> torch.Tensor:
+        if id(w) not in projections:  # The draft projections belong to dflash_context.
+            return linear(x, w)
+        with torch.profiler.record_function(f"prefill/{projections[id(w)]}"):
+            return linear(x, w)
+
     with ExitStack() as stack:
+        stack.enter_context(patch.object(prefill, "KERNELS", ref.Kernels(linear=projection)))
 
         def mark(module, name: str, phase: str | Callable) -> None:
             original = getattr(module, name)
@@ -127,7 +136,6 @@ def phases(weights: ref.Weights) -> Iterator[None]:
 
             stack.enter_context(patch.object(module, name, wrapped))
 
-        mark(ref, "linear", lambda x, w: projections.get(id(w), "logits"))
         mark(ref, "_forward", "rows_and_taps")
         mark(ref, "unpack_projection", "unpack")
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")
@@ -237,7 +245,7 @@ def main(
     arms, base_ids = load(capacity)
     ids = repeat(base_ids, capacity)
     output_data = provenance(
-        {"benchmark": Path(__file__), "chat": Path(chat.__file__)},
+        {"benchmark": Path(__file__), "prefill": Path(prefill.__file__)},
         {
             "rounds": rounds,
             "samples": samples,

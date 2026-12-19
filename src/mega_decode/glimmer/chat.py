@@ -1,7 +1,6 @@
 """Muse Glimmer BF16 or ModelOpt FP8/NVFP4 chat with batched prefill and optional DFlash speculation."""
 
 import json
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -187,34 +186,6 @@ def checkpoint_dir(
     )
 
 
-@torch.no_grad()
-def prefill(
-    weights: "ref.Weights",
-    cache: "ref.Cache",
-    ids: list[int],
-    start: int,
-    *,
-    chunk_size: int,
-    taps: tuple[int, ...],
-    commit: Callable[[torch.Tensor, torch.Tensor], None] | None,
-) -> torch.Tensor:
-    """Fill one history, committing every tapped row but returning only the final logits."""
-    from . import ref
-
-    if not ids or start < 0 or start + len(ids) > cache.max_len:
-        raise ValueError("expected a nonempty Glimmer prompt suffix within the cache")
-    tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
-    for chunk in tokens.split(chunk_size):
-        logits, features = ref.forward_tokens(
-            weights, cache, chunk, start, taps=taps, last_only=True
-        )
-        end = start + len(chunk)
-        if commit is not None:
-            commit(features, torch.arange(start, end, device=tokens.device))
-        start = end
-    return logits[0]
-
-
 class GlimmerChatModel:
     def __init__(self, checkpoint: Path, options: driver.ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
@@ -286,14 +257,17 @@ class GlimmerChatModel:
         return CHUNK
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        return prefill(
+        from . import prefill
+
+        draft = self.drafter
+        return prefill.prompt(
             self.weights,
             self.cache,
             ids,
             start,
             chunk_size=self.prefill_chunk,
             taps=self.target.taps,
-            commit=self.drafter.commit if self.drafter is not None else None,
+            commit=prefill.context(draft.weights, draft.cache) if draft is not None else None,
         )
 
     def warm_prefill(self) -> torch.Tensor:

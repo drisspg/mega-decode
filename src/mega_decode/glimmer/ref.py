@@ -561,6 +561,16 @@ def linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
     return weight.linear(x)
 
 
+@dataclass(frozen=True)
+class Kernels:
+    """Projections inside the target layers and the DFlash context encoder."""
+
+    linear: Callable[[torch.Tensor, modelopt.Projection], torch.Tensor] = linear
+
+
+REFERENCE = Kernels()
+
+
 @torch.no_grad()
 def forward_tokens(
     weights: Weights,
@@ -571,6 +581,7 @@ def forward_tokens(
     taps: tuple[int, ...] = (),
     last_only: bool = False,
     eager: bool = False,
+    kernels: Kernels = REFERENCE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Append or overwrite one nonempty chunk starting at absolute position ``start``.
 
@@ -583,7 +594,9 @@ def forward_tokens(
     if ids.ndim != 1 or not 0 <= start < end <= cache.max_len:
         raise ValueError(f"expected a nonempty token vector within cache length {cache.max_len}")
     rotary = _rotary(config, start, end, ids.device)
-    return _forward(weights, cache, ids, start, rotary, taps, last_only=last_only, eager=eager)
+    return _forward(
+        weights, cache, ids, start, rotary, taps, last_only=last_only, eager=eager, kernels=kernels
+    )
 
 
 class ReferenceTarget:
@@ -627,7 +640,9 @@ def _forward(
     *,
     last_only: bool = False,
     eager: bool = False,
+    kernels: Kernels = REFERENCE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    linear = kernels.linear
     config = weights.config
     x = rms_norm(modelopt.embedding(ids, weights.embed), config.rms_norm_eps)
     hidden = {}

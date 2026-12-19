@@ -668,13 +668,14 @@ def _write_kv(
     positions: torch.Tensor,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    kernels: ref.Kernels,
 ) -> None:
     layer = weights.layers[i]
     config = weights.config
     shape = (len(x), config.num_key_value_heads, config.head_dim)
-    k = _rms_norm(_linear(x, layer.k_proj).view(shape), layer.k_norm, config.rms_norm_eps)
+    k = _rms_norm(kernels.linear(x, layer.k_proj).view(shape), layer.k_norm, config.rms_norm_eps)
     cache.k[i].index_copy_(0, positions, ref.rotate(k, cos, sin))
-    cache.v[i].index_copy_(0, positions, _linear(x, layer.v_proj).view(shape))
+    cache.v[i].index_copy_(0, positions, kernels.linear(x, layer.v_proj).view(shape))
 
 
 @torch.no_grad()
@@ -683,15 +684,17 @@ def prefill_context(
     cache: ref.Cache,
     features: torch.Tensor,
     positions: torch.Tensor,
+    *,
+    kernels: ref.Kernels = ref.REFERENCE,
 ) -> None:
     """Commit a variable-length prompt chunk to one sequence's cache."""
     config = weights.config
     context = _rms_norm(
-        _linear(features.flatten(1), weights.fc), weights.hidden_norm, config.rms_norm_eps
+        kernels.linear(features.flatten(1), weights.fc), weights.hidden_norm, config.rms_norm_eps
     )
     cos, sin = _rotary_angles(positions, weights.inv_freq)
     for i in range(len(weights.layers)):
-        _write_kv(weights, cache, i, context, positions, cos, sin)
+        _write_kv(weights, cache, i, context, positions, cos, sin, kernels)
 
 
 @torch.no_grad()

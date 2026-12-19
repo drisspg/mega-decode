@@ -8,7 +8,7 @@ import pytest
 import torch
 from cuda.bindings import driver as cu
 
-from mega_decode.glimmer import chat, dflash, modelopt, serve
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, serve
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.dynamic import dynamic_kv
@@ -83,13 +83,13 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
         assert model.cache.kv_format == kv
         assert model.drafter.cache.k.shape[-2:] == (8, 128)
         views = list(serve.session_views(model.cache, model.drafter.cache, model.max_len))
-        fed, feed = [], chat.prefill
+        fed, feed = [], prefill.prompt
 
         def writable(t: torch.Tensor, position: int) -> bool:
             access = checked(cu.cuMemGetAccess(pool.prop.location, t[position].data_ptr()))
             return access == cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
 
-        def prefill(weights, cache, ids, start, **kwargs):
+        def check_writable(weights, cache, ids, start, **kwargs):
             end = start + len(ids)
             for view in views:
                 for layer in view:
@@ -99,6 +99,6 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
             fed.append(end)
             return feed(weights, cache, ids, start, **kwargs)
 
-        monkeypatch.setattr(chat, "prefill", prefill)
+        monkeypatch.setattr(prefill, "prompt", check_writable)
         model.warm_prefill()
     assert max(fed) == chat.CHUNK + 16

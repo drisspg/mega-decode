@@ -11,7 +11,7 @@ import torch
 from transformers import MuseGlimmerTextConfig
 
 from mega_decode import runtime
-from mega_decode.glimmer import chat, dflash, layer, modelopt, packing, ref, serve
+from mega_decode.glimmer import chat, dflash, layer, modelopt, packing, prefill, ref, serve
 from mega_decode.glimmer.batch import BatchDFlash, DecodeBatch, check_spec_width
 from mega_decode.glimmer.dflash import (
     DFlash,
@@ -105,7 +105,7 @@ def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_mo
         committed.index_copy_(0, positions, rows)
 
     def feed(suffix: list[int], start: int) -> torch.Tensor:
-        return chat.prefill(weights, slot, suffix, start, chunk_size=3, taps=taps, commit=commit)
+        return prefill.prompt(weights, slot, suffix, start, chunk_size=3, taps=taps, commit=commit)
 
     for suffix, start in (([], 0), ([1], -1), (ids, 1)):
         with pytest.raises(ValueError, match="nonempty Glimmer prompt suffix"):
@@ -162,6 +162,54 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
         slots = (cache.slot(index).session_views(end + 2) for index in range(2))
         for first, second in zip(*slots, strict=True):
             assert torch.equal(first.float(), second.float())  # as values: NaN equals nothing
+
+
+def test_only_prefill_dispatches_target_and_draft_projections(
+    tmp_path,
+    dflash2_models,  # noqa: F811
+    monkeypatch,
+):
+    target, config = dflash2_models
+    weights = ref.weights_from_state_dict(target.config.text_config, target.state_dict())
+    ids = [1, 2, 3]
+    draft = dflash.ReferenceDFlash(tmp_path, weights, 32, tokens=len(ids))
+    cache = ref.Cache.empty(weights.config, 32, device="cpu")
+    oracle = ref.ReferenceTarget(weights, cache, len(ids), draft.taps)
+    solo = chat.GlimmerChatModel.__new__(chat.GlimmerChatModel)
+    solo.weights, solo.cache, solo.target, solo.drafter = weights, cache, oracle, draft
+    batch = DecodeBatch.__new__(DecodeBatch)
+    batch.weights, batch.prefill_chunk, batch.taps = weights, chat.CHUNK, draft.taps
+    batch.slots = [ref.Cache.empty(weights.config, 32, device="cpu")]
+    batch.drafter = BatchDFlash.__new__(BatchDFlash)
+    batch.drafter.weights = draft.weights
+    batch.drafter.cache = ref.Cache.empty(config, 32, device="cpu", sequences=1)
+    batch.drafter.offsets = draft.offsets[: len(ids)]
+    batch.drafter.kv = None
+    seen = set()
+
+    def linear(x, weight):
+        seen.add(id(weight))
+        return ref.linear(x, weight)
+
+    monkeypatch.setattr(prefill, "KERNELS", ref.Kernels(linear=linear))
+    layer, context = weights.layers[0], draft.weights.layers[0]
+    required = {
+        id(w) for w in (layer.q, layer.down_proj, draft.weights.fc, context.k_proj, context.v_proj)
+    }
+    for feed in (lambda: solo.prefill(ids, 0), lambda: batch.prefill(0, ids)):
+        feed()
+        assert required <= seen
+        seen.clear()
+
+    tokens = torch.tensor(ids)
+    ref.forward_tokens(weights, cache, tokens, 0)
+    # The reference verifier normally runs FlashAttention, unavailable on CPU.
+    monkeypatch.setattr(ref, "varlen_attn", lambda q, *args, **kwargs: torch.zeros_like(q))
+    start = torch.tensor([0])
+    _, features = oracle(tokens, start)
+    draft.commit(features, torch.arange(len(ids)))
+    batch.drafter.commit(features, start)
+    assert not seen
 
 
 def test_batch_is_not_a_b200_verification_block(monkeypatch):
@@ -631,7 +679,7 @@ def test_paired_dflash_replay(tmp_path, monkeypatch, checkpoint, quantized_draft
 
     def feed(i: int, ids: list[int], start: int = 0) -> None:
         last = batch.prefill(i, ids, start)
-        expected = chat.prefill(
+        expected = prefill.prompt(
             weights,
             solo_targets[i].cache,
             ids,

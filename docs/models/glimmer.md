@@ -288,6 +288,8 @@ GB300, synthetic inputs at the checkpoint's shapes, CUDA-graph replay medians in
 
 ### Prefill replay and benchmark
 
+Solo chat and batch slots select target and DFlash context projections together in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py) (`KERNELS`); [`ref.py`](../../src/mega_decode/glimmer/ref.py) stays the oracle.
+
 Run from the repo root on one reserved 152-SM GB300, with the pinned targets and assistants in the Hugging Face cache:
 
 ```bash
