@@ -11,6 +11,9 @@ from mega_decode.glimmer import head_sm100, heads, modelopt, packing, ref, runne
 from mega_decode.glimmer.dflash import DFlash, DFlash2Config
 from mega_decode.glimmer.head_sm100 import VocabHead
 from mega_decode.megakernel.bench_support import capture
+from mega_decode.megakernel.constants import STRICT_CHECKS
+from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.spec import SpecStep, commit_prefix, greedy_prefix
 
 from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_ref import assert_bf16_accuracy
@@ -77,6 +80,65 @@ def test_winners_prefer_earlier_words_across_warps_and_ctas(ctas, start):
     partials[1, 0, 0] = (-9 << 16) | 0xFFFF
     partials[1, -1, 1] = (-8 << 16) | (0xFFFF - 1343)
     assert head_sm100._winners(partials).tolist() == [start + 127, 202_047]
+
+
+@pytest.mark.parametrize("ctas", [148, 152])
+@pytest.mark.usefixtures("requires_sm100_or_sm121")
+@torch.no_grad()
+def test_winners_accept_every_prefix_on_replay(ctas):
+    torch.manual_seed(0)
+    partials = torch.empty((16, ctas, 4), device="cuda", dtype=torch.int32)
+    arch = hardware(partials.device).gpu_arch
+    op = head_sm100.WinnerKernel.get_or_build(**STRICT_CHECKS)
+    kernel = head_sm100.compile_winners(op, arch)
+    drafts = partials.new_zeros(15, dtype=torch.long)
+    token, last = drafts.new_zeros(1), drafts.new_zeros(1)
+    pos = partials.new_zeros(1)
+    out = drafts.new_empty(17)
+    offsets = torch.arange(1, 17, device=drafts.device)
+    state = drafts, token, pos, out[:1], last
+    partials.zero_()
+    graph = capture(lambda: kernel(partials, out[1:], state), reps=1, device=partials.device)
+    for accepted in range(16):
+        # Signed keys, ties within and between strips, including the fifth
+        # warp-sized group of strips and the ragged last tile.
+        partials.random_(-32, 32).mul_(65536).add_(65535).sub_(torch.randint_like(partials, 1024))
+        partials[accepted].fill_(torch.iinfo(torch.int32).min)
+        partials[accepted, -2, 3] = (-1 << 16) | (65535 - 127)
+        partials[accepted, -1, 0] = (-1 << 16) | 65535
+        verified = head_sm100._winners(partials)
+        drafts.copy_(verified[:-1])
+        # A second mismatch distinguishes the first mismatch from the last.
+        drafts[accepted : accepted + 2] += 1
+        pos.fill_(2047 + accepted)
+        expected_token, expected_pos, expected_out = token.clone(), pos.clone(), out.clone()
+        count, _ = greedy_prefix(drafts, verified, offsets)
+        expected_last = count - 1
+        commit_prefix(verified, expected_last, expected_token, expected_pos, expected_out)
+        graph.graph.replay()
+        assert last.item() == expected_last.item() == accepted
+        assert torch.equal(out, expected_out)
+        assert torch.equal(token, expected_token)
+        assert torch.equal(pos, expected_pos)
+
+
+@pytest.mark.usefixtures("requires_sm100_or_sm121")
+@torch.no_grad()
+def test_dense_keys_preserve_softcap_ties_and_nans():
+    torch.manual_seed(0)
+    c = ref.MuseGlimmerTextConfig()
+    raw = torch.randn(16, c.vocab_size, device="cuda", dtype=torch.bfloat16)
+    raw[0].fill_(-0.0)
+    raw[0, -1] = 0
+    raw[1, -1] = torch.inf
+    raw[2, [32, 9000]] = torch.nan
+    raw[3, [127, 100_000]] = 1024
+    partials = raw.new_empty((16, head_sm100.B200_SMS, 4), dtype=torch.int32)
+    op = head_sm100.DenseKeys.get_or_build(**STRICT_CHECKS)
+    keys = head_sm100.greedy_keys(c, raw.device)
+    head_sm100.compile_dense_keys(op, hardware(raw.device).gpu_arch)(raw, keys, partials)
+    logits = ref.softcap(raw, c.output_multiplier, c.final_logit_softcapping)
+    assert torch.equal(head_sm100._winners(partials), logits.argmax(-1))
 
 
 def test_heads_embedding_supports_nvfp4_cpu(seed_cpu):
@@ -159,7 +221,12 @@ def test_nvfp4_heads_replay_logits_and_greedy_ids():
     x = torch.randn(16, h, device="cuda", dtype=torch.bfloat16)
 
     def project():
-        return target(x), draft(x[1:]), target(x, greedy=True), draft(x[1:], greedy=True)
+        return (
+            target(x),
+            draft(x[1:]),
+            head_sm100._winners(target.project(x, greedy=True)),
+            head_sm100._winners(draft.project(x[1:], greedy=True)[:15]),
+        )
 
     replay = capture(project, reps=1, device=x.device)
     raw, proposed, verified, drafts = replay.output
@@ -208,43 +275,82 @@ def test_nvfp4_heads_replay_logits_and_greedy_ids():
 
 
 @pytest.mark.usefixtures("seed_torch", "requires_b200", "release_cuda_memory")
+@pytest.mark.parametrize("precision", ["nvfp4", "bf16"])
 @torch.no_grad()
-def test_nvfp4_target_and_dflash_greedy_match_logits(tmp_path):
-    # Only the head needs the full vocabulary. Feed a short embedding table
-    # through the real fixed-width layer stacks, sharing one target layer.
+def test_target_and_dflash_greedy_match_logits(tmp_path, record_compiles, precision):
+    # Reuse the head as the full embedding so every proposed id is valid.
+    # The real fixed-width layer stacks share one target layer.
     c = ref.MuseGlimmerTextConfig(num_hidden_layers=2)
     assistant = DFlash2Config(
         intermediate_size=1024, num_hidden_layers=1, target_layer_ids=(0,), mask_token_id=16
     )
     save_dflash2_checkpoint(tmp_path, assistant)
     with torch.device("cuda"):
-        embed = torch.randn(17, c.hidden_size, dtype=torch.bfloat16)
         norm = torch.ones(c.hidden_size, dtype=torch.bfloat16)
         projections = {
-            field: embed.new_empty(packing.packed_shape(rows, cols)).normal_(std=0.01)
+            field: norm.new_empty(packing.packed_shape(rows, cols)).normal_(std=0.01)
             for field, rows, cols in ref._projections(c).values()
         }
         layer = ref.Layer(norm, norm, norm, norm, **projections)
         ids = torch.arange(16)
         pos = torch.zeros(1, dtype=torch.long)
-    weight = random_head(c)
-    weight.weight_scale_2.fill_(1)  # Saturate the target softcap, but not the draft.
-    weights = ref.Weights(c, embed, weight, (layer, layer), norm)
-    cache = ref.Cache.empty(c, 32, device=embed.device)
+    if precision == "nvfp4":
+        weight = random_head(c)
+        weight.weight_scale_2.fill_(1)  # Saturate the target softcap, but not the draft.
+    else:
+        weight = norm.new_empty(c.vocab_size, c.hidden_size).normal_(std=0.01)
+    weights = ref.Weights(c, weight, weight, (layer, layer), norm)
+    cache = ref.Cache.empty(c, 32, device=ids.device)
     draft = DFlash(tmp_path, weights, 32, 16)
     # Without a selector projection, the greedy walk picks each unary argmax.
     draft.weights.candidate_selector.hidden_projection.zero_()
     target = runner.Target(weights, cache, 16, draft.taps)
-    assert target.vocab is not None and draft.vocab is not None
     logits, features = target(ids, pos)
-    verified, taps = target(ids, pos, greedy=True)
     assert torch.isfinite(logits).all()
-    assert torch.equal(verified, logits.argmax(-1))
-    assert torch.equal(taps, features)
     proposed = draft.propose(ids[:1], pos)
     scores = draft.logits(ids[:1], pos)
     assert torch.isfinite(scores).all()
-    assert torch.equal(proposed, scores.argmax(-1))
+    if precision == "nvfp4":
+        assert target.vocab is not None and draft.vocab is not None
+        x, taps = target.hidden(ids, pos)
+        verified = head_sm100._winners(target.vocab.project(x, greedy=True))
+        assert torch.equal(verified, logits.argmax(-1))
+        assert torch.equal(taps, features)
+        assert torch.equal(proposed, scores.argmax(-1))
+    else:
+        # The BF16 drafter uses topk, whose tie order is unspecified.
+        assert torch.equal(scores.gather(1, proposed[:, None]).flatten(), scores.amax(-1))
+
+    # Position zero is already populated. Replaying from the same anchor
+    # overwrites every speculative row, including the rejected suffix.
+    oracle, step = SpecStep(target, draft), runner.GlimmerStep(target, draft)
+    anchor, token = ids.new_zeros(1), ids.new_zeros(1)
+    position = ids.new_zeros(1, dtype=torch.int32)
+    out = ids.new_empty(17)
+    with pytest.raises(AssertionError, match="int32 position"):
+        step(token, pos, out)
+
+    def run(call):
+        token.copy_(anchor)
+        position.zero_()
+        call(token, position, out)
+
+    listed = set(target.kernels() + draft.kernels())
+    calls = record_compiles(head_sm100)
+    replay = capture(lambda: run(step), reps=1, device=ids.device)
+    assert calls <= listed
+    launched = {op.get_name() for _, op, _ in calls}
+    assert "glimmer_winners_accept" in launched
+    assert ("glimmer_dense_keys" in launched) == (precision == "bf16")
+    for word in (3, c.vocab_size - 1):
+        anchor.fill_(word)
+        run(oracle)
+        state = token, position, out, draft.cache.k[:, 1:17], draft.cache.v[:, 1:17]
+        expected = [t.clone() for t in state]
+        out.fill_(-1)
+        replay.graph.replay()
+        for actual, reference in zip(state, expected, strict=True):
+            assert torch.equal(actual, reference)
 
 
 @pytest.mark.usefixtures("requires_two_gpus")

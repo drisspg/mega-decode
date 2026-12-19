@@ -221,7 +221,7 @@ class GlimmerChatModel:
 
         from . import ref
         from .layer import b200_block
-        from .runner import Target
+        from .runner import GlimmerStep, Target
 
         package, kv = check_checkpoint(checkpoint, options)
         assistant = checkpoint / "assistant"
@@ -260,8 +260,7 @@ class GlimmerChatModel:
                 target,
                 self.drafter,
                 max_replay_steps=1,
-                compile_accept=target.fast_head,
-                greedy_target=partial(target, greedy=True) if target.vocab is not None else None,
+                step_type=GlimmerStep,
                 kernel_sources=(target.kernels, self.drafter.kernels),
             )
         else:

@@ -10,6 +10,7 @@ selector instead needs only the best 16 raw scores in each CTA's strip.
 """
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import cutlass
 import cutlass.utils.blackwell_helpers as sm100
@@ -433,11 +434,144 @@ def greedy_keys(config: ref.MuseGlimmerTextConfig | None, device: torch.device) 
 
 
 def _winners(partials: torch.Tensor) -> torch.Tensor:
-    # Max over four warps of each CTA, then first CTA with the maximum score.
+    """PyTorch oracle: take each CTA's best word, then the first CTA with the best score."""
     keys = partials.amax(-1)
     tiles = (keys >> 16).argmax(-1, keepdim=True)
     offsets = ~keys.gather(1, tiles) & 0xFFFF
     return (tiles * TILES // keys.shape[-1] * M + offsets).flatten()
+
+
+class WinnerKernel(WarpSpecialized):
+    """One warp per token merges the head's strips. The first warp then commits
+    the longest matching prefix and its bonus in the same CTA.
+    """
+
+    def __init__(self):
+        self.smem_plan = SmemPlan()
+        self.smem_plan.buffer("Verified", Int32)
+        self.sync = NamedBarrier(threads=T * 32)
+
+    def get_name(self) -> str:
+        return "glimmer_winners_accept"
+
+    @role(warps=range(T))
+    @cute.jit
+    def merge(self, p, *, me: Local):
+        partials, ids, state = p.tensors
+        row, lane = me.warp, me.lane
+        ctas = partials.shape[1]
+        best, offset = Int32(-2147483648), Int32(0)
+        for cta in cutlass.range(lane, ctas, 32, unroll=5):
+            keys = load_frag(partials[row, cta, None], 0, 4)
+            key = cutlass.max(cutlass.max(keys[0], keys[1]), cutlass.max(keys[2], keys[3]))
+            # The local offset breaks ties *within* a strip. Between strips
+            # the earliest CTA wins, even if its local offset is larger.
+            candidate = (key & -65536) | (65535 - cta)
+            offset = cutlass.select_(candidate > best, ~key & 65535, offset)
+            best = cutlass.max(best, candidate)
+        winner = cute.arch.warp_redux_sync(best, "max")
+        word = (~winner & 65535) * TILES // ctas * M + offset
+        verified = self.buffer("Verified")
+        if best == winner:
+            ids[row] = Int64(word)
+            verified[row] = word
+        self.sync.sync()
+        if row == 0:
+            drafts, token, pos, count, last = state
+            mismatch = Int32(T - 1)
+            if lane < T - 1:
+                mismatch = cutlass.select_(drafts[lane] != verified[lane], lane, mismatch)
+            accepted = cute.arch.warp_redux_sync(mismatch, "min")
+            if lane == 0:
+                last[0] = Int64(accepted)
+                count[0] = Int64(accepted + 1)
+                token[0] = Int64(verified[accepted])
+                pos[0] += accepted + 1
+
+    @cute.kernel
+    def kernel(self, args):
+        self.begin_roles(layouts={"Verified": cute.make_layout(T)})
+        self.run_roles(SimpleNamespace(tensors=args))
+
+    @cute.jit
+    def __call__(self, partials, ids, state, stream: cuda.CUstream):
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel((partials, ids, state)).launch(
+            **self.launch_config(grid=(1, 1, 1)), stream=stream
+        )
+
+
+@jit_cache
+def compile_winners(op: WinnerKernel, gpu_arch: str):
+    tensor = make_fake_compact_tensor
+    scalar = tensor(Int64, (1,), assumed_align=8)
+    return compile_tvm_ffi(
+        op,
+        tensor(Int32, (T, cute.sym_int(), 4)),
+        tensor(Int64, (T,), assumed_align=8),
+        (
+            tensor(Int64, (T - 1,), assumed_align=8),
+            scalar,
+            tensor(Int32, (1,), assumed_align=4),
+            scalar,
+            scalar,
+        ),
+        gpu_arch=gpu_arch,
+    )
+
+
+class DenseKeys(WarpSpecialized):
+    """Map the BF16 projection to the same softcapped partials as the NVFP4 head.
+
+    The lookup preserves all four BF16 rounding points without materializing the
+    full FP32 softcapped logits or running a separate vocabulary argmax.
+    """
+
+    def __init__(self):
+        pass
+
+    def get_name(self) -> str:
+        return "glimmer_dense_keys"
+
+    @role(warps=range(4))
+    @cute.jit
+    def reduce(self, p, *, me: Local):
+        raw, keys, partials = p.tensors
+        cta, row, _ = cute.arch.block_idx()
+        start = cta * TILES // B200_SMS * M
+        end = cutlass.min((cta + 1) * TILES // B200_SMS * M, Int32(VOCAB))
+        bits = cute.recast_tensor(raw[row, None], Uint16)
+        best = Int32(-2147483648)
+        for i in cutlass.range_constexpr((TILES + B200_SMS - 1) // B200_SMS):
+            offset = i * M + me.tid
+            if start + offset < end:
+                best = cutlass.max(best, keys[Int32(bits[start + offset])] - offset)
+        winner = cute.arch.warp_redux_sync(best, "max")
+        if me.lane == 0:
+            partials[row, cta, me.warp] = winner
+
+    @cute.kernel
+    def kernel(self, args):
+        self.begin_roles()
+        self.run_roles(SimpleNamespace(tensors=args))
+
+    @cute.jit
+    def __call__(self, raw, keys, partials, stream: cuda.CUstream):
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel((raw, keys, partials)).launch(
+            **self.launch_config(grid=(B200_SMS, T, 1)), stream=stream
+        )
+
+
+@jit_cache
+def compile_dense_keys(op: DenseKeys, gpu_arch: str):
+    return compile_tvm_ffi(
+        op,
+        make_fake_compact_tensor(BFloat16, (T, VOCAB)),
+        make_fake_compact_tensor(Int32, (65536,)),
+        make_fake_compact_tensor(Int32, (T, B200_SMS, 4)),
+        gpu_arch=gpu_arch,
+    )
 
 
 class VocabHead:
@@ -465,7 +599,6 @@ class VocabHead:
             head.weight_scale_2.view(1),
         )
         self.keys = greedy_keys(config, device)
-        self.reduce = torch.compile(_winners, fullgraph=True)
 
     def kernels(self) -> list[tuple]:
         return [(compile_head, op, self.arch) for op in (*self.ops, *self.topk_ops)]
@@ -491,7 +624,8 @@ class VocabHead:
         shape = (*x.shape[:-1], op.ctas, TOP_K)
         return out[0].view(shape), out[1].view(shape)
 
-    def __call__(self, x: torch.Tensor, *, greedy: bool = False) -> torch.Tensor:
+    def project(self, x: torch.Tensor, *, greedy: bool) -> torch.Tensor:
+        """Return 16 rows of per-warp argmax keys or dense BF16 logits."""
         assert x.shape in ((T, H), (T - 1, H)) and x.dtype == torch.bfloat16 and x.is_contiguous()
         assert x.device == self.device and x.data_ptr() % 16 == 0
         out = (
@@ -500,4 +634,47 @@ class VocabHead:
             else x.new_empty((T, VOCAB))
         )
         compile_head(self.ops[greedy], self.arch)(x, *self.weights, self.keys, out)
-        return (self.reduce(out) if greedy else out)[: len(x)]
+        return out
+
+    def __call__(self, x: torch.Tensor) -> torch.Tensor:
+        return self.project(x, greedy=False)[: len(x)]
+
+
+class GreedyHead:
+    """Project the target block and advance the speculative stream on device."""
+
+    def __init__(self, weights: ref.Weights, vocab: VocabHead | None):
+        self.head = weights.lm_head
+        self.vocab = vocab
+        device = weights.embed.device
+        self.arch = hardware(device).gpu_arch
+        self.winners = WinnerKernel.get_or_build(**STRICT_CHECKS)
+        self.offsets = torch.arange(1, T + 1, device=device)
+        if vocab is None:
+            self.dense = DenseKeys.get_or_build(**STRICT_CHECKS)
+            self.keys = greedy_keys(weights.config, device)
+
+    def kernels(self) -> list[tuple]:
+        calls = [(compile_winners, self.winners, self.arch)]
+        if self.vocab is None:
+            calls.append((compile_dense_keys, self.dense, self.arch))
+        return calls
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        drafts: torch.Tensor,
+        token: torch.Tensor,
+        pos: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.vocab is not None:
+            partials = self.vocab.project(x, greedy=True)
+        else:
+            raw = ref.linear(x, self.head)
+            partials = raw.new_empty((T, B200_SMS, 4), dtype=torch.int32)
+            compile_dense_keys(self.dense, self.arch)(raw, self.keys, partials)
+        last = token.new_empty(1)
+        state = drafts, token, pos, out[:1], last
+        compile_winners(self.winners, self.arch)(partials, out[1:], state)
+        return last

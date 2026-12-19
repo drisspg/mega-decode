@@ -54,7 +54,7 @@ from rich.text import Text
 
 from .device import capture_graph
 from .sampling import GREEDY, Sampling, sample_logits
-from .spec import DraftModel, GreedyTarget, SpecStep, TargetBlock
+from .spec import DraftModel, SpecStep, TargetBlock
 
 SYNC_EVERY = 8  # Target readback interval; a wider verify block runs once per replay.
 
@@ -119,7 +119,7 @@ class SpecBackend:
         *,
         max_replay_steps: int = SYNC_EVERY,
         compile_accept: bool = False,
-        greedy_target: GreedyTarget | None = None,
+        step_type: type[SpecStep] | None = None,
         kernel_sources: tuple[Callable[[], list[tuple]], ...] = (),
         **backend_kwargs,
     ):
@@ -127,9 +127,7 @@ class SpecBackend:
         self.target, self.drafter = target, drafter
         self.tokens_per_step = target.tokens
         self.max_replay_steps = max_replay_steps
-        self.decode = SpecStep(
-            target, drafter, compile_accept=compile_accept, greedy_target=greedy_target
-        )
+        self.decode = (step_type or SpecStep)(target, drafter, compile_accept=compile_accept)
         self._kernel_sources = kernel_sources
 
     def prefill_kernels(self) -> list[tuple]:

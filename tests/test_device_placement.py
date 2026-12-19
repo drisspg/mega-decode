@@ -369,7 +369,7 @@ def compiler(monkeypatch):
 def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
     gpus_apart, sms, compiler, monkeypatch
 ):
-    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+    monkeypatch.setattr(torch, "compile", lambda *a, **kw: pytest.fail("unexpected torch.compile"))
     c = glimmer_ref.MuseGlimmerTextConfig()
     with torch.device(GPU0):
         weight = modelopt.NVFP4(
@@ -380,11 +380,14 @@ def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
         x = torch.empty(16, c.hidden_size, dtype=torch.bfloat16)
     with on_gpu1():
         head = head_sm100.VocabHead(weight, c)
-        assert compiler(head.kernels()) == [("HeadKernel", "sm_100a")] * 2
-        logits, ids = head(x), head(x, greedy=True)
+        assert compiler(head.kernels()) == [
+            ("HeadKernel", "sm_100a"),
+            ("HeadKernel", "sm_100a"),
+        ]
+        logits, partials = head(x), head.project(x, greedy=True)
     assert head.ctas == sms and set(gpus_apart) == {GPU0}
     assert misplaced(head) == {}
-    assert logits.device == ids.device == GPU0
+    assert logits.device == partials.device == GPU0
 
 
 def glimmer_target_layer(packed: bool = True):

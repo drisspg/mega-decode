@@ -5,8 +5,11 @@ Linear caches let a rejected suffix be overwritten from the next anchor. The lay
 
 import torch
 
+from mega_decode.megakernel.sampling import GREEDY, Sampling
+from mega_decode.megakernel.spec import SpecStep
+
 from . import heads, modelopt, ref
-from .head_sm100 import VocabHead
+from .head_sm100 import GreedyHead, VocabHead
 from .layer import Layers
 from .modelopt import NVFP4
 
@@ -29,28 +32,60 @@ class Target:
             else None
         )
 
+        self.greedy = GreedyHead(weights, self.vocab) if self.fast_head else None
+
     def kernels(self) -> list[tuple]:
-        return self.layers.kernels() + (self.vocab.kernels() if self.vocab is not None else [])
+        calls = self.layers.kernels()
+        for stage in (self.vocab, self.greedy):
+            if stage is not None:
+                calls += stage.kernels()
+        return calls
 
     def step(self, token: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         logits, _ = self(token, pos)
         return logits[0]
 
     @torch.no_grad()
-    def __call__(
-        self, ids: torch.Tensor, pos: torch.Tensor, *, greedy: bool = False
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert not greedy or self.vocab is not None
+    def hidden(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         w = self.weights
         eps = w.config.rms_norm_eps
         if self.fast_head:
-            embedding, rms_norm, softcap = heads.embedding, heads.rms_norm, heads.softcap
+            embedding, rms_norm = heads.embedding, heads.rms_norm
         else:
-            embedding, rms_norm, softcap = modelopt.embedding, ref.rms_norm, ref.softcap
+            embedding, rms_norm = modelopt.embedding, ref.rms_norm
         x = rms_norm(embedding(ids, w.embed), eps)
         features = self.layers(x, pos.long())
-        x = rms_norm(x, eps, w.norm)
-        if greedy:
-            return self.vocab(x, greedy=True), features
+        return rms_norm(x, eps, w.norm), features
+
+    @torch.no_grad()
+    def __call__(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        w = self.weights
+        x, features = self.hidden(ids, pos)
         raw = self.vocab(x) if self.vocab is not None else ref.linear(x, w.lm_head)
+        softcap = heads.softcap if self.fast_head else ref.softcap
         return softcap(raw, w.config.output_multiplier, w.config.final_logit_softcapping), features
+
+
+class GlimmerStep(SpecStep):
+    """Full-width greedy verification merges the head's keys directly into the chat state."""
+
+    target: Target
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        token: torch.Tensor,
+        pos: torch.Tensor,
+        out: torch.Tensor,
+        sampling: Sampling = GREEDY,
+    ) -> None:
+        assert pos.dtype == torch.int32, "GlimmerStep requires an int32 position"
+        head = self.target.greedy
+        if head is None or sampling.temperature > 0:
+            return super().__call__(token, pos, out, sampling)
+        positions = pos.reshape(1) + head.offsets
+        drafts = self.drafter.propose(token, positions[:1])
+        ids = torch.cat([token.reshape(1), drafts])
+        x, features = self.target.hidden(ids, positions[:1])
+        last = head(x, drafts, token, pos, out)
+        self.drafter.commit(features, positions, last=last)

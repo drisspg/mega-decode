@@ -11,7 +11,7 @@ from mega_decode.glimmer.draft_selector import SelectorKernel
 from mega_decode.glimmer.draft_sm100 import ContextKernel, DraftKernel
 from mega_decode.glimmer.draft_sm100_quant import W4DraftKernel
 from mega_decode.glimmer.draft_sm100_tmem import BatchDraftKernel
-from mega_decode.glimmer.head_sm100 import HeadKernel
+from mega_decode.glimmer.head_sm100 import DenseKeys, HeadKernel, WinnerKernel
 from mega_decode.glimmer.mlp import Projection
 from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget
@@ -79,6 +79,8 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         layer.LayerKernel,
         TargetKernel,
         HeadKernel,
+        DenseKeys,
+        WinnerKernel,
         CommitKVKernel,
         Projection,
         ContextKernel,
@@ -188,6 +190,8 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         assert {op.groups for op in contexts if op.factor == factor} == set(range(1, widest + 1))
     assert any(isinstance(op, ContextKernel) for op in ops) == sm100
     assert {op.sampling for op in ops if isinstance(op, SelectorKernel)} == {False, True}
+    assert any(isinstance(op, WinnerKernel) for op in ops)
+    assert any(isinstance(op, DenseKeys) for op in ops)
     # Logits and argmax for the target; for the draft, top-16 lists of 15, 30 and, in two
     # waves of CTAs, 60 rows. Each for the grids of a B200 and a GB300.
     assert {

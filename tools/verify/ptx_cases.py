@@ -17,7 +17,7 @@ from attn_gym.warpdrive.cache import canonical_key
 from attn_gym.warpdrive.scheduling import WorkStream
 
 from mega_decode.glimmer import chat as glimmer_chat
-from mega_decode.glimmer import dflash, layer, modelopt, packing, runner
+from mega_decode.glimmer import dflash, head_sm100, layer, modelopt, packing, runner
 from mega_decode.glimmer import ref as glimmer_ref
 from mega_decode.glimmer.head_sm100 import VocabHead
 from mega_decode.inkling import chat as inkling_chat
@@ -267,6 +267,10 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 c, bf16(v, h), head, (block,) * c.num_hidden_layers, norm
             )
             if tokens == 1:
+                # The reductions also assemble on GB10. Older --revision trees used Inductor.
+                if hasattr(head_sm100, "GreedyHead"):
+                    dense = replace(weights, lm_head=weights.embed)
+                    yield from head_sm100.GreedyHead(dense, None).kernels()
                 calls = runner.Target(weights, cache).kernels()
                 yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)

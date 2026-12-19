@@ -216,21 +216,15 @@ def accept_drafts(
     out: torch.Tensor,
     offsets: torch.Tensor,
     *,
-    logits: torch.Tensor | None = None,
+    logits: torch.Tensor,
     split: bool = False,
-    verified: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Accept from target logits or directly from a fused verifier's vector of token IDs."""
-    if verified is None:
-        assert logits is not None
-        verified = split_argmax(logits) if split else logits.argmax(-1)
+    """Accept the longest prefix matching the target's greedy predictions."""
+    verified = split_argmax(logits) if split else logits.argmax(-1)
     count, _ = greedy_prefix(drafts, verified, offsets)
     last = count - 1
     commit_prefix(verified, last, token, pos, out)
     return last
-
-
-GreedyTarget = Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
 
 
 class SpecStep:
@@ -243,9 +237,7 @@ class SpecStep:
     ``TargetBlock`` names none, and later steps reuse them, so it refuses stream capture there:
     run it eagerly before capturing one, as ``capture_graph``'s warm-up does.
     ``compile_accept=True`` compiles greedy acceptance with a chunked vocabulary argmax.
-    An optional ``greedy_target`` implements the same block forward but returns the int64
-    argmax IDs in place of the logits. Positive temperatures always use ``target`` and
-    require a sampling drafter for rejection sampling."""
+    Positive temperatures require a sampling drafter for rejection sampling."""
 
     def __init__(
         self,
@@ -253,7 +245,6 @@ class SpecStep:
         drafter: DraftModel,
         *,
         compile_accept: bool = False,
-        greedy_target: GreedyTarget | None = None,
     ):
         if target.tokens < 2 or drafter.num_drafts != target.tokens - 1:
             raise ValueError(
@@ -261,7 +252,6 @@ class SpecStep:
                 f"drafts, got {drafter.num_drafts}"
             )
         self.target, self.drafter = target, drafter
-        self.greedy_target = greedy_target
         self.tokens_per_step = target.tokens
         self.offsets: torch.Tensor | None = None
         self.split = compile_accept
@@ -289,15 +279,11 @@ class SpecStep:
         else:
             drafts = self.drafter.propose(token, anchor_pos)
         ids = torch.cat([token.reshape(1), drafts])
+        logits, features = self.target(ids, anchor_pos)
         if sampling.temperature > 0:
-            logits, features = self.target(ids, anchor_pos)
             accept = sampling_region(accept_sampled, logits, sampling)
             accepted = accept(logits, drafts, q, token, pos, out, sampling)
-        elif self.greedy_target is not None:
-            verified, features = self.greedy_target(ids, anchor_pos)
-            accepted = self.accept(drafts, token, pos, out, offsets, verified=verified)
         else:
-            logits, features = self.target(ids, anchor_pos)
             accepted = self.accept(
                 drafts, token, pos, out, offsets, logits=logits, split=self.split
             )
