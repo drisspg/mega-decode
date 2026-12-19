@@ -22,19 +22,21 @@ from mega_decode.megakernel.paging import (
 )
 
 
-def host_pool(k: torch.Tensor, monkeypatch) -> DynamicPool:
+def host_pool(k: torch.Tensor, monkeypatch, *planes: torch.Tensor) -> DynamicPool:
     """Real noncontiguous slots and prefix selection, without a CUDA context."""
     pool = DynamicPool.__new__(DynamicPool)
     pool.device = k.device
     pool.size = 64
     pool.zero = Page.__new__(Page)
-    region = Region.__new__(Region)
-    region.base = k.data_ptr()
-    region.bind(k, k.ndim - 2)
-    region.pages = dict.fromkeys(
-        region.prefix(k.size(-2), pool.size, range(region.rows)), pool.zero
-    )
-    pool.regions = {region.base: region}
+    pool.regions = {}
+    for plane in (k, *planes):
+        region = Region.__new__(Region)
+        region.base = plane.data_ptr()
+        region.bind(plane, plane.ndim - 2)
+        region.pages = dict.fromkeys(
+            region.prefix(plane.size(-2), pool.size, range(region.rows)), pool.zero
+        )
+        pool.regions[region.base] = region
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
     stream = SimpleNamespace(synchronize=lambda: None)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda _: stream)
@@ -46,6 +48,34 @@ def test_scale_plane_pages_only_as_its_own_dtype(monkeypatch):
     pool = host_pool(scales, monkeypatch)
     assert pool.page_bytes(scales) == scales.nbytes
     assert pool.page_bytes(scales.view(torch.uint8)) is None
+
+
+def test_unshareable_checkpoint_evicts_nothing_and_keeps_pages_writable(monkeypatch):
+    """NVFP4 K codes fill whole pages at a prefix where their scales fill part of one: a shared
+    checkpoint of both is skipped before it evicts a history or publishes the codes' pages."""
+    codes = torch.empty((1, 2, 32, 16), dtype=torch.uint8)
+    scales = torch.empty((1, 2, 32, 2), dtype=torch.uint8)
+    pool = host_pool(codes, monkeypatch, scales)
+    for region in pool.regions.values():
+        region.pages = {addr: Page.__new__(Page) for addr in region.pages}
+    pool.readonly = WeakSet([pool.zero])
+    pool.read = None
+    published = []
+    monkeypatch.setattr(
+        cu, "cuMemSetAccess", lambda *args: published.append(args) or (cu.CUresult.CUDA_SUCCESS,)
+    )
+    token = current_pool.set(pool)
+    try:
+        histories = Histories(torch.device("cpu"), capacity=1)
+    finally:
+        current_pool.reset(token)
+    histories.park([7], [torch.zeros(4)])
+    n = 8
+    views = [codes[:, :, :n], scales[:, :, :n]]
+    histories.park([1] * n, views, shared=True)
+    assert [h.ids for h in histories.saved] == [[7]]
+    assert not published and set(pool.readonly) == {pool.zero}
+    assert pool.share(views[1]) is None and pool.share(views[0]) is not None
 
 
 def test_growth_oom_does_not_change_any_slot(monkeypatch):

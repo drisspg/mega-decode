@@ -190,8 +190,7 @@ class DynamicPool(PagePool):
             self._remap(dict.fromkeys(addresses, self.zero), {})
         return DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
 
-    def share(self, view: torch.Tensor) -> DetachedPages | None:
-        """Publish a complete-page prefix. All owners must extend it, never rewind into it."""
+    def _shareable(self, view: torch.Tensor) -> tuple[Region, list[int], list[Page]] | None:
         selection = self._selection(view)
         if selection is None:
             return None
@@ -202,6 +201,18 @@ class DynamicPool(PagePool):
         pages = [region.pages[addr] for addr in addresses]
         if self.zero in pages:
             return None
+        return region, addresses, pages
+
+    def can_share(self, view: torch.Tensor) -> bool:
+        """Whether ``share`` publishes this view: a mapped complete-page prefix of a row."""
+        return self._shareable(view) is not None
+
+    def share(self, view: torch.Tensor) -> DetachedPages | None:
+        """Publish a complete-page prefix. All owners must extend it, never rewind into it."""
+        selection = self._shareable(view)
+        if selection is None:
+            return None
+        region, addresses, pages = selection
         with torch.cuda.device(self.device), self._mapping():
             for addr, page in zip(addresses, pages, strict=True):
                 if page not in self.readonly:

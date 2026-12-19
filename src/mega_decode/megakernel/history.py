@@ -85,6 +85,9 @@ class Histories:
                 i for i, t in enumerate(live) if t.untyped_storage().data_ptr() in pool.regions
             ]
             paged = pooled[:2]
+            # Decide before evicting or making any page read-only.
+            if not all(self.dynamic.can_share(live[i]) for i in paged):
+                return
         cost = sum(((i in paged) and pool.page_bytes(t)) or t.nbytes for i, t in enumerate(live))
         # A solo swap needs both snapshots until the old state is parked.
         available = self.budget - restoring
@@ -102,8 +105,6 @@ class Histories:
                 pages = None
                 if i in paged:
                     pages = self.dynamic.share(view) if shared else pool.detach(view)
-                    if pages is None and shared:
-                        return
                 state.append(pages if pages is not None else view.clone())
         except torch.OutOfMemoryError:
             # The outgoing slot is dead. Never advertise a partially saved history.
