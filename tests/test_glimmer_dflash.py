@@ -481,11 +481,14 @@ def test_unsupported_assistant(tmp_path, dflash2_models, change, reason):
 
 def test_assistant_loads_on_the_targets_device_not_the_default(tmp_path, dflash2_models):
     """Default device is meta; the drafter's weights and buffers must follow the target weights."""
+    from .test_device_placement import held_tensors  # It imports this module's importers.
+
     target, _ = dflash2_models
     weights = ref.weights_from_state_dict(target.config.text_config, target.state_dict())
     with torch.device("meta"):
         draft = ReferenceDFlash(tmp_path, weights, 64, 2)
-    assert {t.device for t in draft.weights.tensors()} == {weights.embed.device}
+    held = held_tensors(draft.weights).values()
+    assert {t.device for t in held} == {weights.embed.device}
     buffers = draft.offsets, draft.masks, draft.cache.k, draft.slot_bases
     assert {t.device for t in buffers} == {weights.embed.device}
     elsewhere = replace(
@@ -493,7 +496,8 @@ def test_assistant_loads_on_the_targets_device_not_the_default(tmp_path, dflash2
     )
     draft = ReferenceDFlash(tmp_path, elsewhere, 64, 2)
     buffers = draft.offsets, draft.masks, draft.cache.k, draft.slot_bases
-    assert {t.device for t in (*draft.weights.tensors(), *buffers)} == {torch.device("meta")}
+    held = (*held_tensors(draft.weights).values(), *buffers)
+    assert {t.device for t in held} == {torch.device("meta")}
 
 
 def test_assistant_names_the_targets_gpu_with_its_index(tmp_path, dflash2_models, cuda_on_cpu):

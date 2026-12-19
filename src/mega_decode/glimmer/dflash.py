@@ -47,9 +47,7 @@ _linear = ref.linear  # BF16 or ModelOpt, on any device
 def _rotary_angles(
     positions: torch.Tensor, inv_freq: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    phase = positions.float()[:, None] * inv_freq
-    phase = torch.cat((phase, phase), dim=-1)[:, None]
-    return phase.cos().bfloat16(), phase.sin().bfloat16()
+    return ref._angles(positions.float(), inv_freq)
 
 
 def _is_nvfp4_assistant(metadata: dict[str, Any]) -> bool:
@@ -393,54 +391,6 @@ class DFlash2Weights:
     layers: tuple[DFlash2Layer, ...]
     candidate_selector: CandidateSelector
     inv_freq: torch.Tensor
-
-    def tensors(self) -> tuple[torch.Tensor, ...]:
-        """Every underlying tensor held by these weights, for device placement checks."""
-        out: list[torch.Tensor] = []
-
-        def add(obj: modelopt.Projection) -> None:
-            if isinstance(obj, NVFP4):
-                out.extend((obj.weight, obj.weight_scale, obj.weight_scale_2))
-                if obj.input_scale is not None:
-                    out.append(obj.input_scale)
-            else:
-                out.append(obj)
-
-        add(self.fc)
-        out.extend(
-            (
-                self.hidden_norm,
-                self.norm,
-                self.inv_freq,
-                self.candidate_selector.hidden_projection,
-                self.candidate_selector.predecessor_codebook,
-                self.candidate_selector.successor_codebook,
-            )
-        )
-        for layer in self.layers:
-            out.extend(
-                (
-                    layer.input_layernorm,
-                    layer.post_attention_layernorm,
-                    layer.q_norm,
-                    layer.k_norm,
-                    layer.attention_conv.base_kernel,
-                    layer.attention_conv.kernel_projection,
-                    layer.mlp_conv.base_kernel,
-                    layer.mlp_conv.kernel_projection,
-                )
-            )
-            for proj in (
-                layer.q_proj,
-                layer.k_proj,
-                layer.v_proj,
-                layer.o_proj,
-                layer.gate_proj,
-                layer.up_proj,
-                layer.down_proj,
-            ):
-                add(proj)
-        return tuple(out)
 
 
 def dflash2_weights_from_state_dict(
