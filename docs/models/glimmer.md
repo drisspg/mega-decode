@@ -295,7 +295,7 @@ gpu-run auto -- uv run --locked python -m examples.replay_glimmer_prefill
 gpu-run auto -- uv run --locked python -m examples.bench_glimmer_prefill prefill.json
 ```
 
-The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes at `130089b` of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Each of twelve prompt splits has its own hashes: this checks for changes **at the same split**, not that all splits round alike. Replay checks the recorded revisions and library versions and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
+The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes at `ab6376c` of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Each of thirteen prompt splits has its own hashes: this checks for changes **at the same split**, not that all splits round alike. Replay checks the recorded revisions and library versions and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
 
 The benchmark repeats or truncates the first `tools.verify real` prompt at low reasoning effort. Both commands exercise both weight formats with both target cache formats. BF16 weights with NVFP4 KV are a cost control only, **not** a supported serving combination.
 

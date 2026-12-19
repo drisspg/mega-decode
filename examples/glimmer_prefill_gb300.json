@@ -18,7 +18,7 @@
     "nvidia-cublas": "13.4.3.11",
     "nvidia-cudnn-cu13": "9.28.1.4"
   },
-  "commit": "130089b6c69c9668c6fdcecc4847fe0beb341160",
+  "commit": "ab6376cd67f3871b8f373f67f1de9c7d9d43bfc4",
   "prompt_ids": [
     200000,
     200022,
@@ -2045,6 +2045,14 @@
         "draft/plane0": "a56203daa597220caed262eee8b30019fd84863667db0b101a9d0dd52ea81706",
         "draft/plane1": "feaa0ab37519d0c38a5d20df2d063ce758408fca91d7a4b4ac3fd36881363cd9"
       },
+      "1217": {
+        "logits": "7573924fd94f43685f9d2d3f46d2572ab60a2c200f99a08867bbf787ed7a8e86",
+        "taps": "78cd21eea0a6337a7f9e9300fe9102ea93ffee01da5e2e27b5bb70e7e65254be",
+        "target/plane0": "35a5683b0f98c40f94604a20dc1937abe7bd450bc78db8692de385be780abe82",
+        "target/plane1": "b16cd823a708a0e66d0dc1359161fea087a5fbb84dc1c111794a09717c209220",
+        "draft/plane0": "231599be86f7f90700919606e7b56801abdd5f1ed527c72020ad232594a0cfe2",
+        "draft/plane1": "47732d34006afe2fc3e4beae0d55bc696fc1217c2f0bf16fa94c9c4107dc8762"
+      },
       "2047": {
         "logits": "1d9f2e814aa31859133c7345932b9ca7ea9dfb44a0ecb9af5ea3976a673e83e2",
         "taps": "b0a7b3a67e20e91fdff8a25dc6f7123e6afe8903467af2a599d355c98f0d710f",
@@ -2166,6 +2174,18 @@
         "target/plane5": "a20e30ac926523deba41a4acd500f70760b20194b9d2c1336d4987755414ea64",
         "draft/plane0": "60be33289fd46ec912d72e12bafbdeec79d01d82a9067b1a2c9f20bd1835d4b7",
         "draft/plane1": "f7fdd01c1171afebb1acbb6cc3ca1698d8c230b0abd70c2f861b5f0481b89a96"
+      },
+      "1217": {
+        "logits": "8907ec3d82224fffd0b9532cb48614a032562e9a111a25823a1d7ee57c1a812c",
+        "taps": "a070bca23bc87d56f478f8ed32a64ca1aca3847006246ff02dbf70f0e4cee801",
+        "target/plane0": "03532ac953ba6b49b42b259d035097bcbbee9ff8e33f99fca376d5fdf6fe8210",
+        "target/plane1": "34c2767c0e8ee9210d2f18a70250ac214a69669c23c6be594d94dbd939bdc2a5",
+        "target/plane2": "11591fb45f4c0bb36fd089795fd6164ca1276e1166707ef51c796a4c4f9fa914",
+        "target/plane3": "c683c98c0a407e61409007389dc8f39ae96a5bbff78c0d5011424e4f70882cdc",
+        "target/plane4": "710b804661957758a7a861cb438d99eb12e806f5ae84bd68848505c85ae2ea2e",
+        "target/plane5": "794bc4fde60220328838c337ae2ee6c4d05a776011cebf24a4a620bb24ccf59d",
+        "draft/plane0": "69780c39fb0a8e6d4c88139eea50cc491b28121b7ac8db1b313a9c71286f4f90",
+        "draft/plane1": "18cb403a0203abd2ee924103b413c2bb42d09defa3a17083570c78dd0a711280"
       },
       "2047": {
         "logits": "ccca42c84aec34f16af5d2c6780047a6a19c81da3d3cce2544097fe1ea25ae8f",
@@ -2289,6 +2309,14 @@
         "draft/plane0": "7e8e06249400aa75c6ae9c6e2c19073fc96d2f6b282c88a56d81016ca0f4f893",
         "draft/plane1": "3eb2a5d263fad57cc3ec1d03aae0008f17e62dfa111d76e7062a9bc017da7bc2"
       },
+      "1217": {
+        "logits": "383569305f2a2ded896e311061c7fc2ec71fc9ec9b14607ac0c969606df38d29",
+        "taps": "f6b1b494cb8ef4d5a2319a025ad3d450a5d7aa631e60878c110e45f51bb8f668",
+        "target/plane0": "d1b84f51c4adff3c756c57a5289e15e401659ead7fc604825870f8bba694303d",
+        "target/plane1": "5c4d6f24e6ca38a063729f855c7055ae4d1404acf0a9a71925f91a570f70e79d",
+        "draft/plane0": "14bcb87212b975f9aaa66582d1ea441b63e64c3db0c26520583e1527b394e477",
+        "draft/plane1": "5b7f61bdddc5c062dbb8bccee1097f757d4692dd579b5d3a8a3e4de1d2c483a2"
+      },
       "2047": {
         "logits": "84cfd040f991bc5d2c31836c19ad80e6c30482afc9b9fce7968be5793ce1ecc9",
         "taps": "8068c5ea0a678646e19f4ef9ccf46aeed0b7b2125c9c6dd854f7578586758f10",
@@ -2410,6 +2438,18 @@
         "target/plane5": "2af463ed8be46446e4a8f83669942b7654f1d481ad846932d28e1fd2488a4c47",
         "draft/plane0": "6b05061e8131461abaf450b6f20a886f11d9e05fdd26d0741727b013238c85f8",
         "draft/plane1": "4e6a4378a833c9259f1f634ec357fe4c274fb300cabf60c70ccd5cf08cb26572"
+      },
+      "1217": {
+        "logits": "9653296acafaf63201a6ce6f6b5e88b9852fbb984d10192de8a4347585236289",
+        "taps": "2ecd095f1eb24de5c11e42efa690f098f328dc7dda66cd940726cb283fc07a0c",
+        "target/plane0": "21a7ac5c842d2ee931d609ee9794fff68fb88e08ec812329198b2b2b9542bd6f",
+        "target/plane1": "5bc9211b2186f619f2e22920adcb358f7cd9ba4b11ceb8fb47df50c6b7c75607",
+        "target/plane2": "2613bf7fe46c2f8f1ac5e5e49a40251fc03e8eaaf0f3d7b219bb642f32e19e09",
+        "target/plane3": "1062c30f14771fbe528fbd65fe3376865f85a83cf896a1262210a847c1635a68",
+        "target/plane4": "6de21d85a5a66b70ca3bff2c2156eb57d39f422c41bd8922cc3ffe6373344fba",
+        "target/plane5": "9b9d32ebd04c89fa8ddfdaf97ab17ddd83dca7ada19d77bb6fe58fff06246720",
+        "draft/plane0": "b5e8b74e36b925162641e168bd5827af2be019aa4b96978e8835f8998c588483",
+        "draft/plane1": "61ac0367ad1f68b516775fac9815a82cb753752c3f4f2b8fcd7e68c0256a1f5e"
       },
       "2047": {
         "logits": "ef994124360384e0709a4a0cd3138029ebc34cfeb4e3a290a165713e42e72c72",
