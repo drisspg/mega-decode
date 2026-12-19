@@ -71,11 +71,14 @@ def chat_template(checkpoint: Path) -> str | None:
     return found if isinstance(found, str) else None
 
 
-def check_checkpoint(checkpoint: Path, options: driver.ChatOptions) -> "ref.Checkpoint":
-    """A target checkpoint's metadata, once it has shown, before any weights load, that it can
-    serve ``options``: a supported quantization (``modelopt.checkpoint_recipes``) and
-    generation, a chat template that takes the reasoning effort, the capacity, a --kv-cache it
-    was trained for (``kv_format``) and, to speculate, an assistant/ that drafts for it."""
+def check_checkpoint(
+    checkpoint: Path, options: driver.ChatOptions
+) -> tuple["ref.Checkpoint", str]:
+    """A target checkpoint's metadata and cache format, once it has shown, before any weights
+    load, that it can serve ``options``: a supported quantization
+    (``modelopt.checkpoint_recipes``) and generation, a chat template that takes the reasoning
+    effort, the capacity, a --kv-cache it was trained for (``kv_format``) and, to speculate,
+    an assistant/ that drafts for it."""
     from . import ref
 
     try:
@@ -98,11 +101,11 @@ def check_checkpoint(checkpoint: Path, options: driver.ChatOptions) -> "ref.Chec
         raise typer.BadParameter(
             f"{checkpoint} holds up to {declared} positions", param_hint="--max-len"
         )
-    kv_format(target, options.kv_cache)
+    kv = kv_format(target, options.kv_cache)
     assistant = checkpoint / "assistant"
     if options.backend == "megakernel-spec" and assistant.is_dir():
         check_assistant(assistant, target.config, options)
-    return target
+    return target, kv
 
 
 def check_assistant(
@@ -220,8 +223,7 @@ class GlimmerChatModel:
         from .layer import b200_block
         from .runner import Target
 
-        package = check_checkpoint(checkpoint, options)
-        kv = kv_format(package, options.kv_cache)
+        package, kv = check_checkpoint(checkpoint, options)
         assistant = checkpoint / "assistant"
         if options.backend == "megakernel-spec" and not assistant.is_dir():
             repo, revision = (

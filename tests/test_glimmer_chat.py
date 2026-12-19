@@ -432,7 +432,8 @@ def kv_spec(**changes) -> dict:
 def kv_format(checkpoint: Path, kv_cache: str) -> str:
     """What a local checkpoint's target cache stores, once it passes the startup checks."""
     options = driver.ChatOptions("megakernel", max_len=64, kv_cache=kv_cache)
-    return chat.kv_format(chat.check_checkpoint(checkpoint, options), kv_cache)
+    _, kv = chat.check_checkpoint(checkpoint, options)
+    return kv
 
 
 def test_kv_cache_option_resolves_to_what_the_checkpoint_was_trained_for(tmp_path):
@@ -564,7 +565,8 @@ def test_glimmer_1_5_config_is_not_legacy(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps(glimmer_config(**GLIMMER_1_5)))
     (tmp_path / "chat_template.jinja").write_text("{{ reasoning_effort }}")
     options = driver.ChatOptions("megakernel", max_len=1048576, verify_tokens=16)
-    assert not chat.check_checkpoint(tmp_path, options).legacy
+    target, _ = chat.check_checkpoint(tmp_path, options)
+    assert not target.legacy
 
 
 def assistant(**changes) -> dict:
