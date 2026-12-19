@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mega_decode.inkling import chat, prefill, quant, ref
+from mega_decode.inkling import chat, prefill, quant, ref, spec
 from mega_decode.megakernel.formats import MXFP8, NVFP4
 
 from .test_inkling_quant import fp64_experts_out, random_layer
@@ -52,15 +52,17 @@ def test_prefill_experts(fmt):
 def test_verify_prefill_commits_real_rows_and_returns_the_last_logits(prompt):
     start, width = 30, 4
 
-    class Target(ScriptedTarget):
-        def features(self, tokens, pos):
-            return self(tokens, pos)[1]
+    target = ScriptedTarget(width)
 
+    def decode_block(tokens, pos, cache, *, features=False, project=True):
+        logits, taps = target(tokens, pos)
+        return (logits, taps) if project else taps
+
+    decoder = SimpleNamespace(block_tokens=width, decode_block=decode_block)
+    cache = SimpleNamespace(k=torch.empty(0, device="cuda"))
     backend = chat.MegakernelSpec.__new__(chat.MegakernelSpec)
-    backend.tokens_per_step = width
-    backend.target = Target(width)
+    backend.target = spec.DecoderTargetBlock(decoder, cache)
     backend.drafter = ScriptedDrafter(width, [0], max_len=64)
-    backend.weights = SimpleNamespace(embed=torch.empty(0, device="cuda"))
     ids = list(range(7, 7 + prompt))
     logits = backend.prefill(ids, start)
     last = start + prompt - 1
