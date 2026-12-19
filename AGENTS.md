@@ -8,8 +8,8 @@ There is no hosted CI: these commands are the CI, run locally from the repositor
 
 | Command | Checks | Run |
 |---|---|---|
-| `host [--transformers-src DIR]` | lockfile, ruff and every CPU test, GPUs hidden (about a minute; `host --help` lists what it needs); given DIR, the Hugging Face parity tests must run rather than skip | before every commit |
-| `device [TESTS]` | tests on one reserved SM100 GPU, where any skip fails but one for other hardware: GB10, a B200-class GPU (148+ SMs) or a second GPU (`device --help` lists what a full run needs) | after changing code that a GPU test reaches |
+| `host [--transformers-src DIR]` | lockfile, ruff and every CPU test, GPUs hidden (a few minutes; `host --help` lists what it needs, and `CUTE_DSL_ARCH=sm_100a` in front [avoids a slow GPU probe](docs/development.md#local-verification)); given DIR, the Hugging Face parity tests must run rather than skip | before every commit |
+| `device [TESTS]` | tests on one reserved SM100 GPU, where any skip fails but one for other hardware: GB10, a B200-class GPU (148+ SMs) or a second GPU (`device --help` lists what a full run needs). On a GB300 the tests that need SM100 exactly error, so a full run fails: [how to read it](docs/development.md#local-verification) | after changing code that a GPU test reaches |
 | `ptx OUTPUT [--revision REV] [--compare FILE]` | [offline, uncached PTX](docs/development.md#compare-device-code) for both SM100 and GB10; exits 1 on any difference | before and after moving device code |
 | `feature [QUERY]` | a quick check, not proof: the tests that exercise a named feature (`feature` alone lists them) | when a report names a flag or behavior |
 | `real [--model M]` | a scripted conversation with a real Inkling, Qwen4 or Glimmer 1.5 (`glimmer` BF16, `glimmer-nvfp4` Meta NVFP4, `glimmer-nvfp4-kv` that with an NVFP4 KV cache) checkpoint's server: resume, tool call, edit, disconnect; evidence in `agent_space/evidence/` | after changing chat, serving or the CLI |

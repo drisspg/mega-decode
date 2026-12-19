@@ -111,7 +111,8 @@ def host(workers: Workers = 6, transformers_src: TransformersSrc = None) -> None
     `pytest --help` lists it under --fail-on-skip for host, or for host-parity given
     --transformers-src. Its tests need each family's tokenizer files in the Hugging Face cache
     and, of Glimmer 1.5, the NVFP4 config and QAT spec and both targets' safetensors indexes
-    and embedding shards (docs/development.md). Run before each commit."""
+    and embedding shards (docs/development.md). Where offline-compile tests time out because
+    CuTeDSL's GPU probe is slow, set CUTE_DSL_ARCH=sm_100a first. Run before each commit."""
     python = sys.executable
     env = gate_environment(ROOT, CUDA_VISIBLE_DEVICES="", **parity_path(transformers_src))
     policy = "host" if transformers_src is None else "host-parity"
@@ -151,7 +152,9 @@ def device(
     """Run tests on one reserved SM100 GPU. A skip fails unless `pytest --help` lists it under
     --fail-on-skip for device. A full run needs --transformers-src and, in the Hugging Face
     cache, each family's tokenizer files and what host needs of Glimmer 1.5; on a B200-class
-    GPU also Glimmer's NVFP4 assistant, in ~/.cache/huggingface/hub (docs/development.md)."""
+    GPU also Glimmer's NVFP4 assistant, in ~/.cache/huggingface/hub (docs/development.md). On
+    SM103 (GB300) the tests that need SM100 exactly are errors, so a full run exits 1; the
+    guide lists what else such a run may report."""
     options = ("-n", str(workers), "-q", "--fail-on-skip=device")
     pytest = pytest_command(*options, *([] if tests else ["--check-rows"]), tests=tests or ())
     command = on_one_gpu(pytest, minutes, reserve)
