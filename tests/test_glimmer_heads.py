@@ -3,16 +3,16 @@
 import pytest
 import torch
 import torch.nn.functional as F
-from transformers import MuseGlimmerAssistantModel
 from transformers.models.muse_glimmer_assistant.modeling_muse_glimmer_assistant import (
     MuseGlimmerAssistantRMSNorm,
 )
 
 from mega_decode.glimmer import head_sm100, heads, modelopt, packing, ref, runner
-from mega_decode.glimmer.dflash import DFlash
+from mega_decode.glimmer.dflash import DFlash, DFlash2Config
 from mega_decode.glimmer.head_sm100 import VocabHead
 from mega_decode.megakernel.bench_support import capture
 
+from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_ref import assert_bf16_accuracy
 
 
@@ -35,6 +35,10 @@ def test_only_full_width_specialized_heads():
     assert not heads.supported(16, 8, packed)
     small = modelopt.NVFP4(packed.weight[:128], packed.weight_scale[:128], packed.weight_scale_2)
     assert not heads.supported(16, 16, small)
+    w4a4 = modelopt.NVFP4(
+        packed.weight, packed.weight_scale, packed.weight_scale_2, torch.ones((), device="meta")
+    )
+    assert not heads.supported(16, 16, w4a4)
     # The dataclass is frozen, but checkpoint storage can still change in place.
     packed.weight_scale.resize_(c.vocab_size, c.hidden_size // 32)
     assert not heads.supported(16, 16, packed)
@@ -75,33 +79,27 @@ def test_winners_prefer_earlier_words_across_warps_and_ctas(ctas, start):
     assert head_sm100._winners(partials).tolist() == [start + 127, 202_047]
 
 
-def edge_rows(raw: torch.Tensor) -> None:
-    raw[:4].fill_(-torch.inf)
-    raw[0, [511, 512, -1]] = torch.inf
-    raw[1, [600, -1]] = torch.nan
-    raw[1, 4] = torch.inf
-    raw[2, -1] = -3
-
-
-def test_draft_argmax_ties_nans_and_padding():
-    raw = torch.empty((4, 1027), dtype=torch.bfloat16)
-    edge_rows(raw)
-    assert heads.draft_argmax(raw).tolist() == [511, 600, 1026, 0]
+def test_heads_embedding_supports_nvfp4_cpu(seed_cpu):
+    table = modelopt.NVFP4(
+        torch.randint(256, (64, 64), dtype=torch.uint8),
+        torch.rand(64, 8).to(torch.float8_e4m3fn),
+        torch.tensor(0.015),
+    )
+    ids = torch.tensor([0, 7, 63, 7])
+    torch.testing.assert_close(heads.embedding(ids, table), table.embedding(ids), rtol=0, atol=0)
 
 
 @pytest.mark.usefixtures("seed_torch", "requires_sm100")
 @torch.no_grad()
 def test_b200_heads_replay_bitwise():
     c = ref.MuseGlimmerTextConfig()
-    draft = ref.MuseGlimmerAssistantConfig()
+    draft = DFlash2Config()
     h = c.hidden_size
     norm = MuseGlimmerAssistantRMSNorm(h, draft.rms_norm_eps).to("cuda", torch.bfloat16)
     norm.weight.uniform_(-1, 1)
     weight = torch.randn_like(norm.weight)
     table = torch.randn(32, h, device="cuda", dtype=torch.bfloat16)
     ids = torch.arange(16, device="cuda")
-    raw = table.new_zeros((15, c.vocab_size))
-    propose = torch.compile(heads.draft_argmax, fullgraph=True)
 
     def step():
         x = heads.embedding(ids, table)
@@ -110,7 +108,6 @@ def test_b200_heads_replay_bitwise():
             heads.rms_norm(x, c.rms_norm_eps),
             heads.rms_norm(x, c.rms_norm_eps, weight),
             heads.rms_norm(x[1:], draft.rms_norm_eps, norm.weight),
-            propose(raw),
         )
 
     captured = capture(step, reps=1, device=ids.device)
@@ -118,8 +115,6 @@ def test_b200_heads_replay_bitwise():
         ids.random_(len(table))
         table.normal_()
         table[:8].mul_(2**-9)  # The RMS epsilon matters on these rows.
-        raw.normal_()
-        edge_rows(raw)
         captured.graph.replay()
         x = F.embedding(ids, table)
         expected = (
@@ -128,9 +123,8 @@ def test_b200_heads_replay_bitwise():
             ref.rms_norm(x, c.rms_norm_eps, weight),
             norm(x[1:]),
         )
-        for actual, eager in zip(captured.output[:-1], expected, strict=True):
+        for actual, eager in zip(captured.output, expected, strict=True):
             torch.testing.assert_close(actual.view(torch.int16), eager.view(torch.int16))
-        torch.testing.assert_close(captured.output[-1], raw.float().argmax(-1))
 
 
 @pytest.mark.usefixtures("requires_cuda")
@@ -215,16 +209,15 @@ def test_nvfp4_heads_replay_logits_and_greedy_ids():
 
 @pytest.mark.usefixtures("seed_torch", "requires_b200", "release_cuda_memory")
 @torch.no_grad()
-def test_nvfp4_target_and_dflash_greedy_match_logits(tmp_path, monkeypatch):
+def test_nvfp4_target_and_dflash_greedy_match_logits(tmp_path):
     # Only the head needs the full vocabulary. Feed a short embedding table
     # through the real fixed-width layer stacks, sharing one target layer.
     c = ref.MuseGlimmerTextConfig(num_hidden_layers=2)
-    assistant = ref.MuseGlimmerAssistantConfig(
-        num_hidden_layers=1, target_layer_ids=[0], mask_token_id=16
+    assistant = DFlash2Config(
+        intermediate_size=1024, num_hidden_layers=1, target_layer_ids=(0,), mask_token_id=16
     )
-    assistant.save_pretrained(tmp_path)
+    save_dflash2_checkpoint(tmp_path, assistant)
     with torch.device("cuda"):
-        model = MuseGlimmerAssistantModel._from_config(assistant, dtype=torch.bfloat16)
         embed = torch.randn(17, c.hidden_size, dtype=torch.bfloat16)
         norm = torch.ones(c.hidden_size, dtype=torch.bfloat16)
         projections = {
@@ -234,12 +227,13 @@ def test_nvfp4_target_and_dflash_greedy_match_logits(tmp_path, monkeypatch):
         layer = ref.Layer(norm, norm, norm, norm, **projections)
         ids = torch.arange(16)
         pos = torch.zeros(1, dtype=torch.long)
-    monkeypatch.setattr(MuseGlimmerAssistantModel, "from_pretrained", lambda *a, **kw: (model, {}))
     weight = random_head(c)
     weight.weight_scale_2.fill_(1)  # Saturate the target softcap, but not the draft.
     weights = ref.Weights(c, embed, weight, (layer, layer), norm)
     cache = ref.Cache.empty(c, 32, device=embed.device)
     draft = DFlash(tmp_path, weights, 32, 16)
+    # Without a selector projection, the greedy walk picks each unary argmax.
+    draft.weights.candidate_selector.hidden_projection.zero_()
     target = runner.Target(weights, cache, 16, draft.taps)
     assert target.vocab is not None and draft.vocab is not None
     logits, features = target(ids, pos)

@@ -1,8 +1,9 @@
 """A scripted conversation with a real checkpoint's server on one reserved GPU, kept as evidence.
 
 The tiny-model tests fake the checkpoint, tokenizer and chat template; this session runs the
-public ``mega-decode serve`` for Inkling, Qwen4 or Glimmer (BF16, or ``glimmer-nvfp4``: NVIDIA's
-ModelOpt NVFP4/FP8 checkpoint) at temperature 0 and checks:
+public ``mega-decode serve`` for Inkling, Qwen4 or Muse Glimmer 1.5 (``glimmer`` for BF16,
+``glimmer-nvfp4`` for Meta's ModelOpt NVFP4 checkpoint, ``glimmer-nvfp4-kv`` for it with its
+full-attention KV cache in NVFP4) at temperature 0 and checks:
 
 - fresh: a long prompt (the integers 1 to 600) on an empty cache stops with an answer.
 - resumed: that reply sent back unchanged, plus a question, reuses every cached token.
@@ -82,8 +83,14 @@ LISTENING = re.compile(rb"Listening on http://127\.0\.0\.1:(\d+)/")
 MODELS = {
     "qwen4": ["--model", "qwen4"],
     "inkling": ["--model", "inkling"],
-    "glimmer": ["--model", "glimmer"],
-    "glimmer-nvfp4": ["--model", "glimmer", "--precision", "nvfp4"],
+    # At high effort and temperature 0, Glimmer 1.5 copies FIRST's 600 integers into its
+    # reasoning and runs out of tokens. At low effort it answers in about 150.
+    "glimmer": ["--model", "glimmer", "--reasoning-effort", "low"],
+    "glimmer-nvfp4": ["--model", "glimmer", "--precision", "nvfp4", "--reasoning-effort", "low"],
+    "glimmer-nvfp4-kv": [
+        *("--model", "glimmer", "--precision", "nvfp4", "--kv-cache", "nvfp4"),
+        *("--reasoning-effort", "low"),
+    ],
 }
 
 
@@ -524,8 +531,11 @@ def recording(root: Path, model: str, command: list[str]) -> Iterator[tuple[Path
 
 def real(
     model: Annotated[
-        Literal["qwen4", "inkling", "glimmer", "glimmer-nvfp4"],
-        typer.Option(help="Model family; glimmer-nvfp4 serves NVIDIA's NVFP4/FP8 Glimmer."),
+        Literal["qwen4", "inkling", "glimmer", "glimmer-nvfp4", "glimmer-nvfp4-kv"],
+        typer.Option(
+            help="Muse Glimmer 1.5: glimmer for BF16, glimmer-nvfp4 for Meta NVFP4, "
+            "glimmer-nvfp4-kv for that with an NVFP4 KV cache."
+        ),
     ] = "qwen4",
     reserve: Reserve = True,
     minutes: Annotated[int, typer.Option(help="Kill the server after this long.")] = 45,

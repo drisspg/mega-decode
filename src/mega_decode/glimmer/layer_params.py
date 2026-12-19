@@ -14,8 +14,8 @@ class LayerParams:
     norms: tuple
     x: cute.Tensor
     scratch: tuple
-    keys: cute.Tensor
-    values: cute.Tensor
+    keys: cute.Tensor | tuple  # BF16, or NVFP4 (codes, scales)
+    values: cute.Tensor | tuple
     pos: cute.Tensor
     freq: cute.Tensor
     state: cute.Tensor

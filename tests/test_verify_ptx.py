@@ -6,19 +6,27 @@ import pytest
 import torch
 
 from mega_decode.glimmer import layer
+from mega_decode.glimmer.commit_kv import CommitKVKernel
+from mega_decode.glimmer.draft_selector import SelectorKernel
+from mega_decode.glimmer.draft_sm100 import ContextKernel, DraftKernel
+from mega_decode.glimmer.draft_sm100_quant import W4DraftKernel
+from mega_decode.glimmer.draft_sm100_tmem import BatchDraftKernel
 from mega_decode.glimmer.head_sm100 import HeadKernel
+from mega_decode.glimmer.mlp import Projection
 from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.glimmer.target_sm100_quant import W4OnlyTarget
 from mega_decode.inkling.draft_backbone_kernel import DraftBackboneKernel
 from mega_decode.inkling.draft_head_kernel import DraftHeadKernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel, compile_head_kernel
 from mega_decode.inkling.multi_tc_kernel import InklingMultiTcVisitKernel
 from mega_decode.inkling.visit_kernel import InklingVisitKernel
 from mega_decode.megakernel.constants import SMEM_BYTES
+from mega_decode.megakernel.formats import NVFP4
 from mega_decode.qwen4.tma_mlp import TmaMlpKernel
 from mega_decode.qwen4.visit_kernel import IndexedVisitKernel
 from mega_decode.runtime import Model
 from tools.verify.ptx import Arch, Family, diff
-from tools.verify.ptx_cases import identity, kernels
+from tools.verify.ptx_cases import GLIMMER_KV_RECIPES, GLIMMER_RECIPES, identity, kernels
 from tools.verify.ptx_triton import TritonBuild
 
 
@@ -63,14 +71,21 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
             for src in (call.source for call in triton)
             if src.name == name
         } == {("*i64", True), ("*i32", True), ("*i32", False)}
-    assert {call.options["num_stages"] for call in triton if call.source.name == "_commit_kv"} == (
-        {2, 6} if sm100 else {2}
-    )
+    assert not any(call.source.name.startswith("_commit_") for call in triton)
     ops = [call[1] for call in calls.values() if isinstance(call, tuple)]
+    checked = (
+        IndexedVisitKernel,
+        TmaMlpKernel,
+        layer.LayerKernel,
+        TargetKernel,
+        HeadKernel,
+        CommitKVKernel,
+        Projection,
+        ContextKernel,
+        SelectorKernel,
+    )
     for op in ops:
-        if isinstance(
-            op, (IndexedVisitKernel, TmaMlpKernel, layer.LayerKernel, TargetKernel, HeadKernel)
-        ):
+        if isinstance(op, checked):
             assert op.alias_check == op.liveness_check == "strict", op.get_name()
     visits = [op for op in ops if isinstance(op, InklingVisitKernel)]
     assert {op.tokens for op in visits if getattr(op, "sequences", 1) == 1} == (
@@ -87,7 +102,17 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         (2, 8),
     }
     assert all(op.compact == (not sm100 and op.tokens > 4) for op in batched)
-    assert any(call.source.name == "_commit_kv_batch" for call in triton)
+    assert {
+        "_quantize_nvfp4",
+        "_nvfp4_embedding",
+        "_grouped_conv",
+        "_selector_walk",
+        "_bidirectional_sliding_attn",
+    } <= {call.source.name for call in triton}
+    # W4A16 projections take no input scale. W4A4 ones load theirs.
+    assert {
+        call.source.signature["InputScale"] for call in triton if call.source.name == "_w4a16"
+    } == {"constexpr", "*fp32"}
     assert any(isinstance(op, InklingMultiTcVisitKernel) for op in visits) == sm100
     assert {op.blocks for op in ops if isinstance(op, DraftBackboneKernel)} == {1, 2}
     assert {op.slots for op in ops if isinstance(op, DraftHeadKernel)} == (
@@ -103,27 +128,101 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     assert {op.groups for op in portable if not op.draft and op.independent} == set(
         range(1, (rows + 7) // 8 + 1)
     )
-    assert {op.groups for op in portable if op.draft and op.independent} == set(
-        range(2, 2 * (rows // 16) + 1, 2)
+    assert {
+        "44444555",
+        "22222444",
+        "44442444",
+        "44444444",
+        "11112222",
+        "22222442",
+        "22222222",
+        "11112442",
+        "22224444",
+    } <= set(GLIMMER_RECIPES)
+    for independent in (False, True):
+        assert set(GLIMMER_RECIPES) <= {
+            "".join(map(str, op.factors)) for op in portable if op.independent == independent
+        }
+
+    def recipe(op) -> str:
+        return "".join(map(str, op.factors)) if op.mixed else ""
+
+    # An NVFP4 KV cache: every row-major schedule for BF16 weights and Meta's NVFP4 recipe.
+    kv = [op for op in portable if op.kv == NVFP4]
+    assert not any(op.draft for op in kv)
+    assert {(recipe(op), op.groups) for op in kv if not op.independent} == {
+        (name, groups) for name in ("", *GLIMMER_KV_RECIPES) for groups in (1, 2)
+    }
+    assert {(recipe(op), op.groups) for op in kv if op.independent} == {
+        (name, groups)
+        for name in ("", GLIMMER_KV_RECIPES[0])
+        for groups in range(1, (rows + 7) // 8 + 1)
+    }
+    # DFlash-2's noise layers: the portable schedule for one block and for one to four slots,
+    # which SM100 and SM103 run below the B200 grid, and that grid's fixed schedules.
+    drafts = [op for op in portable if op.draft]
+    assert {(op.independent, op.groups, recipe(op)) for op in drafts} == {
+        (slots > 0, 2 * max(slots, 1), name) for slots in range(5) for name in ("", "4444444")
+    }
+    assert any(isinstance(op, DraftKernel) for op in ops) == sm100
+    assert {op.fixed_tokens for op in ops if isinstance(op, BatchDraftKernel)} == (
+        {16, 32, 48, 64} if sm100 else set()
     )
-    assert {(op.greedy, op.ctas) for op in ops if isinstance(op, HeadKernel)} == (
-        {(greedy, ctas) for greedy in (False, True) for ctas in (148, 152)} if sm100 else set()
+    assert {op.batch for op in ops if isinstance(op, W4DraftKernel)} == (
+        set(range(5)) if sm100 else set()
+    )
+    commits = [op for op in ops if isinstance(op, CommitKVKernel)]
+    contexts = [op for op in ops if isinstance(op, Projection) and op.norm_eps is not None]
+    for factor in (1, 4):
+        # One CTA per head, and on SM100 clusters that split the heads of short batches:
+        # BF16 into 2 or 4 stripes, NVFP4 into 2 stripes over one or two blocks of rows.
+        split = {
+            1: {*((groups, 6, 2) for groups in (1, 2, 3)), *((g, 6, 4) for g in range(4, 9))},
+            4: {*((groups, 6, 2) for groups in (1, 2, 3, 4)), (3, 6, 4), (4, 6, 4)},
+        }[factor]
+        assert {(op.groups, op.w.n, op.cluster.size) for op in commits if op.factor == factor} == (
+            {(1, 2, 1), (2, 2, 1), (2, 6, 1), *split} if sm100 else {(1, 2, 1), (2, 2, 1)}
+        )
+        # As many slots as the widest group count that compiles without spills.
+        widest = (9 if factor == 1 else 5) if sm100 else 3
+        assert {op.groups for op in contexts if op.factor == factor} == set(range(1, widest + 1))
+    assert any(isinstance(op, ContextKernel) for op in ops) == sm100
+    assert {op.sampling for op in ops if isinstance(op, SelectorKernel)} == {False, True}
+    # Logits and argmax for the target; for the draft, top-16 lists of 15, 30 and, in two
+    # waves of CTAs, 60 rows. Each for the grids of a B200 and a GB300.
+    assert {
+        (op.greedy, op.topk, op.rows, op.ctas) for op in ops if isinstance(op, HeadKernel)
+    } == (
+        {
+            (greedy, topk, rows, waves * sms)
+            for sms in (148, 152)
+            for greedy, topk, rows, waves in (
+                (False, False, 16, 1),
+                (True, False, 16, 1),
+                (False, True, 16, 1),
+                (False, True, 32, 1),
+                (False, True, 64, 2),
+            )
+        }
+        if sm100
+        else set()
     )
     targets = [op for op in ops if isinstance(op, TargetKernel)]
     if sm100:
         for ctas in (136, 148):
             grid = [op for op in targets if op.ctas == ctas]
             assert any(not op.mixed for op in grid)
-            # Every layer recipe in nvidia/Muse-Glimmer-30B-NVFP4 @ 47818374.
+            assert {(recipe(op), op.full) for op in grid if op.kv == NVFP4} == {
+                ("", False),
+                *((name, full) for name in GLIMMER_KV_RECIPES for full in (False, True)),
+            }
             assert {
-                "22222444",
-                "44442444",
-                "44444444",
-                "11112222",
-                "22222442",
-                "22222222",
-                "11112442",
-                "22224444",
-            } <= {"".join(map(str, op.factors)) for op in grid if op.mixed}
+                op.full
+                for op in grid
+                if isinstance(op, W4OnlyTarget) and op.factors == (4,) * 5 + (5,) * 3
+            } == {False, True}
+            assert set(GLIMMER_RECIPES) <= {
+                "".join(map(str, op.factors)) for op in grid if op.mixed
+            }
     else:
         assert not targets

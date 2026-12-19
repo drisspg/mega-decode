@@ -14,7 +14,7 @@ Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU**
 | Model | `--model` | HTTP model ID | Default cache outside Pi | Default cache in Pi |
 | --- | --- | --- | --- | --- |
 | [Inkling 2 Mini](models/inkling.md) | `inkling` *(default)* | `inkling-2-mini` | 131,072 | 131,072 |
-| [Muse Glimmer 30B](models/glimmer.md) | `glimmer` | `muse-glimmer-30b` | 131,072 | 131,072 |
+| [Muse Glimmer 1.5 30B](models/glimmer.md) | `glimmer` | `muse-glimmer-1.5-30b` | 131,072 | 131,072 |
 | [Qwen4-35B-A3B](models/qwen4.md) | `qwen4` | `qwen4-35b-a3b` | 32,768 (Spark) / 524,288 (SM100/103) | 131,072 |
 
 These defaults apply to the built-in Hub checkpoints.
@@ -35,7 +35,7 @@ uv run --locked mega-decode --model qwen4 --temperature 0 chat
 
 ## Choosing How to Decode
 
-Put model and sampling options **before** `generate`, `chat`, `serve`, or `pi`. Put cache and verification options **after** the command:
+Put model, sampling and `--kv-cache` options **before** `generate`, `chat`, `serve`, or `pi`. Put `--max-len` and `--verify-tokens` **after** the command:
 
 ```bash
 uv run --locked mega-decode --model qwen4 --temperature 0 serve --max-len 8192 --verify-tokens 3 --thinking
@@ -43,8 +43,8 @@ uv run --locked mega-decode --model qwen4 --temperature 0 serve --max-len 8192 -
 
 | Option | Placement | Behavior |
 | --- | --- | --- |
-| `--checkpoint DIR` | before command | Load a local snapshot for the selected model. A Glimmer snapshot's `config.json` declares BF16 or ModelOpt NVFP4/FP8 weights. |
-| `--precision P` | before command | Pick a Hub checkpoint: Qwen4 `fp8` (default) or `bf16`; Glimmer `bf16` (default) or `nvfp4` ([NVIDIA's NVFP4/FP8 release](models/glimmer.md#nvidia-nvfp4--fp8-checkpoint)). Omit it with `--checkpoint`. |
+| `--checkpoint DIR` | before command | Load a local snapshot for the selected model. A Glimmer snapshot's `config.json` declares BF16 or ModelOpt NVFP4 weights. |
+| `--precision P` | before command | Pick a Hub checkpoint: Qwen4 `fp8` (default) or `bf16`; Glimmer `bf16` (default) or `nvfp4` ([Meta's NVFP4 release](models/glimmer.md#meta-nvfp4-checkpoint)). Omit it with `--checkpoint`. |
 | `--temperature T` | before command | `0` selects greedy decoding **without disabling speculation**. Inkling and Glimmer default to `1.0` with filters off; Qwen4 uses its checkpoint settings. |
 | `--top-k K`, `--top-p P` | before command | At positive temperatures, `--top-k` filters by logit rank, then `--top-p` keeps tokens until reaching probability mass `P`. `--top-k 0 --top-p 1` disables both. |
 | `--backend NAME` | before command | `megakernel` runs target-only decode (one token per step). The default `megakernel-spec` uses a drafter to propose candidate tokens. |
@@ -52,7 +52,7 @@ uv run --locked mega-decode --model qwen4 --temperature 0 serve --max-len 8192 -
 | `--batch-size N` | `serve`, `pi` | Fix the number of concurrent decode slots. Defaults to target-only unless you also select `--backend megakernel-spec`. See [batch limits](#streaming-http-server). |
 | `--paged-kv` | `serve`, `pi` | Grow batched CUDA K/V caches on demand or page multiple serial histories (experimental). |
 | `--sessions N` | `serve`, `pi` | Keep up to N conversation histories on the GPU. Select serial requests with a history limit. `serve` defaults to 1. |
-| `--max-len N` | after command | Total cache capacity for prompt, history, and reply. Serial prefill reuses the cache when the new prompt extends cached tokens; editing earlier turns or compacting a session can force a full prefill. |
+| `--max-len N` | after command | Total cache capacity for prompt, history, and reply. Glimmer supports up to 1,048,576 tokens if memory permits. Serial prefill reuses the cache when the new prompt extends cached tokens; editing earlier turns or compacting a session can force a full prefill. |
 
 At positive temperatures, [rejection sampling](../src/mega_decode/megakernel/spec.py) uses the target's filtered probabilities for the block. Block and single-token operations can round differently, so even greedy replies can differ between backends.
 
@@ -105,7 +105,7 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 | --- | --- | --- |
 | Qwen4 | 2–4 | Two verification tokens per slot, up to eight rows in one block. |
 | Inkling | 1–8 | DSpark drafts per slot. The verifier shares a visit when the rows fit, including 2 × 4, 3 × 2 and 4 × 2 on Spark. Larger blocks can run one slot at a time. |
-| Glimmer | Any positive count that fits in memory | DFlash uses 16 rows per slot even with shorter verification (up to four slots on Spark). |
+| Glimmer | Any positive count that fits in memory | DFlash-2 uses 16 rows per slot even with shorter verification (up to four slots on Spark). |
 
 - **No authentication:** Keep it bound to loopback.
 - **History storage:** By default the scheduler copies used cache rows and rolling state on the GPU before an idle replay can overwrite them. It keeps up to four inactive histories (more with larger fixed batches), using at most half the free memory after capture. The least recently used history is evicted first.

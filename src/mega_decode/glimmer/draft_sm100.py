@@ -37,7 +37,7 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync
 
-from mega_decode.glimmer import layer_attention, layer_norm
+from mega_decode.glimmer import draft_conv, layer_attention, layer_norm
 from mega_decode.glimmer.layer_params import LayerParams, ProjectionParams
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 from mega_decode.megakernel.attention import (
@@ -79,7 +79,7 @@ B_TILE = (TOKENS, BOX, QUARTERS)
 DB_SHAPE = (2, ROWS, MMA_N, QUARTERS, 2)  # FP32 projection exchange, reused by attention.
 # Matrix indices after the three Q/K/V projections in the layer ABI.
 OUTPUT, GATE, UP, DOWN = range(3, 7)
-NEXT_HINTS = 8
+CONV_ROWS = draft_conv.width(H)
 
 
 def _stage_layout(tile, stages: int | None = None):
@@ -139,7 +139,7 @@ def _consume_k(w, acc, xs, r0, quarter, units):
 
 
 @cute.jit
-def _finish(acc, db, sync, me, tile, out, add: cutlass.Constexpr):
+def _finish(acc, db, sync, me, tile, out):
     """Publish both token groups and, for SwiGLU, both operands in one barrier pair."""
     quarter, slab = me.warp % QUARTERS, me.warp // QUARTERS
     c = me.lane % 4
@@ -170,9 +170,6 @@ def _finish(acc, db, sync, me, tile, out, add: cutlass.Constexpr):
                 result = swiglu(values[0][g], values[1][g])
             else:
                 result = BFloat16(values[0][g])
-            if cutlass.const_expr(add):
-                # A single CTA owns this channel. Round the projection before adding it.
-                result = BFloat16(Float32(out[t, col]) + Float32(result))
             out[t, col] = result
 
 
@@ -194,7 +191,7 @@ class _Tiles48(WarpSpecialized):
 
     def __init__(self, eps: float):
         self.norm_eps = eps
-        self.counts = tuple((n + ROWS - 1) // ROWS for n, _ in self.shapes)
+        self.counts = tuple((n + ROWS - 1) // ROWS for n, _ in self.projections)
         self.smem_plan = SmemPlan()
         weights = self.smem_plan.buffer("WS", BFloat16, align=1024)
         self.w = Ring(self.weight_stages, Tma(ROWS * TILE_K * 2), Warps, buffer={"WS": weights})
@@ -214,22 +211,21 @@ class _Tiles48(WarpSpecialized):
     @cute.jit
     def load(self, p, *, w: Producer):
         w = w.views(WS=p.dest)
-        for i in cutlass.range_constexpr(len(self.shapes)):
-            if cutlass.const_expr(i != UP):
-                first = self.first_tile(i)
-                owners = self.counts[DOWN] if i == GATE else self.counts[i]
-                if (first >= 0) & (first < owners):
-                    for k in cutlass.range(self.shapes[i][1] // TILE_K, unroll=1):
-                        if cutlass.const_expr(i == GATE):
-                            for j in cutlass.range_constexpr(3):
-                                tile = first + j * owners
-                                if tile < self.counts[GATE]:
-                                    for index in (GATE, UP):
-                                        w = load_tiles(
-                                            w, p.atoms[index], p.tiles[index], tile, k, 1, "WS"
-                                        )
-                        else:
-                            w = load_tiles(w, p.atoms[i], p.tiles[i], first, k, 1, "WS")
+        for i in self.order:
+            first = self.first_tile(i)
+            owners = self.counts[DOWN] if i == GATE else self.counts[i]
+            if (first >= 0) & (first < owners):
+                for k in cutlass.range(self.projections[i][1] // TILE_K, unroll=1):
+                    if cutlass.const_expr(i == GATE):
+                        for j in cutlass.range_constexpr(3):
+                            tile = first + j * owners
+                            if tile < self.counts[GATE]:
+                                for index in (GATE, UP):
+                                    w = load_tiles(
+                                        w, p.atoms[index], p.tiles[index], tile, k, 1, "WS"
+                                    )
+                    else:
+                        w = load_tiles(w, p.atoms[i], p.tiles[i], first, k, 1, "WS")
         return w
 
 
@@ -272,27 +268,43 @@ class DraftParams(LayerParams):
     b_atoms: tuple
     b_tiles: tuple
     b_dest: StageView
-    has_next: Int32
 
 
 # One counter per edge per cohort, incremented by all eight CTAs even if
 # they have no output. Only readers wait, and only for the writer cohorts.
 # Every CTA may read prepared K/V; SPLIT advances only in blocks that split keys.
-INPUT, PROJECTED, PREPARED, SPLIT, ATTENDED, RESIDUAL, FFN, ACTIVATED = range(8)
+(
+    INPUT, ATTENTION_DELTA, QKV_INPUT, PROJECTED, PREPARED, SPLIT, ATTENDED, RESIDUAL,
+    FFN, MLP_DELTA, GATE_INPUT, ACTIVATED, OUTPUT_READY,
+) = range(13)  # fmt: skip
 CTAS = 144  # 18 complete cohorts, enough for all output tiles in one wave.
 QKV_CTAS = sum((n * HEAD_DIM + ROWS - 1) // ROWS for n in (NQ, NKV, NKV))
 MLP_CTAS = (H + ROWS - 1) // ROWS
-EDGES = (
-    (TOKENS, QKV_CTAS),
-    (QKV_CTAS, CTAS),
-    (CTAS, CTAS),
-    (CTAS, TOKENS * NKV),
-    (TOKENS * NKV, MLP_CTAS),
-    (MLP_CTAS, TOKENS),
-    (TOKENS, MLP_CTAS),
-    (MLP_CTAS, MLP_CTAS),
-)
-assert len(EDGES) <= COUNTER_STRIDE and CTAS % COHORT_SIZE == 0
+CONV_CTAS = (CONV_ROWS + ROWS - 1) // ROWS
+
+
+def edges(conv_ctas: int, qkv_ctas: int, out_ctas: int, gate_ctas: int, batch: int = 0) -> tuple:
+    """Leading writer and reader CTAs per edge of the BF16 or W4A16 draft schedule."""
+    rows = TOKENS * max(1, batch)
+    attention = CTAS if batch else TOKENS * NKV
+    schedule = (
+        (rows, conv_ctas),
+        (conv_ctas, rows),
+        (rows, qkv_ctas),
+        (qkv_ctas, CTAS),
+        (CTAS, CTAS),
+        (CTAS, attention),
+        (attention, out_ctas),
+        (out_ctas, rows),
+        (rows, conv_ctas),
+        (conv_ctas, rows),
+        (rows, gate_ctas),
+        (gate_ctas, out_ctas),
+        (out_ctas, rows),
+    )
+    assert len(schedule) <= COUNTER_STRIDE and CTAS % COHORT_SIZE == 0
+    return schedule
+
 
 # Split-KV attention. CTA b scores split b // NKV of KV head b % NKV for all 16 tokens,
 # streaming K/V through a ring of KV_STAGES SPLIT_TILE-key tiles in the DB buffer:
@@ -426,21 +438,21 @@ def attend_split(me: Local, q, keys, values, start, window, kv, first, end, smem
 
 
 @cute.jit
-def merge_split(lane, rows, splits, out):
+def merge_split(lane, rows, splits, out, limit: cutlass.Constexpr = SPLITS):
     """Merge one (token, head) row's split states in a warp and store it in BF16.
 
-    ``rows`` is (PARTIAL_ROW, SPLITS) FP32 and ``out`` the head's HEAD_DIM outputs.
+    ``rows`` is (PARTIAL_ROW, limit) FP32 and ``out`` the head's HEAD_DIM outputs.
     """
     # Issue every split's loads, clamped to the last split, before the first shuffle.
     vecs = [load_frag(rows[None, cutlass.min(Int32(s), splits - 1)], 4 * lane, 4)
-            for s in range(SPLITS)]  # fmt: skip
+            for s in range(limit)]  # fmt: skip
     mine = rows[None, cutlass.min(lane, splits - 1)]
     m = cutlass.select_(lane < splits, mine[HEAD_DIM], Float32(EMPTY_MAX))
     den = cutlass.select_(lane < splits, mine[HEAD_DIM + 1], Float32(0))
     scale, den = lane_scales(m, den)
     merged = cute.make_rmem_tensor((4,), Float32)
     merged.fill(0.0)
-    for s in cutlass.range_constexpr(SPLITS):
+    for s in cutlass.range_constexpr(limit):
         weight = cutlass.select_(s < splits, cute.arch.shuffle_sync(scale, offset=s), Float32(0))
         for e in cutlass.range_constexpr(4):
             merged[e] = merged[e] + vecs[s][e] * weight
@@ -448,86 +460,116 @@ def merge_split(lane, rows, splits, out):
     dst.store((merged.load() * (1.0 / den)).to(BFloat16))
 
 
-class DraftKernel(_Tiles48):
-    """Full-block assistant denoise without target taps, using the layer.compile_layer ABI."""
+class DraftAttention:
+    """Shared DFlash-2 block geometry, exchange protocol and bidirectional attention.
+
+    The caller supplies ``edges``, a compute barrier ``sync``, an eight-warp
+    ``norm_sync`` and the shared projection exchange buffer ``DB``.
+    """
 
     h, m, nq, nkv = H, M, NQ, NKV
     draft, split_kv = True, False
-    lookahead = 3  # Q, K and V from the next noise layer.
-    # Give the one-pass weights a seventh stage. The 16-row activations
-    # are shared by all CTAs and need only four stages to keep up.
-    weight_stages = 7
+    lookahead = 0
     ctas = CTAS
     state_words = ctas // COHORT_SIZE * COUNTER_STRIDE
     outputs = (NQ * HEAD_DIM, NKV * HEAD_DIM, NKV * HEAD_DIM)
-    widths = (H, *outputs, NQ * HEAD_DIM, M, PARTIAL_WIDTH)
+    widths = (H, H, *outputs, NQ * HEAD_DIM, M, CONV_ROWS, PARTIAL_WIDTH)
     shapes = tuple((n, H) for n in outputs) + ((H, NQ * HEAD_DIM), (M, H), (M, H), (H, M))
 
-    def __init__(self, eps: float):
-        super().__init__(eps)
-        assert self.counts[GATE] == 3 * MLP_CTAS - 1
-        assert self.counts[DOWN] == MLP_CTAS and sum(self.counts[:3]) == QKV_CTAS
-        activations = self.smem_plan.buffer("B", BFloat16, align=1024)
-        self.b = Ring(4, Tma(TOKENS * TILE_K * 2), Warps, buffer={"B": activations})
-        self.ready = NamedBarrier(threads=(WARPS + 1) * 32)
+    batch = 0
+    independent = False
 
-    def get_name(self) -> str:
-        return f"glimmer_layer_draft_m{ROWS}_w{self.w.n}_b{self.b.n}"
+    def configure_batch(self, batch: int):
+        """Partition the fixed grid's split slots across independent noise blocks."""
+        assert 0 <= batch <= 4
+        self.batch, self.independent = batch, bool(batch)
+        self.fixed_tokens = TOKENS * max(1, batch)
+        self.splits = SPLITS // max(1, batch)
+        self.widths = self.widths[:-1] + (PARTIAL_ROW * NQ * self.splits * 2,)
 
     @cute.jit
-    def publish(self):
-        # Make the compute stores visible to warp 13's next TMA loads.
-        cute.arch.fence_proxy("async.global")
-        self.ready.sync()
+    def prepare_attention(self, p, me, q, k, v, q_norm, k_norm):
+        if cutlass.const_expr(self.independent):
+            layer_attention.prepare(
+                me, q, k, v, p.keys, p.values, p.pos, p.freq, q_norm, k_norm,
+                NQ, NKV, self.fixed_tokens, self.norm_eps, 1.0, p.rope,
+            )  # fmt: skip
+        else:
+            layer_attention.prepare_block(
+                me, q, k, v, p.keys, p.values, p.pos, p.freq, q_norm, k_norm,
+                NQ, NKV, TOKENS, self.norm_eps, 1.0, p.rope,
+            )  # fmt: skip
+            self.prefetch_kv(p, me)
 
     @cute.jit
     def exchange(self, p, me, edge: cutlass.Constexpr):
         # For generic readers warp 0 acquires the writes on behalf of the CTA.
         self.sync.sync()
         if me.warp == 0:
-            writers, readers = EDGES[edge]
+            writers, readers = self.edges[edge]
             join_groups(p.state.iterator + edge, me.lane, writers, readers)
         self.sync.sync()
 
-    @role(warps=WARPS + 1, regs=40)
-    @cute.jit
-    def load_activations(self, p: DraftParams, *, b: Producer, me: Local):
-        b = b.views(B=p.b_dest)
-        # Warp 13 waits for each phase on behalf of the 12 consumers. Q/K/V
-        # partition one wave of CTAs. The MLP reuses B across three gate/up pairs.
-        for edge, operand, width in (
-            (INPUT, 0, H),
-            (ATTENDED, 1, NQ * HEAD_DIM),
-            (FFN, 0, H),
-            (ACTIVATED, 2, M),
-        ):
-            self.ready.sync()
-            writers, readers = EDGES[edge]
-            join_groups(p.state.iterator + edge, me.lane, writers, readers)
-            if cute.arch.block_idx()[0] < readers:
-                for k in cutlass.range(width // TILE_K, unroll=1):
-                    with b.produce() as s:
-                        cute.copy(
-                            p.b_atoms[operand],
-                            p.b_tiles[operand][None, 0, k],
-                            s.view("B"),
-                            tma_bar_ptr=s.barrier,
-                        )
-        return b
-
     @cute.jit
     def attend(self, p: LayerParams, me: Local, q, out, partial):
-        # One decision for the whole block: every CTA takes the same branch. The untaken
-        # split code costs under 0.1 us per layer at short prefixes, since its staging avoids
-        # cp.async, and host dispatch, with the target's 4096-key long_prefix, would lose the
-        # split's win from SPLIT_MIN_KEYS.
+        # One decision for the whole launch: every CTA takes the same SPLIT edge, including
+        # CTAs of a shorter slot than the one that selected the split. The untaken split code
+        # costs under 0.1 us per layer at short prefixes, since its staging avoids cp.async,
+        # and host dispatch, with the target's 4096-key long_prefix, would lose the split's
+        # win from SPLIT_MIN_KEYS.
         start = Int32(p.pos[0])
+        if cutlass.const_expr(self.independent):
+            for slot in cutlass.range_constexpr(1, self.batch):
+                start = cutlass.max(start, p.pos[slot])
         lo, hi = _block_keys(start, p.window)
         if hi - lo >= SPLIT_MIN_KEYS:
-            self.attend_splits(p, me, q, out, partial, start)
+            if cutlass.const_expr(self.independent):
+                self.attend_batch_splits(p, me, q, out, partial)
+            else:
+                self.attend_splits(p, me, q, out, partial, start)
         else:
             with self.trace_region("attention.window"):
-                self.attend_window(p, me, q, out)
+                if cutlass.const_expr(self.independent):
+                    layer_attention.attend(
+                        me, q, p.keys, p.values, p.pos, None, out, NQ, NKV, self.fixed_tokens,
+                        p.window, True, None, None,
+                    )  # fmt: skip
+                else:
+                    self.attend_window(p, me, q, out)
+
+    @cute.jit
+    def attend_batch_splits(self, p, me: Local, q, out, partial):
+        """Distribute equal numbers of split CTAs, but only read each slot's own keys."""
+        t = cute.arch.block_idx()[0]
+        partials = cute.make_tensor(
+            cute.recast_ptr(partial.iterator, dtype=Float32),
+            cute.make_layout((PARTIAL_ROW, GROUP, TOKENS, self.splits, NKV, self.batch)),
+        )
+        kv, slot = t % NKV, (t // NKV) % self.batch
+        split = t // (NKV * self.batch)
+        start = p.pos[slot]
+        splits = cutlass.min(Int32(self.splits), split_count(start, p.window))
+        with self.trace_region("attention.split"):
+            if split < splits:
+                first, end = split_keys(start, p.window, split, splits)
+                attend_split(
+                    me, cute.local_tile(q, (TOKENS, NQ * HEAD_DIM), (slot, 0)),
+                    p.keys[slot, None, None], p.values[slot, None, None], start, p.window,
+                    kv, first, end, self.buffer("DB"),
+                    partials[None, None, None, split, kv, slot], self.norm_sync.sync,
+                )  # fmt: skip
+        self.exchange(p, me, SPLIT)
+        with self.trace_region("attention.merge"):
+            for task in cutlass.range(
+                t * me.warps + me.warp, self.fixed_tokens * NQ, CTAS * me.warps, unroll=1
+            ):
+                token, head = task // NQ, task % NQ
+                b = token // TOKENS
+                count = cutlass.min(Int32(self.splits), split_count(p.pos[b], p.window))
+                merge_split(
+                    me.lane, partials[None, head % GROUP, token % TOKENS, None, head // GROUP, b],
+                    count, cute.local_tile(out[token, None], (HEAD_DIM,), (head,)), self.splits,
+                )  # fmt: skip
 
     @cute.jit
     def attend_window(self, p: LayerParams, me: Local, q, out):
@@ -551,7 +593,7 @@ class DraftKernel(_Tiles48):
             for origin in cutlass.range(first, end, 16 * chunk, unroll=1):
                 count = cutlass.min(Int32(chunk), (end - origin + 15) // 16)
                 self.sync.sync()  # Previous chunk's readers are done with the score buffer.
-                for i in cutlass.range(me.warp, count, WARPS, unroll=1):
+                for i in cutlass.range(me.warp, count, me.warps, unroll=1):
                     _score(query, p.keys, kvh, origin + 16 * i, end, scores, i, g, c)
                 self.sync.sync()
                 if me.warp < HEAD_DIM // STRIPE:
@@ -605,7 +647,7 @@ class DraftKernel(_Tiles48):
         # Use the warps left over by prepare_block to warm the committed
         # window. Each half-warp hints one 1024-channel row in 128-byte lines.
         tasks = TOKENS * (NQ + NKV)
-        stride = 2 * (WARPS * CTAS - tasks)
+        stride = 2 * (me.warps * CTAS - tasks)
         stripe = me.warp * CTAS + cute.arch.block_idx()[0] - tasks
         if stripe >= 0:
             end = Int32(p.pos[0])
@@ -616,31 +658,74 @@ class DraftKernel(_Tiles48):
                 for cache in (p.keys, p.values):
                     cute.arch.prefetch((cache[r, None].iterator + col).llvm_ptr, cache_level="L2")
 
-    @cute.jit
-    def prefetch_next(self, p, me):
-        # Stagger eight hints across K while Down finishes its epilogue.
-        for i in cutlass.range_constexpr(3):
-            tile = self.first_tile(i)
-            if (p.has_next != 0) & (me.warp < NEXT_HINTS) & (tile >= 0) & (tile < self.counts[i]):
-                count = H // TILE_K
-                k = (me.warp * count + (tile * 11) % count) // NEXT_HINTS
-                idx = len(self.shapes) + i
-                with cute.arch.elect_one():
-                    cute.prefetch(p.atoms[idx], p.tiles[idx][None, tile, k])
+
+class DraftKernel(DraftAttention, _Tiles48):
+    """Full-block BF16 denoise without target taps, using the layer.compile_layer ABI."""
+
+    # Give the one-pass weights a seventh stage. The 16-row activations
+    # are shared by all CTAs and need only four stages to keep up.
+    weight_stages = 7
+    mixed = False
+    projections = DraftAttention.shapes + ((CONV_ROWS, H),) * 2
+    order = draft_conv.ORDER
+    edges = edges(CONV_CTAS, QKV_CTAS, MLP_CTAS, MLP_CTAS)
+
+    def __init__(self, eps: float):
+        super().__init__(eps)
+        assert self.counts[GATE] == 3 * MLP_CTAS - 1
+        assert self.counts[DOWN] == MLP_CTAS and sum(self.counts[:3]) == QKV_CTAS
+        activations = self.smem_plan.buffer("B", BFloat16, align=1024)
+        self.b = Ring(4, Tma(TOKENS * TILE_K * 2), Warps, buffer={"B": activations})
+        self.ready = NamedBarrier(threads=(WARPS + 1) * 32)
+
+    def get_name(self) -> str:
+        return f"glimmer_layer_draft_m{ROWS}_w{self.w.n}_b{self.b.n}"
 
     @cute.jit
-    def project(self, p, w, b, me, out, i: cutlass.Constexpr):
+    def publish(self):
+        # Make the compute stores visible to warp 13's next TMA loads.
+        cute.arch.fence_proxy("async.global")
+        self.ready.sync()
+
+    @role(warps=WARPS + 1, regs=40)
+    @cute.jit
+    def load_activations(self, p: DraftParams, *, b: Producer, me: Local):
+        b = b.views(B=p.b_dest)
+        # Warp 13 waits for each phase on behalf of the 12 consumers. Q/K/V
+        # partition one wave of CTAs. The MLP reuses B across three gate/up pairs.
+        for edge, operand, width in (
+            (INPUT, 0, H),
+            (QKV_INPUT, 1, H),
+            (ATTENDED, 2, NQ * HEAD_DIM),
+            (FFN, 0, H),
+            (GATE_INPUT, 1, H),
+            (ACTIVATED, 3, M),
+        ):
+            self.ready.sync()
+            writers, readers = self.edges[edge]
+            join_groups(p.state.iterator + edge, me.lane, writers, readers)
+            if cute.arch.block_idx()[0] < readers:
+                for k in cutlass.range(width // TILE_K, unroll=1):
+                    with b.produce() as s:
+                        cute.copy(
+                            p.b_atoms[operand],
+                            p.b_tiles[operand][None, 0, k],
+                            s.view("B"),
+                            tma_bar_ptr=s.barrier,
+                        )
+        return b
+
+    @cute.jit
+    def project(self, w, b, me, out, i: cutlass.Constexpr):
         tile = self.first_tile(i)
         if (tile >= 0) & (tile < self.counts[i]):
             quarter, r0, units, rows = _coordinates(me)
             acc = [[[Float32(0)] * 4 for _ in rows]]
-            for _ in cutlass.range(self.shapes[i][1] // TILE_K, unroll=2):
+            for _ in cutlass.range(self.projections[i][1] // TILE_K, unroll=2):
                 with b.consume() as x:
                     xs = _shared_activation(x.view("B"), rows, quarter, units)
                 w, acc = _consume_k(w, acc, xs, r0, quarter, units)
-            if cutlass.const_expr(i == DOWN):
-                self.prefetch_next(p, me)
-            _finish(acc, self.buffer("DB"), self.sync, me, tile, out, i in (OUTPUT, DOWN))
+            _finish(acc, self.buffer("DB"), self.sync, me, tile, out)
         return w, b
 
     @cute.jit
@@ -659,17 +744,17 @@ class DraftKernel(_Tiles48):
                 w, pairs = _consume_k(w, pairs, xs, r0, quarter, units)
                 if t < MLP_CTAS - 1:
                     w, tail = _consume_k(w, tail, xs, r0, quarter, units)
-            _finish(pairs[:2], db, self.sync, me, t, act, False)
-            _finish(pairs[2:], db, self.sync, me, t + MLP_CTAS, act, False)
+            _finish(pairs[:2], db, self.sync, me, t, act)
+            _finish(pairs[2:], db, self.sync, me, t + MLP_CTAS, act)
             if t < MLP_CTAS - 1:
-                _finish(tail, db, self.sync, me, t + 2 * MLP_CTAS, act, False)
+                _finish(tail, db, self.sync, me, t + 2 * MLP_CTAS, act)
         return w, b
 
     @role(warps=range(WARPS), regs=152)
     @cute.jit
     def compute(self, p: DraftParams, *, w: Consumer, b: Consumer, me: Local):
-        norm, q, k, v, attn, act, partial = p.scratch
-        before, ffn, q_norm, k_norm = p.norms
+        norm, proj, q, k, v, attn, act, delta, partial = p.scratch
+        before, ffn, q_norm, k_norm, attention_base, mlp_base = p.norms
         db = self.buffer("DB")
         t = cute.arch.block_idx()[0]
         if t < TOKENS and me.warp < COMPUTE_WARPS:
@@ -677,14 +762,15 @@ class DraftKernel(_Tiles48):
                 p.x, norm, before, self.norm_eps, False, t, db, self.norm_sync, me
             )
         self.publish()
+        w, b = self.project(w, b, me, delta, draft_conv.ATTENTION)
+        self.exchange(p, me, ATTENTION_DELTA)
+        if t < TOKENS and me.warp < COMPUTE_WARPS:
+            draft_conv.apply(norm, proj, attention_base, delta, t, me, False)
+        self.publish()
         for i in cutlass.range_constexpr(3):
-            w, b = self.project(p, w, b, me, p.scratch[1 + i], i)
+            w, b = self.project(w, b, me, p.scratch[2 + i], i)
         self.exchange(p, me, PROJECTED)
-        layer_attention.prepare_block(
-            me, q, k, v, p.keys, p.values, p.pos, p.freq, q_norm, k_norm,
-            NQ, NKV, TOKENS, self.norm_eps, 1.0, p.rope,
-        )  # fmt: skip
-        self.prefetch_kv(p, me)
+        self.prepare_attention(p, me, q, k, v, q_norm, k_norm)
         self.exchange(p, me, PREPARED)
         tile = t - TOKENS * NKV + me.warp * (CTAS - TOKENS * NKV)
         if (t >= TOKENS * NKV) & (tile < MLP_CTAS):
@@ -695,7 +781,7 @@ class DraftKernel(_Tiles48):
                     cute.prefetch(p.atoms[OUTPUT], p.tiles[OUTPUT][None, tile, pos])
         self.attend(p, me, q, attn, partial)
         self.publish()
-        w, b = self.project(p, w, b, me, p.x, OUTPUT)
+        w, b = self.project(w, b, me, proj, OUTPUT)
         self.exchange(p, me, RESIDUAL)
         # Stagger one gate/up hint pair per tile alongside FFN normalization.
         wave = me.warp - COMPUTE_WARPS
@@ -706,7 +792,13 @@ class DraftKernel(_Tiles48):
                 cute.prefetch(p.atoms[GATE], p.tiles[GATE][None, tile, hint])
                 cute.prefetch(p.atoms[UP], p.tiles[UP][None, tile, hint + 1])
         if t < TOKENS and me.warp < COMPUTE_WARPS:
+            draft_conv.apply(proj, p.x, attention_base, delta, t, me, True)
             layer_norm.normalize(p.x, norm, ffn, self.norm_eps, False, t, db, self.norm_sync, me)
+        self.publish()
+        w, b = self.project(w, b, me, delta, draft_conv.MLP)
+        self.exchange(p, me, MLP_DELTA)
+        if t < TOKENS and me.warp < COMPUTE_WARPS:
+            draft_conv.apply(norm, proj, mlp_base, delta, t, me, False)
         self.publish()
         w, b = self.gate_up(w, b, me, act)
         self.publish()
@@ -714,11 +806,14 @@ class DraftKernel(_Tiles48):
         if (t < MLP_CTAS) & (pos < M // TILE_K):
             with cute.arch.elect_one():
                 cute.prefetch(p.atoms[DOWN], p.tiles[DOWN][None, t, pos])
-        w, b = self.project(p, w, b, me, p.x, DOWN)
+        w, b = self.project(w, b, me, proj, DOWN)
+        self.exchange(p, me, OUTPUT_READY)
+        if t < TOKENS and me.warp < COMPUTE_WARPS:
+            draft_conv.apply(proj, p.x, mlp_base, delta, t, me, True)
         return w, b
 
     @cute.kernel
-    def kernel(self, atoms, sources, b_atoms, b_sources, args, has_next):
+    def kernel(self, atoms, sources, b_atoms, b_sources, args):
         self.begin_roles(
             layouts={
                 "WS": _stage_layout(TILE, self.w.n),
@@ -728,7 +823,7 @@ class DraftKernel(_Tiles48):
         )
         tiles, dest = _partition(atoms, sources, self.buffer("WS"), TILE)
         b_tiles, b_dest = _partition(b_atoms, b_sources, self.buffer("B"), B_TILE)
-        self.run_roles(DraftParams(atoms, tiles, dest, *args, b_atoms, b_tiles, b_dest, has_next))
+        self.run_roles(DraftParams(atoms, tiles, dest, *args, b_atoms, b_tiles, b_dest))
 
     @cute.jit
     def __call__(
@@ -749,10 +844,10 @@ class DraftKernel(_Tiles48):
         ctas: Int32,
         stream: cuda.CUstream,
     ):
-        matrices, future, has_next = weights
-        parts = [_tile_atom(w, TILE) for w in matrices + future]
-        # The input norm, attention output and SwiGLU activations.
-        b_parts = [_tile_atom(x, B_TILE) for x in (scratch[0], scratch[4], scratch[5])]
+        matrices, convs = weights
+        parts = [_tile_atom(w, TILE) for w in matrices + convs]
+        # Normalized and convolved inputs, attention output and SwiGLU activations.
+        b_parts = [_tile_atom(scratch[i], B_TILE) for i in (0, 1, 5, 6)]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(a for a, _ in parts),
@@ -760,7 +855,6 @@ class DraftKernel(_Tiles48):
             tuple(a for a, _ in b_parts),
             tuple(src for _, src in b_parts),
             (norms, x, scratch, keys, values, pos, freq, state, window, rope, taps, tap),
-            has_next,
         ).launch(**self.launch_config(grid=(self.ctas, 1, 1)), cooperative=True, stream=stream)
 
 
@@ -769,7 +863,8 @@ class ContextKernel(_Tiles48):
 
     outputs = ()
     rows, cols = H, 5 * H
-    shapes = ((rows, cols),)
+    shapes = projections = ((rows, cols),)
+    order = (0,)
     gate_up = False
 
     def get_name(self) -> str:
@@ -790,7 +885,7 @@ class ContextKernel(_Tiles48):
                 pending = [pending[1], upcoming]
             for k in cutlass.range_constexpr(2):
                 w, acc = _consume_k(w, acc, pending[k], r0, quarter, units)
-            _finish(acc, self.buffer("DB"), self.sync, me, tile, out, False)
+            _finish(acc, self.buffer("DB"), self.sync, me, tile, out)
         return w
 
     @cute.kernel

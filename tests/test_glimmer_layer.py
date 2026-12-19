@@ -8,12 +8,22 @@ import pytest
 import torch
 from transformers import MuseGlimmerForConditionalGeneration, MuseGlimmerTextModel
 
-from mega_decode.glimmer import chat, layer, layer_quant, mlp, ref, runner
-from mega_decode.glimmer.dflash import ReferenceDFlash
+from mega_decode.glimmer import chat, commit_kv, layer, layer_quant, mlp, modelopt, ref, runner
+from mega_decode.glimmer.dflash import (
+    DFlash2Config,
+    ReferenceDFlash,
+    dflash2_weights_from_state_dict,
+    grouped_conv,
+)
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.device import current_device, hardware
+from mega_decode.megakernel.dynamic import dynamic_kv
+from mega_decode.megakernel.formats import BF16, NVFP4
+from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv, quantize_nvfp4_kv
+from mega_decode.megakernel.paging import paged_kv
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
+from .test_glimmer_dflash import make_dflash2_state
 from .test_glimmer_modelopt import save_mixed
 from .test_glimmer_ref import assert_bf16_accuracy
 
@@ -71,6 +81,319 @@ def _graph_names(graph: torch.cuda.CUDAGraph) -> list[str]:
         graph.replay()
         torch.cuda.synchronize()
     return [e.name for e in snapshot.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+
+
+def _nvfp4_matrix(
+    rows: int,
+    cols: int,
+    *,
+    device: str | torch.device = "cpu",
+    weight_scale: float = 0.013,
+    input_scale: float | None = None,
+) -> modelopt.NVFP4:
+    codes = torch.randint(256, (rows, cols // 2), device=device, dtype=torch.uint8)
+    blocks = torch.rand(rows, cols // 16, device=device).to(torch.float8_e4m3fn)
+    scale = torch.tensor(weight_scale, device=device, dtype=torch.float32)
+    act = (
+        None
+        if input_scale is None
+        else torch.tensor(input_scale, device=device, dtype=torch.float32)
+    )
+    return modelopt.NVFP4(codes, blocks, scale, act)
+
+
+def test_bind_7_matrix_draft_and_w4a4_groups():
+    """7-matrix draft layers align Q/K/V and gate/up properly; W4A4 enforces shared scales."""
+    h, m, q, kv = 256, 512, 256, 128
+    draft_shapes = ((q, h), (kv, h), (kv, h), (h, q), (m, h), (m, h), (h, m))
+    device = torch.device("cpu")
+
+    # 7-matrix draft layer: o_proj (3) differs from q/k/v (0..2), down_proj (6) differs from up_proj (5).
+    def bf(shape):
+        return torch.empty(shape, dtype=torch.bfloat16)
+
+    draft_w4a16 = tuple(_nvfp4_matrix(*s) for s in draft_shapes)
+    packing, _ = layer_quant.bind(draft_w4a16, draft_shapes, device)
+    assert packing == (4, 4, 4, 4, 4, 4, 4)
+
+    draft_mixed = (
+        _nvfp4_matrix(q, h, input_scale=0.05),
+        _nvfp4_matrix(kv, h, input_scale=0.05),
+        _nvfp4_matrix(kv, h, input_scale=0.05),
+        bf((h, q)),  # o_proj is not in q/k/v group
+        _nvfp4_matrix(m, h, input_scale=0.04),
+        _nvfp4_matrix(m, h, input_scale=0.04),
+        bf((h, m)),  # down_proj is not in gate/up group
+    )
+    packing, (weights, scales) = layer_quant.bind(draft_mixed, draft_shapes, device)
+    assert packing == (5, 5, 5, 1, 5, 5, 1)
+    assert len(weights) == 7 and len(scales[0]) == 3 and len(scales[3]) == 0
+
+    # Draft gate_proj (4) vs up_proj (5) format mismatch must fail.
+    bad_gate_up_fmt = list(draft_mixed)
+    bad_gate_up_fmt[5] = _nvfp4_matrix(m, h)  # W4A16 vs W4A4
+    with pytest.raises(layer_quant.UnsupportedRecipe):
+        layer_quant.bind(tuple(bad_gate_up_fmt), draft_shapes, device)
+
+    # Draft gate_proj (4) vs up_proj (5) input_scale mismatch must fail.
+    bad_gate_up_scale = list(draft_mixed)
+    bad_gate_up_scale[5] = _nvfp4_matrix(m, h, input_scale=0.08)
+    with pytest.raises(layer_quant.UnsupportedRecipe):
+        layer_quant.bind(tuple(bad_gate_up_scale), draft_shapes, device)
+
+    # Draft q/k/v (0..2) input_scale mismatch must fail.
+    bad_qkv_scale = list(draft_mixed)
+    bad_qkv_scale[1] = _nvfp4_matrix(kv, h, input_scale=0.09)
+    with pytest.raises(layer_quant.UnsupportedRecipe):
+        layer_quant.bind(tuple(bad_qkv_scale), draft_shapes, device)
+
+    # 8-matrix target layer: (4,4,4,4,4,5,5,5) binds cleanly; W4A4 mismatches fail.
+    target_shapes = ((q, h), (kv, h), (kv, h), (q, h), (h, q), (m, h), (m, h), (h, m))
+    target_w4a4 = tuple(
+        _nvfp4_matrix(*s, input_scale=0.04 if i in (5, 6) else (0.06 if i == 7 else None))
+        for i, s in enumerate(target_shapes)
+    )
+    packing, (_, scales) = layer_quant.bind(target_w4a4, target_shapes, device)
+    assert packing == (4, 4, 4, 4, 4, 5, 5, 5)
+    assert all(len(scales[i]) == 2 for i in range(5))
+    assert all(len(scales[i]) == 3 for i in range(5, 8))
+
+    bad_target_scale = list(target_w4a4)
+    bad_target_scale[6] = _nvfp4_matrix(m, h, input_scale=0.08)
+    with pytest.raises(layer_quant.UnsupportedRecipe):
+        layer_quant.bind(tuple(bad_target_scale), target_shapes, device)
+
+    bad_target_attn = list(target_w4a4)
+    bad_target_attn[0] = _nvfp4_matrix(q, h, input_scale=0.05)
+    with pytest.raises(layer_quant.UnsupportedRecipe):
+        layer_quant.bind(tuple(bad_target_attn), target_shapes, device)
+
+
+def _before_down(config, layers, x, pos):
+    """Run the same stack with W4A16 Down last, leaving its exact BF16 input in scratch."""
+    *prefix, last = layers
+    block = replace(last, down_proj=replace(last.down_proj, input_scale=None))
+    cache = ref.Cache.empty(config, len(x), device=x.device)
+    stack = layer.Layers(config, (*prefix, block), cache, len(x))
+    stack(x.clone(), pos)
+    return stack.scratch[-2 if stack.op.draft else -1]
+
+
+@pytest.mark.parametrize("width", [7, 16])
+@torch.no_grad()
+def test_w4a4_portable_layer_parity(checkpoint, width):  # noqa: F811
+    """Portable LayerKernel with Glimmer 1.5 (4,4,4,4,4,5,5,5) matches ReferenceTarget."""
+    torch.manual_seed(17)
+    config = ref.MuseGlimmerTextConfig.from_pretrained(checkpoint)
+    config.num_hidden_layers = 2
+    config.layer_types = ["sliding_attention", "full_attention"]
+    config.layer_rope_theta = [500000.0, 0]
+    config.intermediate_size = 1536  # W4 Down spans a full and a partial 1024-column stage.
+    with torch.device("cuda"):
+        model = MuseGlimmerTextModel._from_config(config, dtype=torch.bfloat16).eval()
+    state = model.state_dict(prefix=ref.TEXT_PREFIX)
+    state["lm_head.weight"] = model.embed_tokens.weight.clone()
+    weights = ref.weights_from_state_dict(config, state)
+    h, m = config.hidden_size, config.intermediate_size
+    q = config.num_attention_heads * config.head_dim
+    kv = config.num_key_value_heads * config.head_dim
+    w4a4_layers = []
+    for block in weights.layers:
+        w4a4_layers.append(
+            replace(
+                block,
+                q=_nvfp4_matrix(q, h, device="cuda", weight_scale=0.004),
+                k=_nvfp4_matrix(kv, h, device="cuda", weight_scale=0.004),
+                v=_nvfp4_matrix(kv, h, device="cuda", weight_scale=0.004),
+                gate=_nvfp4_matrix(q, h, device="cuda", weight_scale=0.004),
+                o=_nvfp4_matrix(h, q, device="cuda", weight_scale=0.002),
+                gate_proj=_nvfp4_matrix(
+                    m, h, device="cuda", weight_scale=0.004, input_scale=0.005
+                ),
+                up_proj=_nvfp4_matrix(m, h, device="cuda", weight_scale=0.004, input_scale=0.005),
+                down_proj=_nvfp4_matrix(
+                    h, m, device="cuda", weight_scale=0.003, input_scale=0.008
+                ),
+            )
+        )
+    weights = replace(weights, layers=tuple(w4a4_layers))
+    cache, oracle_cache = (ref.Cache.empty(config, 64, device="cuda") for _ in range(2))
+    target = runner.Target(weights, cache, width, (0, 1))
+    oracle = ref.ReferenceTarget(weights, oracle_cache, width, target.taps)
+    assert all(op.factors == (4, 4, 4, 4, 4, 5, 5, 5) for op in target.layers.mixed_ops)
+
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    ids = torch.arange(width, device="cuda")
+    target(ids, pos)
+    # Recover the exact inputs of both in-place passes without relying on the
+    # reference attention's reduction order or quantizing an input twice.
+    first, last = weights.layers
+    raw = replace(
+        last,
+        gate_proj=replace(last.gate_proj, input_scale=None),
+        up_proj=replace(last.up_proj, input_scale=None),
+        down_proj=replace(last.down_proj, input_scale=None),
+    )
+    plain = layer.Layers(config, (first, raw), cache, width)
+    x = ref.rms_norm(modelopt.embedding(ids, weights.embed), config.rms_norm_eps)
+    plain(x.clone(), pos)
+    norm_in = plain.scratch[0]
+    act_out = _before_down(config, weights.layers, x, pos)
+    norm, proj_out, *_, act = target.layers.scratch
+    for actual, source, scale in (
+        (norm, norm_in, last.gate_proj.input_scale),
+        (act, act_out, last.down_proj.input_scale),
+    ):
+        expected = modelopt.quantize_nvfp4_activations(source, scale)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    ref_act = torch.nn.functional.silu(last.gate_proj.linear(norm_in)) * last.up_proj.linear(
+        norm_in
+    )
+    torch.testing.assert_close(act_out, ref_act, rtol=2e-2, atol=1e-4)
+    torch.testing.assert_close(proj_out, last.down_proj.linear(act_out), rtol=2e-2, atol=1e-4)
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        logits, features = target(ids, pos)
+    graph.instantiate()
+    names = _graph_names(graph)
+    assert sum("mixed_44444555" in name for name in names) == len(weights.layers)
+
+    for start in (0, width, width + 3, 2):
+        ids.add_(width)
+        pos.fill_(start)
+        for kv_cache in (cache, oracle_cache):
+            kv_cache.k[:, start:].fill_(torch.nan)
+            kv_cache.v[:, start:].fill_(torch.nan)
+        graph.replay()
+        expected, taps = oracle(ids, pos)
+        rows = slice(start, start + width)
+        # 4-bit E2M1 thresholds amplify 1-ULP BF16 attention differences more
+        # than FP8, especially at the small 512-wide test shape (single-layer
+        # W4A4 MLP outputs were already checked tightly above).
+        for actual, want in (
+            (logits, expected),
+            (features, taps),
+            (cache.k[:, rows], oracle_cache.k[:, rows]),
+            (cache.v[:, rows], oracle_cache.v[:, rows]),
+        ):
+            actual, want = actual.float(), want.float()
+            assert torch.nn.functional.cosine_similarity(actual, want, dim=-1).min() > 0.98
+            error = (actual - want).norm(dim=-1)
+            assert (error <= 0.04**0.5 * want.norm(dim=-1)).all()
+        for now in (cache.k, cache.v):
+            assert now[:, start + width :].isnan().all()
+
+
+@pytest.mark.parametrize("w4a4_mlp", [False, True])
+@torch.no_grad()
+def test_quantized_7_matrix_draft_layer(requires_sm100_or_sm121, seed_cpu, w4a4_mlp):
+    """7-matrix quantized draft layers dispatch to portable LayerKernel and match eager ref."""
+    config = DFlash2Config(
+        vocab_size=256,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        sliding_window=24,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+    )
+    state = make_dflash2_state(config, device="cuda", quantized=True)
+    base = dflash2_weights_from_state_dict(config, state, quantized=True).layers[0]
+    h, m = config.hidden_size, config.intermediate_size
+    act_scale = 0.005 if w4a4_mlp else None
+    projs = replace(
+        base,
+        gate_proj=_nvfp4_matrix(m, h, device="cuda", weight_scale=0.004, input_scale=act_scale),
+        up_proj=_nvfp4_matrix(m, h, device="cuda", weight_scale=0.004, input_scale=act_scale),
+        down_proj=_nvfp4_matrix(h, m, device="cuda", weight_scale=0.004, input_scale=act_scale),
+    )
+    width = config.block_size
+    cache = ref.Cache.empty(config, 64, device="cuda")
+    stack = layer.Layers(config, (projs,), cache, width)
+    expected_factors = (4, 4, 4, 4, 5, 5, 5) if w4a4_mlp else (4, 4, 4, 4, 4, 4, 4)
+    assert isinstance(stack.mixed_ops[0], layer.LayerKernel)
+    assert stack.mixed_ops[0].factors == expected_factors
+
+    x = torch.randn(width, h, device="cuda", dtype=torch.bfloat16)
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    raw_act = _before_down(config, (projs,), x, pos) if w4a4_mlp else None
+    stack(x, pos)
+    # Down reuses the convolved-input scratch. Reconstruct that input on the
+    # layer's exact normalized rows and delta to isolate W4 rounding.
+    norm, proj_out, *_, act_out, delta = stack.scratch
+    if raw_act is not None:
+        expected = modelopt.quantize_nvfp4_activations(raw_act, projs.down_proj.input_scale)
+        torch.testing.assert_close(act_out, expected, rtol=0, atol=0)
+        act_out = raw_act
+    prepared = grouped_conv(
+        norm,
+        projs.mlp_conv.base_kernel[0],
+        delta.view(width, 2, 2, -1)[:, 0],
+        width,
+        config.conv_group_size,
+    )
+    ref_act = torch.nn.functional.silu(projs.gate_proj.linear(prepared)) * projs.up_proj.linear(
+        prepared
+    )
+    torch.testing.assert_close(act_out, ref_act, rtol=2e-2, atol=1e-4)
+    torch.testing.assert_close(proj_out, projs.down_proj.linear(act_out), rtol=2e-2, atol=1e-4)
+
+
+# Glimmer 1.5's input scales: neither reciprocal, the NVFP4 global scale, is a power of two.
+@pytest.mark.parametrize("input_scale", [0.0455729179084301, 0.1949404776096344])
+@pytest.mark.parametrize("intermediate", [1536, 256])
+@torch.no_grad()
+def test_w4a4_portable_exact_quantization(mixed_weights, input_scale, intermediate):
+    """Portable W4A4 activations match quantize_nvfp4_activations bit for bit, including zero,
+    underflowing, subnormal and saturated block scales."""
+    torch.manual_seed(17)
+    config = mixed_weights.config
+    # At K=256 Down has just one packed TMA box. Its other three boxes must be zero.
+    config.intermediate_size = intermediate
+    block = mixed_weights.layers[0]
+    h, m = config.hidden_size, config.intermediate_size
+    gate = _nvfp4_matrix(m, h, device="cuda", weight_scale=2**-8, input_scale=input_scale)
+    up = _nvfp4_matrix(m, h, device="cuda", weight_scale=2**-8, input_scale=input_scale)
+    # Sweep the block scales of each 16-row group of Gate and Up, and so each block of
+    # SwiGLU outputs, from zero to values whose block scale saturates.
+    levels = torch.logspace(-9, 8, m // 16 - 1, base=2, device="cuda")
+    groups = torch.cat((levels.new_zeros(1), levels)).repeat_interleave(16)[:, None]
+    for projection in (gate, up):
+        projection.weight_scale.copy_(groups.expand_as(projection.weight_scale))
+    # Each one-hot Down row reads one quantized activation from every 16-column block. Unit
+    # E2M1 and block scales and a power-of-two weight_scale_2 leave only the final BF16
+    # rounding of the output scale, as in the reference.
+    rows = torch.arange(h, device="cuda")
+    cols = (3 * rows + rows % 3) % m
+    codes = torch.zeros((h, m // 2), device="cuda", dtype=torch.uint8)
+    codes[rows, cols // 2] = (2 << 4 * (cols % 2)).to(torch.uint8)
+    down = modelopt.NVFP4(
+        codes,
+        torch.ones((h, m // 16), device="cuda", dtype=torch.float8_e4m3fn),
+        torch.tensor(0.5, device="cuda"),
+        torch.tensor(input_scale, device="cuda"),
+    )
+    test_block = replace(block, gate_proj=gate, up_proj=up, down_proj=down)
+    stack = layer.Layers(config, (test_block,), ref.Cache.empty(config, 16, device="cuda"), 16)
+    assert stack.mixed_ops[0].factors == (1, 1, 1, 1, 1, 5, 5, 5)
+    x = torch.randn(16, h, device="cuda", dtype=torch.bfloat16)
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    act = _before_down(config, (test_block,), x, pos)
+    stack(x, pos)
+
+    # Down quantizes the SwiGLU scratch with the same code as Gate and Up.
+    rounded, proj = stack.scratch[-1], stack.scratch[1]
+    amax = act.float().reshape(-1, 16).abs().amax(-1)
+    scale = (amax / down.input_scale / 6).clamp(max=448).to(torch.float8_e4m3fn).float()
+    assert (amax == 0).any() and ((scale == 0) & (amax > 0)).any()
+    assert ((scale > 0) & (scale < 2**-6)).any() and (scale == 448).any()
+    expected = modelopt.quantize_nvfp4_activations(act, down.input_scale)
+    torch.testing.assert_close(rounded, expected, rtol=0, atol=0)
+    expected = (expected[:, cols].float() * (down.weight_scale_2 * down.input_scale)).bfloat16()
+    torch.testing.assert_close(proj, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("mismatch", ["scale", "partial", "format"])
@@ -186,9 +509,6 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
     hw = hardware(model.weights.embed.device)
     assert target.layers.op.split_kv == hw.tcgen05
     assert target.layers.ctas == (136 if hw.b200_class else hw.sms)
-    if spec:
-        assert not model.drafter.layers.op.split_kv
-        assert model.drafter.layers.ctas == hw.sms
     hf = (
         MuseGlimmerForConditionalGeneration.from_pretrained(
             checkpoint, dtype=torch.bfloat16, attn_implementation="eager"
@@ -210,7 +530,7 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
         )
         assert stack.kernels() == target.kernels()
     listed = set(model.backend.kernels())
-    calls = record_compiles(layer, mlp)
+    calls = record_compiles(layer, mlp, commit_kv)
     cursor = pos.int()
 
     def step():
@@ -249,11 +569,12 @@ def test_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
     names = _graph_names(g)
     if spec:
         assert "glimmer_commit_context" in names[-2] and "commit_kv" in names[-1]
-    for kind, count in [("target", len(model.weights.layers)), ("draft", 1 if spec else 0)]:
-        hits = [i for i, name in enumerate(names) if "glimmer_layer_" + kind in name]
-        assert len(hits) == count
-        if hits:
-            assert hits[-1] - hits[0] + 1 == count
+        # One launch per noise layer replaces the PyTorch denoiser.
+        drafts = sum("glimmer_layer_draft" in name for name in names)
+        assert drafts == len(model.drafter.weights.layers)
+        assert not any("grouped_conv" in name or "sliding_attn" in name for name in names)
+    hits = [i for i, name in enumerate(names) if "glimmer_layer_target" in name]
+    assert len(hits) == len(model.weights.layers) == hits[-1] - hits[0] + 1
 
 
 @torch.no_grad()
@@ -281,9 +602,14 @@ def test_fused_draft_replays_with_rejection_and_window_rewind(checkpoint):  # no
         features.zero_()
         step()
     torch.cuda.current_stream().wait_stream(stream)
-    graph = torch.cuda.CUDAGraph()
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(graph):
         logits = step()
+    graph.instantiate()
+    names = _graph_names(graph)
+    assert draft.layers is not None
+    assert sum("glimmer_layer_draft" in name for name in names) == len(draft.weights.layers)
+    assert not any("grouped_conv" in name or "sliding_attn" in name for name in names)
     # Reject partial blocks, cross the 24-token window, then rewind into the prefix.
     for start in (0, 16, 19, 33, 45, 21):
         pos.fill_(start)
@@ -296,3 +622,181 @@ def test_fused_draft_replays_with_rejection_and_window_rewind(checkpoint):  # no
         expected = oracle.logits(anchor, pos)
         assert torch.nn.functional.cosine_similarity(logits, expected).min() > 0.999
         oracle.commit(features, pos + offsets)
+
+
+NAN_SCALE = 0x7F  # An E4M3 NaN: a decoded row of NaNs.
+
+
+def fill_history(caches: tuple[ref.Cache, ref.Cache], start: int) -> None:
+    """Give an NVFP4 cache and its BF16 twin the same random history before ``start``, the
+    twin's NVFP4 layers as their exact values, and unreadable rows from ``start`` on."""
+    nvfp4, bf16 = caches
+    for i in range(len(nvfp4.where)):
+        fmt, *stored = nvfp4.layer(i)
+        for store, twin in zip(stored, (bf16.k[i], bf16.v[i]), strict=True):
+            twin.normal_()
+            twin[start:] = torch.nan
+            if fmt == BF16:
+                store.copy_(twin)
+                continue
+            new = quantize_nvfp4_kv(twin[:start])
+            store.codes[:start], store.scales[:start] = new.codes, new.scales
+            store.codes[start:].random_(0, 256)
+            store.scales[start:].view(torch.uint8).fill_(NAN_SCALE)
+            twin[:start] = dequantize_nvfp4_kv(new)
+
+
+def nvfp4_rows(store: NVFP4Planes, rows: slice) -> NVFP4Planes:
+    return store.map(lambda t: t[rows])
+
+
+def assert_planes_equal(actual: NVFP4Planes, expected: NVFP4Planes) -> None:
+    assert torch.equal(actual.codes, expected.codes)
+    assert torch.equal(actual.scales.view(torch.uint8), expected.scales.view(torch.uint8))
+
+
+def assert_direction_and_scale(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """Rows within a 0.99 cosine of ``expected`` and the matching relative distance."""
+    actual, expected = actual.float(), expected.float()
+    assert torch.nn.functional.cosine_similarity(actual, expected, dim=-1).min() > 0.99
+    assert ((actual - expected).norm(dim=-1) <= 0.02**0.5 * expected.norm(dim=-1)).all()
+
+
+def assert_as_close_as(
+    actual: torch.Tensor,
+    expected: torch.Tensor,
+    control: torch.Tensor,
+    control_expected: torch.Tensor,
+    factor: float,
+) -> None:
+    """``actual``'s widest row distance from its oracle is within ``factor`` times that of
+    ``control`` from its own, plus one BF16 rounding."""
+    error = (actual.float() - expected.float()).norm(dim=-1).max()
+    baseline = (control.float() - control_expected.float()).norm(dim=-1).max()
+    slack = torch.finfo(torch.bfloat16).eps * expected.float().norm(dim=-1).max()
+    assert error <= factor * baseline + slack, (error, baseline, slack)
+
+
+def hybrid(weights: ref.Weights) -> ref.Weights:
+    """The tiny target with NoPE full attention on its second and last layers."""
+    config = copy.deepcopy(weights.config)
+    config.layer_types = ["sliding_attention", "full_attention"] * 2
+    config.layer_rope_theta = [500000.0, 0] * 2
+    return replace(weights, config=config)
+
+
+def test_nvfp4_kv_planes_bind_only_compact_and_aligned():
+    """The kernels compile for compact planes with 16- and 8-byte aligned bases: a strided or
+    offset view raises instead of reading misaligned rows."""
+    codes = torch.zeros(4, 3, 2, 64, dtype=torch.uint8)
+    scales = torch.zeros(4, 3, 2, 8, dtype=torch.float8_e4m3fn)
+    kv_codes, kv_scales = layer._kernel_kv(NVFP4Planes(codes, scales))
+    assert kv_codes.shape == (4, 3, 128) and kv_scales.dtype == torch.uint8
+    for view in (
+        NVFP4Planes(codes[:, ::2], scales[:, ::2]),
+        NVFP4Planes(torch.zeros(8 + codes.numel(), dtype=torch.uint8)[8:].view_as(codes), scales),
+        NVFP4Planes(codes, torch.zeros(4 + scales.numel()).to(scales.dtype)[4:].view_as(scales)),
+    ):
+        with pytest.raises(ValueError, match="aligned"):
+            layer._kernel_kv(view)
+
+
+def test_nvfp4_kv_planes_bind_as_views_of_the_cache():
+    """A kernel appends through what binds, so that aliases the cache's planes. Planes with
+    padding between their heads flatten only as copies: they raise."""
+    codes = torch.zeros(4, 3, 2, 64, dtype=torch.uint8)
+    scales = torch.zeros(4, 3, 2, 8, dtype=torch.float8_e4m3fn)
+    for rows in (slice(None), slice(2, None)):
+        kv_codes, kv_scales = layer._kernel_kv(NVFP4Planes(codes[rows], scales[rows]))
+        kv_codes.fill_(0x21)
+        kv_scales.fill_(3)
+        assert (codes[rows] == 0x21).all() and (scales[rows].view(torch.uint8) == 3).all()
+        codes.zero_()
+        scales.zero_()
+    padded_codes = torch.zeros(4, 3, 2, 80, dtype=torch.uint8)[..., :64]
+    padded_scales = torch.zeros(4, 3, 2, 16, dtype=torch.float8_e4m3fn)[..., :8]
+    for planes in (
+        NVFP4Planes(padded_codes, scales),
+        NVFP4Planes(codes, padded_scales),
+        NVFP4Planes(padded_codes, padded_scales),
+    ):
+        with pytest.raises(ValueError, match="contiguous"):
+            layer._kernel_kv(planes)
+
+
+@pytest.mark.parametrize("allocate", [paged_kv, dynamic_kv])
+@pytest.mark.parametrize("rows", [16384, 1000])
+def test_nvfp4_kv_planes_on_kv_pages_bind(requires_cuda, allocate, rows):
+    """Every NVFP4 layer of a cache on a page pool, solo or one slot of a batch, has the base
+    alignment the kernels compile for, whether its rows fill whole pages (16384) or not."""
+    device = current_device()
+    config = ref.MuseGlimmerTextConfig(num_hidden_layers=8, head_dim=128, num_key_value_heads=2)
+    with allocate(device) as pool:
+        caches = [
+            ref.Cache.empty(config, rows, device=device, sequences=n, kv=NVFP4) for n in (None, 3)
+        ]
+    for cache in (caches[0], caches[1], caches[1].slot(2)):
+        stores = [store for i in range(8) for store in cache.layer(i)[1:]]
+        bound = [layer._kernel_kv(store) for store in stores if isinstance(store, NVFP4Planes)]
+        assert len(bound) == 4  # K and V of layers 3 and 7
+        for codes, scales in bound:
+            assert codes.untyped_storage().data_ptr() in pool.regions
+            assert scales.untyped_storage().data_ptr() in pool.regions
+
+
+@pytest.mark.parametrize("width", [1, 16])
+@torch.no_grad()
+def test_nvfp4_kv_layer_replay(checkpoint, width, record_compiles):  # noqa: F811
+    """A portable stack on an NVFP4 cache launches NVFP4 kernels only for full attention, which
+    store exactly the BF16 stack's own K/V rows quantized and decode against the oracle."""
+    weights = hybrid(ref.load_weights(checkpoint, device="cuda"))
+    config = weights.config
+    capacity = 64
+    caches = (
+        ref.Cache.empty(config, capacity, device="cuda", kv=NVFP4),
+        ref.Cache.empty(config, capacity, device="cuda"),
+    )
+    targets = [runner.Target(weights, cache, width) for cache in caches]
+    ops = targets[0].layers.mixed_ops
+    assert [op.kv for op in ops] == [BF16, NVFP4] * 2
+    assert ops[0] is targets[0].layers.op and ops[0].get_name() == targets[1].layers.op.get_name()
+    assert "_kvnvfp4" in ops[1].get_name() and ops[1] is ops[3]
+    listed = set(targets[0].kernels())
+    assert len(listed) == 2
+    calls = record_compiles(layer)
+    ids = torch.arange(width, device="cuda") + 5
+    pos = torch.zeros(1, dtype=torch.long, device="cuda")
+    graphs = []
+    for target in targets:
+        target(ids, pos)
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            outputs = target(ids, pos)
+        graph.instantiate()
+        graphs.append((graph, outputs))
+    assert calls <= listed | set(targets[1].kernels())
+    names = [n for n in _graph_names(graphs[0][0]) if "glimmer_layer" in n]
+    assert ["_kvnvfp4" in n for n in names] == [False, True] * 2
+
+    for start in (0, width, 37, capacity - width):
+        ids.add_(11)
+        pos.fill_(start)
+        fill_history(caches, start)
+        expected, _ = ref.forward_tokens(weights, copy.deepcopy(caches[0]), ids, start)
+        for graph, _ in graphs:
+            graph.replay()
+        logits, _ = graphs[0][1]
+        rows = slice(start, start + width)
+        nvfp4, bf16 = caches
+        # The first layers see the same input: the sliding layer's rows match bit for bit,
+        # and the first full-attention layer stores the BF16 kernel's rows quantized.
+        assert torch.equal(nvfp4.layer(0)[1][rows], bf16.k[0, rows])
+        for store, twin in zip(nvfp4.layer(1)[1:], (bf16.k[1], bf16.v[1]), strict=True):
+            assert_planes_equal(nvfp4_rows(store, rows), quantize_nvfp4_kv(twin[rows]))
+        for i in (1, 3):
+            for store in nvfp4.layer(i)[1:]:
+                tail = store.scales[start + width :].view(torch.uint8)
+                assert (tail == NAN_SCALE).all()  # never written
+        # Attention over the codes is exact (test_glimmer_layer_attention), but a code that
+        # rounds the other way on a BF16 tie in K or V amplifies projection rounding.
+        assert_direction_and_scale(logits, expected)

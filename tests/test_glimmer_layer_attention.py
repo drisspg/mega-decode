@@ -10,26 +10,32 @@ import torch.nn.functional as F
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
-from cutlass import BFloat16, Boolean, Float32, Int32, Int64, cute
+from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint8, cute
 from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer_attention, ref
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.formats import BF16, KV_BLOCK, NVFP4
+from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv, quantize_nvfp4_kv
 
 
 class Probe(WarpSpecialized):
     """Test only: stream ordering takes the place of the parent layer's grid barrier."""
 
-    def __init__(self, nq: int, nkv: int, draft: bool, split: bool, paired: bool = False):
+    def __init__(self, nq: int, nkv: int, draft: bool, split: bool, paired: bool = False,
+                 kv: str = BF16, batched: bool = False, phases: tuple[int, ...] = (0, 1)):  # fmt: skip
         self.split, self.paired = split, paired
+        # Phase 0 prepares Q and appends K/V, phase 1 attends.
+        self.kv, self.batched, self.phases = kv, batched, phases
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("DB", Float32, align=16)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
         self.nq, self.nkv, self.draft = nq, nkv, draft
 
     def get_name(self) -> str:
-        return f"glimmer_attention_probe_{self.nq}_{self.nkv}_{int(self.draft)}"
+        variant = f"_{self.kv}_{int(self.batched)}_{''.join(map(str, self.phases))}"
+        return f"glimmer_attention_probe_{self.nq}_{self.nkv}_{int(self.draft)}{variant}"
 
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
@@ -70,7 +76,7 @@ class Probe(WarpSpecialized):
 
     @cute.jit
     def __call__(self, args: tuple, rope: Int32, window: Int32, stream: cuda.CUstream):
-        for phase in cutlass.range_constexpr(2):
+        for phase in self.phases:
             self.kernel.set_name_prefix(f"{self.get_name()}_{phase}")
             self.kernel(args, rope, window, phase == 0).launch(
                 **self.launch_config(grid=(2 if self.paired else 48, 1, 1)),
@@ -80,13 +86,28 @@ class Probe(WarpSpecialized):
 
 
 # The test package's source fingerprint excludes the kernel's mega_decode imports.
+def fake_cache(kv: str, *rows, width: int):
+    """A K or V cache argument: (rows, width) BF16 or NVFP4 code and scale byte planes."""
+    if kv == BF16:
+        return make_fake_compact_tensor(BFloat16, (*rows, width))
+    return (
+        make_fake_compact_tensor(Uint8, (*rows, width // 2)),
+        make_fake_compact_tensor(Uint8, (*rows, width // KV_BLOCK), assumed_align=8),
+    )
+
+
 @jit_cache(persistent=False)
 def compile_probe(op: Probe, gpu_arch: str):
     tokens, capacity = cute.sym_int(), cute.sym_int()
     q = make_fake_compact_tensor(BFloat16, (tokens, op.nq * 128))
     k = make_fake_compact_tensor(BFloat16, (tokens, op.nkv * 128))
-    cache = make_fake_compact_tensor(BFloat16, (capacity, op.nkv * 128))
-    pos = make_fake_compact_tensor(Int64, (1,))
+    if op.batched:
+        sequences = cute.sym_int()
+        cache = fake_cache(op.kv, sequences, capacity, width=op.nkv * 128)
+        pos = make_fake_compact_tensor(Int32, (sequences,), assumed_align=4)
+    else:
+        cache = fake_cache(op.kv, capacity, width=op.nkv * 128)
+        pos = make_fake_compact_tensor(Int64, (1,))
     freq = make_fake_compact_tensor(Float32, (64,))
     norm = make_fake_compact_tensor(BFloat16, (128,))
     extra = (norm, norm) if op.draft else (q,)
@@ -168,6 +189,8 @@ def oracle(args, start: int, rope: bool, window: int, draft: bool):
         (20, 2, False, False),
         (32, 8, True, False),
         (4, 2, True, False),
+        (32, 8, True, True),
+        (4, 2, True, True),
         (32, 2, False, True),
         (20, 2, False, True),
         (24, 12, False, True),  # 192 tasks at width 16: four merges per CTA.
@@ -257,14 +280,15 @@ class SplitProbe(WarpSpecialized):
     parts = tokens // layer_attention.UNIT_TOKENS
     units = nkv * parts
 
-    def __init__(self, limit: int):
-        self.limit = limit
+    def __init__(self, limit: int, kv: str = BF16, phases: tuple[int, ...] = (0, 1, 2)):
+        self.limit, self.kv, self.phases = limit, kv, phases
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("DB", Float32, align=16)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
 
     def get_name(self) -> str:
-        return f"glimmer_split_attention_probe_{self.limit}"
+        variant = f"_{self.kv}_{''.join(map(str, self.phases))}"
+        return f"glimmer_split_attention_probe_{self.limit}{variant}"
 
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
@@ -304,7 +328,7 @@ class SplitProbe(WarpSpecialized):
     @cute.jit
     def __call__(self, args: tuple, rope: Int32, window: Int32, stream: cuda.CUstream):
         grids = (48, self.units * self.limit, self.tokens * self.nq // 8)
-        for phase in cutlass.range_constexpr(3):
+        for phase in self.phases:
             self.kernel.set_name_prefix(f"{self.get_name()}_{phase}")
             self.kernel(args, rope, window, phase).launch(
                 **self.launch_config(grid=(grids[phase], 1, 1)), stream=stream
@@ -316,7 +340,7 @@ def compile_split_probe(op: SplitProbe, gpu_arch: str):
     capacity = cute.sym_int()
     q = make_fake_compact_tensor(BFloat16, (op.tokens, op.nq * 128))
     k = make_fake_compact_tensor(BFloat16, (op.tokens, op.nkv * 128))
-    cache = make_fake_compact_tensor(BFloat16, (capacity, op.nkv * 128))
+    cache = fake_cache(op.kv, capacity, width=op.nkv * 128)
     pos = make_fake_compact_tensor(Int64, (1,))
     freq = make_fake_compact_tensor(Float32, (64,))
     shape = (layer_attention.PARTIAL_ROW, layer_attention.GROUP, layer_attention.UNIT_TOKENS)
@@ -405,3 +429,228 @@ def test_split_attention_replay(limit, requires_sm100_or_sm121):
             budget = (low - high).abs() + eps * (magnitude + 2 * high.abs())
             excess = (out - high).abs() - budget
             assert excess.max() <= 0, (capacity, start, excess.max())
+
+
+NAN_SCALE = 0x7F  # An E4M3 NaN: a decoded row of NaNs.
+
+
+def nvfp4_cache(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The kernels' NVFP4 code and scale byte planes of a BF16 (..., heads x 128) cache."""
+    planes = quantize_nvfp4_kv(x.unflatten(-1, (-1, 128)))
+    return planes.codes.flatten(-2), planes.scales.view(torch.uint8).flatten(-2)
+
+
+def decoded(cache: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    codes, scales = cache
+    planes = NVFP4Planes(
+        codes.unflatten(-1, (-1, 64)), scales.view(torch.float8_e4m3fn).unflatten(-1, (-1, 8))
+    )
+    return dequantize_nvfp4_kv(planes).flatten(-2)
+
+
+def nvfp4_history(rand, rows: tuple[int, ...], width: int, starts: list[int], steps: int):
+    """NVFP4 planes of random history: some empty and some large blocks, and NaN scales past
+    each sequence's block, which attention must never read."""
+    history = rand(*rows, width)
+    history[..., ::7, :16] = 0
+    history[..., 1::5, :] *= 300
+    codes, scales = nvfp4_cache(history)
+    for seq, start in enumerate(starts):
+        scales.view(-1, *scales.shape[-2:])[seq, start + steps :] = NAN_SCALE
+    return codes, scales
+
+
+def appended(cache, bf16: torch.Tensor, starts: list[int], steps: int):
+    """``cache`` with each sequence's block rows of ``bf16`` quantized in place of its own."""
+    expected = tuple(t.clone() for t in cache)
+    for seq, start in enumerate(starts):
+        rows = slice(start, start + steps)
+        new = nvfp4_cache(bf16.view(-1, *bf16.shape[-2:])[seq, rows])
+        for dst, src in zip(expected, new, strict=True):
+            dst.view(-1, *dst.shape[-2:])[seq, rows] = src
+    return expected
+
+
+def probe_extra(gate: torch.Tensor, paired: bool) -> tuple:
+    """``Probe``'s gate, and a paired probe's fresh flag and partials."""
+    if not paired:
+        return (gate,)
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    partial = torch.empty((1, 2, COMPUTE_THREADS, 4), device="cuda")
+    return gate, flag, partial.permute(3, 2, 1, 0)
+
+
+def split_partials(shape: tuple[int, ...]) -> torch.Tensor:
+    full = torch.full((*shape, layer_attention.PARTIAL_ROW), torch.nan, device="cuda")
+    return full.permute(4, 3, 2, 1, 0)
+
+
+def assert_planes_equal(actual, expected):
+    for a, e in zip(actual, expected, strict=True):
+        assert torch.equal(a, e)
+
+
+@pytest.mark.parametrize(
+    "nq,nkv,split,paired,batched",
+    [
+        (32, 2, False, False, False),  # One warp per task, in registers.
+        (32, 2, True, False, False),  # Eight warps stripe one task.
+        (20, 2, True, False, False),  # A partial tile of query heads.
+        (8, 1, True, True, False),  # A KVPair owner and helper.
+        (32, 2, False, False, True),  # Independent sequences.
+        (32, 2, True, False, True),
+    ],
+)
+def test_nvfp4_attention_equals_bf16_on_decoded_cache(
+    nq, nkv, split, paired, batched, requires_sm100_or_sm121
+):
+    """NVFP4 appends store the BF16 kernel's own K/V rows quantized, and attention over NVFP4 rows
+    equals BF16 attention over their exact values, bit for bit."""
+    arch = requires_sm100_or_sm121.gpu_arch
+    variant = {"paired": paired, "batched": batched}
+    nvfp4 = Probe.get_or_build(nq, nkv, False, split, kv=NVFP4, **variant)
+    prepare = Probe.get_or_build(nq, nkv, False, split, phases=(0,), **variant)
+    attend = Probe.get_or_build(nq, nkv, False, split, phases=(1,), **variant)
+    gen = torch.Generator(device="cuda").manual_seed(613)
+    freq = ref.inverse_frequency(MuseGlimmerTextConfig(), "cuda")
+    sequences = 3 if batched else 1
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    cases = [
+        (1, 300, 300, False),
+        (16, 97, 13, True),
+        (5, 2100, 2048, True),
+        (16, 300, 300, False),
+    ]
+    for steps, capacity, window, rope in cases[:1] if paired else cases:
+        tokens = sequences * steps
+        q, k, v = rand(tokens, nq * 128), rand(tokens, nkv * 128), rand(tokens, nkv * 128)
+        for x in (q, k):
+            x.random_(-128, 128, generator=gen).mul_(1 / 64)
+        gate = rand(*q.shape)
+        rows = (sequences, capacity) if batched else (capacity,)
+        for starts in ([0], [capacity - steps], [capacity // 2 + 3]):
+            if batched:
+                starts = [starts[0], capacity - steps - starts[0] // 3, starts[0] // 2]
+                pos = torch.tensor(starts, dtype=torch.int32, device="cuda")
+            else:
+                pos = torch.tensor(starts, dtype=torch.long, device="cuda")
+            keys = nvfp4_history(rand, rows, nkv * 128, starts, steps)
+            values = nvfp4_history(rand, rows, nkv * 128, starts, steps)
+            history = tuple(t.clone() for t in keys), tuple(t.clone() for t in values)
+
+            q_nvfp4, out = q.clone(), torch.empty_like(q)
+            args = (q_nvfp4, k, v, keys, values, pos, freq, probe_extra(gate, paired), out)
+            compile_probe(nvfp4, arch)(args, int(rope), window)
+
+            q_bf16, bf16_keys, bf16_values = q.clone(), *map(decoded, history)
+            expected = torch.empty_like(q)
+            args = (
+                q_bf16,
+                k,
+                v,
+                bf16_keys,
+                bf16_values,
+                pos,
+                freq,
+                probe_extra(gate, paired),
+                expected,
+            )
+            compile_probe(prepare, arch)(args, int(rope), window)
+            assert torch.equal(q_nvfp4, q_bf16)
+            assert_planes_equal(keys, appended(history[0], bf16_keys, starts, steps))
+            assert_planes_equal(values, appended(history[1], bf16_values, starts, steps))
+
+            args = (
+                q_bf16,
+                k,
+                v,
+                decoded(keys),
+                decoded(values),
+                pos,
+                freq,
+                probe_extra(gate, paired),
+                expected,
+            )
+            compile_probe(attend, arch)(args, int(rope), window)
+            assert not expected.isnan().any()
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (
+                steps,
+                capacity,
+                starts,
+            )
+
+
+@pytest.mark.parametrize("limit", [32, 3])
+def test_nvfp4_split_attention_equals_bf16_on_decoded_cache(limit, requires_sm100_or_sm121):
+    """The split-KV path from 4096 keys: register-staged NVFP4 tiles equal BF16 tiles of their
+    exact values, bit for bit, and the appended rows quantize the BF16 kernel's own."""
+    arch = requires_sm100_or_sm121.gpu_arch
+    nvfp4 = SplitProbe.get_or_build(limit, kv=NVFP4)
+    prepare = SplitProbe.get_or_build(limit, phases=(0,))
+    attend = SplitProbe.get_or_build(limit, phases=(1, 2))
+    gen = torch.Generator(device="cuda").manual_seed(617)
+    freq = ref.inverse_frequency(MuseGlimmerTextConfig(), "cuda")
+    tokens, nq, nkv = nvfp4.tokens, nvfp4.nq, nvfp4.nkv
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    cases = [
+        (4133, 8192, 4117, True),
+        (4200, 8192, 4100, True),
+        (6000, 2048, 5000, True),
+        (36, 8192, 17, False),  # A short history leaves most splits empty.
+        (4112, 8192, 4096, False),  # The first block that splits, NoPE as full attention is.
+    ]
+    for capacity, window, start, rope in cases:
+        q, k, v = rand(tokens, nq * 128), rand(tokens, nkv * 128), rand(tokens, nkv * 128)
+        for x in (q, k):
+            x.random_(-128, 128, generator=gen).mul_(1 / 64)
+        gate = rand(*q.shape)
+        pos = torch.tensor([start], dtype=torch.long, device="cuda")
+        keys = nvfp4_history(rand, (capacity,), nkv * 128, [start], tokens)
+        values = nvfp4_history(rand, (capacity,), nkv * 128, [start], tokens)
+        history = tuple(t.clone() for t in keys), tuple(t.clone() for t in values)
+        shape = (nvfp4.units, limit, layer_attention.UNIT_TOKENS, layer_attention.GROUP)
+
+        q_nvfp4, out = q.clone(), torch.empty_like(q)
+        args = (q_nvfp4, k, v, keys, values, pos, freq, gate, out, split_partials(shape))
+        compile_split_probe(nvfp4, arch)(args, int(rope), window)
+
+        q_bf16, bf16_keys, bf16_values = q.clone(), *map(decoded, history)
+        expected = torch.empty_like(q)
+        args = (
+            q_bf16,
+            k,
+            v,
+            bf16_keys,
+            bf16_values,
+            pos,
+            freq,
+            gate,
+            expected,
+            split_partials(shape),
+        )
+        compile_split_probe(prepare, arch)(args, int(rope), window)
+        assert torch.equal(q_nvfp4, q_bf16)
+        assert_planes_equal(keys, appended(history[0], bf16_keys, [start], tokens))
+        assert_planes_equal(values, appended(history[1], bf16_values, [start], tokens))
+
+        args = (
+            q_bf16,
+            k,
+            v,
+            decoded(keys),
+            decoded(values),
+            pos,
+            freq,
+            gate,
+            expected,
+            split_partials(shape),
+        )
+        compile_split_probe(attend, arch)(args, int(rope), window)
+        assert not expected.isnan().any()
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (capacity, start)

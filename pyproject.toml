@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mega-decode"
 version = "0.1.0"
-description = "Run Inkling 2 Mini, Muse Glimmer 30B or Qwen4-35B-A3B on one GPU with Warpdrive"
+description = "Run Inkling 2 Mini, Muse Glimmer 1.5 30B or Qwen4-35B-A3B on one GPU with Warpdrive"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 license = "BSD-3-Clause"

@@ -33,6 +33,7 @@ from attn_gym.warpdrive import (
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
+from mega_decode.glimmer import layer_quant
 from mega_decode.glimmer.target_sm100 import (
     ACC_NAMES,
     DOWN_STEPS,
@@ -45,6 +46,7 @@ from mega_decode.glimmer.target_sm100 import (
     TargetKernel,
 )
 from mega_decode.megakernel.constants import EVICT_FIRST
+from mega_decode.megakernel.formats import BF16
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
@@ -83,8 +85,9 @@ class W4Target(TargetKernel):
         ctas: int = FULL_CTAS,
         packing: tuple[int, ...] = (),
         full: bool = False,
+        kv: str = BF16,
     ):
-        super().__init__(eps, post_eps, scale, ctas, packing, full)
+        super().__init__(eps, post_eps, scale, ctas, packing, full, kv)
         codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         self.raw = Ring(
@@ -102,7 +105,7 @@ class W4Target(TargetKernel):
             wait=self.decoded_wait,
         )
         self.tmem_plan.region("Decoded", K, self.decoded.n)
-        self.indices = tuple(i for i, f in enumerate(packing) if f == 4)
+        self.indices = tuple(i for i, f in enumerate(packing) if layer_quant.is_w4(f))
 
     def raw_stages(self, i: int) -> int:
         # K256 of gate and up together, or K512 of one projection.
@@ -252,7 +255,7 @@ class W4Target(TargetKernel):
             tcgen05.MmaF16BF16Op(
                 BFloat16,
                 Float32,
-                (rows, T, 16),
+                (rows, self.tile[1], 16),
                 tcgen05.CtaGroup.ONE,
                 tcgen05.OperandSource.TMEM,
                 OperandMajorMode.K,
@@ -268,10 +271,12 @@ class W4Target(TargetKernel):
         weights = cute.make_tensor(base.iterator + 2 * tmem.cols("Decoded"), base.layout)
         if cutlass.const_expr(i == 5):
             layout = mma.make_fragment_C(
-                cute.append(mma.partition_shape_C((rows, T)), self.acc.n)
+                cute.append(mma.partition_shape_C((rows, self.tile[1])), self.acc.n)
             ).layout
             accs = [cute.make_tensor(a.iterator, layout) for a in accs]
-        if cutlass.const_expr(i == 7):
+        # The draft's batches (draft_sm100_quant) stream packed Down's activations on B.
+        direct = i == 7 and self.w4_down
+        if cutlass.const_expr(direct):
             inputs = inputs.views(Down=p.down.fragment)
         else:
             inputs = inputs.views(B=p.b.fragment)
@@ -294,7 +299,7 @@ class W4Target(TargetKernel):
                                                 (x, y)[half].view("B"),
                                                 2 * k + half,
                                             )
-                    elif cutlass.const_expr(i == 7):
+                    elif cutlass.const_expr(direct):
                         dst = accs[0][None, None, None, h.index]
                         for k in cutlass.range(DOWN_STEPS, unroll=1):
                             with inputs.consume() as x:

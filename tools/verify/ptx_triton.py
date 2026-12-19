@@ -8,7 +8,7 @@ current GPU is not the compile target here: pass GPUTarget to both the binder an
 import hashlib
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from unittest.mock import patch
 
 import torch
@@ -19,6 +19,7 @@ from triton.runtime.jit import JITFunction, create_function_from_signature
 
 from mega_decode.glimmer import dflash, heads, modelopt, packing
 from mega_decode.glimmer import ref as glimmer_ref
+from mega_decode.megakernel.sampling import Sampling
 from mega_decode.qwen4 import mtp_kernel
 
 
@@ -85,16 +86,30 @@ def mtp_launches(draft: mtp_kernel.MTPMegakernel, tokens: int) -> None:
             mtp_kernel.draft_argmax(draft.logits[:n], ids, winners, row)
 
 
-def glimmer_launches(draft: dflash.DFlash, weights: glimmer_ref.Weights, tokens: int) -> None:
+def glimmer_launches(draft: dflash.DFlash, weights: glimmer_ref.Weights) -> None:
     c = weights.config
     h, v = c.hidden_size, c.vocab_size
+    tokens = draft.config.block_size
     x = weights.embed.new_empty((tokens, h))
-    draft.kv(x, draft.offsets[:tokens].long())
-    if tokens != 16:
-        return
     heads.rms_norm(x, c.rms_norm_eps)
     heads.rms_norm(x, c.rms_norm_eps, weights.norm)
-    heads.rms_norm(x[1:], draft.model.config.rms_norm_eps, draft.model.norm.weight)
+    heads.rms_norm(x[1:], draft.config.rms_norm_eps, draft.weights.norm)
+    # Select the CUDA launch paths rather than their CPU references on meta tensors.
+    with patch.object(torch.Tensor, "is_cuda", True):
+        weights.lm_head.embedding(draft.offsets)
+        for dtype in (torch.int32, torch.int64):
+            dflash.denoise_blocks(
+                draft.weights,
+                draft.cache,
+                x,
+                draft.offsets[:1].to(dtype),
+                draft.offsets,
+                draft.slot_bases,
+            )
+        selector = draft.weights.candidate_selector
+        logits = x.new_empty((tokens - 1, v))
+        selector.propose(x[1:], logits, draft.offsets[0])
+        selector.sample(x[1:], logits, draft.offsets[0], Sampling(temperature=1.0))
     heads.softcap(x.new_empty((tokens, v)), c.output_multiplier, c.final_logit_softcapping)
     shapes = {(n, k) for _, n, k in glimmer_ref._projections(c).values()}
     for n, k in sorted(shapes):
@@ -107,6 +122,12 @@ def glimmer_launches(draft: dflash.DFlash, weights: glimmer_ref.Weights, tokens:
             x.new_empty((n, k // 16), dtype=torch.float8_e4m3fn),
             x.new_empty((), dtype=torch.float32),
         )
-        # M specializes on one and alignment; prefill also changes the tile shape.
+        # One binary per tile shape, which short and long prefill rows change, whatever M's
+        # value or alignment.
         for m in (1, 15, 16, 63, 64):
-            projection.linear(x.new_empty((m, k)))
+            rows = x.new_empty((m, k))
+            # Meta tensors are not CUDA ones, and NVFP4.linear would take its CPU reference.
+            with patch.object(torch.Tensor, "is_cuda", True):
+                projection.linear(rows)
+                if c.intermediate_size in (n, k):
+                    replace(projection, input_scale=projection.weight_scale_2).linear(rows)

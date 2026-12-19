@@ -11,10 +11,10 @@ For batch-1 decode, the GPU can spend much of each step reading model weights. `
 | Model | `--model` | Speculation | Default Cache (outside Pi) | Guide |
 | --- | --- | --- | --- | --- |
 | **Inkling 2 Mini** | `inkling` *(default)* | DSpark (width 4) | 131,072 | [Inkling guide](docs/models/inkling.md) |
-| **Muse Glimmer 30B** (BF16, or NVFP4/FP8 with `--precision nvfp4`) | `glimmer` | DFlash (width 16) | 131,072 | [Glimmer guide](docs/models/glimmer.md) |
+| **Muse Glimmer 1.5 30B** (BF16, or Meta NVFP4 with `--precision nvfp4`) | `glimmer` | DFlash-2 (width 16) | 131,072 | [Glimmer guide](docs/models/glimmer.md) |
 | **Qwen4-35B-A3B** | `qwen4` | MTP (width 3) | 32,768 (Spark) / 524,288 (SM100/103) | [Qwen4 guide](docs/models/qwen4.md) |
 
-Cache defaults apply to built-in Hub checkpoints; Pi defaults to 131,072 tokens for all three models.
+Cache defaults apply to built-in Hub checkpoints; Pi defaults to 131,072 tokens for all three models. Glimmer supports up to 1,048,576 tokens with `--max-len` if memory permits.
 
 **Requirements:** Linux (x86-64 or Arm64) · **SM100** (B200 / GB200) or **DGX Spark** (GB10, SM121) · CUDA 13.2-compatible driver · Python 3.12–3.13 · Git, a C compiler, and [uv](https://docs.astral.sh/uv/). All three models support text and tool calls (no image or video) on one GPU (`CUDA_VISIBLE_DEVICES`).
 
@@ -75,7 +75,7 @@ curl -N http://127.0.0.1:8765/v1/chat/completions \
 | --- | --- |
 | **[Usage, Pi & HTTP Server](docs/usage.md)** | CLI flags, sampling & speculation, `--max-len`, Pi launcher details, HTTP model IDs & caveats |
 | **[Inkling 2 Mini](docs/models/inkling.md)** | Default Pi adapter, reasoning effort, DSpark widths, parallel prefill, Varloop & GB200 replay |
-| **[Muse Glimmer 30B](docs/models/glimmer.md)** | BF16 or NVIDIA NVFP4/FP8 target + DFlash, packed B200 schedule, mixed NVFP4/FP8 Blackwell verification & benchmark |
+| **[Muse Glimmer 1.5 30B](docs/models/glimmer.md)** | BF16 or Meta NVFP4 target with matching DFlash-2 assistant, packed B200 schedule and context limits |
 | **[Qwen4-35B-A3B](docs/models/qwen4.md)** | FP8 / BF16 checkpoints, thinking mode, MTP widths, prefill vs. decode numerics, draft vocab & benchmarks |
 | **[Inside a Glimmer Layer](docs/glimmer-internals.md)** | Capturing and inspecting Warpdrive IKET traces (`waits.html`, `roles.html`, Perfetto timelines) |
 | **[Development](docs/development.md)** | Architecture, local verification (`tools.verify`), and [reusing CuTeDSL primitives](docs/development.md#reusing-decoder-primitives) |

@@ -1,6 +1,5 @@
-"""DFlash replay against Transformers and the portable BF16 kernel, and its split-KV attention."""
+"""DFlash-2 replay against eager and portable BF16, and its split-KV attention."""
 
-import copy
 import math
 from types import SimpleNamespace
 
@@ -12,48 +11,19 @@ from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, r
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, cute
-from transformers import (
-    DynamicCache,
-    MuseGlimmerAssistantConfig,
-    MuseGlimmerAssistantModel,
-    MuseGlimmerTextConfig,
-)
+from transformers import MuseGlimmerTextConfig
 
-from mega_decode.glimmer import draft_sm100, layer, layer_attention, ref
+from mega_decode.glimmer import dflash, draft_sm100, layer, layer_attention, ref
 from mega_decode.glimmer.draft_sm100 import DraftKernel
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, HEAD_DIM
 
+from .test_glimmer_dflash import make_dflash2_state
+from .test_glimmer_draft_layer import precise_block
 from .test_glimmer_layer import capture_layer_graph
 from .test_glimmer_layer_attention import oracle as attention_oracle
 from .test_glimmer_ref import assert_bf16_accuracy
 
 TOKENS, NQ, NKV = draft_sm100.TOKENS, draft_sm100.NQ, draft_sm100.NKV
-
-
-def oracle(model: MuseGlimmerAssistantModel, x: torch.Tensor, cache: ref.Cache, start: int):
-    """Run HF on the same BF16 noise and committed prefix, before the final norm."""
-    first = max(0, start - model.config.sliding_window)
-
-    def prefix(t: torch.Tensor) -> torch.Tensor:
-        return t[first:start].transpose(0, 1)[None].to(model.dtype)
-
-    past = DynamicCache([(prefix(k), prefix(v)) for k, v in zip(cache.k, cache.v, strict=True)])
-    positions = torch.arange(start, start + len(x), device=x.device)
-    keys = torch.arange(first, start + len(x), device=x.device)
-    # All noise rows see one another, but the left window moves with each query.
-    mask = positions[:, None] - keys > model.config.sliding_window
-    bias = torch.zeros_like(mask, dtype=model.dtype).masked_fill_(mask, -torch.inf)
-    noise = x[None].to(model.dtype)
-    out = model(
-        noise_embeds=noise,
-        context_hidden_states=noise[:, :0],
-        position_ids=positions[None],
-        attention_mask={"sliding_attention": bias},
-        cache=past,
-    )
-    k = torch.stack([state.keys[0, :, -len(x) :] for state in past.layers])
-    v = torch.stack([state.values[0, :, -len(x) :] for state in past.layers])
-    return out.last_hidden_state[0], k.transpose(1, 2), v.transpose(1, 2)
 
 
 def attention_bounds(q, keys, values, start: int, window: int):
@@ -79,24 +49,21 @@ def attention_bounds(q, keys, values, start: int, window: int):
 )
 @torch.no_grad()
 def test_draft_replay_after_rejection():
-    # Two layers exercise both the next-layer QKV hints and the last-layer guard.
-    config = MuseGlimmerAssistantConfig(num_hidden_layers=2, target_layer_ids=[0])
+    # Both layers share edge counters, delta and the split scratch.
+    config = dflash.DFlash2Config(num_hidden_layers=2, target_layer_ids=(0,), vocab_size=256)
     tokens, window = config.block_size, config.sliding_window
-    with torch.device("cuda"):
-        model = MuseGlimmerAssistantModel._from_config(
-            config, dtype=torch.bfloat16, attn_implementation="eager"
-        ).eval()
-    for weight in model.layers.parameters():
-        if weight.ndim == 1:
-            weight.uniform_(0.7, 1.3)
-
-    model.norm = torch.nn.Identity()
-    precise = copy.deepcopy(model).double()
+    model = dflash.dflash2_weights_from_state_dict(
+        config, make_dflash2_state(config, device="cuda")
+    )
+    offsets = torch.arange(tokens, device="cuda")
+    bases = offsets.new_zeros((1, 1))
     cache = ref.Cache.empty(config, window + 17 + tokens, device="cuda")
-    stack = layer.Layers(config, model.layers, cache, tokens)
+    stack = layer.DraftLayers(model, cache)
     assert isinstance(stack.op, DraftKernel) and stack.ctas == 144
-    # Saving the residual as a tap requires the generic kernel on the same weights.
-    control = layer.Layers(config, model.layers, cache, tokens, taps=(1,))
+    # A single batch slot uses the same short-window reduction order; a
+    # residual tap selects the portable kernel on the same weights.
+    batched = ref.Cache(cache.k.unsqueeze(1), cache.v.unsqueeze(1))
+    control = layer.Layers(config, model.layers, batched, tokens, taps=(1,))
     assert isinstance(control.op, layer.LayerKernel)
 
     x = torch.randn(tokens, config.hidden_size, device="cuda", dtype=torch.bfloat16)
@@ -121,10 +88,11 @@ def test_draft_replay_after_rejection():
                 tensor[:, start + tokens :].fill_(torch.nan)
         expected_kv = [tensor.clone() for tensor in kv]
         x.normal_()
-        eager = oracle(model, x, cache, start)
-        high = oracle(precise, x, cache, start)
+        high = precise_block(model, cache, x, start)
+        eager_x = dflash.denoise_blocks(model, cache, x, pos, offsets, bases)
+        eager = eager_x, cache.k[:, slots].clone(), cache.v[:, slots].clone()
         expected_x = x.clone()
-        taps = control(expected_x, pos)
+        taps = control(expected_x, pos.int())
         assert torch.equal(taps[:, 0], expected_x)
         for expected, tensor in zip(expected_kv, kv, strict=True):
             expected[:, slots] = tensor[:, slots]
@@ -142,20 +110,21 @@ def test_draft_replay_after_rejection():
             assert_bf16_accuracy(result, low, exact)
         # Compare intermediates too: BF16 residual rounding can hide attention errors.
         # The last scratch holds split partials, unused by shorter blocks.
-        intermediates = x, *stack.scratch[:6]
+        intermediates = x, *stack.scratch[:-1]
         assert all(torch.isfinite(t).all() for t in intermediates)
         split = start + tokens - first >= draft_sm100.SPLIT_MIN_KEYS
         if split:
             # Split attention sums in another order: bound the last layer's by FP64.
-            q, attn = stack.scratch[1], stack.scratch[4]
+            q, attn = stack.scratch[2], stack.scratch[5]
             low, high, magnitude = attention_bounds(q, cache.k[-1], cache.v[-1], start, window)
             eps = torch.finfo(attn.dtype).eps
             budget = (low - high).abs() + eps * (magnitude + 2 * high.abs())
             assert ((attn - high).abs() <= budget).all()
         else:
-            # The ordinary path materializes the projection before the residual add.
-            norm, _, *rest = control.scratch
-            for actual, expected in zip(intermediates, (expected_x, norm, *rest), strict=True):
+            # Short attention and all projections use the portable kernel's reduction order.
+            for actual, expected in zip(
+                intermediates, (expected_x, *control.scratch), strict=True
+            ):
                 torch.testing.assert_close(actual.view(torch.int16), expected.view(torch.int16))
         for expected, tensor in zip(expected_kv, kv, strict=True):
             assert torch.isfinite(tensor[:, slots]).all()

@@ -3,10 +3,12 @@
 import json
 from pathlib import Path
 from statistics import median
+from typing import Annotated
 
 import torch
+import typer
 
-from mega_decode.glimmer.draft_sm100 import ContextKernel, DraftKernel
+from mega_decode.glimmer.chat import BLOCK, DEFAULT_MAX_LEN
 from mega_decode.glimmer.target_sm100 import TargetKernel
 from mega_decode.megakernel.bench_support import (
     benchmark_cuda_graph_stats,
@@ -19,20 +21,37 @@ from mega_decode.runtime import profile
 
 # Official BF16 checkpoints: one pass over 52 target and 5 draft layers, the shared
 # LM head twice, the tap projection and the draft K/V projections again at commit.
-MATRIX_BYTES = 60_954_902_528
+# DFlash-2 adds two convolution projections per layer and the selector's hidden projection.
+MATRIX_BYTES = 60_954_902_528 + 2 * 6656 * (5 * 2 * 1664 + 256)
 
 
 @torch.no_grad()
-def main() -> None:
-    seed, rounds, iters = 719, 8, 7
+def main(
+    context: Annotated[
+        list[int] | None,
+        typer.Option(
+            help="prefix lengths to time a step after, besides the prompt's; repeatable "
+            "(default 2048,8192,16384)"
+        ),
+    ] = None,
+    rounds: Annotated[
+        int, typer.Option(min=1, help="timing rounds; their median is reported")
+    ] = 8,
+    iters: Annotated[int, typer.Option(min=1, help="timed replays per round")] = 7,
+    seed: int = 719,
+) -> None:
+    contexts = context or [2048, 8192, 16384]
+    # The timed step appends a block after the prefix, in the profile's default cache.
+    limit = DEFAULT_MAX_LEN - BLOCK
+    if not all(1 <= n <= limit for n in contexts):
+        raise typer.BadParameter(f"expected 1 .. {limit}", param_hint="--context")
     torch.manual_seed(seed)
     model = profile("glimmer", temperature=0, verify_tokens=16).load().model
     ids = model.prompt_ids([{"role": "user", "content": "Write a prime sieve in Python."}])
     step = model.backend.decode
     assert isinstance(step.target.layers.op, TargetKernel) and step.target.fast_head
-    assert isinstance(step.drafter.layers.op, DraftKernel)
-    assert isinstance(step.drafter.context.op, ContextKernel)
-    assert len(step.target.layers.layers) == 52 and len(step.drafter.layers.layers) == 5
+    assert len(step.target.layers.layers) == 52 and len(step.drafter.weights.layers) == 5
+    assert step.drafter.head is not None  # One selector launch, as in every B200 chat.
     anchor = torch.empty(1, device=model.device, dtype=torch.long)
     start = torch.empty(1, device=model.device, dtype=torch.int32)
     token, pos = torch.empty_like(anchor), torch.empty_like(start)
@@ -45,10 +64,10 @@ def main() -> None:
         step(token, pos, out, GREEDY)
 
     def host_commits() -> list[int]:
-        # Check both compiled argmaxes and acceptance against ordinary reductions.
+        # Check the target argmax and acceptance against ordinary reductions.
         # Only tentative rows change; replay overwrites them from the same anchor.
         position = start.long() + 1
-        drafts = step.drafter.logits(anchor, position).argmax(-1)
+        drafts = step.drafter.propose(anchor, position)
         logits, _ = step.target(torch.cat((anchor, drafts)), position)
         verified = logits.argmax(-1).tolist()
         for i, draft in enumerate(drafts.tolist()):
@@ -56,7 +75,7 @@ def main() -> None:
                 return verified[: i + 1]
         return verified
 
-    prefixes = (len(ids), 2048, 8192, 16384)
+    prefixes = (len(ids), *contexts)
     sources = {p.stem: p for p in Path(__file__).parent.glob("*.py")}
     sources["spec"] = Path(__file__).parents[1] / "megakernel" / "spec.py"
     arguments = {"prefixes": prefixes, "rounds": rounds, "iters": iters, "seed": seed}
@@ -100,4 +119,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    typer.run(main)

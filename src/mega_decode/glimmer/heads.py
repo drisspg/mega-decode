@@ -10,7 +10,6 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H, Projection
-from mega_decode.megakernel.spec import split_argmax
 
 
 def supported(fixed_tokens: int | None, tokens: int, lm_head: Projection) -> bool:
@@ -19,7 +18,8 @@ def supported(fixed_tokens: int | None, tokens: int, lm_head: Projection) -> boo
         return False
     if isinstance(lm_head, NVFP4):
         return (
-            lm_head.weight.shape == (VOCAB, H // 2)
+            lm_head.input_scale is None
+            and lm_head.weight.shape == (VOCAB, H // 2)
             and lm_head.has_valid_storage()
             and lm_head.weight.data_ptr() % 16 == 0
             and lm_head.weight_scale.data_ptr() % 16 == 0
@@ -31,14 +31,11 @@ def supported(fixed_tokens: int | None, tokens: int, lm_head: Projection) -> boo
     )
 
 
-def embedding(ids: torch.Tensor, table: torch.Tensor) -> torch.Tensor:
+def embedding(ids: torch.Tensor, table: torch.Tensor | NVFP4) -> torch.Tensor:
     """Parallelize across both tokens and columns instead of looping over the IDs."""
+    if isinstance(table, NVFP4):
+        return table.embedding(ids)
     return table.gather(0, ids[:, None].expand(-1, table.size(1)))
-
-
-def draft_argmax(raw: torch.Tensor) -> torch.Tensor:
-    # Compile the FP32 conversion with the reduction, not the BF16 projection.
-    return split_argmax(raw.float())
 
 
 @triton.jit

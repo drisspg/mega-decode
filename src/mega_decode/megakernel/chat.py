@@ -200,6 +200,8 @@ class ChatOptions:
     adapter: str | None = None
     parallel_prefill: bool | None = None
     show_thinking: bool = False  # Inkling terminal display only; does not change generation
+    # auto, bf16 or nvfp4 (Glimmer's full-attention layers, in a checkpoint trained for it)
+    kv_cache: str = "bf16"
 
 
 def quiet_libraries():
@@ -684,9 +686,9 @@ def prepare(chat: Chat, sampling: Sampling):
         chat.cached = []  # warm-up overwrites real cache rows
         logits = chat.model.warm_prefill()
         status.update("warming up decode")
-        if logits is not None and sampling.temperature > 0:
-            # Warm the full-vocab seed even with a shortlist. This extra draw must not
-            # advance the RNG beyond what the original decoder warm-up already consumed.
+        if logits is not None:
+            # Warm the full-vocab seed (including greedy argmax) even with a shortlist.
+            # An extra draw at positive temperature must not advance the RNG.
             with _fork_rng(logits.device):
                 sample(logits, sampling)
         chat.decoder(sampling)

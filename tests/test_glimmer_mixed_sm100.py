@@ -1,5 +1,6 @@
 """B200 T16 replay across two different ModelOpt recipes, without a checkpoint."""
 
+import copy
 from dataclasses import replace
 from math import prod
 
@@ -8,7 +9,7 @@ import torch
 from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import layer_attention, modelopt, ref, runner
-from mega_decode.glimmer.layer import _lookahead
+from mega_decode.glimmer.layer import _lookahead, compile_layer
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE
 from mega_decode.glimmer.target_sm100 import (
     ATTENTION_TASKS,
@@ -28,11 +29,22 @@ from mega_decode.glimmer.target_sm100 import (
 )
 from mega_decode.glimmer.target_sm100_quant import CODES, SCALES, W4OnlyTarget, W4Target
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
+from mega_decode.megakernel.formats import BF16, NVFP4
+from mega_decode.megakernel.kv_cache import quantize_nvfp4_kv
 from mega_decode.megakernel.spec import greedy_prefix
 
-from .test_glimmer_layer import _graph_names, check_fp8_values
+from .test_glimmer_layer import (
+    NAN_SCALE,
+    _graph_names,
+    assert_as_close_as,
+    assert_planes_equal,
+    check_fp8_values,
+    fill_history,
+    nvfp4_rows,
+)
 from .test_glimmer_ref import assert_bf16_accuracy
 from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
+from .test_megakernel_code_prefetch import _check_prefetch_images, _embedded_cubin
 
 
 def w4_smem_budget(op: W4Target) -> int:
@@ -52,7 +64,13 @@ def w4_smem_budget(op: W4Target) -> int:
 
 @pytest.mark.parametrize("ctas", [FULL_CTAS, QKVG_CTAS])
 @pytest.mark.parametrize(
-    "kernel,packing", [(W4Target, (2,) * 5 + (4,) * 3), (W4OnlyTarget, (4,) * 8)]
+    "kernel,packing",
+    [
+        (W4Target, (2,) * 5 + (4,) * 3),
+        (W4Target, (2,) * 5 + (5,) * 3),
+        (W4OnlyTarget, (4,) * 8),
+        (W4OnlyTarget, (4,) * 5 + (5,) * 3),
+    ],
 )
 def test_w4_target_fits_sm100_shared_memory(kernel, packing, ctas):
     op = kernel.get_or_build(1e-6, 1e-6, 1.0, ctas, packing=packing, alias_check="strict")
@@ -144,7 +162,9 @@ def fp8(proj: torch.nn.Linear, weight_scale: float, input_scale: float) -> model
     return modelopt.FP8(codes, ws, xs)
 
 
-def nvfp4(proj: torch.nn.Linear, weight_scale: float) -> modelopt.NVFP4:
+def nvfp4(
+    proj: torch.nn.Linear, weight_scale: float, input_scale: float | None = None
+) -> modelopt.NVFP4:
     n, k = proj.weight.shape
     device = proj.weight.device
     codes = torch.randint(256, (n, k // 2), device=device, dtype=torch.uint8)
@@ -156,7 +176,16 @@ def nvfp4(proj: torch.nn.Linear, weight_scale: float) -> modelopt.NVFP4:
     proj.weight[:, ::2] = table[(codes & 15).long()]
     proj.weight[:, 1::2] = table[(codes >> 4).long()]
     proj.weight.view(n, -1, 16).mul_(blocks.float().unsqueeze(-1)).mul_(scale)
-    return modelopt.NVFP4(codes, blocks, scale)
+    xs = None
+    if input_scale is not None:
+        xs = proj.weight.new_tensor(input_scale, dtype=torch.float32)
+
+        def round_input(module: torch.nn.Module, args: tuple[torch.Tensor]) -> torch.Tensor:
+            q = modelopt.quantize_nvfp4_activations(args[0].bfloat16(), xs)
+            return q.double() * xs
+
+        proj.register_forward_pre_hook(round_input)
+    return modelopt.NVFP4(codes, blocks, scale, xs)
 
 
 def mixed_weights(hf: MuseGlimmerTextModel, recipe: str) -> ref.Weights:
@@ -390,3 +419,406 @@ def test_mixed_t16_acceptance_and_replay(oversized, recipe, monkeypatch):
         codes = act.view(torch.float8_e4m3fn)[:, : act.shape[1]].float()
         assert codes.amin() == -448 and codes.amax() == 448
         check_fp8_values(config, weights.layers[0])
+
+
+def w4a4_weights(hf: MuseGlimmerTextModel) -> ref.Weights:
+    """Glimmer 1.5 target recipe: W4A16 attention (4) + W4A4 MLP (5) on every layer."""
+    state = hf.state_dict(prefix=ref.TEXT_PREFIX)
+    for name, weight in state.items():
+        if name.endswith("layernorm.weight"):
+            weight.normal_(0, 0.2)
+    state["lm_head.weight"] = hf.embed_tokens.weight.roll(1, dims=0)
+    weights = ref.weights_from_state_dict(hf.config, state)
+    hf.norm = torch.nn.Identity()
+    promoted_layers = hf.double().layers
+    quantized = []
+    for block, ref_block in zip(weights.layers, promoted_layers, strict=True):
+        attn = ref_block.self_attn
+        mlp = ref_block.mlp
+        quantized.append(
+            replace(
+                block,
+                q=nvfp4(attn.q_proj, 0.005),
+                k=nvfp4(attn.k_proj, 0.006),
+                v=nvfp4(attn.v_proj, 0.007),
+                gate=nvfp4(attn.gate_proj, 0.008),
+                o=nvfp4(attn.o_proj, 0.009),
+                gate_proj=nvfp4(mlp.gate_proj, 0.007, input_scale=0.004),
+                up_proj=nvfp4(mlp.up_proj, 0.011, input_scale=0.004),
+                down_proj=nvfp4(mlp.down_proj, 0.005, input_scale=0.009),
+            )
+        )
+    return replace(weights, layers=tuple(quantized))
+
+
+@pytest.mark.usefixtures(
+    "seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory", "requires_b200"
+)
+@pytest.mark.parametrize("oversized", [False, True])
+@torch.no_grad()
+def test_w4a4_t16_target_parity(oversized, monkeypatch):
+    """B200 W4OnlyTarget on (4,4,4,4,4,5,5,5) matches ReferenceTarget, both unsplit and split-KV."""
+    config = MuseGlimmerTextConfig(
+        num_hidden_layers=2,
+        hidden_size=6656,
+        intermediate_size=19968,
+        num_attention_heads=32,
+        num_key_value_heads=2,
+        head_dim=128,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=23,
+        layer_rope_theta=[500000.0, 0],
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+        vocab_size=128,
+        eos_token_id=1,
+        bos_token_id=2,
+    )
+    with torch.device("cuda"):
+        hf = MuseGlimmerTextModel._from_config(
+            config, dtype=torch.bfloat16, attn_implementation="eager"
+        ).eval()
+    weights = w4a4_weights(hf)
+    promoted = replace(weights, lm_head=weights.lm_head.double())
+    capacity = SPLIT_MIN_KEYS + 17
+    cache = ref.Cache.empty(config, capacity, device="cuda")
+    oracle_cache = ref.Cache.empty(config, capacity, device="cuda")
+    target = runner.Target(weights, cache, 16, TAPS)
+    ref_target = ref.ReferenceTarget(weights, oracle_cache, 16, TAPS)
+
+    assert target.layers.split_from == SPLIT_MIN_KEYS
+    assert all(
+        isinstance(op, W4OnlyTarget) and op.factors == (4, 4, 4, 4, 4, 5, 5, 5)
+        for op in target.layers.mixed_ops
+    )
+    assert [isinstance(op, W4OnlyTarget) and op.full for op in target.layers.split_ops] == [
+        False,
+        True,
+    ]
+
+    offsets = torch.arange(1, 17, device="cuda")
+    ids = offsets.clone()
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    with monkeypatch.context() as patch:
+        if oversized:
+            reject_full_grid(target.layers, patch)
+        target(ids, pos)
+    assert target.layers.ctas == (QKVG_CTAS if oversized else FULL_CTAS)
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        logits, features = target(ids, pos)
+    graph.instantiate()
+    assert sum("mixed_44444555" in name for name in _graph_names(graph)) == 2
+
+    # Unsplit replay across acceptance, rejection, and sliding-window rewind.
+    for start, commit in ((0, 16), (16, 12), (28, 1), (29, 16)):
+        ids.copy_(offsets + start)
+        ids[commit:].add_(64)
+        pos.fill_(start)
+        for kv in (cache, oracle_cache):
+            kv.k[:, start:].fill_(torch.nan)
+            kv.v[:, start:].fill_(torch.nan)
+        scores, taps = ref_target(ids, pos)
+        x = ref.rms_norm(weights.embed[ids], config.rms_norm_eps)
+        high, keys, values = oracle(hf, x, cache, start)
+        features.fill_(torch.nan)
+        graph.replay()
+        count, _ = greedy_prefix(ids[1:], logits.argmax(-1), offsets)
+        assert count.item() == commit
+        assert_bf16_accuracy(features, taps, high)
+        assert_bf16_accuracy(logits, scores, ref.logits(promoted, high[:, 0]))
+        rows = slice(start, start + 16)
+        for actual, low, exact in (
+            (cache.k, oracle_cache.k, keys),
+            (cache.v, oracle_cache.v, values),
+        ):
+            assert_bf16_accuracy(actual[:, rows], low[:, rows], exact)
+            low[:, rows] = actual[:, rows]
+            torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
+
+    # Split-KV W4OnlyTarget (full=True) replay across SPLIT_MIN_KEYS.
+    target.layers.split = True
+    target(ids, pos)
+    split_graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(split_graph):
+        split_logits, split_features = target(ids, pos)
+    split_graph.instantiate()
+    target.layers.split = False
+    split_names = [n for n in _graph_names(split_graph) if "mixed_44444555" in n]
+    assert len(split_names) == 2 and "_full" not in split_names[0] and "_full" in split_names[1]
+
+    ids.copy_(offsets)
+    for start in (SPLIT_MIN_KEYS - 1, capacity - 16):
+        pos.fill_(start)
+        for kv in (cache, oracle_cache):
+            kv.k[:, :start].normal_()
+            kv.v[:, :start].normal_()
+            kv.k[:, start:].fill_(torch.nan)
+            kv.v[:, start:].fill_(torch.nan)
+        oracle_cache.k[:, :start].copy_(cache.k[:, :start])
+        oracle_cache.v[:, :start].copy_(cache.v[:, :start])
+        scores, taps = ref_target(ids, pos)
+        x = ref.rms_norm(weights.embed[ids], config.rms_norm_eps)
+        high, _, _ = oracle(hf, x, cache, start)
+        first = max(0, start + 1 - config.sliding_window)
+        cache.k[0, :first] = cache.v[0, :first] = torch.nan
+        for replayed, out_logits, out_features in (
+            (graph, logits, features),
+            (split_graph, split_logits, split_features),
+        ):
+            replayed.replay()
+            assert_bf16_accuracy(out_features, taps, high)
+            assert_bf16_accuracy(out_logits, scores, ref.logits(promoted, high[:, 0]))
+
+    if not oversized:
+        # Only the full-attention layer changes: quantize the same BF16 attention
+        # rows in place, after either the window path or the split-KV merge.
+        first_layer, last = weights.layers
+        o = replace(last.o, input_scale=torch.tensor(0.003, device=ids.device))
+        quantized = replace(weights, layers=(first_layer, replace(last, o=o)))
+        probe = runner.Target(quantized, cache, 16, TAPS)
+        for split, control in ((False, graph), (True, split_graph)):
+            control.replay()
+            expected = modelopt.quantize_nvfp4_activations(target.layers.scratch[6], o.input_scale)
+            probe.layers.split = split
+            probe.layers.scratch[6].fill_(torch.nan)
+            probe(ids, pos)
+            torch.testing.assert_close(probe.layers.scratch[6], expected, rtol=0, atol=0)
+
+        # Force saturation in SwiGLU -> down_proj W4A4 scratch (max magnitude 6 * 448 = 2688).
+        weights.layers[-1].down_proj.input_scale.fill_(2**-16)
+        graph.replay()
+        act = target.layers.scratch[7]
+        assert torch.isfinite(act).all()
+        assert act.amin() == -2688.0 and act.amax() == 2688.0
+
+
+@pytest.mark.usefixtures("seed_torch", "release_cuda_memory", "requires_b200")
+@torch.no_grad()
+def test_w4a4_t16_scratch_quantization_bit_exact():
+    """Both W4OnlyTarget activation quantizers (normalize and SwiGLU store_tile) match
+    modelopt.quantize_nvfp4_activations bit for bit across all 16 tokens and features."""
+    config = MuseGlimmerTextConfig(
+        num_hidden_layers=1,
+        hidden_size=6656,
+        intermediate_size=19968,
+        num_attention_heads=32,
+        num_key_value_heads=2,
+        head_dim=128,
+        layer_types=["sliding_attention"],
+        sliding_window=23,
+        layer_rope_theta=[500000.0],
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+        vocab_size=128,
+        eos_token_id=1,
+        bos_token_id=2,
+    )
+    with torch.device("cuda"):
+        hf = MuseGlimmerTextModel._from_config(
+            config, dtype=torch.bfloat16, attn_implementation="eager"
+        ).eval()
+    state = hf.state_dict(prefix=ref.TEXT_PREFIX)
+    state["lm_head.weight"] = hf.embed_tokens.weight.clone()
+    weights = ref.weights_from_state_dict(config, state)
+    h, m, q, kv = 6656, 19968, 4096, 256
+
+    def zero_w4(n: int, k: int, input_scale: float | None = None) -> modelopt.NVFP4:
+        return modelopt.NVFP4(
+            torch.zeros(n, k // 2, device="cuda", dtype=torch.uint8),
+            torch.ones(n, k // 16, device="cuda", dtype=torch.float8_e4m3fn),
+            torch.tensor(1.0, device="cuda"),
+            None if input_scale is None else torch.tensor(input_scale, device="cuda"),
+        )
+
+    # Zero o_proj keeps pre_ffn_norm input bit-exact; 16-column support on gate/up keeps
+    # SwiGLU bit-exact before the TMEM store_tile butterfly quantizer.
+    g_codes = torch.zeros(m, h // 2, device="cuda", dtype=torch.uint8)
+    u_codes = torch.zeros(m, h // 2, device="cuda", dtype=torch.uint8)
+    g_codes[:, :8] = torch.randint(256, (m, 8), device="cuda", dtype=torch.uint8)
+    u_codes[:, :8] = torch.randint(256, (m, 8), device="cuda", dtype=torch.uint8)
+    ones = torch.ones(m, h // 16, device="cuda", dtype=torch.float8_e4m3fn)
+    block = replace(
+        weights.layers[0],
+        q=zero_w4(q, h),
+        k=zero_w4(kv, h),
+        v=zero_w4(kv, h),
+        gate=zero_w4(q, h),
+        o=zero_w4(h, q),
+        gate_proj=modelopt.NVFP4(
+            g_codes, ones, torch.tensor(0.05, device="cuda"), torch.tensor(0.004, device="cuda")
+        ),
+        up_proj=modelopt.NVFP4(
+            u_codes,
+            ones.clone(),
+            torch.tensor(0.05, device="cuda"),
+            torch.tensor(0.004, device="cuda"),
+        ),
+        down_proj=zero_w4(h, m, input_scale=0.009),
+    )
+    weights = replace(weights, layers=(block,))
+    cache = ref.Cache.empty(config, 48, device="cuda")
+    target = runner.Target(weights, cache, 16, (0,))
+    ids = torch.arange(1, 17, device="cuda")
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    target(ids, pos)
+
+    x0 = ref.rms_norm(weights.embed[ids], config.rms_norm_eps)
+    y_ffn = ref.centered_norm(x0, block.pre_ffn_norm, config.rms_norm_eps)
+    expected_norm = modelopt.quantize_nvfp4_activations(y_ffn, block.gate_proj.input_scale)
+    torch.testing.assert_close(target.layers.scratch[0], expected_norm, rtol=0, atol=0)
+
+    swiglu_ref = torch.nn.functional.silu(block.gate_proj.linear(y_ffn)) * block.up_proj.linear(
+        y_ffn
+    )
+    expected_act = modelopt.quantize_nvfp4_activations(swiglu_ref, block.down_proj.input_scale)
+    torch.testing.assert_close(target.layers.scratch[7], expected_act, rtol=0, atol=0)
+
+
+def poison_rows(cache: ref.Cache, rows: slice) -> None:
+    """Make ``rows`` unreadable again, as ``fill_history`` leaves a block before its append."""
+    for i in range(len(cache.where)):
+        fmt, *stored = cache.layer(i)
+        for store in stored:
+            if fmt == BF16:
+                store[rows] = torch.nan
+            else:
+                store.codes[rows].random_(0, 256)
+                store.scales[rows].view(torch.uint8).fill_(NAN_SCALE)
+
+
+@pytest.mark.usefixtures(
+    "seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory", "requires_b200"
+)
+@pytest.mark.parametrize("oversized", [False, True])
+@pytest.mark.parametrize(
+    "recipe,full",
+    [
+        ("44444555", 1),  # Glimmer 1.5. Its W4 Q compiles no KVPair.
+        ("22222444", 0),  # A direct Q: KVPair helpers from PAIR_MIN_KEYS.
+    ],
+)
+@torch.no_grad()
+def test_nvfp4_kv_t16_target(recipe, full, oversized, monkeypatch):
+    """Fused recipes on an NVFP4 cache: only full attention (layer ``full``) runs an NVFP4
+    kernel, on the window, split-KV and, with a direct Q, paired paths. Each graph stores exactly
+    the BF16 target's own K/V rows quantized and decodes against the oracle."""
+    types, thetas = ["sliding_attention"] * 2, [500000.0] * 2
+    types[full], thetas[full] = "full_attention", 0
+    config = MuseGlimmerTextConfig(
+        num_hidden_layers=2,
+        hidden_size=6656,
+        intermediate_size=19968,
+        num_attention_heads=32,
+        num_key_value_heads=2,
+        head_dim=128,
+        layer_types=types,
+        sliding_window=23,
+        layer_rope_theta=thetas,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+        vocab_size=128,
+        eos_token_id=1,
+        bos_token_id=2,
+    )
+    with torch.device("cuda"):
+        hf = MuseGlimmerTextModel._from_config(
+            config, dtype=torch.bfloat16, attn_implementation="eager"
+        ).eval()
+    weights = w4a4_weights(hf) if recipe == "44444555" else mixed_weights(hf, "mixed")
+    capacity = SPLIT_MIN_KEYS + 17
+    caches = (
+        ref.Cache.empty(config, capacity, device="cuda", kv=NVFP4),
+        ref.Cache.empty(config, capacity, device="cuda"),
+    )
+    target, control = (runner.Target(weights, cache, 16, TAPS) for cache in caches)
+    stack = target.layers
+    assert stack.split_from == SPLIT_MIN_KEYS
+    for ops in (stack.mixed_ops, stack.split_ops):
+        assert "".join(map(str, ops[full].factors)) == recipe
+        assert [op.kv == NVFP4 for op in ops] == [i == full for i in range(2)]
+    assert stack.mixed_ops[1 - full] is control.layers.mixed_ops[1 - full]
+    assert [op.full for op in stack.split_ops] == [i == full for i in range(2)]
+
+    offsets = torch.arange(1, 17, device="cuda")
+    ids = offsets.clone()
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    with monkeypatch.context() as patch:
+        if oversized:
+            reject_full_grid(stack, patch)
+        target(ids, pos)
+    assert stack.ctas == (QKVG_CTAS if oversized else FULL_CTAS)
+    if oversized:
+        reject_full_grid(control.layers, monkeypatch)
+    control(ids, pos)
+    assert {op.ctas for _, op, _ in target.kernels()} == {stack.ctas}
+
+    def capture(runner_target, split):
+        runner_target.layers.split = split
+        runner_target(ids, pos)
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            outputs = runner_target(ids, pos)
+        graph.instantiate()
+        runner_target.layers.split = False
+        return graph, outputs
+
+    graphs = [capture(target, False), capture(target, True)]
+    control_graph, (control_logits, control_features) = capture(control, False)
+    for (graph, _), ops in zip(graphs, (stack.mixed_ops, stack.split_ops), strict=True):
+        names = [n for n in _graph_names(graph) if "glimmer_layer_target" in n]
+        assert len(names) == 2
+        for name, op in zip(names, ops, strict=True):
+            assert op.get_name() in name and ("_kvnvfp4" in name) == (op.kv == NVFP4)
+
+    # Window attention, KVPair helpers from PAIR_MIN_KEYS where the recipe compiles them, and
+    # the split from SPLIT_MIN_KEYS on the graph that captured it.
+    nvfp4, bf16 = caches
+    flags = stack.state[PAIR_FLAGS::COUNTER_STRIDE]
+    direct_q = recipe[0] != "4"
+    starts = (0, 16, 29, PAIR_MIN_KEYS + 3, SPLIT_MIN_KEYS - 1, SPLIT_MIN_KEYS, capacity - 16)
+    for start in starts:
+        ids.copy_((offsets + start) % config.vocab_size)
+        pos.fill_(start)
+        rows = slice(start, start + 16)
+        fill_history(caches, start)
+        expected, taps = ref.forward_tokens(weights, copy.deepcopy(nvfp4), ids, start, taps=TAPS)
+        control_expected, control_taps = ref.forward_tokens(
+            weights, copy.deepcopy(bf16), ids, start, taps=TAPS
+        )
+        control_graph.replay()
+        for (graph, (logits, features)), split in zip(graphs, (False, True), strict=True):
+            # Each graph appends the block itself, not onto the rows the other graph left.
+            poison_rows(nvfp4, rows)
+            # Neither peer waits for -1. Only active helpers overwrite it with 0.
+            flags.fill_(-1)
+            graph.replay()
+            helped = (
+                direct_q and pairs(start, capacity) and not (split and split_wide(start, capacity))
+            )
+            assert (flags == (0 if helped else -1)).all()
+            flags.zero_()
+            # Up to its full-attention layer the target runs the BF16 target's kernels on the
+            # same input, so that layer projects the same K/V.
+            for i in range(full):
+                assert torch.equal(nvfp4.layer(i)[1][rows], bf16.k[i, rows])
+            stores = zip(nvfp4.layer(full)[1:], (bf16.k[full], bf16.v[full]), strict=True)
+            for store, twin in stores:
+                assert_planes_equal(nvfp4_rows(store, rows), quantize_nvfp4_kv(twin[rows]))
+                assert (store.scales[start + 16 :].view(torch.uint8) == NAN_SCALE).all()
+            # A K or V value the kernel rounds differently from the oracle can take another
+            # code, so allow a few times the BF16 target's own distance from its oracle.
+            assert_as_close_as(features, taps, control_features, control_taps, 3)
+            assert_as_close_as(logits, expected, control_logits, control_expected, 3)
+
+
+@pytest.mark.usefixtures("requires_b200")
+@pytest.mark.parametrize("full", [False, True])
+def test_nvfp4_kv_w4_target_streams_its_text(full, gpu_hardware, tmp_path, monkeypatch):
+    """A W4 target has no warp for ``warm``, yet its NVFP4-KV kernel is a second binary in the
+    stack: the object it ships relocates a prefetch table to the extent of its own text."""
+    monkeypatch.setenv("WARPDRIVE_CACHE_DIR", str(tmp_path))
+    # Norm epsilons no other test compiles, so this build is not already in memory.
+    recipe = (4,) * 5 + (5,) * 3
+    op = W4OnlyTarget(3e-6, 3e-6, 1.0, packing=recipe, full=full, kv=NVFP4, alias_check="strict")
+    compile_layer(op, gpu_hardware.gpu_arch)
+    (obj,) = tmp_path.rglob("*.o")
+    _check_prefetch_images(_embedded_cubin(obj.read_bytes()))

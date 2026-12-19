@@ -63,7 +63,8 @@ def test_streamed_recipients_and_calls_at_different_chunk_boundaries(tiny):
     multiline = READ.replace(">123<", ">a\nb<")
     done = '<atem:function_calls><atem:invoke name="done"></atem:invoke></atem:function_calls>'
     tokens = tiny.encode(
-        f" to=self<|message|>{quoted}{NEXT} to=read<|message|>{multiline}{NEXT}"
+        f" to=self<|message|>{quoted}{NEXT} to=commentary<|message|>Checking.{NEXT}"
+        f" to=read<|message|>{multiline}{NEXT}"
         f" to=done<|message|>{done}{NEXT} to=user<|message|>ok"
     )
     for stride in (1, 7, len(tokens)):
@@ -75,7 +76,8 @@ def test_streamed_recipients_and_calls_at_different_chunk_boundaries(tiny):
         deltas.extend(parser.finish())
         assert "".join(d.get("reasoning_content", "") for d in deltas) == quoted
         assert parser.message["reasoning_content"] == quoted
-        assert "".join(d.get("content", "") for d in deltas) == "ok"
+        assert "".join(d.get("content", "") for d in deltas) == "Checking.\n\nok"
+        assert parser.message["content"] == "Checking.\n\nok"
         calls = [c for d in deltas for c in d.get("tool_calls", [])]
         assert [c["index"] for c in calls] == [0, 1]
         assert len({c["id"] for c in calls}) == 2
@@ -101,6 +103,18 @@ def test_text_streams_immediately_and_only_control_ids_switch_recipients(tiny):
     assert parser.deltas(tokens) == []
     assert parser.finish() == [{"content": "�"}]
     assert parser.message["content"] == "ok�"
+
+
+def test_later_content_messages_start_a_new_paragraph(tiny):
+    """Commentary, a malformed call and the answer are separate messages, however they stream."""
+    parser = serve.ReplyParser(tiny, TOOLS)
+    tokens = tiny.encode(f" to=commentary<|message|>Checking.{NEXT} to=self<|message|>Hm.{NEXT}")
+    assert parser.deltas(tokens) == [{"content": "Checking."}, {"reasoning_content": "Hm."}]
+    tokens.extend(tiny.encode(f" to=read<|message|>oops{NEXT} to=user<|message|>o"))
+    assert parser.deltas(tokens) == [{"content": "\n\noops"}, {"content": "\n\no"}]
+    tokens.extend(tiny.encode("k"))
+    assert parser.deltas(tokens) == [{"content": "k"}]
+    assert parser.message["content"] == "Checking.\n\noops\n\nok"
 
 
 @pytest.mark.parametrize("body", [READ[:-1], READ.replace('name="read"', 'name="other"')])
@@ -159,11 +173,18 @@ def test_server_prompts_with_and_streams_calls_to_the_requests_tools(tiny, monke
     [(None, "medium"), ("xhigh", "xhigh"), ("off", "low"), ("minimal", "low")],
 )
 def test_request_effort_or_launch_default_reaches_the_prompt(tiny, monkeypatch, requested, effort):
-    monkeypatch.setattr(tiny, "chat_template", "{{ reasoning_strength }}")
+    monkeypatch.setattr(tiny, "chat_template", "{{ reasoning_effort }}")
     server = endpoint(tiny, "")
     server.chat.model.effort = "medium"  # the launch default, unlike endpoint's
     body = {"messages": MESSAGES, "reasoning_effort": requested}
     assert tiny.decode(server.prompt_ids(body)) == effort
+
+
+def test_prompt_keeps_the_startup_date(tiny, monkeypatch):
+    """A date read per request would change the cached prefix at midnight."""
+    monkeypatch.setattr(tiny, "chat_template", "{{ current_date }}")
+    monkeypatch.setattr(serve, "CURRENT_DATE", "2026-01-02")
+    assert tiny.decode(endpoint(tiny, "").prompt_ids({"messages": MESSAGES})) == "2026-01-02"
 
 
 def test_request_tools_and_echoed_reasoning_reach_the_prompt(tiny, monkeypatch):
@@ -189,18 +210,35 @@ def test_a_complete_call_keeps_an_invalid_typed_value_as_written():
 
 
 @pytest.mark.parametrize(
-    ("requested", "effort"),
-    [(None, "high"), ("none", "low"), ("medium", "medium"), ("xhigh", "xhigh")],
+    ("requested", "effort", "strength"),
+    [
+        (None, "high", 256),
+        ("none", "low", 8),
+        ("medium", "medium", 32),
+        ("xhigh", "xhigh", 512),
+    ],
 )
-def test_no_tools_prompt(tokenizer, requested, effort):
+def test_no_tools_prompt(tokenizer, requested, effort, strength):
     server = endpoint(tokenizer, "")
     body = {"messages": MESSAGES, "reasoning_effort": requested, "tools": []}
     ids = server.prompt_ids(body)
     assert ids == serve.prompt_ids(tokenizer, MESSAGES, effort)
-    assert tokenizer.decode(ids, skip_special_tokens=False) == (
-        f"<|begin_of_text|><|start|>system<|message|>You are Pi.\n\nReasoning strength: {effort}.\n\n"
-        '# Valid recipients: "self", "user".<|eot|><|start|>user<|message|>Read the file'
-        "<|eot|><|start|>assistant"
+    decoded = tokenizer.decode(ids, skip_special_tokens=False)
+    assert decoded == (
+        "<|begin_of_text|><|start|>system<|message|>"
+        "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+        "Knowledge cutoff: 2026-02-28.\n\n"
+        f"Current date: {serve.CURRENT_DATE}.\n\n"
+        f"You are Pi.\n\nReasoning strength: {strength}.\n\n"
+        "Use the appropriate recipient for each message:\n\n"
+        '- "self": private reasoning and tool planning.\n'
+        '- "commentary": user-visible intermediate updates while the assistant will continue '
+        "working, including messages sent to the user before or between tool calls.\n"
+        '- "user": messages that end the assistant turn, such as a completed response or '
+        "clarification question that waits for the user's reply; do not use for pre-tool updates "
+        "or partial responses.\n\n"
+        '# Valid recipients: "self", "commentary", "user".<|eot|>'
+        "<|start|>user<|message|>Read the file<|eot|><|start|>assistant"
     )
 
 
@@ -215,15 +253,14 @@ def test_chat_history_round_trip(tokenizer):
     assert serve.prompt_ids(tokenizer, history, "high")[: len(ids + tokens)] == ids + tokens
 
 
-def test_checkpoint_atem_round_trip_preserves_multiline_strings_and_nested_values(tokenizer):
-    properties = {"text": {"type": "string"}, "edits": {"type": "array"}}
+def assert_atem_round_trip(tokenizer, args: dict, properties: dict) -> None:
+    """A call with ``args`` in the history renders with the template and parses back."""
     tools = [{"name": "edit", "parameters": {"type": "object", "properties": properties}}]
-    args = {"text": "  x < y && <|message|>\n", "edits": [{"from": "a", "to": "b"}]}
     fn = {"name": "edit", "arguments": json.dumps(args)}
     call = {"id": "call1", "type": "function", "function": fn}
     messages = [
         *MESSAGES,
-        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "assistant", "content": "Applying edit.", "tool_calls": [call]},
         {"role": "tool", "tool_call_id": "call1", "content": "done"},
     ]
     before = serve.prompt_ids(tokenizer, MESSAGES, "high", tools)
@@ -232,8 +269,21 @@ def test_checkpoint_atem_round_trip_preserves_multiline_strings_and_nested_value
     parser = serve.ReplyParser(tokenizer, tools)
     parser.deltas(after[len(before) : end])
     parser.finish()
+    assert parser.message["content"] == "Applying edit."
     [parsed] = parser.message["tool_calls"]
     assert parsed["function"] == fn
+
+
+def test_checkpoint_atem_round_trip_preserves_multiline_strings_and_nested_values(tokenizer):
+    properties = {"text": {"type": "string"}, "edits": {"type": "array"}}
+    args = {"text": "  x < y && > z\n", "edits": [{"from": "a", "to": "b"}]}
+    assert_atem_round_trip(tokenizer, args, properties)
+
+
+def test_checkpoint_atem_round_trip_decodes_escaped_parameter_names(tokenizer):
+    """The template escapes parameter names as attributes, but not argument bodies."""
+    args = {"a&b": "123", '<"it\'s">': "&amp; &lt;", "&amp;": "1"}
+    assert_atem_round_trip(tokenizer, args, {key: {"type": "string"} for key in args})
 
 
 def test_no_tools_loopback(tokenizer):

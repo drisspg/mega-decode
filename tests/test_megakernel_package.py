@@ -1,11 +1,15 @@
 """Depend on Attention Gym operators and Warpdrive, not its example models."""
 
 import ast
+import os
+import subprocess
+import sys
 from collections.abc import Iterator
 from importlib.util import resolve_name
 from pathlib import Path
 from typing import get_args
 
+import pytest
 from attn_gym.warpdrive.cache._key import module_closure
 
 import mega_decode
@@ -126,3 +130,15 @@ def test_all_families_name_each_compiles_target():
                 assert targets not in ([], ["None"]), (
                     f"{source.relative_to(PACKAGE)}:{node.lineno} compiles for no gpu_arch"
                 )
+
+
+@pytest.mark.parametrize("family", get_args(Model))
+def test_each_family_benchmark_describes_its_options_without_running(family):
+    """``python -m mega_decode.FAMILY.bench --help`` prints its options, loading no model."""
+    command = [sys.executable, "-m", f"mega_decode.{family}.bench", "--help"]
+    env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
+    done = subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=120, env=env
+    )
+    assert done.returncode == 0, done.stderr
+    assert "Usage:" in done.stdout and "--rounds" in done.stdout

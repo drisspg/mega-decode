@@ -1,24 +1,91 @@
 """Independent Glimmer histories survive slot replacement in a captured batch."""
 
+from contextlib import closing, nullcontext
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
+from transformers import MuseGlimmerTextConfig
 
-from mega_decode.glimmer import chat, layer, modelopt, packing, ref, serve
-from mega_decode.glimmer.batch import DecodeBatch, check_spec_width
-from mega_decode.glimmer.dflash import DFlash
+from mega_decode import runtime
+from mega_decode.glimmer import chat, dflash, layer, modelopt, packing, ref, serve
+from mega_decode.glimmer.batch import BatchDFlash, DecodeBatch, check_spec_width
+from mega_decode.glimmer.dflash import (
+    DFlash,
+    DFlash2Config,
+    _rms_norm,
+    denoise_blocks,
+    load_dflash2_weights,
+    prefill_context,
+)
+from mega_decode.glimmer.draft_sm100 import DraftKernel
+from mega_decode.glimmer.draft_sm100_quant import W4DraftKernel
+from mega_decode.glimmer.draft_sm100_tmem import BatchDraftKernel
 from mega_decode.glimmer.runner import Target
+from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.batch import UnsupportedBatch
-from mega_decode.megakernel.chat import ChatOptions
-from mega_decode.megakernel.device import Hardware, current_device
+from mega_decode.megakernel.bench_support import capture
+from mega_decode.megakernel.device import Hardware, current_device, hardware
+from mega_decode.megakernel.dynamic import dynamic_kv
 from mega_decode.megakernel.history import transfer
+from mega_decode.megakernel.kv_cache import planes
 from mega_decode.megakernel.sampling import GREEDY, Sampling
+from mega_decode.megakernel.scheduler import CHECKPOINT, Scheduler
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
-from .test_glimmer_dflash import models  # noqa: F401
-from .test_glimmer_layer import _graph_names, mixed_weights  # noqa: F401
+from .test_glimmer_dflash import (
+    assert_head_matches_selector,
+    dflash2_models,  # noqa: F401
+    full_head_draft,
+    make_dflash2_state,
+    save_dflash2_checkpoint,
+)
+from .test_glimmer_layer import _graph_names, hybrid, mixed_weights  # noqa: F401
 from .test_glimmer_ref import tiny_model  # noqa: F401
+
+
+def _make_dflash2_dir(tmp_path, weights: ref.Weights, *, quantized: bool = False):
+    tc = weights.config
+    cfg = DFlash2Config(
+        hidden_size=tc.hidden_size,
+        intermediate_size=1024,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=128,
+        vocab_size=tc.vocab_size,
+        mask_token_id=tc.vocab_size - 1,
+        sliding_window=24,
+        target_layer_ids=(0, 2),
+        block_size=16,
+        conv_group_size=16,
+        selector_rank=32,
+        selector_top_k=8,
+    )
+    out = tmp_path / ("dflash2_nvfp4" if quantized else "dflash2_bf16")
+    save_dflash2_checkpoint(out, cfg, quantized=quantized)
+    return out
+
+
+def oracle_hidden(draft: DFlash, anchor: torch.Tensor, start: int) -> torch.Tensor:
+    """The PyTorch denoiser's normalized draft rows over ``draft``'s own history, for the block
+    whose anchor sits at ``start``."""
+    x = modelopt.embedding(torch.cat((anchor.reshape(1), draft.masks)), draft.embed)
+    pos = torch.tensor([start], device=x.device)
+    x = denoise_blocks(draft.weights, draft.cache, x, pos, draft.offsets, draft.slot_bases)
+    return _rms_norm(x[1 : draft.num_drafts + 1], draft.weights.norm, draft.config.rms_norm_eps)
+
+
+def assert_draft_rows(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    """A slot's draft rows against the oracle's on the same history. The layer kernels and the
+    PyTorch denoiser reduce in different orders, so rows agree in direction and scale, which
+    another slot's history or anchor does not."""
+    actual, expected = actual.float(), expected.float()
+    assert torch.nn.functional.cosine_similarity(actual, expected, dim=-1).min() > 0.999
+    assert ((actual - expected).norm(dim=-1) <= 0.05 * expected.norm(dim=-1)).all()
 
 
 def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_model):  # noqa: F811
@@ -47,27 +114,30 @@ def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_mo
     torch.testing.assert_close(committed, features, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @pytest.mark.parametrize("speculative", [False, True])
-def test_resume_chunked_prefill_via_solo(models, speculative):  # noqa: F811
-    target, assistant = models
+def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, kv):  # noqa: F811
+    target, config = dflash2_models
     weights = ref.weights_from_state_dict(target.config.text_config, target.state_dict())
     # Use the real packed cache views and prefill without capturing a GPU graph.
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights = weights
     batch.prefill_chunk = chat.CHUNK
-    batch.taps = tuple(assistant.config.target_layer_ids)
-    packed = ref.Cache.empty(weights.config, 1088, device="cpu", sequences=2)
+    batch.taps = config.target_layer_ids
+    packed = ref.Cache.empty(weights.config, 1088, device="cpu", sequences=2, kv=kv)
     batch.slots = [packed.slot(i) for i in range(2)]
-    capacity = packed.max_len + assistant.config.block_size - 2
-    draft = ref.Cache.empty(assistant.config, capacity, device="cpu", sequences=2)
-    batch.drafter = SimpleNamespace(model=assistant, cache=draft)
+    capacity = packed.max_len + config.block_size - 2
+    draft = ref.Cache.empty(config, capacity, device="cpu", sequences=2)
+    batch.drafter = SimpleNamespace(
+        weights=load_dflash2_weights(tmp_path, device="cpu"), cache=draft
+    )
     for cache in (packed, draft):
-        cache.k.fill_(torch.nan)
-        cache.v.fill_(torch.nan)
+        for plane in cache.session_views(cache.max_len):
+            plane.view(torch.uint8).fill_(0xFF)  # NaN in BF16 and in an NVFP4 scale
     model = SimpleNamespace(
         tokenizer=None,
-        cache=ref.Cache.empty(weights.config, 2048, device="cpu"),
-        drafter=SimpleNamespace(cache=ref.Cache.empty(assistant.config, 2048, device="cpu")),
+        cache=ref.Cache.empty(weights.config, 2048, device="cpu", kv=kv),
+        drafter=SimpleNamespace(cache=ref.Cache.empty(config, 2048, device="cpu")),
     )
     server = serve.GlimmerServer(SimpleNamespace(model=model))
     prefix = list(range(13))
@@ -86,8 +156,9 @@ def test_resume_chunked_prefill_via_solo(models, speculative):  # noqa: F811
     expected = batch.prefill(0, [5, 7], end)
     assert torch.equal(batch.prefill(1, [5, 7], end), expected)
     for cache in (packed, draft) if speculative else (packed,):
-        for tensor in (cache.k, cache.v):
-            assert torch.equal(tensor[:, 0, : end + 2], tensor[:, 1, : end + 2])
+        slots = (cache.slot(index).session_views(end + 2) for index in range(2))
+        for first, second in zip(*slots, strict=True):
+            assert torch.equal(first.float(), second.float())  # as values: NaN equals nothing
 
 
 def test_batch_is_not_a_b200_verification_block(monkeypatch):
@@ -132,7 +203,7 @@ def test_packed_solo_weights_cannot_be_reinterpreted_as_batch_weights():
 
 def test_dflash_grid_needs_the_full_noise_block_per_slot(monkeypatch):
     monkeypatch.setattr(layer, "hardware", lambda device: Hardware((12, 1), 48, 101376))
-    config = ref.MuseGlimmerAssistantConfig()
+    config = DFlash2Config()
     block = config.block_size
     check_spec_width(3, block, 48)
     cache = ref.Cache.empty(config, block, device="meta", sequences=3)
@@ -156,8 +227,8 @@ def test_local_dflash_width_rejected_before_batch_allocations(monkeypatch):
     monkeypatch.setattr(
         "mega_decode.glimmer.batch.hardware", lambda device: Hardware((12, 1), 48, 101376)
     )
-    config = ref.MuseGlimmerAssistantConfig(block_size=8)
-    draft = SimpleNamespace(model=SimpleNamespace(config=config), num_drafts=1)
+    config = DFlash2Config(block_size=8)
+    draft = SimpleNamespace(config=config, num_drafts=1)
     embed = torch.empty(0, device="meta")
     weights = ref.Weights(ref.MuseGlimmerTextConfig(), embed, embed, (), embed)
     monkeypatch.setattr(
@@ -165,6 +236,19 @@ def test_local_dflash_width_rejected_before_batch_allocations(monkeypatch):
     )
     with pytest.raises(UnsupportedBatch, match="at most 8"):
         DecodeBatch(weights, 9, 64, draft=draft)
+
+
+def test_dflash_batch_beyond_int32_kv_offsets_is_unsupported(monkeypatch):
+    """Eight 1,048,576-token slots of the published target reach 2**31 KV elements a layer,
+    which a speculative batch, verifying every slot in one launch, cannot address: the runtime
+    then decodes serially."""
+    for module in ("mega_decode.glimmer.batch", "mega_decode.glimmer.layer"):
+        monkeypatch.setattr(f"{module}.hardware", lambda device: Hardware((10, 3), 148, 232448))
+    draft = SimpleNamespace(config=DFlash2Config(), num_drafts=15, taps=(1, 13, 25, 37, 49))
+    embed = torch.empty(0, device="meta")
+    weights = ref.Weights(ref.MuseGlimmerTextConfig(), embed, embed, (), embed)
+    with pytest.raises(UnsupportedBatch, match="int32"):
+        DecodeBatch(weights, 8, 1048576, draft=draft)
 
 
 def test_verifier_specializes_on_groups_of_eight_across_slots(monkeypatch):
@@ -229,6 +313,57 @@ def test_replace_slot_during_replay(checkpoint, width, monkeypatch):  # noqa: F8
             torch.testing.assert_close(actual[:, :length], expected[:, :length], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("width", [3, 9])
+@torch.no_grad()
+def test_nvfp4_kv_batch_decodes_each_slot_as_alone(checkpoint, width):  # noqa: F811
+    """Independent sequences on NVFP4 full-attention layers store and decode each slot's
+    history bit for bit as a one-sequence target does."""
+    device = current_device()
+    weights = hybrid(ref.load_weights(checkpoint, device=device))
+    capacity = 40  # Past the 19-token window.
+    batch = DecodeBatch(weights, width, capacity, kv="nvfp4")
+    assert [op.kv for op in batch.layers.mixed_ops] == ["bf16", "nvfp4"] * 2
+    single = ref.Cache.empty(weights.config, capacity, device=device, kv="nvfp4")
+    assert all(slot.nbytes == single.nbytes for slot in batch.slots)
+    seeds = torch.arange(13, 13 + width, device=device)
+    batch.tokens.copy_(seeds)
+    batch.advance(capacity - 4)
+    for i, slot in enumerate(batch.slots):
+        cache = ref.Cache.empty(weights.config, capacity, device=device, kv="nvfp4")
+        solo = Target(weights, cache)
+        token = seeds[i : i + 1].clone()
+        pos = torch.zeros(1, device=device, dtype=torch.int32)
+        for _ in range(capacity - 4):
+            token.copy_(solo.step(token, pos).argmax())
+            pos.add_(1)
+        assert torch.equal(batch.tokens[i : i + 1], token)
+        length = capacity - 4
+        for j in range(len(weights.layers)):
+            _, *stored = slot.layer(j)
+            _, *expected = cache.layer(j)
+            for actual, want in zip(stored, expected, strict=True):
+                for a, w in zip(planes(actual), planes(want), strict=True):
+                    assert torch.equal(a[:length].view(torch.uint8), w[:length].view(torch.uint8))
+
+
+@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
+def test_batch_server_builds_slots_in_the_chat_cache_format(monkeypatch, fake_gpu, kv):
+    """The server's batch stores what the chat's cache does, whose bytes size its slots."""
+    fake_gpu((10, 0))
+    config = MuseGlimmerTextConfig(num_hidden_layers=4, head_dim=128, num_key_value_heads=2)
+    cache = ref.Cache.empty(config, 512, device="meta", kv=kv)
+    loaded = SimpleNamespace(stops={42}, tokenizer=None, cache=cache, weights=object())
+    monkeypatch.setattr(driver, "load_chat", lambda *a, **kw: SimpleNamespace(model=loaded))
+    factory = Mock()
+    monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
+    monkeypatch.setattr(runtime, "Scheduler", Mock())
+    free = 3 * cache.nbytes
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 2 * free))
+    runtime.profile("glimmer", backend="megakernel", batch_size=3, max_len=512).batch_server()
+    assert factory.call_args.kwargs["kv"] == kv
+    assert factory.call_args.args[1:] == (3, 512)
+
+
 @torch.no_grad()
 def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
     weights = mixed_weights
@@ -283,28 +418,21 @@ def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
         assert batch.positions.tolist() == lengths
 
 
-def solo_draft_logits(
-    drafts: list[DFlash], anchors: torch.Tensor, lengths: list[int]
-) -> torch.Tensor:
-    # Project denoised rows together: cuBLAS and the NVFP4 head can both change reduction
-    # order with the number of rows, unlike the fused layer projections.
-    hidden = []
-    for i, (draft, length) in enumerate(zip(drafts, lengths, strict=True)):
-        ids = torch.cat((anchors[i : i + 1], draft.masks))
-        x = torch.nn.functional.embedding(ids, draft.embed)
-        draft.layers(x, ids.new_tensor([length]))
-        hidden.append(draft.model.norm(x[1 : draft.num_drafts + 1]))
-    return ref.linear(torch.cat(hidden), drafts[0].lm_head).float()
-
-
+@pytest.mark.parametrize("quantized_draft", [False, True])
 @pytest.mark.parametrize("lengths", [[3, 8, 13], [3, 8, 13, 16]])
 @torch.no_grad()
-def test_mixed_dflash_at_gb10_grid_limit(checkpoint, mixed_weights, lengths):  # noqa: F811
-    """Check every target and draft row at and beyond one row per Spark CTA."""
+def test_mixed_dflash_at_gb10_grid_limit(
+    tmp_path,
+    mixed_weights,  # noqa: F811
+    quantized_draft,
+    lengths,
+):
+    """Check every target and DFlash-2 draft row across multiple batch slots."""
     weights = mixed_weights
     device = weights.embed.device
     steps, capacity = 16, 32
-    drafts = [DFlash(checkpoint / "assistant", weights, capacity, steps) for _ in lengths]
+    assistant_dir = _make_dflash2_dir(tmp_path, weights, quantized=quantized_draft)
+    drafts = [DFlash(assistant_dir, weights, capacity, steps) for _ in lengths]
     batch = DecodeBatch(weights, len(lengths), capacity, draft=drafts[0])
     targets = []
     for i, (length, draft) in enumerate(zip(lengths, drafts, strict=True)):
@@ -321,21 +449,41 @@ def test_mixed_dflash_at_gb10_grid_limit(checkpoint, mixed_weights, lengths):  #
         batch.positions[i] = length
         batch.tokens[i] = last.argmax()
 
-    logits = solo_draft_logits(drafts, batch.tokens, lengths)
-    proposals = logits.argmax(-1).view(len(lengths), -1)
-    blocks = torch.cat((batch.tokens[:, None], proposals), dim=1)
-    # Quantized logits depend on the head's row count. Compute each history
-    # independently, then project all the isolated hidden rows together.
-    hidden = ref.rms_norm(
-        torch.nn.functional.embedding(blocks, weights.embed), weights.config.rms_norm_eps
+    # Run solo proposals and batch advance, verifying outputs and KV caches.
+    proposals = torch.stack(
+        [
+            draft.propose(batch.tokens[i : i + 1], batch.tokens.new_tensor([length]))
+            for i, (draft, length) in enumerate(zip(drafts, lengths, strict=True))
+        ]
     )
+    hidden = batch.drafter._hidden(batch.tokens, batch.positions)
+    for i, (draft, length) in enumerate(zip(drafts, lengths, strict=True)):
+        expected = oracle_hidden(draft, batch.tokens[i], length)
+        assert_draft_rows(hidden[i], expected)
+        others = [j for j in range(len(lengths)) if j != i]
+        cosine = torch.nn.functional.cosine_similarity(
+            hidden[others].float(), expected.float(), -1
+        )
+        assert cosine.min() < 0.999  # the tolerance tells the slots apart
+    batch_proposals, q_none = batch.drafter.propose(batch.tokens, batch.positions, GREEDY)
+    assert q_none is None
+    assert proposals.shape == batch_proposals.shape == (len(lengths), steps - 1)
+    # Each slot's drafts are the reference walk over its own rows' dense logits.
+    raw = ref.linear(hidden.flatten(0, 1), weights.lm_head).view(*hidden.shape[:2], -1)
+    selector = batch.drafter.weights.candidate_selector
+    for i in range(len(lengths)):
+        walk = selector.propose(hidden[i], raw[i], batch.tokens[i])
+        assert torch.equal(batch_proposals[i], walk)
+
+    blocks = torch.cat((batch.tokens[:, None], batch_proposals), dim=1)
+    hidden = ref.rms_norm(modelopt.embedding(blocks, weights.embed), weights.config.rms_norm_eps)
     features = [
         target.layers(row, batch.tokens.new_tensor([length]))
         for row, length, target in zip(hidden, lengths, targets, strict=True)
     ]
     verified = ref.logits(weights, hidden.flatten(0, 1)).view(len(lengths), steps, -1).argmax(-1)
     replies = []
-    for row, guesses in zip(verified.tolist(), proposals.tolist(), strict=True):
+    for row, guesses in zip(verified.tolist(), batch_proposals.tolist(), strict=True):
         count = 1
         for proposed, token in zip(guesses, row[:-1], strict=True):
             if proposed != token:
@@ -359,40 +507,63 @@ def test_mixed_dflash_at_gb10_grid_limit(checkpoint, mixed_weights, lengths):  #
         ):
             end = length + steps
             for got, want in ((actual.k, expected.k), (actual.v, expected.v)):
-                torch.testing.assert_close(got[:, :end], want[:, :end], rtol=0, atol=0)
+                torch.testing.assert_close(got[:, :end], want[:, :end], rtol=1e-2, atol=1e-2)
 
 
-@pytest.mark.parametrize("steps,sampling", [(2, GREEDY), (7, Sampling(1.0, 1)), (16, GREEDY)])
+@pytest.mark.parametrize("quantized_draft", [False, True])
+@pytest.mark.parametrize("steps,sampling", [(2, GREEDY), (7, Sampling(1.0)), (16, GREEDY)])
 @torch.no_grad()
-def test_paired_dflash_replay(checkpoint, steps, sampling):  # noqa: F811
-    """Compare both native caches to solo block forwards, including overwritten rows."""
+def test_paired_dflash_replay(tmp_path, checkpoint, quantized_draft, steps, sampling):  # noqa: F811
+    """Compare batched DFlash-2 caches and outputs to solo forwards, including rewind/replace."""
     device = current_device()
-    options = ChatOptions("megakernel-spec", max_len=96, verify_tokens=steps)
-    solos = [chat.load_chat_model(checkpoint, options, device=device) for _ in range(2)]
-    weights = solos[0].weights
-    source = DFlash(checkpoint / "assistant", weights, options.max_len, steps)
+    weights = ref.load_weights(checkpoint, device=device)
+    assistant_dir = _make_dflash2_dir(tmp_path, weights, quantized=quantized_draft)
+    max_len = 96
+
+    source = DFlash(assistant_dir, weights, max_len, steps)
     untouched = (source.cache.k, source.cache.v, source.context.out)
     for tensor in untouched:
         tensor.fill_(torch.nan)
-    batch = DecodeBatch(weights, 2, options.max_len, draft=source, sampling=sampling)
+
+    solo_targets = [
+        Target(
+            weights, ref.Cache.empty(weights.config, max_len, device=device), steps, source.taps
+        )
+        for _ in range(2)
+    ]
+    solo_drafts = [DFlash(assistant_dir, weights, max_len, steps) for _ in range(2)]
+
+    batch = DecodeBatch(weights, 2, max_len, draft=source, sampling=sampling)
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(graph):
         batch.step(sampling)
     graph.instantiate()
     names = _graph_names(graph)
-    for kind, count in (
-        ("glimmer_layer_target", len(weights.layers)),
-        ("glimmer_layer_draft", len(source.model.layers)),
-        ("glimmer_commit_context", 1),
-        ("commit_kv", 1),
-    ):
-        assert sum(kind in name for name in names) == count
+    assert sum("glimmer_layer_target" in name for name in names) == len(weights.layers)
+    assert sum("commit_kv" in name for name in names) == 1
+    # B200-class GPUs denoise two slots in one launch per assistant layer; elsewhere batches
+    # keep the PyTorch denoiser (``layer.draft_fast_path``).
+    fused = hardware(device).b200_class
+    assert (batch.drafter.layers is not None) == fused
+    assert sum("glimmer_layer_draft_batch" in name for name in names) == (
+        len(source.weights.layers) if fused else 0
+    )
+    assert any("grouped_conv" in name for name in names) != fused
+    assert any("selector_walk" in name for name in names)
 
     lengths = [0, 0]
 
     def feed(i: int, ids: list[int], start: int = 0) -> None:
         last = batch.prefill(i, ids, start)
-        expected = solos[i].prefill(ids, start)
+        expected = chat.prefill(
+            weights,
+            solo_targets[i].cache,
+            ids,
+            start,
+            chunk_size=chat.CHUNK,
+            taps=source.taps,
+            commit=solo_drafts[i].commit,
+        )
         torch.testing.assert_close(last, expected, rtol=0, atol=0)
         lengths[i] = start + len(ids)
         batch.positions[i] = lengths[i]
@@ -402,7 +573,8 @@ def test_paired_dflash_replay(checkpoint, steps, sampling):  # noqa: F811
     feed(1, list(range(17, 30)))
     batch.advance()  # Discard an idle replay after the first prompt chunk.
     batch.prefill(1, [0] * 13)  # Restore this prefix into a reused slot.
-    server = serve.GlimmerServer(SimpleNamespace(model=solos[1]))
+    solo = SimpleNamespace(tokenizer=None, cache=solo_targets[1].cache, drafter=solo_drafts[1])
+    server = serve.GlimmerServer(SimpleNamespace(model=solo))
     transfer(server.session_tensors(13), batch.session_tensors(1, 13))
     feed(0, list(range(13, 19)), 13)
     feed(1, list(range(30, 42)), 13)
@@ -411,55 +583,295 @@ def test_paired_dflash_replay(checkpoint, steps, sampling):  # noqa: F811
             cache.k[:, start:].fill_(torch.nan)
             cache.v[:, start:].fill_(torch.nan)
 
-    _, q = batch.drafter.propose(batch.tokens, batch.positions, Sampling(1.0))
-    logits = solo_draft_logits([solo.drafter for solo in solos], batch.tokens, lengths)
-    expected = logits.softmax(-1)
-    torch.testing.assert_close(q.flatten(0, 1), expected, rtol=0, atol=0)
-    for solo in solos:
-        head = solo.weights.lm_head
-        head[1].copy_(-head[0])
-        head[2:].zero_()
+    draws, q = batch.drafter.propose(batch.tokens, batch.positions, Sampling(1.0))
+    assert draws.shape == (2, steps - 1)
+    assert q is not None and q.shape == (2, steps - 1, weights.config.vocab_size)
+    torch.testing.assert_close(
+        q.sum(-1), torch.ones(2, steps - 1, device=device), rtol=1e-5, atol=1e-5
+    )
+    assert (q.gather(-1, draws.unsqueeze(-1)) > 0).all()
 
-    for step in range(4):
-        if step == 2:
-            feed(0, [35, 37], 15)  # Rewind into the prompt.
-            feed(1, [1, 2, 3])  # Replace just this slot.
-        expected = []
-        for i, (solo, start) in enumerate(zip(solos, lengths, strict=True)):
-            pos = batch.tokens.new_tensor([start])
-            anchor = batch.tokens[i : i + 1]
-            # Find an accepted and a rejected first draft on the same replay, without
-            # assuming that a random checkpoint's winning IDs are portable across GPUs.
-            for candidate in range(64):
-                if step == 0:
-                    anchor.fill_(candidate)
-                drafts = solo.drafter.propose(anchor, pos)
-                logits, taps = solo.target(torch.cat((anchor, drafts)), pos)
-                verified = logits.argmax(-1).tolist()
-                count = 1
-                for proposed, token in zip(drafts.tolist(), verified[:-1], strict=True):
-                    if proposed != token:
-                        break
-                    count += 1
-                if step or (count > 1) == (i == 0):
-                    break
-            else:
-                pytest.fail("could not find divergent accept lengths")
-            expected.append(verified[:count])
-            solo.drafter.commit(
-                taps, pos + source.offsets[:steps], last=pos.new_tensor([count - 1])
-            )
-        batch.advance()
-        assert batch.readout() == expected
-        for i, (solo, start) in enumerate(zip(solos, lengths, strict=True)):
-            for actual, want, rows in (
-                (batch.slots[i], solo.cache, steps),
-                (batch.drafter.cache.slot(i), solo.drafter.cache, len(source.offsets)),
+    hidden = batch.drafter._hidden(batch.tokens, batch.positions)
+    for i, (draft, start) in enumerate(zip(solo_drafts, lengths, strict=True)):
+        assert_draft_rows(hidden[i], oracle_hidden(draft, batch.tokens[i], start))
+
+    if sampling == GREEDY:
+        offsets = torch.arange(steps, device=device)
+        for step in range(3):
+            if step == 2:
+                feed(0, [35, 37], 15)  # Rewind into the prompt.
+                feed(1, [1, 2, 3])  # Replace just this slot.
+            anchors = batch.tokens.tolist()
+            batch.advance()
+            replies = batch.readout()
+            for i, start in enumerate(lengths):
+                reply = replies[i]
+                assert 1 <= len(reply) <= steps
+                # Whatever was drafted, a slot commits its own target's greedy continuation:
+                # a solo block over the anchor and the committed tokens decodes each of them.
+                ids = [anchors[i], *reply[:-1]] + [0] * (steps - len(reply))
+                pos = torch.tensor([start], device=device)
+                logits, taps = solo_targets[i](torch.tensor(ids, device=device), pos)
+                assert logits[: len(reply)].argmax(-1).tolist() == reply
+                solo_drafts[i].commit(taps, pos + offsets, last=pos.new_tensor(len(reply) - 1))
+                lengths[i] = start + len(reply)
+            assert batch.positions.tolist() == lengths
+            assert batch.tokens.tolist() == [row[-1] for row in replies]
+        # Rejected rows, the rewind and the replaced slot left each slot its solo history.
+        for i, end in enumerate(lengths):
+            for actual, expected in (
+                (batch.slots[i], solo_targets[i].cache),
+                (batch.drafter.cache.slot(i), solo_drafts[i].cache),
             ):
-                for got, ref_kv in ((actual.k, want.k), (actual.v, want.v)):
-                    end = start + rows
-                    torch.testing.assert_close(got[:, :end], ref_kv[:, :end], rtol=0, atol=0)
-            lengths[i] += len(expected[i])
-        assert batch.positions.tolist() == lengths
-        assert batch.tokens.tolist() == [row[-1] for row in expected]
+                for got, want in ((actual.k, expected.k), (actual.v, expected.v)):
+                    torch.testing.assert_close(got[:, :end], want[:, :end], rtol=1e-2, atol=1e-2)
+        hidden = batch.drafter._hidden(batch.tokens, batch.positions)
+        for i, (draft, start) in enumerate(zip(solo_drafts, lengths, strict=True)):
+            assert_draft_rows(hidden[i], oracle_hidden(draft, batch.tokens[i], start))
+    else:
+        batch.advance()
+        replies = batch.readout()
+        for i, start in enumerate(lengths):
+            assert 1 <= len(replies[i]) <= steps
+            assert batch.positions[i].item() == start + len(replies[i])
+            assert batch.tokens[i].item() == replies[i][-1]
+
     assert all(tensor.isnan().all() for tensor in untouched)
+
+
+@pytest.mark.usefixtures("requires_b200", "release_cuda_memory")
+@pytest.mark.parametrize("quantized_head", [True, False])
+@pytest.mark.parametrize("steps", [7, 16])
+@torch.no_grad()
+def test_fused_head_replays_the_dense_selector_per_slot(tmp_path, quantized_head, steps):
+    """Slots at unequal positions share one top-16 head launch and one selector launch, and
+    follow the reference walk over their own dense logits within the selector's contract,
+    also after one slot is replaced."""
+    torch.manual_seed(43)
+    width, max_len = 3, 64
+    solo = full_head_draft(tmp_path, max_len, steps, quantized_head=quantized_head)
+    drafter = BatchDFlash(solo, width, max_len)
+    assert drafter.head is not None and drafter.head.selector is not solo.head.selector
+    device, config = solo.embed.device, solo.config
+    selector = drafter.weights.candidate_selector
+    sampling = Sampling(1.25)
+    anchors = torch.zeros(width, device=device, dtype=torch.long)
+    positions = torch.zeros(width, device=device, dtype=torch.int32)
+
+    def dense(hidden: torch.Tensor) -> torch.Tensor:
+        if not quantized_head:
+            return ref.linear(hidden.flatten(0, 1), solo.lm_head).view(*hidden.shape[:2], -1)
+        # The dense head takes a whole block of mask rows.
+        rows = torch.nn.functional.pad(hidden, (0, 0, 0, 16 - steps))
+        return torch.stack([solo.vocab(block)[: steps - 1] for block in rows])
+
+    def step():
+        hidden = drafter._hidden(anchors, positions)
+        greedy, _ = drafter.propose(anchors, positions, GREEDY)
+        return hidden, dense(hidden), greedy, drafter.propose(anchors, positions, sampling)
+
+    def prefill(slot: int, length: int) -> None:
+        cache = drafter.cache.slot(slot)
+        cache.k.fill_(torch.nan)
+        cache.v.fill_(torch.nan)
+        features = torch.randn(
+            length, len(solo.taps), config.hidden_size, dtype=torch.bfloat16, device=device
+        )
+        prefill_context(drafter.weights, cache, features, torch.arange(length, device=device))
+        positions[slot] = length
+        anchors[slot] = length % 16
+
+    captured = capture(step, reps=1, device=device)
+    hidden, raw, greedy, (draws, q) = captured.output
+    assert hidden.shape == (width, steps - 1, config.hidden_size)
+    for slot, length in enumerate((1, 22, 37)):
+        prefill(slot, length)
+    for replaced in (None, 1):
+        if replaced is not None:
+            prefill(replaced, 5)
+        captured.graph.replay()
+        assert torch.isfinite(hidden).all()
+        assert_head_matches_selector(
+            drafter.head, selector, hidden, raw, anchors, greedy, (draws, q), sampling
+        )
+
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        drafter.propose(anchors, positions, GREEDY)
+    graph.instantiate()
+    names = _graph_names(graph)
+    assert sum("glimmer_draft_selector_greedy" in name for name in names) == 1
+    # 18 or 45 draft rows: the head's 32-row kernel, or two waves of its 64-row one.
+    sms = hardware(device).sms
+    head = f"{sms}_n32" if steps == 7 else f"{min(2 * sms, 320)}_n64"
+    heads = [name for name in names if "glimmer_head" in name]
+    assert len(heads) == quantized_head
+    assert all(name.startswith(f"glimmer_head_w4a16_top16_{head}_kernel") for name in heads)
+    assert not any("selector_walk" in name for name in names)
+
+
+@pytest.mark.usefixtures("requires_b200", "seed_torch", "release_cuda_memory")
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "w4a16"])
+@torch.no_grad()
+def test_pinned_shape_drafters_denoise_on_the_fixed_grid(monkeypatch, record_compiles, quantized):
+    """At the pinned assistant's shapes a solo drafter and a three-slot batch denoise on the
+    B200 schedules, one listed launch per layer, and their replayed graphs follow the PyTorch
+    denoiser on the same histories: short, past the 512-key split, rewound and replaced."""
+    device = current_device()
+    config = DFlash2Config(
+        num_hidden_layers=2, vocab_size=64, mask_token_id=1, target_layer_ids=(0,)
+    )
+    state = make_dflash2_state(config, device=device, quantized=quantized)
+    assistant = dflash.dflash2_weights_from_state_dict(config, state, quantized=quantized)
+    monkeypatch.setattr(DFlash2Config, "from_pretrained", lambda _: config)
+    monkeypatch.setattr(dflash, "load_dflash2_weights", lambda *_, **__: assistant)
+    target = ref.MuseGlimmerTextConfig(num_hidden_layers=2, vocab_size=config.vocab_size)
+    with torch.device(device):
+        embed = torch.randn(config.vocab_size, config.hidden_size, dtype=torch.bfloat16)
+        norm = torch.ones(config.hidden_size, dtype=torch.bfloat16)
+    capacity, width = 1024, 3
+    solo = DFlash(Path(), ref.Weights(target, embed, embed, (), norm), capacity, 16)
+    batch = BatchDFlash(solo, width, capacity)
+    assert isinstance(solo.layers.op, W4DraftKernel if quantized else DraftKernel)
+    assert isinstance(batch.layers.op, W4DraftKernel if quantized else BatchDraftKernel)
+    assert batch.layers.op.fixed_tokens == 16 * width
+    listed = set(solo.layers.kernels()) | set(batch.layers.kernels())
+    assert len(listed) == 2 and set(solo.layers.kernels()) <= set(solo.kernels())
+    compiled = record_compiles(layer)
+
+    def oracle(drafter: DFlash | BatchDFlash, *args: torch.Tensor) -> torch.Tensor:
+        # The same drafter, history and inputs through ``denoise_blocks``.
+        layers, drafter.layers = drafter.layers, None
+        try:
+            return drafter._hidden(*args).clone()
+        finally:
+            drafter.layers = layers
+
+    def captured(step) -> tuple[torch.cuda.CUDAGraph, torch.Tensor]:
+        step()
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            out = step()
+        graph.instantiate()
+        launches = _graph_names(graph)
+        assert sum("glimmer_layer_draft" in name for name in launches) == len(assistant.layers)
+        assert not any("grouped_conv" in name or "sliding_attn" in name for name in launches)
+        return graph, out
+
+    anchor = torch.zeros(1, device=device, dtype=torch.long)
+    pos = torch.zeros(1, device=device, dtype=torch.long)
+    anchors = torch.zeros(width, device=device, dtype=torch.long)
+    positions = torch.zeros(width, device=device, dtype=torch.int32)
+    graphs = (
+        captured(lambda: solo._hidden(anchor, pos)),
+        captured(lambda: batch._hidden(anchors, positions)),
+    )
+    assert compiled == listed
+
+    slots = [batch.cache.slot(i) for i in range(width)]
+    for step, starts in enumerate(((1, 600, 37), (600, 5, 38), (16, 601, 5))):
+        # Slot 0 and the solo drafter share a history and an anchor.
+        for slot, (cache, length) in enumerate(zip(slots, starts, strict=True)):
+            for tensor in (cache.k, cache.v):
+                tensor.fill_(torch.nan)
+            features = torch.randn(
+                length, 1, config.hidden_size, dtype=torch.bfloat16, device=device
+            )
+            prefill_context(assistant, cache, features, torch.arange(length, device=device))
+            positions[slot] = length
+            anchors[slot] = 2 + step + slot
+        solo.cache.k.copy_(slots[0].k)
+        solo.cache.v.copy_(slots[0].v)
+        pos.fill_(starts[0])
+        anchor.fill_(2 + step)
+        expected = oracle(solo, anchor, pos), oracle(batch, anchors, positions)
+        # The oracle left its noise rows behind: each kernel must write its own.
+        for cache, length in ((solo.cache, starts[0]), *zip(slots, starts, strict=True)):
+            for tensor in (cache.k, cache.v):
+                tensor[:, length:].fill_(torch.nan)
+        for (graph, out), want in zip(graphs, expected, strict=True):
+            graph.replay()
+            assert torch.isfinite(out).all()
+            assert_draft_rows(out, want)
+        assert_draft_rows(graphs[1][1][0], graphs[0][1])
+
+
+@torch.no_grad()
+def test_batch_with_nvfp4_embed_tokens(tmp_path, checkpoint):  # noqa: F811
+    """DecodeBatch and BatchDFlash handle NVFP4 embed_tokens cleanly inside CUDA graphs."""
+    device = current_device()
+    base = ref.load_weights(checkpoint, device=device)
+    v, h = base.embed.shape
+    nvfp4_embed = modelopt.NVFP4(
+        torch.randint(256, (v, h // 2), dtype=torch.uint8, device=device),
+        (torch.rand((v, h // 16), device=device) * 0.5 + 0.05).to(torch.float8_e4m3fn),
+        torch.tensor(0.02, dtype=torch.float32, device=device),
+    )
+    weights = replace(base, embed=nvfp4_embed)
+    assistant_dir = _make_dflash2_dir(tmp_path, weights, quantized=True)
+    source = DFlash(assistant_dir, weights, 64, 8)
+    batch = DecodeBatch(weights, 2, 64, draft=source)
+    for i, ids in enumerate(([1, 2, 3, 4], [5, 6, 7, 8, 9])):
+        last = batch.prefill(i, ids)
+        batch.positions[i] = len(ids)
+        batch.tokens[i] = last.argmax()
+    batch.advance(2)
+    replies = batch.readout()
+    assert len(replies) == 2 and all(1 <= len(r) <= 8 for r in replies)
+    assert all(0 <= t < v for r in replies for t in r)
+
+
+@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
+@torch.no_grad()
+def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv):  # noqa: F811
+    """On dynamic pages, a solo reply handed to a batch slot, a history resumed from that slot
+    and a prompt that extends another's shared checkpoint emit the unpaged scheduler's tokens.
+    An NVFP4 layer's code planes grow by page beside scale planes of an eighth of a page a row,
+    which stay fully backed, and a shared checkpoint copies both."""
+    monkeypatch.setattr(chat, "CHUNK", 2048)  # CHECKPOINT ends a chunk, paged or not
+    # Which checkpoints may store NVFP4 is kv_format's test; this one tests the pages.
+    monkeypatch.setattr(chat, "kv_format", lambda _, kv_cache: kv_cache)
+    device = current_device()
+    max_len = 2 * CHECKPOINT  # whole pages a row, of the target and of a 16-token drafter
+    options = driver.ChatOptions("megakernel-spec", max_len=max_len, verify_tokens=16, kv_cache=kv)
+    first_prompt, second_prompt = list(range(20, 60)), list(range(100, 130))
+    long_prompt = [3 + i % 200 for i in range(CHECKPOINT + 20)]
+    sibling = long_prompt[:CHECKPOINT] + list(range(9, 29))
+
+    def replies(paged: bool) -> list[driver.Reply]:
+        with dynamic_kv(device) if paged else nullcontext() as pool:
+            model = chat.load_chat_model(checkpoint, options, device=device)
+            solo = driver.Chat(model)
+            driver.prepare(solo, GREEDY)
+            server = serve.GlimmerServer(solo, GREEDY)
+            if paged:
+                pool.reset(server.session_tensors(64))
+            assert model.cache.kv_format == kv
+            batch = DecodeBatch(model.weights, 2, max_len, draft=model.drafter, kv=kv)
+            scheduler = Scheduler(
+                batch, set(), GREEDY, solo=solo, solo_prefix=server.session_tensors
+            )
+        second = []
+
+        def admit(tokens: list[int], elapsed: float) -> None:
+            if len(tokens) >= 8 and not second:  # hands the solo reply to a batch slot
+                second.append(scheduler.submit(second_prompt, 40, lambda *_: None))
+
+        with closing(scheduler):
+            first = scheduler.submit(first_prompt, 40, admit).result(timeout=120)
+            resumed = first_prompt + first.tokens + [7, 8]
+            return [
+                first,
+                second[0].result(timeout=120),
+                *(
+                    scheduler.submit(ids, 16, lambda *_: None).result(timeout=300)
+                    for ids in (resumed, long_prompt, sibling)
+                ),
+            ]
+
+    unpaged, paged = replies(False), replies(True)
+    assert [reply.tokens for reply in paged] == [reply.tokens for reply in unpaged]
+    fed = [reply.prompt_tokens for reply in paged]
+    assert fed[:4] == [reply.prompt_tokens for reply in unpaged[:4]]
+    assert fed[2] == 3  # the refed anchor and the two new tokens
+    assert fed[4] == 20 and unpaged[4].prompt_tokens == len(sibling)

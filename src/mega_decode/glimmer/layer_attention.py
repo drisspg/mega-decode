@@ -4,6 +4,11 @@ Prepare normalizes Q in place and appends K/V; the caller publishes those writes
 before attend reads them. A warp shares one KV stream across up to eight
 query heads of a single token, so they have identical masks. Each step
 computes Q Kᵀ (8 x 16, reducing 128) and Vᵀ Pᵀ (128 x 8, reducing 16) in registers.
+
+A K or V cache is one BF16 tensor or a (codes, scales) pair of NVFP4 byte planes
+(``megakernel.kv_cache``), which specializes the kernel. NVFP4 appends quantize the BF16 row
+the BF16 kernel stores, and reads decode each row into the registers or tile the BF16 kernel
+loads it into, so attention over NVFP4 rows equals BF16 attention over their exact values.
 """
 
 from dataclasses import dataclass
@@ -25,12 +30,26 @@ from mega_decode.megakernel.attention import (
 )
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.flash_tile import (
+    CHUNKS,
     query_words,
+    ring_tiles,
     softmax_row,
     stage_rows,
     tile_accumulate,
     tile_layout,
     tile_scores,
+)
+from mega_decode.megakernel.formats import KV_BLOCK
+from mega_decode.megakernel.kv_quant import (
+    code_words,
+    fetch_nvfp4_rows,
+    head_scales,
+    nvfp4_kv_block,
+    nvfp4_kv_values,
+    prefetch_nvfp4_row,
+    scale_byte,
+    store_dequant_rows,
+    store_nvfp4_block,
 )
 from mega_decode.megakernel.multi_gemv import mma_bf16, mma_unit, pv_words
 from mega_decode.megakernel.regmath import (
@@ -77,23 +96,50 @@ def _norm_rope(src, dst, head, lane, pos, freq, weight, eps: cutlass.Constexpr,
             a, b = x[i], x[i + 2]
             x[i] = hf_bf16_rotate(a, b, c, s, upper=False)
             x[i + 2] = hf_bf16_rotate(b, a, c, s, upper=True)
-    for i in cutlass.range_constexpr(4):
-        dst[base + 32 * i] = BFloat16(x[i])
+    if cutlass.const_expr(dst is not None):
+        for i in cutlass.range_constexpr(4):
+            dst[base + 32 * i] = BFloat16(x[i])
+    return x
+
+
+def _nvfp4(cache) -> bool:
+    """Whether a K or V cache is NVFP4 (codes, scales) planes rather than one BF16 tensor."""
+    return isinstance(cache, tuple)
+
+
+def _plane(cache):
+    return cache[0] if _nvfp4(cache) else cache
+
+
+def _rows(cache, slot):
+    """One sequence of a batched K or V cache."""
+    if _nvfp4(cache):
+        return tuple(t[slot, None, None] for t in cache)
+    return cache[slot, None, None]
+
+
+def _head_planes(cache, kv):
+    """KV head ``kv``'s (row, byte) views of NVFP4 (row, head x byte) planes."""
+    views = []
+    for t, width in zip(cache, (HEAD_DIM // 2, HEAD_DIM // KV_BLOCK), strict=True):
+        rows = cute.make_layout((t.shape[0], width), stride=(t.layout.stride[0], 1))
+        views.append(cute.make_tensor(t.iterator + kv * width, rows))
+    return tuple(views)
 
 
 @cute.jit
 def _blocks(keys, pos, tokens):
-    if cutlass.const_expr(cute.rank(keys) == 3):
-        return pos, tokens // keys.shape[0]
+    if cutlass.const_expr(cute.rank(_plane(keys)) == 3):
+        return pos, tokens // _plane(keys).shape[0]
     return Int32(pos[0]), tokens
 
 
 @cute.jit
 def _history(keys, values, start, token, steps):
     """Map a flat row to its block start, local offset and private KV history."""
-    if cutlass.const_expr(cute.rank(keys) == 3):
+    if cutlass.const_expr(cute.rank(_plane(keys)) == 3):
         slot = token // steps
-        return start[slot], token % steps, keys[slot, None, None], values[slot, None, None]
+        return start[slot], token % steps, _rows(keys, slot), _rows(values, slot)
     return start, token, keys, values
 
 
@@ -102,24 +148,46 @@ def _append_kv(me, k, v, keys, values, start, freq, weight, eps: cutlass.Constex
                rope, token, head, rotation=None, steps=None):  # fmt: skip
     origin, offset, kc, vc = _history(keys, values, start, token, steps)
     slot = origin + offset
-    _norm_rope(
-        k[token, None],
-        kc[slot, None],
-        head,
-        me.lane,
-        slot,
-        freq,
-        weight,
-        eps,
-        1.0,
-        rope,
-        rotation,
-    )
-    tile = head * 32 + me.lane
-    cute.autovec_copy(
-        cute.local_tile(v[token, None], (4,), (tile,)),
-        cute.local_tile(vc[slot, None], (4,), (tile,)),
-    )
+    if cutlass.const_expr(_nvfp4(kc)):
+        x = _norm_rope(k[token, None], None, head, me.lane, slot, freq, weight, eps, 1.0, rope,
+                       rotation)  # fmt: skip
+        _append_nvfp4(me.lane, x, v[token, None], kc, vc, slot, head)
+    else:
+        _norm_rope(
+            k[token, None],
+            kc[slot, None],
+            head,
+            me.lane,
+            slot,
+            freq,
+            weight,
+            eps,
+            1.0,
+            rope,
+            rotation,
+        )
+        tile = head * 32 + me.lane
+        cute.autovec_copy(
+            cute.local_tile(v[token, None], (4,), (tile,)),
+            cute.local_tile(vc[slot, None], (4,), (tile,)),
+        )
+
+
+@cute.jit
+def _append_nvfp4(lane, x, v, kc, vc, slot, head):
+    """Store row ``slot`` of NVFP4 K from ``_norm_rope``'s channels (lane l: l + 32 i of the
+    head, so 16 lanes share a block) and of V from ``v`` (lane l: 4 l .. 4 l + 3, 4 lanes)."""
+    base = head * HEAD_DIM
+    for i in cutlass.range_constexpr(4):
+        # The value the BF16 kernel stores: the rotation's sum is not rounded yet.
+        words, byte = nvfp4_kv_block([bf16_round(x[i])], 16)
+        if lane % 16 == 0:
+            store_nvfp4_block(kc[0][slot, None], kc[1][slot, None], base + 32 * i + lane,
+                              words, byte)  # fmt: skip
+    frag = load_frag(v, base + 4 * lane, 4)
+    words, byte = nvfp4_kv_block([Float32(frag[j]) for j in range(4)], 4)
+    if lane % 4 == 0:
+        store_nvfp4_block(vc[0][slot, None], vc[1][slot, None], base + 4 * lane, words, byte)
 
 
 @cute.jit
@@ -155,6 +223,39 @@ def prepare(me: Local, q, k, v, keys, values, pos, freq, q_norm, k_norm,
         _append_kv(
             me, k, v, keys, values, start, freq, k_norm, eps, rope, i // nkv, i % nkv, steps=steps
         )
+
+
+@cute.jit
+def _key_words(kc, row, kvh, c):
+    """``attend``'s K words of a row: channels 32 j + 8 c of head ``kvh`` (NVFP4 blocks 2 j + c // 2)."""
+    if cutlass.const_expr(not _nvfp4(kc)):
+        key = kc[row, None]
+        return [load_words16(key, kvh * HEAD_DIM + 32 * j + 8 * c) for j in range(4)]
+    codes, scales = kc[0][row, None], head_scales(kc[1][row, None], kvh * HEAD_DIM)
+    words = []
+    for j in cutlass.range_constexpr(4):
+        code = code_words(codes, kvh * HEAD_DIM + 32 * j + 8 * c, 1)[0]
+        words.append(nvfp4_kv_values([code], scale_byte(scales[j // 2], 2 * (j % 2) + c // 2)))
+    return words
+
+
+@cute.jit
+def _value_frags(vc, row, kvh, g):
+    """``attend``'s V fragments of a row: 8 bf16 channels from 64 m + 8 g of head ``kvh`` (NVFP4
+    blocks 4 m + g // 2)."""
+    if cutlass.const_expr(not _nvfp4(vc)):
+        value = vc[row, None]
+        return [load_frag(value, kvh * HEAD_DIM + 64 * m + 8 * g, 8) for m in range(2)]
+    codes, scales = vc[0][row, None], head_scales(vc[1][row, None], kvh * HEAD_DIM)
+    frags = []
+    for m in cutlass.range_constexpr(2):
+        code = code_words(codes, kvh * HEAD_DIM + 64 * m + 8 * g, 1)[0]
+        words = nvfp4_kv_values([code], scale_byte(scales[m], g // 2))
+        frag = cute.make_rmem_tensor((4,), Int32)
+        for j in cutlass.range_constexpr(4):
+            frag[j] = words[j]
+        frags.append(cute.recast_tensor(frag, BFloat16))
+    return frags
 
 
 @cute.jit
@@ -275,12 +376,15 @@ class KVPair:
 
 @cute.jit
 def _gated_store(merged, den, gates, out, col, scale_out):
-    """Normalize four channels from ``col`` and multiply by the gate's sigmoid, in BF16."""
+    """Normalize four channels from ``col``; only the target applies a sigmoid gate."""
     result = cute.make_rmem_tensor((4,), BFloat16)
     for j in cutlass.range_constexpr(4):
         # Keep the BF16 conversion next to the division, before the sigmoid.
         value = BFloat16(merged[j] / den)
-        result[j] = sigmoid_gate_bf16(value, gates[j])
+        if cutlass.const_expr(gates is None):
+            result[j] = value
+        else:
+            result[j] = sigmoid_gate_bf16(value, gates[j])
     dst = cute.local_tile(out, (4,), (col // 4,))
     if cutlass.const_expr(scale_out is None):
         cute.autovec_copy(result, dst)
@@ -303,7 +407,7 @@ def _merge(
         + 8 * g
         + 4 * (me.warp % 2)
     )
-    gates = load_frag(gate, col, 4)
+    gates = None if cutlass.const_expr(gate is None) else load_frag(gate, col, 4)
     stats = cute.make_tensor(db.iterator, cute.make_layout((2, 8, COMPUTE_WARPS)))
     partial = cute.make_tensor(
         db.iterator + cute.size(stats), cute.make_layout((4, 32, 8, COMPUTE_WARPS))
@@ -383,18 +487,24 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             # would not neutralize a NaN in a rejected suffix of V.
             k, v = [], []
             for b in cutlass.range_constexpr(2):
-                key = kc[cutlass.min(base + 8 * b + g, end - 1), None]
-                k.append([load_words16(key, kvh * HEAD_DIM + 32 * j + 8 * c) for j in range(4)])
+                k.append(_key_words(kc, cutlass.min(base + 8 * b + g, end - 1), kvh, c))
                 for e in cutlass.range_constexpr(2):
-                    value = vc[cutlass.min(base + 8 * b + 2 * c + e, end - 1), None]
-                    v.append(
-                        [load_frag(value, kvh * HEAD_DIM + 64 * m + 8 * g, 8) for m in range(2)]
-                    )
+                    row = cutlass.min(base + 8 * b + 2 * c + e, end - 1)
+                    v.append(_value_frags(vc, row, kvh, g))
             # Prefetch the next stripe, or four tiles ahead on the single-warp path.
             ahead = cutlass.min(end - 1, base + cutlass.max(Int32(64), step) + me.lane // 2)
-            col = kvh * HEAD_DIM + 64 * (me.lane % 2)
-            for cache in (kc, vc):
-                cute.arch.prefetch((cache[ahead, None].iterator + col).llvm_ptr, cache_level="L2")
+            if cutlass.const_expr(_nvfp4(kc)):
+                # A head's NVFP4 K or V row sits in one line: even lanes take K, odd V.
+                if me.lane % 2 == 0:
+                    prefetch_nvfp4_row(kc[0][ahead, None], kc[1][ahead, None], kvh * HEAD_DIM)
+                else:
+                    prefetch_nvfp4_row(vc[0][ahead, None], vc[1][ahead, None], kvh * HEAD_DIM)
+            else:
+                col = kvh * HEAD_DIM + 64 * (me.lane % 2)
+                for cache in (kc, vc):
+                    cute.arch.prefetch(
+                        (cache[ahead, None].iterator + col).llvm_ptr, cache_level="L2"
+                    )
             probs, maximum, denom, scale = _probabilities(query, k, base, end, c, maximum, denom)
             acc = accumulate_pv(acc, v, probs, scale, c)
 
@@ -408,7 +518,7 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
                 acc,
                 head0,
                 stop,
-                gate[t, None],
+                None if cutlass.const_expr(draft) else gate[t, None],
                 out[t, None],
                 scale_out,
                 pair,
@@ -510,9 +620,17 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
     layout = tile_layout(SPLIT_TILE)
     ring = cute.recast_ptr(smem.iterator, dtype=BFloat16)
     tile_elems = cute.cosize(layout)
-    rows = cute.make_layout((keys.shape[0], HEAD_DIM), stride=(keys.layout.stride[0], 1))
-    kc = cute.make_tensor(keys.iterator + kv * HEAD_DIM, rows)
-    vc = cute.make_tensor(values.iterator + kv * HEAD_DIM, rows)
+    nvfp4 = _nvfp4(keys)
+    if cutlass.const_expr(nvfp4):
+        # Decode through registers, one tile ahead: no cp.async (megakernel/AGENTS.md).
+        kc, vc = _head_planes(keys, kv), _head_planes(values, kv)
+        copies = SPLIT_TILE * CHUNKS // COMPUTE_THREADS
+        kf = cute.make_rmem_tensor((copies, 2), Int32)
+        vf = cute.make_rmem_tensor((copies, 2), Int32)
+    else:
+        rows = cute.make_layout((keys.shape[0], HEAD_DIM), stride=(keys.layout.stride[0], 1))
+        kc = cute.make_tensor(keys.iterator + kv * HEAD_DIM, rows)
+        vc = cute.make_tensor(values.iterator + kv * HEAD_DIM, rows)
 
     maximum = cute.make_rmem_tensor((2,), Float32)
     total = cute.make_rmem_tensor((2,), Float32)
@@ -521,17 +639,37 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
     total.fill(0.0)
     out.fill(0.0)
     tiles = (end - first + SPLIT_TILE - 1) // SPLIT_TILE
+    if cutlass.const_expr(nvfp4):  # noqa: SIM102
+        # Stage tile 0 up front. Then iteration i fetches tile i + 1's K while scoring tile i,
+        # and its V while accumulating, holding one plane's registers at a time.
+        if first < end:
+            k_next, v_next = ring_tiles(ring, layout, 0, KV_STAGES)
+            for cache, frag, tile in ((kc, kf, k_next), (vc, vf, v_next)):
+                fetch_nvfp4_rows(*cache, first, end, frag, me.tid, COMPUTE_THREADS)
+                store_dequant_rows(frag, tile, me.tid, COMPUTE_THREADS)
     # Iteration i stages tile i and scores tile i - KV_STAGES + 1, from one call site.
-    for i in cutlass.range(-(KV_STAGES - 1), tiles, unroll=1):
+    for i in cutlass.range(0 if nvfp4 else -(KV_STAGES - 1), tiles, unroll=1):
         if i >= 0:
-            cute.arch.cp_async_wait_group(KV_STAGES - 2)
+            if cutlass.const_expr(not nvfp4):
+                cute.arch.cp_async_wait_group(KV_STAGES - 2)
             # Publishes tile i and retires every reader of the slot tile i + 1 reuses.
             sync()
-        _stage_tile(kc, vc, ring, layout, first, end, i + KV_STAGES - 1, me.tid)
+        if cutlass.const_expr(nvfp4):
+            staged = first + (i + 1) * SPLIT_TILE
+            if staged < end:
+                fetch_nvfp4_rows(*kc, staged, end, kf, me.tid, COMPUTE_THREADS)
+        else:
+            _stage_tile(kc, vc, ring, layout, first, end, i + KV_STAGES - 1, me.tid)
         if i >= 0:
             slot = (ring + (i % KV_STAGES) * 2 * tile_elems).align(16)
             kb = first + i * SPLIT_TILE
             scores = tile_scores(qa, cute.make_tensor(slot, layout), me.lane)
+            if cutlass.const_expr(nvfp4):
+                # Every reader of the slot tile i + 1 reuses retired at this barrier.
+                k_next, v_next = ring_tiles(ring, layout, i + 1, KV_STAGES)
+                if staged < end:
+                    store_dequant_rows(kf, k_next, me.tid, COMPUTE_THREADS)
+                    fetch_nvfp4_rows(*vc, staged, end, vf, me.tid, COMPUTE_THREADS)
             probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
             for h in cutlass.range_constexpr(2):
                 logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
@@ -543,8 +681,12 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
                 softmax_row(logits, h, maximum, total, out, probs)
             values_tile = cute.make_tensor((slot + tile_elems).align(16), layout)
             tile_accumulate(probs, values_tile, out, me.lane, dims)
+            if cutlass.const_expr(nvfp4):  # noqa: SIM102
+                if staged < end:
+                    store_dequant_rows(vf, v_next, me.tid, COMPUTE_THREADS)
     # The next user of this shared memory may write it once every warp is done.
-    cute.arch.cp_async_wait_group(0)
+    if cutlass.const_expr(not nvfp4):
+        cute.arch.cp_async_wait_group(0)
     sync()
     for h in cutlass.range_constexpr(2):
         dst = partial[None, g + 8 * h, local]
@@ -558,11 +700,19 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
 
 @cute.jit
 def prefetch_split(keys, values, kv, first, end, tid):
-    """Warm the chunk's committed rows in L2: four threads cover a K and a V row."""
-    col = kv * HEAD_DIM + 64 * (tid % 2)
-    for row in cutlass.range(first + tid // 4, end, COMPUTE_THREADS // 4, unroll=1):
-        cache = keys if tid % 4 < 2 else values
-        cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L2")
+    """Warm the chunk's committed rows in L2: four threads cover a K and a V row, or two an
+    NVFP4 pair."""
+    if cutlass.const_expr(_nvfp4(keys)):
+        for row in cutlass.range(first + tid // 2, end, COMPUTE_THREADS // 2, unroll=1):
+            if tid % 2 == 0:
+                prefetch_nvfp4_row(keys[0][row, None], keys[1][row, None], kv * HEAD_DIM)
+            else:
+                prefetch_nvfp4_row(values[0][row, None], values[1][row, None], kv * HEAD_DIM)
+    else:
+        col = kv * HEAD_DIM + 64 * (tid % 2)
+        for row in cutlass.range(first + tid // 4, end, COMPUTE_THREADS // 4, unroll=1):
+            cache = keys if tid % 4 < 2 else values
+            cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L2")
 
 
 @cute.jit

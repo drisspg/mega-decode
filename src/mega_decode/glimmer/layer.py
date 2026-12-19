@@ -14,6 +14,7 @@ from attn_gym.warpdrive import (
     NamedBarrier,
     Producer,
     Ring,
+    RoleConfig,
     SmemPlan,
     StageView,
     Tma,
@@ -23,13 +24,14 @@ from attn_gym.warpdrive import (
 )
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
-from cutlass import BFloat16, Float32, Int32, Int64, cute
+from cutlass import BFloat16, Float32, Int32, Int64, Uint8, cute
 
 # Register CUDA launch errors with TVM-FFI even on a fresh-process disk cache hit.
 from cutlass.cutlass_dsl.tvm_ffi_provider import CUDADialectError
-from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
+from transformers import MuseGlimmerTextConfig
 
-from mega_decode.glimmer import layer_attention, layer_norm, layer_quant, ref
+from mega_decode.glimmer import draft_conv, layer_attention, layer_norm, layer_quant, ref
+from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
@@ -47,11 +49,12 @@ from mega_decode.megakernel.constants import (
     TILE_K,
 )
 from mega_decode.megakernel.device import hardware, refuse_capture
+from mega_decode.megakernel.formats import BF16, KV_BLOCK, NVFP4
+from mega_decode.megakernel.kv_cache import KVStore, planes
 from mega_decode.megakernel.multi_gemv import dense_tile
 from mega_decode.megakernel.ring import (
     box_layout,
     load_boxes,
-    swizzled_atom,
     tma_partition,
 )
 
@@ -78,8 +81,10 @@ class LayerKernel(WarpSpecialized):
         split_kv: bool,
         packing: tuple[int, ...] = (),
         independent: bool = False,
+        kv: str = BF16,
     ):
         self.independent = independent
+        self.kv = kv
         self.h, self.m, self.nq, self.nkv = h, m, nq, nkv
         self.groups, self.draft = groups, draft
         self.eps, self.post_eps, self.scale = eps, post_eps, scale
@@ -91,16 +96,30 @@ class LayerKernel(WarpSpecialized):
             (m, h),
             (h, m),
         )
+        self.factors = packing or (1,) * len(self.shapes)
+        # Targets split KV only on SM100 (drafts are excluded here). Let the loader donate
+        # registers for the paired W4A4 accumulators: with only the last group clamped this
+        # removed spills at 64 rows (GB300, 30B, 64 keys: 472 -> 427 us per layer).
+        if not draft and split_kv and groups >= 4 and self.factors[-3] == 5:
+            self.roles = {
+                "load": RoleConfig(COMPUTE_WARPS, regs=56),
+                "compute": RoleConfig(range(COMPUTE_WARPS), regs=224),
+            }
+        # Keep the paired Gate/Up and scale indices unchanged. Only the TMA
+        # descriptors include the two BF16 delta projections, at indices 7/8.
+        self.projections = self.shapes + (((draft_conv.width(h), h),) * 2 if draft else ())
+        self.formats = self.factors + ((1, 1) if draft else ())
+        self.order = draft_conv.ORDER if draft else (0, 1, 2, 3, 4, 5, 7)
         # Deal Q, K, V and gate as one round-robin sequence. Each offset is the
         # distance from that matrix's first tile to the end of the sequence.
-        self.offsets = tuple(sum(self.outputs[i:]) // ROWS for i in range(len(self.shapes)))
-        # Logical weights per BF16-sized word in the common TMA ring.
-        self.factors = packing or (1,) * len(self.shapes)
+        self.offsets = tuple(sum(self.outputs[i:]) // ROWS for i in range(len(self.projections)))
         self.mixed = bool(packing)
         self.k_unroll = k_unroll
         self.split_kv = split_kv
         self.db_floats = layer_attention.SPLIT_FLOATS if split_kv else DBUF_FLOATS
         self.widths = (h, h, *self.outputs, q, m)
+        if draft:
+            self.widths += (draft_conv.width(h),)
         self.smem_plan = SmemPlan()
         weights = self.smem_plan.buffer("WS", BFloat16, align=1024)
         self.w = Ring(stages, Tma(STAGE_BYTES), Warps, buffer={"WS": weights})
@@ -113,6 +132,8 @@ class LayerKernel(WarpSpecialized):
             kind += "_batch"
         if self.mixed:
             kind += "_mixed_" + "".join(map(str, self.factors))
+        if self.kv != BF16:
+            kind += f"_kv{self.kv}"
         return f"glimmer_layer_{kind}_h{self.h}_m{self.m}_g{self.groups}_s{self.w.n}"
 
     @cute.jit
@@ -126,31 +147,36 @@ class LayerKernel(WarpSpecialized):
     @cute.jit
     def load(self, p: PortableParams, *, w: Producer):
         w = w.views(WS=p.dest)
-        for i in cutlass.range_constexpr(len(self.shapes)):
+        for i in self.order:
             # The two SwiGLU matrices share an input fragment and alternate in the ring.
-            if cutlass.const_expr(i != len(self.shapes) - 2):
-                count = 2 if i == len(self.shapes) - 3 else 1
-                rows, cols = self.shapes[i]
-                for tile in cutlass.range(
-                    self.first_tile(self.offsets[i]),
-                    rows // ROWS,
-                    cute.arch.grid_dim()[0],
-                    unroll=1,
-                ):
-                    with self.trace_region("tile"):
-                        for k in cutlass.range(
-                            cute.ceil_div(cols // TILE_K, self.factors[i]), unroll=1
-                        ):
-                            for j in cutlass.range_constexpr(count):
-                                w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
+            count = 2 if i == len(self.shapes) - 3 else 1
+            rows, cols = self.projections[i]
+            for tile in cutlass.range(
+                self.first_tile(self.offsets[i]),
+                rows // ROWS,
+                cute.arch.grid_dim()[0],
+                unroll=1,
+            ):
+                with self.trace_region("tile"):
+                    for k in cutlass.range(
+                        cute.ceil_div(cols // TILE_K, layer_quant.weight_packing(self.formats[i])),
+                        unroll=1,
+                    ):
+                        for j in cutlass.range_constexpr(count):
+                            w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
         return w
 
     @cute.jit
     def project(self, w, me, p, x, out, index: cutlass.Constexpr):
-        factor = self.factors[index]
+        factor = self.formats[index]
         gate_up = index == len(self.shapes) - 3
-        if cutlass.const_expr(factor == 2 and (index == 0 or index >= len(self.outputs))):
-            layer_quant.round_input(x, p.scales[index][0], me)
+        # bind() guarantees one input scale for Q/K/V[/gate] and for Gate/Up.
+        # Round and publish that scratch once, not once per 32-column output tile.
+        if cutlass.const_expr(factor in (2, 5) and (index == 0 or index >= len(self.outputs))):
+            if cutlass.const_expr(factor == 5):
+                layer_quant.round_nvfp4_input(x, p.scales[index][2], me)
+            else:
+                layer_quant.round_input(x, p.scales[index][0], me)
             grid_sync(p.state, self.sync, me.tid)
         for tile in cutlass.range(
             self.first_tile(self.offsets[index]),
@@ -188,6 +214,22 @@ class LayerKernel(WarpSpecialized):
                     )
         return w
 
+    @cute.jit
+    def prepare_conv(self, w, me, p, index: cutlass.Constexpr):
+        norm, proj = p.scratch[:2]
+        delta = p.scratch[7]
+        base = p.norms[4 + index - draft_conv.ATTENTION]
+        with self.trace_region("conv.project"):
+            w = self.project(w, me, p, norm, delta, index)
+        grid_sync(p.state, self.sync, me.tid)
+        with self.trace_region("conv.prepare"):
+            for t in cutlass.range(
+                cute.arch.block_idx()[0], p.x.shape[0], cute.arch.grid_dim()[0], unroll=1
+            ):
+                draft_conv.apply(norm, proj, base, delta, t, me, False)
+        grid_sync(p.state, self.sync, me.tid)
+        return w
+
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
     def compute(self, p: PortableParams, *, w: Consumer, me: Local):
@@ -195,15 +237,16 @@ class LayerKernel(WarpSpecialized):
         tokens = x.shape[0]
         db = self.buffer("DB")
         norm, proj, q, k, v = p.scratch[:5]
-        attn, act = p.scratch[-2:]
-        before, ffn, third, fourth = p.norms
         if cutlass.const_expr(self.draft):
-            q_norm, k_norm = third, fourth
-            after, final, gate = None, None, None
+            attn, act, delta = p.scratch[5:]
+            before, ffn, q_norm, k_norm, after, final = p.norms
+            gate = None
+            prepared = proj
         else:
-            after, final = third, fourth
-            gate = p.scratch[5]
-            q_norm, k_norm = None, None
+            gate, attn, act = p.scratch[5:]
+            before, ffn, after, final = p.norms
+            q_norm, k_norm, delta = None, None, None
+            prepared = norm
         tid = me.tid
         # Row-local phases can span more rows than the resident grid. A CTA
         # finishes each row before reusing its reduction scratch for the next.
@@ -215,9 +258,11 @@ class LayerKernel(WarpSpecialized):
                 )
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
+        if cutlass.const_expr(self.draft):
+            w = self.prepare_conv(w, me, p, draft_conv.ATTENTION)
         with self.trace_region("qkv.gate"):
             for i in cutlass.range_constexpr(len(self.outputs)):
-                w = self.project(w, me, p, norm, p.scratch[2 + i], i)
+                w = self.project(w, me, p, prepared, p.scratch[2 + i], i)
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("qkv.prepare"):
@@ -266,14 +311,17 @@ class LayerKernel(WarpSpecialized):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("residual.norm"):
             for t in cutlass.range(first, tokens, stride, unroll=1):
-                layer_norm.residual(
-                    x, proj, after, self.post_eps, not self.draft, t, db, self.sync, me
-                )
+                if cutlass.const_expr(self.draft):
+                    draft_conv.apply(proj, x, after, delta, t, me, True)
+                else:
+                    layer_norm.residual(x, proj, after, self.post_eps, True, t, db, self.sync, me)
                 layer_norm.normalize(x, norm, ffn, self.eps, not self.draft, t, db, self.sync, me)
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
+        if cutlass.const_expr(self.draft):
+            w = self.prepare_conv(w, me, p, draft_conv.MLP)
         with self.trace_region("mlp.gate_up"):
-            w = self.project(w, me, p, norm, act, len(self.outputs) + 1)
+            w = self.project(w, me, p, prepared, act, len(self.outputs) + 1)
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("mlp.down"):
@@ -282,9 +330,10 @@ class LayerKernel(WarpSpecialized):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("residual.out"):
             for t in cutlass.range(first, tokens, stride, unroll=1):
-                layer_norm.residual(
-                    x, proj, final, self.post_eps, not self.draft, t, db, self.sync, me
-                )
+                if cutlass.const_expr(self.draft):
+                    draft_conv.apply(proj, x, final, delta, t, me, True)
+                else:
+                    layer_norm.residual(x, proj, final, self.post_eps, True, t, db, self.sync, me)
                 if p.tap >= 0:
                     self.sync.sync()
                     for j in cutlass.range_constexpr(self.h // COMPUTE_THREADS):
@@ -348,8 +397,8 @@ class LayerKernel(WarpSpecialized):
         norms: tuple,
         x: cute.Tensor,
         scratch: tuple,
-        keys: cute.Tensor,
-        values: cute.Tensor,
+        keys: cute.Tensor | tuple,  # BF16, or NVFP4 (codes, scales)
+        values: cute.Tensor | tuple,
         pos: cute.Tensor,
         freq: cute.Tensor,
         state: cute.Tensor,
@@ -360,11 +409,15 @@ class LayerKernel(WarpSpecialized):
         ctas: Int32,
         stream: cuda.CUstream,
     ):
-        if cutlass.const_expr(self.mixed):
-            matrices, scales = weights
+        if cutlass.const_expr(self.draft):
+            bound, convs = weights
         else:
-            matrices, scales = weights, ()
-        parts = [swizzled_atom(w) for w in matrices]
+            bound, convs = weights, ()
+        if cutlass.const_expr(self.mixed):
+            matrices, scales = bound
+        else:
+            matrices, scales = bound, ()
+        parts = [layer_quant.projection_atom(w) for w in matrices + convs]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(p[0] for p in parts),
@@ -388,7 +441,7 @@ class LayerKernel(WarpSpecialized):
 def b200_block(config, tokens: int, device: torch.device | str) -> bool:
     """Dispatch only the measured 30B and assistant shapes, not smaller local checkpoints,
     on a GPU that holds the B200 kernels' grids."""
-    draft = isinstance(config, MuseGlimmerAssistantConfig)
+    draft = isinstance(config, DFlash2Config)
     if not (
         tokens == 16
         and config.head_dim == 128
@@ -401,13 +454,73 @@ def b200_block(config, tokens: int, device: torch.device | str) -> bool:
     return hardware(device).b200_class
 
 
+def _geometry(
+    config: MuseGlimmerTextConfig | DFlash2Config, cache: ref.Cache, tokens: int
+) -> tuple[bool, int, int]:
+    """Whether ``cache`` holds independent sequences, how many, and the rows each gets of a
+    ``tokens``-row launch. Raises ValueError for a model, cache or block the layer kernels
+    cannot take, and its LayerCapacityError for one that only exceeds a launch."""
+    draft = isinstance(config, DFlash2Config)
+    h, m = config.hidden_size, config.intermediate_size
+    nq, nkv = config.num_attention_heads, config.num_key_value_heads
+    tensors = [t for group in cache.groups for t in (*planes(group.k), *planes(group.v))]
+    independent = tensors[0].ndim == 5
+    sequences = tensors[0].shape[1] if independent else 1
+    if sequences < 1 or tokens % sequences:
+        raise ValueError("Glimmer batches require equally sized blocks per cache slot")
+    steps = tokens // sequences
+    if not 1 <= steps <= 16 or steps > cache.max_len:
+        raise ValueError("Glimmer layers require a block of 1..16 rows within cache capacity")
+    if draft:
+        config.validate()
+        if steps != config.block_size:
+            raise ValueError("Glimmer draft batches require the full noise block per slot")
+        if config.block_size != draft_conv.BLOCK or config.conv_group_size != draft_conv.GROUP:
+            raise ValueError("Glimmer DFlash-2 requires 16-row blocks and groups of 16")
+    if min(nq, nkv) <= 0 or config.head_dim != 128 or nq % nkv or nq * 128 % TILE_K:
+        raise ValueError("Glimmer layers require 128-wide GQA heads and a tiled output projection")
+    if min(h, m) <= 0 or h % TILE_K or m % TILE_K or max(h * m, h * nq * 128) >= 2**31:
+        raise ValueError("Glimmer layers require 256-wide tiles and int32 matrix offsets")
+    if any(t.shape[1:].numel() >= 2**31 for t in tensors):
+        raise LayerCapacityError("Glimmer requires int32 offsets within each layer's KV")
+    limit = row_capacity(hardware(tensors[0].device).sms)
+    if tokens > limit:
+        raise LayerCapacityError(f"Glimmer layers support up to {limit} rows on this device")
+    return independent, sequences, steps
+
+
+def draft_fast_path(config: DFlash2Config, cache: ref.Cache) -> bool:
+    """Whether ``DraftLayers`` denoises this assistant's blocks, one launch per layer, rather
+    than ``dflash.denoise_blocks``: on a GPU the kernels build for, with a geometry they take
+    (``_geometry``), and only where a kernel schedule was measured against the PyTorch one."""
+    device = cache.k.device
+    if device.type == "cpu":
+        return False
+    hw = hardware(device)
+    if not (hw.tcgen05 or hw.gb10):
+        return False
+    slots = cache.k.shape[1] if cache.k.ndim == 5 else 1
+    try:
+        independent, _, _ = _geometry(config, cache, slots * config.block_size)
+    except ValueError:
+        return False
+    # One layer of the pinned assistants on a GB300, kernel / PyTorch us at a 63- and a
+    # 2112-token prefix. Fixed grids: solo 204/327 and 219/380 BF16, 142/304 and 154/357 W4;
+    # four slots 232/339 and 268/392 BF16, 176/494 and 217/521 W4. The same GPU forced onto
+    # the portable schedule still wins solo (285/327 and 303/381 BF16, 250/303 and 269/358
+    # W4) but loses with four slots (509/366 BF16, 594/522 W4). So one block takes a kernel
+    # everywhere, GB10 and smaller SM100 grids on that proxy alone, and batches only on the
+    # B200 grid's one to four slots.
+    return not independent or (slots <= 4 and hw.b200_class)
+
+
 def _mixed_target(
-    config: MuseGlimmerTextConfig, packing: tuple[int, ...], full: bool = False
+    config: MuseGlimmerTextConfig, packing: tuple[int, ...], full: bool = False, kv: str = BF16
 ) -> TargetKernel:
     # Warpdrive roles bind a fixed set of ring endpoints at compile time.
-    if 4 not in packing:
+    if not any(layer_quant.is_w4(f) for f in packing):
         cls = TargetKernel
-    elif all(f == 4 for f in packing):
+    elif all(layer_quant.is_w4(f) for f in packing):
         cls = W4OnlyTarget
     else:
         cls = W4Target
@@ -417,6 +530,7 @@ def _mixed_target(
         config.qk_scale_factor,
         packing=packing,
         full=full,
+        kv=kv,
         **STRICT_CHECKS,
     )
 
@@ -442,7 +556,7 @@ def _lookahead(i: int, op: WarpSpecialized, layers: list, mixed_ops: tuple) -> t
 def compile_layer(op: WarpSpecialized, gpu_arch: str):
     tokens = op.fixed_tokens or cute.sym_int()
     capacity = cute.sym_int()
-    if isinstance(op, LayerKernel) and op.independent:
+    if not isinstance(op, TargetKernel) and op.independent:
         sequences = cute.sym_int()
         kv = (sequences, capacity, op.nkv * 128)
         pos = make_fake_compact_tensor(Int32, (sequences,), assumed_align=4)
@@ -453,12 +567,26 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     def bf(*shape):
         return make_fake_compact_tensor(BFloat16, shape)
 
+    def store(*shape):
+        # A K or V cache: one BF16 tensor, or NVFP4 code and scale byte planes.
+        if not (isinstance(op, (LayerKernel, TargetKernel)) and op.kv == NVFP4):
+            return bf(*shape)
+        *rows, width = shape
+        return (
+            make_fake_compact_tensor(Uint8, (*rows, width // 2)),
+            make_fake_compact_tensor(Uint8, (*rows, width // KV_BLOCK), assumed_align=8),
+        )
+
     norm = 128 if op.draft else op.h
-    mixed = isinstance(op, (LayerKernel, TargetKernel)) and op.mixed
+    norms = tuple(bf(n) for n in (op.h, op.h, norm, norm))
+    mixed = op.mixed
     if mixed:
         weights = layer_quant.signature(op.shapes, op.factors)
     else:
         weights = tuple(bf(*shape) for shape in op.shapes)
+    if op.draft:
+        weights = weights, (bf(draft_conv.width(op.h), op.h),) * 2
+        norms += (bf(2, 2, op.h),) * 2
     if op.lookahead:
         matrices = weights[0] if mixed else weights
         weights = weights, matrices[: op.lookahead], Int32(1)
@@ -466,14 +594,14 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     return compile_fn(
         op,
         weights,
-        tuple(bf(n) for n in (op.h, op.h, norm, norm)),
+        norms,
         bf(tokens, op.h),
         tuple(
             make_fake_compact_tensor(BFloat16, (tokens, width), assumed_align=op.scratch_align)
             for width in op.widths
         ),
-        bf(*kv),
-        bf(*kv),
+        store(*kv),
+        store(*kv),
         pos,
         make_fake_compact_tensor(Float32, (64,)),
         make_fake_compact_tensor(Int32, (op.state_words,)),
@@ -490,6 +618,22 @@ def row_capacity(sms: int) -> int:
     """Bound the unrolled MMA groups to the tested schedules: eight on Spark,
     or one row per SM on larger devices."""
     return max(8 * MMA_N, sms)
+
+
+def _kernel_kv(store: KVStore) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """A layer's K or V as its kernel takes it, heads flattened: BF16, or NVFP4 code and scale
+    bytes."""
+    if isinstance(store, torch.Tensor):
+        if not store.is_contiguous():
+            raise ValueError("BF16 K/V must be contiguous")
+        return store.flatten(-2)
+    # The kernels compile for compact planes at these base alignments (``compile_layer``). Check
+    # the planes themselves: flattening one with padding between its heads returns a compact
+    # copy, which appends would fill in place of the cache.
+    for plane, align in ((store.codes, 16), (store.scales, 8)):
+        if not plane.is_contiguous() or plane.data_ptr() % align:
+            raise ValueError(f"NVFP4 K/V planes must be contiguous and {align}-byte aligned")
+    return store.codes.flatten(-2), store.scales.view(torch.uint8).flatten(-2)
 
 
 class LayerCapacityError(ValueError):
@@ -514,52 +658,34 @@ class Layers:
     (graphs keep the setting they captured). Both stacks are correct at any
     position; the split code slows a layer even when untaken, so callers set
     ``split`` from ``split_from``, the block start where it pays off.
+
+    Layers that a cache stores in NVFP4 (``ref.Cache.empty(kv="nvfp4")``) run kernels
+    specialized for its code and scale planes (``layer_attention``).
     """
 
     def __init__(
         self,
-        config: MuseGlimmerTextConfig | MuseGlimmerAssistantConfig,
+        config: MuseGlimmerTextConfig | DFlash2Config,
         layers,
         cache: ref.Cache,
         tokens: int,
         taps: tuple[int, ...] = (),
     ):
-        draft = isinstance(config, MuseGlimmerAssistantConfig)
+        draft = isinstance(config, DFlash2Config)
         h, m = config.hidden_size, config.intermediate_size
         nq, nkv = config.num_attention_heads, config.num_key_value_heads
-        independent = cache.k.ndim == 5
-        sequences = cache.k.shape[1] if independent else 1
-        if sequences < 1 or tokens % sequences:
-            raise ValueError("Glimmer batches require equally sized blocks per cache slot")
-        steps = tokens // sequences
-        if not 1 <= steps <= 16 or steps > cache.max_len:
-            raise ValueError("Glimmer layers require a block of 1..16 rows within cache capacity")
-        if independent and draft and steps != config.block_size:
-            raise ValueError("Glimmer draft batches require the full noise block per slot")
-        if min(nq, nkv) <= 0 or config.head_dim != 128 or nq % nkv or nq * 128 % TILE_K:
-            raise ValueError(
-                "Glimmer layers require 128-wide GQA heads and a tiled output projection"
-            )
-        if min(h, m) <= 0 or h % TILE_K or m % TILE_K or max(h * m, h * nq * 128) >= 2**31:
-            raise ValueError("Glimmer layers require 256-wide tiles and int32 matrix offsets")
-        if cache.k.shape[1:].numel() >= 2**31:
-            raise LayerCapacityError("Glimmer requires int32 offsets within each layer's KV")
+        independent, sequences, steps = _geometry(config, cache, tokens)
         if len(set(taps)) != len(taps) or any(not 0 <= i < len(layers) for i in taps):
             raise ValueError("Glimmer feature taps must be distinct layer indices")
-        device = cache.k.device
+        device = planes(cache.groups[0].k)[0].device
         hw = hardware(device)
         self.gpu_arch = hw.gpu_arch
         self.ctas = hw.sms
-        split_kv = hw.tcgen05 and not draft
-        limit = row_capacity(hw.sms)
-        if tokens > limit:
-            raise LayerCapacityError(f"Glimmer layers support up to {limit} rows on this device")
+        # A single noise block has only 128 (token, KV head) tasks. Split
+        # each task across the eight compute warps even on a smaller grid.
+        split_kv = not independent if draft else hw.tcgen05
         specialized = not independent and b200_block(config, tokens, device)
-        if specialized and draft and not taps:
-            from .draft_sm100 import DraftKernel
-
-            self.op = DraftKernel.get_or_build(config.rms_norm_eps, **STRICT_CHECKS)
-        elif (
+        if (
             specialized
             and not draft
             and layers
@@ -574,7 +700,7 @@ class Layers:
             )
         else:
             # Two 32-row Q/K/V/gate tiles per CTA on the large row-major target.
-            if split_kv and hw.b200_class and (nq, nkv) == (32, 2) and tokens <= 136:
+            if not draft and hw.b200_class and (nq, nkv) == (32, 2) and tokens <= 136:
                 self.ctas = 136
             # GB10 has less shared memory per CTA for in-flight weight tiles.
             stages, k_unroll = (6, 4) if hw.tcgen05 else (2, 1)
@@ -598,25 +724,26 @@ class Layers:
         self.tokens, self.h, self.ntaps = tokens, h, len(taps)
         self.layers = []
         recipes = {}
+        kvs = []  # each layer's KV storage format
         full = set()  # full-attention layer indices
         for i, layer in enumerate(layers):
             if draft:
-                a = layer.self_attn
-                f = layer.mlp
                 matrices = (
-                    a.q_proj.weight,
-                    a.k_proj.weight,
-                    a.v_proj.weight,
-                    a.o_proj.weight,
-                    f.gate_proj.weight,
-                    f.up_proj.weight,
-                    f.down_proj.weight,
+                    layer.q_proj,
+                    layer.k_proj,
+                    layer.v_proj,
+                    layer.o_proj,
+                    layer.gate_proj,
+                    layer.up_proj,
+                    layer.down_proj,
                 )
                 norms = (
-                    layer.input_layernorm.weight,
-                    layer.post_attention_layernorm.weight,
-                    a.q_norm.weight,
-                    a.k_norm.weight,
+                    layer.input_layernorm,
+                    layer.post_attention_layernorm,
+                    layer.q_norm,
+                    layer.k_norm,
+                    layer.attention_conv.base_kernel,
+                    layer.mlp_conv.base_kernel,
                 )
                 rope = True
             else:
@@ -642,33 +769,66 @@ class Layers:
             if not window or window < 1:
                 raise ValueError("Glimmer attention needs a positive window")
             tap = taps.index(i) if i in taps else -1
-            keys, values = cache.k[i].flatten(-2), cache.v[i].flatten(-2)
+            fmt, k, v = cache.layer(i)
+            keys, values = _kernel_kv(k), _kernel_kv(v)
+            kvs.append(fmt)
             packing, matrices = layer_quant.bind(matrices, self.op.shapes, device)
+            if draft:
+                convs = (layer.attention_conv.kernel_projection, layer.mlp_conv.kernel_projection)
+                matrices = matrices, convs
             if packing:
                 recipes[i] = packing
             if not local:
                 full.add(i)
             self.layers.append((matrices, norms, keys, values, window, int(rope), tap))
 
-        # A stack shares counters: row-major BF16 layers need the portable
-        # protocol, so select the fixed grid only for a fully mixed stack.
+        # A stack shares counters. Only switch schedules when every layer
+        # supports the same fixed grid and publication protocol.
         self.mixed_ops = self.split_ops = ()
         self.split = False
-        if recipes:
-            formats = set(recipes.values())
+        # A layer's kernel specializes for its weight packing and KV storage.
+        settings = [(recipes.get(i, ()), kv) for i, kv in enumerate(kvs)]
+        fixed_draft = draft and not taps and sequences <= 4 and b200_block(config, steps, device)
+        if fixed_draft and not recipes and independent:
+            from .draft_sm100_tmem import BatchDraftKernel
+
+            self.op = BatchDraftKernel.get_or_build(
+                config.rms_norm_eps, sequences, **STRICT_CHECKS
+            )
+        elif fixed_draft and not recipes:
+            from .draft_sm100 import DraftKernel
+
+            self.op = DraftKernel.get_or_build(config.rms_norm_eps, **STRICT_CHECKS)
+        elif fixed_draft and len(recipes) == len(layers) and set(recipes.values()) == {(4,) * 7}:
+            from .draft_sm100_quant import W4DraftKernel
+
+            self.op = W4DraftKernel.get_or_build(
+                config.rms_norm_eps, sequences if independent else 0, **STRICT_CHECKS
+            )
+        elif recipes or NVFP4 in kvs:
             fixed = specialized and not draft and len(recipes) == len(layers)
             if fixed:
-                variants = {fmt: _mixed_target(config, fmt) for fmt in formats}
-                self.op = variants[recipes[0]]
+                variants = {
+                    (packing, kv): _mixed_target(config, packing, kv=kv)
+                    for packing, kv in set(settings)
+                }
+                self.op = variants[settings[0]]
             else:
-                variants = {fmt: self.op.with_settings(packing=fmt) for fmt in formats}
-            self.mixed_ops = tuple(
-                variants[recipes[i]] if i in recipes else self.op for i in range(len(layers))
-            )
+                variants = {
+                    (packing, kv): self.op.with_settings(packing=packing, kv=kv)
+                    for packing, kv in set(settings)
+                    if (packing, kv) != ((), BF16)
+                }
+            self.mixed_ops = tuple(variants.get(key, self.op) for key in settings)
+            if draft:
+                self.op = self.mixed_ops[0]
             if fixed and full and cache.max_len - tokens >= SPLIT_MIN_KEYS:
-                split = {recipes[i]: _mixed_target(config, recipes[i], full=True) for i in full}
+                split = {
+                    (packing, kv): _mixed_target(config, packing, full=True, kv=kv)
+                    for packing, kv in {settings[i] for i in full}
+                }
                 self.split_ops = tuple(
-                    split[recipes[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
+                    split[settings[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
                 )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
@@ -695,7 +855,11 @@ class Layers:
     def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         if self._admitting:
             refuse_capture(x.device, "Warm the Glimmer target eagerly before graph capture")
-        features = x.new_empty((self.tokens, max(self.ntaps, 1), self.h))
+        features = (
+            x[:, None, :]
+            if self.op.draft and not self.ntaps
+            else x.new_empty((self.tokens, max(self.ntaps, 1), self.h))
+        )
         if self.mixed_ops:
             launches = {op: fn(op, arch) for fn, op, arch in self.kernels()}
         else:
@@ -743,3 +907,39 @@ class Layers:
                 self._admitting = False
         self._admitting = False
         return features[:, : self.ntaps]
+
+
+class DraftLayers(Layers):
+    """Denoise one 16-row block per cache slot, updating and returning the embedding in place.
+
+    Slot bases and offsets are implicit in the private KV history and block row.
+    Pass a single int64 start or, for a batched cache, an int32 start per slot.
+    """
+
+    def __init__(self, weights, cache: ref.Cache):
+        """``weights`` are the assistant's ``dflash.DFlash2Weights``. This module leaves that
+        host oracle out of its imports, and so out of every layer kernel's compile key."""
+        self.slots = cache.k.shape[1] if cache.k.ndim == 5 else 1
+        self.pos_dtype = torch.int32 if cache.k.ndim == 5 else torch.int64
+        super().__init__(
+            weights.config, weights.layers, cache, self.slots * weights.config.block_size
+        )
+
+    def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        if (
+            x.shape != (self.tokens, self.h)
+            or x.dtype != torch.bfloat16
+            or x.device != self.state.device
+            or not x.is_contiguous()
+            or x.data_ptr() % 16
+        ):
+            raise ValueError("DFlash-2 requires one aligned BF16 embedding block per cache slot")
+        if (
+            pos.shape != (self.slots,)
+            or pos.dtype != self.pos_dtype
+            or pos.device != x.device
+            or not pos.is_contiguous()
+        ):
+            raise ValueError(f"DFlash-2 requires one contiguous {self.pos_dtype} start per slot")
+        super().__call__(x, pos)
+        return x

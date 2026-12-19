@@ -4,9 +4,8 @@ Linear caches let a rejected suffix be overwritten from the next anchor. The lay
 """
 
 import torch
-import torch.nn.functional as F
 
-from . import heads, ref
+from . import heads, modelopt, ref
 from .head_sm100 import VocabHead
 from .layer import Layers
 from .modelopt import NVFP4
@@ -47,7 +46,7 @@ class Target:
         if self.fast_head:
             embedding, rms_norm, softcap = heads.embedding, heads.rms_norm, heads.softcap
         else:
-            embedding, rms_norm, softcap = F.embedding, ref.rms_norm, ref.softcap
+            embedding, rms_norm, softcap = modelopt.embedding, ref.rms_norm, ref.softcap
         x = rms_norm(embedding(ids, w.embed), eps)
         features = self.layers(x, pos.long())
         x = rms_norm(x, eps, w.norm)

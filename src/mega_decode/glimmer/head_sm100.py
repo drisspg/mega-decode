@@ -2,10 +2,11 @@
 
 A CTA streams consecutive 128-word tiles. Four warpgroups share each
 K512 stage, expanding one K128 panel each into BF16 tensor memory.
-The MMA warp computes W[128,6656] @ X[16,6656].T in ascending K, with
-FP32 accumulation. Each epilogue lane owns one word across all 16 tokens.
+The MMA warp computes W[128,6656] @ X[N,6656].T in ascending K, with
+FP32 accumulation. Each epilogue lane owns one word across all N tokens.
 For greedy verification, reduce scores in registers rather than writing
-202,048 logits per token. Sampling uses the identical MMA with a BF16 store.
+202,048 logits per token. Target sampling stores BF16 logits. The DFlash
+selector instead needs only the best 16 raw scores in each CTA's strip.
 """
 
 from dataclasses import dataclass
@@ -17,8 +18,10 @@ from attn_gym.warpdrive import (
     Consumer,
     Instance,
     Local,
+    NamedBarrier,
     Producer,
     Ring,
+    RoleConfig,
     Sharing,
     SmemPlan,
     StageView,
@@ -39,12 +42,15 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from mega_decode.glimmer import ref
 from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
 from mega_decode.megakernel.constants import EVICT_FIRST, STRICT_CHECKS
-from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.device import B200_SMS, hardware
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
-from mega_decode.megakernel.regmath import load_frag
+from mega_decode.megakernel.regmath import as_bits, load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
 
-M, T, K = TILE = (128, 16, 128)
+M, T, K = 128, 16, 128
+TOP_K = 16
+MAX_LISTS = 320
+DECODE_GROUPS = [range(i, i + 4) for i in (8, 12, 16, 20)]
 TILES = (VOCAB + M - 1) // M
 STEPS = H // K
 assert STEPS % 4 == 0
@@ -74,19 +80,65 @@ class Params:
     acc_layout: cute.Layout
     scale: cute.Tensor
     keys: cute.Tensor
-    out: cute.Tensor
+    out: cute.Tensor | tuple
+
+
+@cute.jit
+def draft_key(value: BFloat16, offset: Int32) -> Int32:
+    """Raw BF16 descending, then offset ascending. NaNs win and signed zeros tie."""
+    bits = as_bits(Float32(value)) >> 16
+    mag = bits & 0x7FFF
+    ordered = cutlass.select_(bits < 0, -mag, mag)
+    ordered = cutlass.select_(mag > 0x7F80, Int32(0x7FFF), ordered)
+    return (ordered << 16) | (0xFFFF - offset)
+
+
+@cute.jit
+def warp_top16(keys: cute.Tensor, lane: Int32) -> Int32:
+    """Return the lane-th largest key in lanes 0..15, consuming the warp's keys."""
+    selected = Int32(-2147483648)
+    for rank in cutlass.range(TOP_K, unroll=1):
+        best = keys[0]
+        for i in cutlass.range_constexpr(1, cute.size(keys)):
+            best = cutlass.max(best, keys[i])
+        winner = cute.arch.warp_redux_sync(best, "max")
+        selected = cutlass.select_(rank == lane, winner, selected)
+        # The low halves are unique, so this discards exactly one word even on ties.
+        for i in cutlass.range_constexpr(cute.size(keys)):
+            keys[i] = cutlass.select_(keys[i] == winner, Int32(-2147483648), keys[i])
+    return selected
 
 
 class HeadKernel(WarpSpecialized):
-    def __init__(self, ctas: int, greedy: bool):
-        self.ctas, self.greedy = ctas, greedy
+    def __init__(self, ctas: int, greedy: bool, topk: bool = False, rows: int = T):
+        self.ctas, self.greedy, self.topk = ctas, greedy, topk
+        assert rows == T or (topk and rows in (2 * T, 4 * T))
+        self.rows = rows
+        self.tile = (M, rows, K)
+        self.capacity = rows // T * (T - 1)
+        if rows == 4 * T:
+            # The epilogue holds 64 FP32 accumulators before conversion.
+            self.roles = {
+                "finish": RoleConfig(warps=range(4), regs=104),
+                "decode": RoleConfig(warps=DECODE_GROUPS, regs=80, shared_body=True),
+            }
         assert (TILES + ctas - 1) // ctas * M <= 65536  # 16-bit local word indices
         self.smem_plan = SmemPlan()
         codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         b = self.smem_plan.buffer("B", BFloat16, align=1024)
+        raw_stages, b_stages = 5, 8
+        if topk:
+            # Larger N shares each weight pass but needs room for more activations
+            # and scores. At N=64, two waves keep the strip at <=6 tiles: 72 KiB
+            # raw + 64 KiB B + 90 KiB scores + 1 KiB overhead = 227 KiB.
+            assert not greedy and B200_SMS * (2 if rows == 4 * T else 1) <= ctas <= MAX_LISTS
+            raw_stages, b_stages = {T: (4, 8), 2 * T: (3, 4), 4 * T: (2, 4)}[rows]
+            self.strip = (TILES + ctas - 1) // ctas * M
+            self.smem_plan.buffer("Scores", BFloat16, align=16)
+            self.ready = NamedBarrier(threads=5 * M)
         self.raw = Ring(
-            5,
+            raw_stages,
             Tma(M * (2 * CODES[1] * 2 + SCALES[1])),
             Warps,
             buffer={"Codes": codes, "Scales": scales},
@@ -94,15 +146,16 @@ class HeadKernel(WarpSpecialized):
         self.decoded = Ring(
             4, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
         )
-        self.b = Ring(8, Tma(T * K * 2), Umma, buffer={"B": b})
+        self.b = Ring(b_stages, Tma(rows * K * 2), Umma, buffer={"B": b})
         self.acc = Ring(2, Umma, Warps, release_fence="tmem_load")
         self.tmem_plan = (
-            TmemPlan().region("Decoded", K // 2, self.decoded.n).region("Acc", T, self.acc.n)
+            TmemPlan().region("Decoded", K // 2, self.decoded.n).region("Acc", rows, self.acc.n)
         )
 
     def get_name(self) -> str:
-        mode = "argmax" if self.greedy else "logits"
-        return f"glimmer_head_w4a16_{mode}_{self.ctas}"
+        mode = "top16" if self.topk else "argmax" if self.greedy else "logits"
+        suffix = f"_n{self.rows}" if self.rows != T else ""
+        return f"glimmer_head_w4a16_{mode}_{self.ctas}{suffix}"
 
     @role(warps=4, regs=56)
     @cute.jit
@@ -135,7 +188,7 @@ class HeadKernel(WarpSpecialized):
                     cute.copy(p.b_atom, p.b_tiles[None, 0, k], h.view("B"), tma_bar_ptr=h.barrier)
         return b
 
-    @role(warps=[range(i, i + 4) for i in (8, 12, 16, 20)], regs=88, shared_body=True)
+    @role(warps=DECODE_GROUPS, regs=88, shared_body=True)
     @cute.jit
     def decode(
         self,
@@ -174,6 +227,11 @@ class HeadKernel(WarpSpecialized):
                     regs = nvfp4_k64(words, sf, shape)
                     dst = target[None, None, side, ready.index]
                     cute.copy(copy, cute.recast_tensor(regs, Float32), part.partition_D(dst))
+        if cutlass.const_expr(self.topk):
+            # Once the last decoded tile is committed the sixteen decoder
+            # warps are free to select in parallel, one warp per draft row.
+            self.ready.sync()
+            self.select(p, me, group * 4 + me.warp)
         return raw, decoded
 
     @role(warps=6, regs=56)
@@ -204,6 +262,27 @@ class HeadKernel(WarpSpecialized):
                             )
         return decoded, b, acc
 
+    @cute.jit
+    def select(self, p: Params, me: Local, warp):
+        ids, scores = p.out
+        local = self.buffer("Scores")
+        start = p.start * M
+        count = cutlass.min(p.end * M, Int32(VOCAB)) - start
+        cta = cute.arch.block_idx()[0]
+        # One warp per row, with one key per word held across all 16 rounds.
+        for row in cutlass.range(warp, ids.shape[0], 16, unroll=1):
+            keys = cute.make_rmem_tensor(self.strip // 32, Int32)
+            for i in cutlass.range_constexpr(self.strip // 32):
+                offset = me.lane + 32 * i
+                key = Int32(-2147483648)
+                if offset < count:
+                    key = draft_key(local[offset, row], offset)
+                keys[i] = key
+            selected = ~warp_top16(keys, me.lane) & 0xFFFF
+            if me.lane < TOP_K:
+                ids[row, cta, me.lane] = start + selected
+                scores[row, cta, me.lane] = local[selected, row]
+
     @role(warps=range(4), regs=72)
     @cute.jit
     def finish(self, p: Params, *, acc: Consumer, tmem: Tmem, me: Local):
@@ -214,6 +293,7 @@ class HeadKernel(WarpSpecialized):
         best = cute.make_rmem_tensor(T, Int32)
         best.fill(Int32(-2147483648))
         scale = p.scale[0]
+        local = self.buffer("Scores") if cutlass.const_expr(self.topk) else None
         for tile in cutlass.range(p.start, p.end, unroll=1):
             with acc.consume() as h:
                 src = part.partition_S(accs[None, None, None, h.index])
@@ -229,29 +309,36 @@ class HeadKernel(WarpSpecialized):
                     for i in cutlass.range_constexpr(T):
                         key = p.keys[Int32(bits[i])] - offset
                         best[i] = cutlass.max(best[i], key)
+                elif cutlass.const_expr(self.topk):
+                    for i in cutlass.range_constexpr(self.capacity):
+                        local[word - p.start * M, i] = raw[i]
                 else:
                     for i in cutlass.range_constexpr(T):
                         p.out[i, word] = raw[i]
+        if cutlass.const_expr(self.topk):
+            self.ready.sync()
         if cutlass.const_expr(self.greedy):
+            warp = me.warp
             for i in cutlass.range_constexpr(T):
                 winner = cute.arch.warp_redux_sync(best[i], "max")
                 if me.lane == 0:
-                    p.out[i, cute.arch.block_idx()[0], me.warp] = winner
+                    p.out[i, cute.arch.block_idx()[0], warp] = winner
         return acc
 
     @cute.kernel
     def kernel(self, mma, codes, scales, b_atom, bx, b_layout, scale, keys, out):
-        self.begin_roles(
-            layouts={
-                "Codes": _code_layout(2, self.raw.n),
-                "Scales": cute.make_ordered_layout((*SCALES, self.raw.n), order=(1, 0, 2)),
-                "B": b_layout,
-            }
-        )
+        layouts = {
+            "Codes": _code_layout(2, self.raw.n),
+            "Scales": cute.make_ordered_layout((*SCALES, self.raw.n), order=(1, 0, 2)),
+            "B": b_layout,
+        }
+        if cutlass.const_expr(self.topk):
+            layouts["Scores"] = cute.make_layout((self.strip, self.capacity))
+        self.begin_roles(layouts=layouts)
         b = self.buffer("B")
-        g = cute.local_tile(bx, TILE, (None, None, None), proj=(None, 1, 1))
+        g = cute.local_tile(bx, self.tile, (None, None, None), proj=(None, 1, 1))
         bd, bg = tma_partition_tiles(b_atom, b, mma.get_slice(0).partition_B(g))
-        shape = mma.partition_shape_C((M, T))
+        shape = mma.partition_shape_C((M, self.rows))
         cta = cute.arch.block_idx()[0]
         self.run_roles(
             Params(
@@ -280,24 +367,24 @@ class HeadKernel(WarpSpecialized):
         scales: cute.Tensor,
         scale: cute.Tensor,
         keys: cute.Tensor,
-        out: cute.Tensor,
+        out: cute.Tensor | tuple,
         stream: cuda.CUstream,
     ):
         mma = cute.make_tiled_mma(
             tcgen05.MmaF16BF16Op(
                 BFloat16,
                 Float32,
-                (M, T, 16),
+                (M, self.rows, 16),
                 tcgen05.CtaGroup.ONE,
                 tcgen05.OperandSource.TMEM,
                 OperandMajorMode.K,
                 OperandMajorMode.K,
             )
         )
-        b_layout = sm100.make_smem_layout_b(mma, TILE, BFloat16, self.b.n)
+        b_layout = sm100.make_smem_layout_b(mma, self.tile, BFloat16, self.b.n)
         op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         b_atom, bx = cute.nvgpu.make_tiled_tma_atom_B(
-            op, x, cute.select(b_layout, mode=[0, 1, 2]), TILE, mma
+            op, x, cute.select(b_layout, mode=[0, 1, 2]), self.tile, mma
         )
         codes = cpasync.make_tiled_tma_atom(op, w, _code_layout(), CODES)
         self.kernel.set_name_prefix(self.get_name())
@@ -311,16 +398,22 @@ class HeadKernel(WarpSpecialized):
 
 @jit_cache
 def compile_head(op: HeadKernel, gpu_arch: str):
+    rows = cute.sym_int()
+    if op.topk:
+        shape = (rows, op.ctas, TOP_K)
+        out = (make_fake_compact_tensor(Int32, shape), make_fake_compact_tensor(BFloat16, shape))
+    elif op.greedy:
+        out = make_fake_compact_tensor(Int32, (T, op.ctas, 4))
+    else:
+        out = make_fake_compact_tensor(BFloat16, (T, VOCAB))
     return compile_tvm_ffi(
         op,
-        make_fake_compact_tensor(BFloat16, (cute.sym_int(), H)),
+        make_fake_compact_tensor(BFloat16, (rows, H)),
         make_fake_compact_tensor(BFloat16, (VOCAB, H // 4)),
         make_fake_compact_tensor(Uint8, (VOCAB, H // 16)),
         make_fake_compact_tensor(Float32, (1,), assumed_align=4),
         make_fake_compact_tensor(Int32, (65536,)),
-        make_fake_compact_tensor(Int32, (T, op.ctas, 4))
-        if op.greedy
-        else make_fake_compact_tensor(BFloat16, (T, VOCAB)),
+        out,
         gpu_arch=gpu_arch,
     )
 
@@ -348,7 +441,7 @@ def _winners(partials: torch.Tensor) -> torch.Tensor:
 
 
 class VocabHead:
-    """The same projection feeds full logits for sampling or split argmax for greedy."""
+    """Project to full logits, split argmax keys, or the draft's per-CTA top 16."""
 
     def __init__(self, head: NVFP4, config: ref.MuseGlimmerTextConfig | None = None):
         device = self.device = head.weight.device
@@ -358,6 +451,14 @@ class VocabHead:
         self.ops = tuple(
             HeadKernel.get_or_build(self.ctas, greedy, **STRICT_CHECKS) for greedy in (False, True)
         )
+        self.topk_ops = ()
+        if config is None and hw.b200_class:
+            self.topk_ops = tuple(
+                HeadKernel.get_or_build(
+                    min(waves * self.ctas, MAX_LISTS), False, topk=True, rows=rows, **STRICT_CHECKS
+                )
+                for rows, waves in ((T, 1), (2 * T, 1), (4 * T, 2))
+            )
         self.weights = (
             head.weight.view(torch.bfloat16),
             head.weight_scale.view(torch.uint8),
@@ -367,7 +468,28 @@ class VocabHead:
         self.reduce = torch.compile(_winners, fullgraph=True)
 
     def kernels(self) -> list[tuple]:
-        return [(compile_head, op, self.arch) for op in self.ops]
+        return [(compile_head, op, self.arch) for op in (*self.ops, *self.topk_ops)]
+
+    def topk(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draft (IDs, scores) in [..., E, strips, 16], best first, for B <= 4."""
+        if (
+            x.ndim not in (2, 3)
+            or x.shape[-1] != H
+            or not 1 <= x.shape[-2] < T
+            or (x.ndim == 3 and not 1 <= len(x) <= 4)
+        ):
+            raise ValueError(f"expected [E,{H}] or [B,E,{H}] with E in 1..15 and B in 1..4")
+        assert x.dtype == torch.bfloat16 and x.is_contiguous()
+        assert x.device == self.device and x.data_ptr() % 16 == 0
+        flat = x.view(-1, H)
+        if not self.topk_ops:
+            raise ValueError("topk requires a draft head on a B200-class device")
+        op = next(op for op in self.topk_ops if len(flat) <= op.capacity)
+        shape = (len(flat), op.ctas, TOP_K)
+        out = x.new_empty(shape, dtype=torch.int32), x.new_empty(shape)
+        compile_head(op, self.arch)(flat, *self.weights, self.keys, out)
+        shape = (*x.shape[:-1], op.ctas, TOP_K)
+        return out[0].view(shape), out[1].view(shape)
 
     def __call__(self, x: torch.Tensor, *, greedy: bool = False) -> torch.Tensor:
         assert x.shape in ((T, H), (T - 1, H)) and x.dtype == torch.bfloat16 and x.is_contiguous()

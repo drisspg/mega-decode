@@ -36,6 +36,16 @@ class MLPProbe:
         return self.out
 
 
+@pytest.mark.parametrize(
+    "rows, gate_up, factor", [(256, False, 5), (256, True, 4), (96, False, 4), (256, False, 2)]
+)
+def test_projection_rejects_unsupported_quantized_tiles(rows, gate_up, factor):
+    """W4 runs only as paired 64-row down/FC tiles; anything else would compute W4A16 silently."""
+    with pytest.raises(ValueError, match="W4A16 NVFP4 down/FC pairs"):
+        mlp.Projection(rows, 1024, 2, gate_up, 2, factor=factor)
+    assert mlp.Projection(256, 1024, 2, False, 2, factor=4).paired
+
+
 @pytest.fixture
 def device(requires_sm100_or_sm121):
     return current_device()

@@ -19,9 +19,8 @@ from attn_gym.warpdrive.scheduling import WorkStream
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_leaves
-from transformers import MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
 
-from mega_decode.glimmer import commit_kv, head_sm100, heads, modelopt, packing
+from mega_decode.glimmer import commit_kv, dflash, head_sm100, heads, modelopt, packing
 from mega_decode.glimmer import layer as glimmer_layer
 from mega_decode.glimmer import mlp as glimmer_mlp
 from mega_decode.glimmer import ref as glimmer_ref
@@ -40,6 +39,7 @@ from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.indexed_half import IndexedWorkspace
 
 from .conftest import CudaOnCpu, CurrentGpu
+from .test_glimmer_dflash import make_dflash2_state
 
 
 @pytest.fixture
@@ -270,30 +270,34 @@ def on_gpu1():
         yield
 
 
-def test_eager_dflash_commit_launches_on_its_operands_gpu(launches, gpus_apart):
-    """It also sizes its pipeline for its cache's GPU."""
-    launches(commit_kv._commit_kv)
-    config = MuseGlimmerAssistantConfig(
-        hidden_size=512,
-        intermediate_size=128,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        head_dim=128,
-        target_layer_ids=[0],
-    )
-    with torch.device("meta"):
-        model = MuseGlimmerAssistantModel._from_config(config, dtype=torch.bfloat16)
-    with FakeTensorMode(allow_non_fake_inputs=True):
-        with torch.device(GPU0):
-            model.to_empty(device=GPU0)
-            cache = glimmer_ref.Cache.empty(config, 64, device=GPU0)
-            hidden, positions = torch.empty(2, 512, dtype=torch.bfloat16), torch.arange(2)
-        with on_gpu1():
-            commit = commit_kv.CommitKV(model, cache, 2)
-            commit(hidden, positions)
-    assert launches.seen == [0]
-    assert gpus_apart == [GPU0]
+@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+@pytest.mark.parametrize("quantized", [False, True])
+def test_eager_dflash_commit_launches_on_its_operands_gpu(monkeypatch, gpus_apart, quantized):
+    """Warpdrive must get the weights' architecture and only operands on that GPU."""
+    seen = []
+
+    def compile_fn(op, gpu_arch):
+        def launch(*args):
+            devices = {arg.device for arg in tree_leaves(args) if isinstance(arg, torch.Tensor)}
+            seen.append((gpu_arch, devices))
+
+        return launch
+
+    monkeypatch.setattr(glimmer_mlp, "compile_projection", compile_fn)
+    monkeypatch.setattr(commit_kv, "compile_commit_kv", compile_fn)
+    config = dflash.DFlash2Config(hidden_size=512, num_hidden_layers=1, target_layer_ids=(0,))
+    state = make_dflash2_state(config, device=GPU0, quantized=quantized)
+    model = dflash.dflash2_weights_from_state_dict(config, state, quantized=quantized)
+    cache = glimmer_ref.Cache.empty(config, 64, device=GPU0)
+    features = torch.empty(2, 1, 512, device=GPU0, dtype=torch.bfloat16)
+    positions = torch.arange(2, device=GPU0)
+    with on_gpu1():
+        context = glimmer_mlp.CommitContext(model, 2)
+        commit = commit_kv.CommitKV(model, cache, 2)
+        commit(context(features), positions)
+    assert seen == [("sm_100a", {GPU0})] * 2
+    assert gpus_apart and set(gpus_apart) == {GPU0}
 
 
 @pytest.mark.usefixtures("fake_tensors")
@@ -419,20 +423,20 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
 ):
     """The full block needs the widest grid. Shorter blocks always use the portable layer,
     whose pipeline and K/V split depend on the architecture even below that grid size."""
-    assistant = MuseGlimmerAssistantConfig()
-    with torch.device("meta"):
-        model = MuseGlimmerAssistantModel._from_config(assistant, dtype=torch.bfloat16)
+    assistant = dflash.DFlash2Config()
     with FakeTensorMode(allow_non_fake_inputs=True):
         with on_gpu1():
             packed = glimmer_layer.b200_block(glimmer_ref.MuseGlimmerTextConfig(), 16, GPU0)
         target = glimmer_target_layer(packed)
         row_major = glimmer_target_layer(False)
-        model.to_empty(device=GPU0)
+        model = dflash.dflash2_weights_from_state_dict(
+            assistant, make_dflash2_state(assistant, device=GPU0)
+        )
         draft_cache = glimmer_ref.Cache.empty(assistant, 64, device=GPU0)
         with on_gpu1():
             layers = glimmer_layer.Layers(*target, 16)
-            draft = glimmer_layer.Layers(assistant, model.layers, draft_cache, 16)
-            context = glimmer_mlp.CommitContext(model.encoder, 16)
+            draft = glimmer_layer.DraftLayers(model, draft_cache)
+            context = glimmer_mlp.CommitContext(model, 16)
             commit = commit_kv.CommitKV(model, draft_cache, 16)
             short = glimmer_layer.Layers(*row_major, 1)
             compiled = compiler(
@@ -445,11 +449,12 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
         grid, stages = (148, 144, sms), (10, 7, 6, 6)
     else:
         kernels = ["LayerKernel", "LayerKernel", "Projection"]
-        grid, stages = (sms, sms, sms), (short.op.w.n, short.op.w.n, 2, 2)
+        # The portable context commit pipelines as deep as the portable layer; the KV commit, 2.
+        grid, stages = (sms, sms, sms), (short.op.w.n, short.op.w.n, short.op.w.n, 2)
     assert (layers.ctas, draft.ctas, context.ctas) == grid
     assert (layers.op.w.n, draft.op.w.n, context.op.w.n, commit.stages) == stages
     assert compiled == [(kernel, arch) for kernel in [*kernels, "LayerKernel"]]
-    assert not draft.op.split_kv
+    assert draft.op.split_kv == (not packed_grid)
     assert gpus_apart and set(gpus_apart) == {GPU0}
     assert {"state", "freq", "scratch[0]"} <= held_tensors(layers).keys()
     assert {"state", "out"} <= held_tensors(context).keys()
@@ -604,9 +609,7 @@ def test_rope_frequencies_are_computed_on_the_cpu_whatever_the_default_device():
     """As HF computes them; here the default device is meta, which nothing may land on."""
     with torch.device("meta"):
         qwen4 = qwen4_ref.inverse_frequencies(1e7, 64, torch.device("cpu"))
-        glimmer = glimmer_ref.inverse_frequency(
-            MuseGlimmerAssistantConfig(head_dim=128), torch.device("cpu")
-        )
+        glimmer = glimmer_ref.inverse_frequency(dflash.DFlash2Config(), torch.device("cpu"))
     assert qwen4.device == glimmer.device == torch.device("cpu")
 
 

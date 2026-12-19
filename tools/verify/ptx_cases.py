@@ -15,7 +15,6 @@ from unittest.mock import patch
 import torch
 from attn_gym.warpdrive.cache import canonical_key
 from attn_gym.warpdrive.scheduling import WorkStream
-from transformers import MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel
 
 from mega_decode.glimmer import chat as glimmer_chat
 from mega_decode.glimmer import dflash, layer, modelopt, packing, runner
@@ -207,9 +206,14 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 ).kernels()
 
 
-# Q, K, V, attention gate, O, MLP gate, up, down; 1=BF16, 2=FP8, 4=NVFP4.
-# nvidia/Muse-Glimmer-30B-NVFP4 @ 47818374 (all 52 layers), then the custom test recipes.
+# Recipes whose checkpoints may store an NVFP4 KV cache (``glimmer.chat.kv_format``): Meta's
+# Glimmer 1.5 NVFP4 package, and the mixed-precision one of the NVFP4 KV tests.
+GLIMMER_KV_RECIPES = ("44444555", "22222444")
+
+# Q, K, V, attention gate, O, MLP gate, up, down; 1=BF16, 2=FP8, 4=W4A16, 5=W4A4.
+# Meta Glimmer 1.5 NVFP4, followed by legacy mixed-precision and custom test recipes.
 GLIMMER_RECIPES = (
+    "44444555",
     "22222444",
     "44442444",
     "44444444",
@@ -224,11 +228,21 @@ GLIMMER_RECIPES = (
 )
 
 
+def glimmer_assistant(*, quantized: bool) -> "dflash.DFlash2Weights":
+    # Other families can still compile --revision snapshots that predate DFlash-2.
+    from tests.test_glimmer_dflash import make_dflash2_state
+
+    config = dflash.DFlash2Config()
+    state = make_dflash2_state(config, device=META, quantized=quantized)
+    return dflash.dflash2_weights_from_state_dict(config, state, quantized=quantized)
+
+
 def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
+    from mega_decode.glimmer.draft_selector import DraftSelector
+
     c = glimmer_ref.MuseGlimmerTextConfig()
-    config = MuseGlimmerAssistantConfig()
+    assistant = glimmer_assistant(quantized=False)
     with torch.device(META):
-        assistant = MuseGlimmerAssistantModel._from_config(config, dtype=torch.bfloat16)
         h, v = c.hidden_size, c.vocab_size
         head = modelopt.NVFP4(
             torch.empty(v, h // 2, dtype=torch.uint8),
@@ -238,8 +252,8 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
     cache = glimmer_ref.Cache.empty(c, 64, device=META)
     norm = bf16(h)
     with (
-        patch.object(MuseGlimmerAssistantConfig, "from_pretrained", return_value=config),
-        patch.object(MuseGlimmerAssistantModel, "from_pretrained", return_value=(assistant, {})),
+        patch.object(dflash.DFlash2Config, "from_pretrained", return_value=assistant.config),
+        patch.object(dflash, "load_dflash2_weights", return_value=assistant),
     ):
         for tokens in range(1, glimmer_chat.BLOCK + 1):
             packed = layer.b200_block(c, tokens, META)
@@ -254,21 +268,29 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
             if tokens == 1:
                 calls = runner.Target(weights, cache).kernels()
                 if hasattr(cache, "slot"):
-                    yield from glimmer_batch(arch, weights, assistant, triton)
+                    yield from glimmer_batch(weights, assistant)
+                yield from glimmer_drafts(assistant)
+                if not layer.b200_block(c, glimmer_chat.BLOCK, META):
+                    # GB10 assembles the selector, which DFlash dispatches on B200-class GPUs only.
+                    yield from DraftSelector(assistant.candidate_selector).kernels()
             else:
                 draft = dflash.DFlash(Path(), weights, 64, tokens)
-                if triton:
-                    yield from capture(arch, glimmer_launches, draft, weights, tokens)
+                if triton and tokens == assistant.config.block_size:
+                    yield from capture(arch, glimmer_launches, draft, weights)
                 target = runner.Target(weights, cache, tokens, draft.taps)
                 calls = target.kernels() + draft.kernels()
             if packed:
+                yield from DraftSelector(assistant.candidate_selector).kernels()
                 props = torch.cuda.get_device_properties(META)
                 for count in (148, 152):
                     with patch.object(props, "multi_processor_count", count):
-                        yield from VocabHead(head, c).kernels()
-                # Below 148 SMs DFlash uses the portable layer even at 16 rows.
+                        # The draft adds per-CTA top-16 to the target's logits and argmax modes.
+                        yield from VocabHead(head).kernels()
+                # Below 148 SMs DFlash uses the portable context projection and the portable
+                # noise layers even at 16 rows.
                 with patch.object(props, "multi_processor_count", 132):
                     yield from dflash.DFlash(Path(), weights, 64, tokens).kernels()
+                    yield from glimmer_drafts(assistant)
             for call in calls:
                 yield call
                 if call[0] is not layer.compile_layer or call[1].draft:
@@ -276,18 +298,33 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 fn, op, gpu_arch = call
                 if packed:
                     yield fn, op.compact(), gpu_arch
+                    for grid in (op, op.compact()):
+                        yield fn, grid.with_settings(kv=NVFP4), gpu_arch
+                else:
+                    yield fn, op.with_settings(kv=NVFP4), gpu_arch
                 for recipe in GLIMMER_RECIPES:
                     factors = tuple(map(int, recipe))
-                    if packed:
-                        for full in (False, True):
-                            mixed = layer._mixed_target(c, factors, full)
-                            yield fn, mixed.compact(), gpu_arch
-                            yield fn, mixed, gpu_arch
-                    else:
-                        yield fn, op.with_settings(packing=factors), gpu_arch
+                    stores = (BF16, NVFP4) if recipe in GLIMMER_KV_RECIPES else (BF16,)
+                    for kv in stores:
+                        if packed:
+                            for full in (False, True):
+                                mixed = layer._mixed_target(c, factors, full, kv=kv)
+                                yield fn, mixed.compact(), gpu_arch
+                                yield fn, mixed, gpu_arch
+                        else:
+                            yield fn, op.with_settings(packing=factors, kv=kv), gpu_arch
 
 
-def glimmer_batch(arch, weights, assistant, triton):
+def glimmer_drafts(assistant) -> Iterator[tuple]:
+    """The noise layers of the BF16 and the W4A16 assistant, for one block and for one to four
+    slots: the fixed grids on a B200-class GPU, else the portable schedule."""
+    for model in (assistant, glimmer_assistant(quantized=True)):
+        for slots in (None, 1, 2, 3, 4):
+            cache = glimmer_ref.Cache.empty(model.config, 64, device=META, sequences=slots)
+            yield from layer.DraftLayers(model, cache).kernels()
+
+
+def glimmer_batch(weights, assistant):
     from mega_decode.glimmer.commit_kv import CommitKV
     from mega_decode.glimmer.mlp import CommitContext
 
@@ -301,20 +338,21 @@ def glimmer_batch(arch, weights, assistant, triton):
         target = layer.Layers(c, weights.layers, target_cache, rows)
         for fn, op, gpu_arch in target.kernels():
             yield fn, op, gpu_arch
+            yield fn, op.with_settings(kv=NVFP4), gpu_arch
             for recipe in GLIMMER_RECIPES:
-                yield fn, op.with_settings(packing=tuple(map(int, recipe))), gpu_arch
+                factors = tuple(map(int, recipe))
+                yield fn, op.with_settings(packing=factors), gpu_arch
+                if recipe == GLIMMER_KV_RECIPES[0]:
+                    yield fn, op.with_settings(packing=factors, kv=NVFP4), gpu_arch
 
-    for width in range(1, capacity // draft.block_size + 1):
-        cache = glimmer_ref.Cache.empty(draft, 64, device=META, sequences=width)
-        noise = layer.Layers(draft, assistant.layers, cache, width * draft.block_size)
-        yield from noise.kernels()
-        for steps in range(2, draft.block_size + 1):
-            context = CommitContext(assistant.encoder, steps, sequences=width)
-            yield from context.kernels()
-            # Triton specializes on steps; width changes only the launch grid.
-            if triton and width == 2:
-                positions = torch.arange(width * steps, device=META)
-                yield from capture(arch, CommitKV(assistant, cache, steps), context.out, positions)
+    for model in (assistant, glimmer_assistant(quantized=True)):
+        # Both commits specialize on the rows of a batch: the context on its MMA groups, KV
+        # on how a B200-class grid splits the heads of a short one.
+        for width in range(1, capacity // draft.block_size + 1):
+            cache = glimmer_ref.Cache.empty(draft, 64, device=META, sequences=width)
+            for steps in range(2, draft.block_size + 1):
+                yield from CommitKV(model, cache, steps).kernels()
+                yield from CommitContext(model, steps, sequences=width).kernels()
 
 
 def identity(call: tuple) -> str:
@@ -361,7 +399,11 @@ def kernels(
         patch.object(
             WorkStream, "launch_args", lambda self, device: (None, props.multi_processor_count)
         ),
-        patch.object(torch, "randn", lambda *shape, **opts: torch.empty(*shape, device=META)),
+        patch.object(
+            torch,
+            "randn",
+            lambda *shape, **opts: torch.empty(*shape, device=META, dtype=opts.get("dtype")),
+        ),
         patch.object(torch, "rand", lambda *shape, **opts: torch.empty(*shape, device=META)),
     ):
         for family in families:

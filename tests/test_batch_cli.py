@@ -20,6 +20,7 @@ def cache(monkeypatch):
 
     class Cache(SimpleNamespace):
         max_len = 512
+        kv_format = "bf16"
 
     return Cache(
         k=torch.empty(40, dtype=torch.uint8),
@@ -111,7 +112,8 @@ def test_batch_launch(
     assert isinstance(httpd, ThreadingHTTPServer)
     assert load.call_args.args[2].backend == "megakernel"
     sampling = driver.Sampling(0.7, 7, 0.9)
-    batch.assert_called_once_with(weights, width, 1024, sampling=sampling)
+    glimmer = {"kv": "bf16"} if model == "glimmer" else {}
+    batch.assert_called_once_with(weights, width, 1024, sampling=sampling, **glimmer)
     scheduler.assert_called_once_with(batch.return_value, loaded.stops, sampling)
     assert handler.call_args.args[0].chat is chat
     assert handler.call_args.kwargs["scheduler"] is scheduler.return_value
@@ -145,6 +147,7 @@ def test_paired_batch_reuses_the_loaded_draft(monkeypatch, fake_gpu, cache, mode
         sampling=selected.settings.sampling,
         draft=loaded.backend.drafter,
         **({"prompt": loaded.backend} if model == "inkling" else {}),
+        **({"kv": "bf16"} if model == "glimmer" else {}),
     )
 
 

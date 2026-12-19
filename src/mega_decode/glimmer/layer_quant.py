@@ -4,7 +4,8 @@ One 16 KiB stage holds 32 rows of 512 FP8 or 1024 NVFP4 columns. The
 producer moves the original bytes as 128-byte boxes, including TMA zero
 fill for a partial last stage. Compute warps work in the same 256-column
 quarters as dense_tile. FP8 uses native E4M3 warp MMAs. NVFP4 weights
-decode to exact BF16 block values for W4A16. Both apply the tensor scales
+decode to exact BF16 block values. W4A4 inputs arrive already rounded in place
+(round_nvfp4_input, once per shared input). Both apply the tensor scales
 after the FP32 K reduction.
 """
 
@@ -15,16 +16,51 @@ from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Uint8, cute
 from cutlass.cute.nvgpu.warp import MmaFP8Op
 
 from mega_decode.glimmer import modelopt
-from mega_decode.megakernel.act_quant import f32_op, halves, round_pair
+from mega_decode.megakernel.act_quant import (
+    E4M3_MAX,
+    FP32_MAX,
+    abs_f32,
+    block_max,
+    f32_op,
+    halves,
+    mul_bf16x2,
+    round_pair,
+    store_block_values,
+)
 from mega_decode.megakernel.constants import COMPUTE_THREADS, MMA_N, ROWS, TILE_K
 from mega_decode.megakernel.formats import MXFP8, NVFP4
 from mega_decode.megakernel.multi_gemv import finish, lane_units, mma_unit, tile_rows
 from mega_decode.megakernel.quant_gemv import e4m3_scale, nvfp4_bf16x8
 from mega_decode.megakernel.regmath import load_frag, load_words16, swiglu
+from mega_decode.megakernel.ring import swizzled_atom
+
+
+def projection_atom(weight: cute.Tensor) -> tuple:
+    """Pad the TMA coordinate space to whole stages, not the weight descriptor.
+
+    A packed K=256 row is exactly one box. Partitioning the unpadded coordinates
+    gives that singleton box mode stride zero, repeating it four times instead
+    of letting TMA zero-fill boxes 1..3.
+    """
+    atom, coords = swizzled_atom(weight)
+    rows, cols = coords.shape
+    padded = cute.ceil_div(cols, TILE_K) * TILE_K
+    layout = cute.make_layout((rows, padded), stride=coords.stride)
+    return atom, cute.make_tensor(coords.iterator, layout)
 
 
 class UnsupportedRecipe(ValueError):
     """The layer needs independent input rounding or a different SwiGLU schedule."""
+
+
+def is_w4(factor: int) -> bool:
+    """Whether ``factor`` uses packed 4-bit NVFP4 weights (W4A16 = 4, W4A4 = 5)."""
+    return factor in (4, 5)
+
+
+def weight_packing(factor: int) -> int:
+    """Logical weights per BF16 storage word in TMA weight tiles."""
+    return 4 if is_w4(factor) else factor
 
 
 def bind(matrices: tuple[modelopt.Projection, ...], shapes: tuple, device: torch.device) -> tuple:
@@ -37,9 +73,13 @@ def bind(matrices: tuple[modelopt.Projection, ...], shapes: tuple, device: torch
             block = matrix.weight_scale.view(torch.uint8)
             if block.data_ptr() % 16:
                 raise ValueError("expected aligned NVFP4 block scales")
-            params = block, matrix.weight_scale_2.view(1)
-            factor = 4
-            shape = n, k // factor
+            if matrix.input_scale is not None:
+                params = (block, matrix.weight_scale_2.view(1), matrix.input_scale.view(1))
+                factor = 5
+            else:
+                params = block, matrix.weight_scale_2.view(1)
+                factor = 4
+            shape = n, k // 4
         elif isinstance(matrix, modelopt.FP8):
             n, k = shape
             weight = matrix.weight.view(torch.bfloat16)
@@ -61,17 +101,23 @@ def bind(matrices: tuple[modelopt.Projection, ...], shapes: tuple, device: torch
         packing.append(factor)
     if not any(scales):
         return (), matrices
-    # Q/K/V/gate reuse the same scratch. Gate and up also interleave
-    # stages, so they need the same number of columns per stage.
-    if packing[5] != packing[6]:
+    # Q/K/V[/gate] reuse the same scratch. Gate and up also interleave stages, so
+    # they need the same weight and activation format. Index from the end to cover
+    # both 7-matrix draft layers and 8-matrix target layers.
+    gate, up = len(matrices) - 3, len(matrices) - 2
+    if packing[gate] != packing[up]:
         raise UnsupportedRecipe("gate and up must have the same weight format")
-    for group in (matrices[:4], matrices[5:7]):
-        fp8 = [m for m in group if isinstance(m, modelopt.FP8)]
-        if fp8 and (
-            len(fp8) != len(group)
-            or any(not torch.equal(m.input_scale, fp8[0].input_scale) for m in fp8[1:])
+    for group in (matrices[: len(matrices) - 4], matrices[gate : up + 1]):
+        for kind, match in (
+            ("FP8", lambda m: isinstance(m, modelopt.FP8)),
+            ("W4A4", lambda m: isinstance(m, modelopt.NVFP4) and m.input_scale is not None),
         ):
-            raise UnsupportedRecipe("shared FP8 projections need one input scale")
+            quant = [m for m in group if match(m)]
+            if quant and (
+                len(quant) != len(group)
+                or any(not torch.equal(m.input_scale, quant[0].input_scale) for m in quant[1:])
+            ):
+                raise UnsupportedRecipe(f"shared {kind} projections need one input scale")
     return tuple(packing), (tuple(weights), tuple(scales))
 
 
@@ -79,9 +125,11 @@ def signature(shapes: tuple, packing: tuple[int, ...]) -> tuple:
     scalar = make_fake_compact_tensor(Float32, (1,), assumed_align=4)
     weights, scales = [], []
     for (n, k), factor in zip(shapes, packing, strict=True):
-        weights.append(make_fake_compact_tensor(BFloat16, (n, k // factor)))
+        weights.append(make_fake_compact_tensor(BFloat16, (n, k // weight_packing(factor))))
         if factor == 4:
             scales.append((make_fake_compact_tensor(Uint8, (n, k // 16)), scalar))
+        elif factor == 5:
+            scales.append((make_fake_compact_tensor(Uint8, (n, k // 16)), scalar, scalar))
         else:
             scales.append((scalar, scalar) if factor == 2 else ())
     return tuple(weights), tuple(scales)
@@ -98,6 +146,108 @@ def store_fp8(dst, values, scale):
     for i in cutlass.range_constexpr(cute.size(values.shape)):
         codes[i] = f32_op("div.rn", Float32(values[i]), scale[0])
     dst.store(codes.load().to(Float8E4M3FN))
+
+
+@cute.jit
+def _nvfp4_global_scale(input_scale) -> Float32:
+    return f32_op("min", f32_op("div.rn", Float32(1.0), input_scale[0]), Float32(FP32_MAX))
+
+
+@cute.jit
+def _nvfp4_raw_scale(amax, global_scale) -> Float32:
+    return f32_op(
+        "min",
+        f32_op("div.rn", f32_op("mul.rn", global_scale, amax), Float32(6.0)),
+        Float32(E4M3_MAX),
+    )
+
+
+@cute.jit
+def _nvfp4_scaled(x, global_scale, block_scale) -> Float32:
+    """``x * global_scale / block_scale``, rounded after each operation like modelopt's
+    reference, or +0 in a block whose scale rounds to zero."""
+    scaled = f32_op("div.rn", f32_op("mul.rn", x, global_scale), block_scale)
+    return cutlass.select_(block_scale == 0.0, Float32(0.0), scaled)
+
+
+@cute.jit
+def quantize_nvfp4_block(b0, b1, global_scale) -> tuple[list, list]:
+    """Quantize one 16-element BF16 block (two 4-word bf16x2 halves in one lane) to exact
+    NVFP4 ``e2m1 * e4m3`` BF16 block values (before multiplying by ``input_scale``)."""
+    xs = []
+    for j in cutlass.range_constexpr(4):
+        lo, hi = halves(b0[j])
+        xs.append(lo)
+        xs.append(hi)
+    for j in cutlass.range_constexpr(4):
+        lo, hi = halves(b1[j])
+        xs.append(lo)
+        xs.append(hi)
+    amax = block_max(xs, 16)
+    raw = _nvfp4_raw_scale(amax, global_scale)
+    scale_word, _ = round_pair("e4m3", raw, raw)
+    s_block, _ = halves(scale_word)
+    words = []
+    for j in cutlass.range_constexpr(8):
+        q, _ = round_pair(
+            "e2m1",
+            _nvfp4_scaled(xs[2 * j], global_scale, s_block),
+            _nvfp4_scaled(xs[2 * j + 1], global_scale, s_block),
+        )
+        words.append(mul_bf16x2(q, scale_word))
+    return words[:4], words[4:]
+
+
+@cute.jit
+def quantize_nvfp4_inplace(row, col, input_scale):
+    """Quantize one 16-element BF16 block at ``row[col : col + 16]`` in place."""
+    global_scale = _nvfp4_global_scale(input_scale)
+    b0 = load_words16(row, col)
+    b1 = load_words16(row, col + 8)
+    q0, q1 = quantize_nvfp4_block(b0, b1, global_scale)
+    store_block_values(row, col // 8, q0)
+    store_block_values(row, col // 8 + 1, q1)
+
+
+@cute.jit
+def store_nvfp4(dst, values, input_scale, offsets: cutlass.Constexpr):
+    """Quantize an even number of BF16 elements per lane where each element's 16-element NVFP4
+    block is held across the 16 warp lanes connected by butterfly XOR ``offsets``, storing exact
+    ``e2m1 * e4m3`` BF16 block values to ``dst``."""
+    n = cute.size(values.shape)
+    assert n % 2 == 0
+    global_scale = _nvfp4_global_scale(input_scale)
+    words = cute.make_rmem_tensor((n // 2,), Int32)
+    for k in cutlass.range_constexpr(n // 2):
+        x0, x1 = Float32(values[2 * k]), Float32(values[2 * k + 1])
+        m0, m1 = abs_f32(x0), abs_f32(x1)
+        for offset in offsets:
+            m0 = f32_op("max", m0, cute.arch.shuffle_sync_bfly(m0, offset=offset))
+            m1 = f32_op("max", m1, cute.arch.shuffle_sync_bfly(m1, offset=offset))
+        raw0 = _nvfp4_raw_scale(m0, global_scale)
+        raw1 = _nvfp4_raw_scale(m1, global_scale)
+        scale_word, _ = round_pair("e4m3", raw0, raw1)
+        s0, s1 = halves(scale_word)
+        q_word, _ = round_pair(
+            "e2m1", _nvfp4_scaled(x0, global_scale, s0), _nvfp4_scaled(x1, global_scale, s1)
+        )
+        words[k] = mul_bf16x2(q_word, scale_word)
+    bf = cute.recast_tensor(words, BFloat16)
+    out = cute.make_rmem_tensor(values.shape, BFloat16)
+    for j in cutlass.range_constexpr(n):
+        out[j] = bf[j]
+    dst.store(out.load())
+
+
+@cute.jit
+def round_nvfp4_input(x, scale, me):
+    # Each lane owns a complete block. Spread the compact scratch across the
+    # whole grid even when there are only a few token rows.
+    flat = cute.make_tensor(x.iterator, cute.make_layout(cute.size(x)))
+    first = cute.arch.block_idx()[0] * COMPUTE_THREADS + me.tid
+    stride = cute.arch.grid_dim()[0] * COMPUTE_THREADS
+    for block in cutlass.range(first, cute.size(x) // 16, stride, unroll=1):
+        quantize_nvfp4_inplace(flat, block * 16, scale)
 
 
 @cute.jit
@@ -155,22 +305,31 @@ def quant_tile(
     me,
 ):
     # MXFP8 selects the row permutation for byte-wide weights, not its scale recipe.
-    fmt = NVFP4 if factor == 4 else MXFP8
+    wp = weight_packing(factor)
+    fmt = NVFP4 if is_w4(factor) else MXFP8
     quarter = me.warp // 2
     r0, r1 = tile_rows(me.warp, me.lane, fmt)
     units = lane_units(quarter, me.lane)
     tokens = x.shape[0]
-    rows = [cutlass.min(g * MMA_N + me.lane // 4, tokens - 1) for g in range(groups)]
+    # Only LayerKernel uses W4A4 (factor 5), with exactly ceil(tokens / MMA_N) groups and x
+    # already rounded by round_nvfp4_input.
+    # Keep the complete groups at constant offsets from one base row.
+    rows = []
+    for g in cutlass.range_constexpr(groups):
+        row = g * MMA_N + me.lane // 4
+        if cutlass.const_expr(factor != 5 or g == groups - 1):
+            row = cutlass.min(row, tokens - 1)
+        rows.append(row)
     acc = [[[Float32(0)] * 4 for _ in rows] for _ in params]
     chunks = x.shape[1] // TILE_K
-    for k in cutlass.range(cute.ceil_div(chunks, factor), unroll=1):
+    for k in cutlass.range(cute.ceil_div(chunks, wp), unroll=1):
         # TMA zero-fills the last partial stage. Clamp its activation and scale reads.
-        indices = [cutlass.min(k * factor + j, chunks - 1) for j in range(factor)]
+        indices = [cutlass.min(k * wp + j, chunks - 1) for j in range(wp)]
         for i in cutlass.range_constexpr(len(params)):
             with w.consume() as stage:
                 # Keep the swizzled BF16 address map until after the shared load.
                 boxes = stage.view("WS")
-                for j in cutlass.range_constexpr(factor):
+                for j in cutlass.range_constexpr(wp):
                     chunk = indices[j]
                     if cutlass.const_expr(factor == 2):
                         box = 2 * j + units[0] // 16
@@ -202,7 +361,11 @@ def quant_tile(
             v = finish(acc[i][g], db, sync, me.warp, me.lane, me.tid, fmt)
             if cutlass.const_expr(factor == 2):
                 v = v * params[i][0][0]
-            values.append(v * params[i][1][0])
+            if cutlass.const_expr(factor == 5):
+                v = v * (params[i][1][0] * params[i][2][0])
+            else:
+                v = v * params[i][1][0]
+            values.append(v)
         t = g * MMA_N + me.tid % MMA_N
         if t < tokens:
             if cutlass.const_expr(len(params) == 2):

@@ -282,7 +282,7 @@ def test_local_profiles(tmp_path, files, backend):
     "args, options, model, thinking, wire_effort, context",
     [
         ([], ["--no-tools"], "inkling/inkling-2-mini", "high", "high", 131072),
-        (["--model", "glimmer"], [], "glimmer/muse-glimmer-30b", "high", "high", 131072),
+        (["--model", "glimmer"], [], "glimmer/muse-glimmer-1.5-30b", "high", "high", 131072),
         (
             ["--reasoning-effort", "0.25"],
             ["--max-len", "4096", "--no-tools"],
@@ -678,7 +678,7 @@ def test_pi_preserves_named_levels_at_effort_extremes(effort, level):
 def test_glimmer_launch(launch, command):
     family, checkpoint, options = launch(["--model", "glimmer", *command])
     assert family.__name__ == "mega_decode.glimmer.chat"
-    assert checkpoint == "meta-models/Muse-Glimmer-30B"
+    assert checkpoint == "meta-models/Muse-Glimmer-1.5-30B"
     assert options.backend == "megakernel-spec" and options.verify_tokens == 16
     assert options.max_len == 131072 and options.sampling == driver.Sampling(1.0)
     assert options.reasoning_effort == "high"
@@ -688,7 +688,7 @@ def test_glimmer_launch(launch, command):
 def test_glimmer_nvfp4_reaches_every_command(launch, command):
     family, checkpoint, options = launch(["--model", "glimmer", "--precision", "nvfp4", *command])
     assert family.__name__ == "mega_decode.glimmer.chat"
-    assert checkpoint == "nvidia/Muse-Glimmer-30B-NVFP4"
+    assert checkpoint == "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
     assert options.backend == "megakernel-spec" and options.verify_tokens == 16
 
 
@@ -697,14 +697,115 @@ def test_glimmer_nvfp4_reaches_every_command(launch, command):
     [
         ("qwen4", "Qwen/Qwen4-35B-A3B-FP8"),
         ("inkling", ref.MODEL),
-        ("glimmer", "meta-models/Muse-Glimmer-30B"),
-        ("glimmer-nvfp4", "nvidia/Muse-Glimmer-30B-NVFP4"),
+        ("glimmer", "meta-models/Muse-Glimmer-1.5-30B"),
+        ("glimmer-nvfp4", "meta-models/Muse-Glimmer-1.5-30B-NVFP4"),
     ],
 )
 def test_real_serves_each_model_it_offers(launch, model, served):
     """Each `tools.verify real --model` choice starts the CLI's server on its checkpoint."""
     args = [*real.MODELS[model], "--temperature", "0", "serve", "--port", "0"]
     assert launch(args)[1] == served
+
+
+@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+@pytest.mark.parametrize("kv_cache", [None, "auto", "bf16", "nvfp4"])
+def test_glimmer_nvfp4_kv_cache_reaches_every_command(launch, command, kv_cache):
+    """--kv-cache reaches the chat options of the published NVFP4 package, which the loader
+    checks against the downloaded spec. It defaults to auto."""
+    option = [] if kv_cache is None else ["--kv-cache", kv_cache]
+    args = ["--model", "glimmer", "--precision", "nvfp4", *option, *command]
+    assert launch(args)[2].kv_cache == (kv_cache or "auto")
+
+
+@pytest.mark.parametrize("model", ["inkling", "qwen4", "glimmer"])
+@pytest.mark.parametrize("kv_cache", ["auto", "bf16"])
+def test_every_model_accepts_a_bf16_kv_cache(launch, model, kv_cache):
+    launch(["--model", model, "--kv-cache", kv_cache, "serve"])
+
+
+GLIMMER_KV_SPEC = {
+    "format": "nvfp4",
+    "bits": 4,
+    "element_format": "fp4_e2m1",
+    "block_size": 16,
+    "block_scale_format": "fp8_e4m3fn",
+    "global_scale": "unit (1.0 fixed; no dynamic global scale)",
+    "axis": "head_dim (per token, per KV head)",
+    "layer_scope": "global_nope_only (1 layer: 1; 1 SWA layer stays BF16)",
+    "placement": "post qk_norm for K; post v_proj for V",
+}
+
+
+def glimmer_kv_checkpoint(path, *, config=None, layers=(1,), **kv) -> list[str]:
+    """Write a two-layer NVFP4 package whose QAT spec declares an NVFP4 KV cache on its one
+    full-attention layer, changed by ``config``, ``layers`` and ``kv``; the CLI arguments
+    that select it, up to the --kv-cache value."""
+    text = {
+        "num_hidden_layers": 2,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "layer_rope_theta": [500000.0, 0],
+    }
+    metadata = {**modelopt_config(), "text_config": text}
+    (path / "config.json").write_text(json.dumps(metadata if config is None else config(metadata)))
+    spec = {"global_nope_layer_indices": list(layers), "kv_cache": {**GLIMMER_KV_SPEC, **kv}}
+    (path / "qat_quantization_spec.json").write_text(json.dumps(spec))
+    return ["--model", "glimmer", "--checkpoint", str(path), "--kv-cache"]
+
+
+def test_local_glimmer_checkpoint_must_declare_its_nvfp4_kv_cache(launch, tmp_path):
+    """A local NVFP4 package's own QAT spec decides --kv-cache nvfp4 before anything loads;
+    bf16 and auto need no spec."""
+    args = glimmer_kv_checkpoint(tmp_path)
+    assert launch([*args, "nvfp4", "serve"])[2].kv_cache == "nvfp4"
+    (tmp_path / "qat_quantization_spec.json").unlink()
+    for kv_cache in ("auto", "bf16"):
+        assert launch([*args, kv_cache, "serve"])[2].kv_cache == kv_cache
+    result = CliRunner().invoke(cli.app, [*args, "nvfp4", "serve"])
+    assert result.exit_code == 2 and "qat_quantization_spec.json" in result.output
+    assert "--kv-cache" in result.output
+
+
+def bf16_weights(metadata: dict) -> dict:
+    return {"text_config": metadata["text_config"]}
+
+
+def rotated_full_layer(metadata: dict) -> dict:
+    text = {**metadata["text_config"], "layer_rope_theta": [500000.0, 500000.0]}
+    return {**metadata, "text_config": text}
+
+
+@pytest.mark.parametrize(
+    "changes, error",
+    [
+        ({"config": bf16_weights}, "text projections are bf16"),
+        ({"config": rotated_full_layer}, "layer_rope_theta is not 0 on layers [1]"),
+        ({"layers": (0, 1)}, "full-attention layers [1]"),
+        ({"layers": ()}, "must list the NVFP4 layers"),
+        ({"bits": 8}, "bits must be 4, not 8"),
+        ({"axis": "sequence"}, "axis must start with 'head_dim'"),
+        ({"placement": "pre qk_norm for K"}, "placement must be"),
+        ({"global_scale": True}, "global_scale must start with 'unit'"),
+        ({"layer_scope": "global_nope_only_and_sliding"}, "layer_scope must start with"),
+    ],
+    ids=[
+        "bf16-weights",
+        "rope",
+        "other-layers",
+        "no-layers",
+        "bits",
+        "axis",
+        "placement",
+        "true-scale",
+        "scope-prefix",
+    ],
+)
+def test_local_glimmer_checkpoint_with_another_kv_recipe_is_refused(tmp_path, changes, error):
+    """--kv-cache nvfp4 fails closed: a spec copied beside BF16 weights, a layer that rotates
+    its keys, or any field stating another format or placement stops the command."""
+    args = glimmer_kv_checkpoint(tmp_path, **changes)
+    result = CliRunner().invoke(cli.app, [*args, "nvfp4", "serve"])
+    output = " ".join(result.output.replace("│", " ").split())
+    assert result.exit_code == 2 and error in output and "--kv-cache" in output
 
 
 def modelopt_config(**quantization) -> dict:
@@ -720,7 +821,7 @@ def modelopt_config(**quantization) -> dict:
 
 
 def test_glimmer_loads_a_local_modelopt_checkpoint(launch, tmp_path):
-    (tmp_path / "config.json").write_text(json.dumps(modelopt_config()))
+    (tmp_path / "config.json").write_text(json.dumps({**modelopt_config(), "text_config": {}}))
     _, checkpoint, options = launch(["--model", "glimmer", "--checkpoint", str(tmp_path), "chat"])
     assert checkpoint == str(tmp_path) and options.verify_tokens == 16
 
@@ -732,7 +833,7 @@ def test_glimmer_loads_a_local_modelopt_checkpoint(launch, tmp_path):
         (modelopt_config(quant_algo="NVFP4"), "MIXED_PRECISION"),
         (
             modelopt_config(
-                quantized_layers={"lm_head": {"quant_algo": "NVFP4", "group_size": 16}}
+                quantized_layers={"lm_head": {"quant_algo": "W4A8_AWQ", "group_size": 128}}
             ),
             "lm_head",
         ),
@@ -747,7 +848,7 @@ def test_glimmer_loads_a_local_modelopt_checkpoint(launch, tmp_path):
     ids=[
         "fp8",
         "nvfp4-activations",
-        "nvfp4-recipe",
+        "unsupported-recipe",
         "no-recipes",
         "kv-cache",
         "nested",
@@ -775,6 +876,35 @@ def test_glimmer_rejects_unsupported_quantization_before_loading(
     assert "None" not in result.output
 
 
+@pytest.mark.parametrize(
+    "files, max_len, error",
+    [
+        ({"chat_template.jinja": "{{ reasoning_strength }}"}, "4096", "Muse Glimmer 1.0"),
+        ({}, "1048576", "holds up to 131072 positions"),
+        (
+            {"assistant/config.json": '{"architectures": ["MuseGlimmerAssistantModel"]}'},
+            "4096",
+            "Muse Glimmer 1.0",
+        ),
+    ],
+    ids=["1.0-target", "capacity", "1.0-assistant"],
+)
+def test_local_glimmer_1_0_or_capacity_is_a_usage_error_before_loading(
+    monkeypatch, sm100_host, tmp_path, files, max_len, error
+):
+    """Glimmer 1.0 declares 131,072 positions and a template without reasoning_effort, and
+    drafts with another assistant: the command stops before downloading or loading."""
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
+    for name, content in files.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(content)
+    monkeypatch.setattr(driver, "load_chat", lambda *_, **__: pytest.fail("loaded"))
+    args = ["--model", "glimmer", "--checkpoint", str(tmp_path), "serve", "--max-len", max_len]
+    result = CliRunner().invoke(cli.app, args)
+    output = " ".join(result.output.replace("│", " ").split())
+    assert result.exit_code == 2 and error in output, (result.output, result.exception)
+
+
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
 def test_glimmer_pi_named_effort(sm100_host, effort):
     _, level = cli.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
@@ -782,7 +912,8 @@ def test_glimmer_pi_named_effort(sm100_host, effort):
 
 
 def test_glimmer_local_target_only(launch, tmp_path):
-    (tmp_path / "config.json").write_text("{}")
+    text = {"max_position_embeddings": 1048576}  # Glimmer 1.5's
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": text}))
     _, checkpoint, options = launch(
         [
             "--model",
@@ -797,12 +928,12 @@ def test_glimmer_local_target_only(launch, tmp_path):
             "medium",
             "serve",
             "--max-len",
-            "1024",
+            "1048576",
         ]
     )
     assert checkpoint == str(tmp_path)
     assert options.backend == "megakernel" and options.verify_tokens is None
-    assert options.max_len == 1024 and options.sampling == driver.Sampling()
+    assert options.max_len == 1048576 and options.sampling == driver.Sampling()
     assert options.reasoning_effort == "medium"
 
 
@@ -859,12 +990,17 @@ def test_qwen4_launch_overrides_reach_resident_chat(launch, command):
         (["pi", "--thinking"], "--model qwen4"),
         (["--model", "glimmer", "pi", "--verify-tokens", "17"], "2 .. 16"),
         (["--model", "glimmer", "pi", "--max-len", "16"], "block width"),
-        (["--model", "glimmer", "serve", "--max-len", "131136"], "up to 131072"),
+        (["--model", "glimmer", "serve", "--max-len", "1048640"], "up to 1048576"),
         (["--model", "glimmer", "--backend", "spark", "chat"], "qwen4"),
         (["--model", "glimmer", "--loops", "2", "chat"], "--model inkling"),
         (["--model", "glimmer", "--reasoning-effort", "max", "chat"], "xhigh"),
         (["--model", "glimmer", "--precision", "fp8", "chat"], "bf16 or nvfp4"),
         (["--model", "qwen4", "--precision", "nvfp4", "chat"], "fp8 or bf16"),
+        (["--kv-cache", "nvfp4", "chat"], "--model glimmer"),
+        (["--model", "qwen4", "--kv-cache", "nvfp4", "serve"], "--model glimmer"),
+        (["--model", "glimmer", "--kv-cache", "nvfp4", "chat"], "--precision nvfp4"),
+        (["--model", "glimmer", "--precision", "bf16", "--kv-cache", "nvfp4", "pi"], "nvfp4 or"),
+        (["--model", "glimmer", "--kv-cache", "fp8", "chat"], "'auto', 'bf16', 'nvfp4'"),
         (["serve", "--show-thinking"], "No such option"),
     ],
 )

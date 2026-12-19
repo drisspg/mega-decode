@@ -17,6 +17,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from mega_decode.glimmer import ref as glimmer_ref
 from mega_decode.glimmer.serve import GlimmerServer
 from mega_decode.inkling.serve import Server as InklingServer
 from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
@@ -774,8 +775,11 @@ def test_family_session_restores_both_caches_after_ring_wrap(family):
         return torch.zeros(shape, dtype=torch.int32)
 
     def kv():
-        shape = (2, 48, 3, 4) if family is GlimmerServer else (2, 3, 48, 4)
-        cache = SimpleNamespace(k=buffer(*shape), v=buffer(*shape))
+        if family is GlimmerServer:
+            k, v = torch.zeros((2, 2, 48, 3, 4), dtype=torch.bfloat16)
+            cache = glimmer_ref.Cache(k, v)
+        else:
+            cache = SimpleNamespace(k=buffer(2, 3, 48, 4), v=buffer(2, 3, 48, 4))
         for x in (cache.k, cache.v):
             rows.append(x[:, :length] if family is GlimmerServer else x[:, :, :length])
         return cache

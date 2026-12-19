@@ -11,18 +11,23 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import available_hardware
+from mega_decode.megakernel.dynamic import DynamicPool
+from mega_decode.megakernel.paging import current_pool
 
 from . import serve
 
 if TYPE_CHECKING:
     from . import ref
 
-REVISION = "1297fd7dfeac4598948a5d15886968435c81c2b7"
-NVFP4_MODEL = "nvidia/Muse-Glimmer-30B-NVFP4"
-NVFP4_REVISION = "47818374517751c48c55cde2621594926b1888b6"
-ASSISTANT = "meta-models/Muse-Glimmer-30B-assistant"
-ASSISTANT_REVISION = "c676cce91658f9568aaf264a416211e2782735b7"
-MAX_LEN = 131072
+REVISION = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
+NVFP4_MODEL = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+NVFP4_REVISION = "10be8b0abc62ea899ac715f7d9ad29517b203604"
+ASSISTANT = "meta-models/Muse-Glimmer-1.5-30B-assistant"
+ASSISTANT_REVISION = "f8417c127ef82fd30337acd210ea2a89c9f9f65c"
+NVFP4_ASSISTANT = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+NVFP4_ASSISTANT_REVISION = "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+DEFAULT_MAX_LEN = 131072
+MAX_LEN = 1048576
 BLOCK = 16
 CHUNK = 2048
 
@@ -48,14 +53,114 @@ def check_options(options: driver.ChatOptions, *, device: torch.device) -> None:
         raise typer.BadParameter("Glimmer requires SM100, SM103 or SM121 (DGX Spark)")
 
 
-def check_checkpoint(checkpoint: Path) -> None:
-    """Reject a local checkpoint's unsupported quantization before loading anything."""
-    from .modelopt import checkpoint_recipes
+LEGACY = (
+    "Muse Glimmer 1.0 is not supported; use Muse Glimmer 1.5: "
+    f"{serve.MODEL} (--precision bf16), {NVFP4_MODEL} (--precision nvfp4) or a --checkpoint of "
+    "either"
+)
+LEGACY_ASSISTANT = "MuseGlimmerAssistantModel"  # Glimmer 1.0's drafter, before DFlash-2
+
+
+def chat_template(checkpoint: Path) -> str | None:
+    """The chat template the checkpoint's tokenizer loads, if it ships one."""
+    template = checkpoint / "chat_template.jinja"
+    if template.is_file():
+        return template.read_text()
+    tokenizer = checkpoint / "tokenizer_config.json"
+    found = json.loads(tokenizer.read_text()).get("chat_template") if tokenizer.is_file() else None
+    return found if isinstance(found, str) else None
+
+
+def check_checkpoint(checkpoint: Path, options: driver.ChatOptions) -> "ref.Checkpoint":
+    """A target checkpoint's metadata, once it has shown, before any weights load, that it can
+    serve ``options``: a supported quantization (``modelopt.checkpoint_recipes``) and
+    generation, a chat template that takes the reasoning effort, the capacity, a --kv-cache it
+    was trained for (``kv_format``) and, to speculate, an assistant/ that drafts for it."""
+    from . import ref
 
     try:
-        checkpoint_recipes(json.loads((checkpoint / "config.json").read_text()))
+        target = ref.Checkpoint.read(checkpoint)
+        template = chat_template(checkpoint)
     except (OSError, TypeError, ValueError) as error:  # unreadable, malformed or unsupported
         raise typer.BadParameter(str(error), param_hint="--checkpoint") from None
+    if target.legacy:
+        raise typer.BadParameter(LEGACY, param_hint="--checkpoint")
+    if template is not None and "reasoning_effort" not in template:
+        # Glimmer 1.0's template reads reasoning_strength, and so would ignore the effort.
+        raise typer.BadParameter(
+            f"{LEGACY}: its chat template takes reasoning_strength"
+            if "reasoning_strength" in template
+            else "its chat template does not take reasoning_effort",
+            param_hint="--checkpoint",
+        )
+    declared = target.config.max_position_embeddings
+    if options.max_len > declared:
+        raise typer.BadParameter(
+            f"{checkpoint} holds up to {declared} positions", param_hint="--max-len"
+        )
+    kv_format(target, options.kv_cache)
+    assistant = checkpoint / "assistant"
+    if options.backend == "megakernel-spec" and assistant.is_dir():
+        check_assistant(assistant, target.config, options)
+    return target
+
+
+def check_assistant(
+    assistant: Path, target: "ref.MuseGlimmerTextConfig", options: driver.ChatOptions
+) -> None:
+    """Reject an assistant that cannot draft for ``target`` with ``options`` before any
+    weights load."""
+    from .dflash import DFlash2Config
+
+    try:
+        metadata = json.loads((assistant / "config.json").read_text())
+        if isinstance(metadata, dict) and LEGACY_ASSISTANT in (
+            metadata.get("architectures") or ()
+        ):
+            raise ValueError(f"{LEGACY}: it is a {LEGACY_ASSISTANT}, not a DFlash2DraftModel")
+        config = DFlash2Config.from_dict(metadata)
+        config.validate()
+        config.check_target(target, options.max_len, options.verify_tokens)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        raise typer.BadParameter(f"{assistant}: {error}", param_hint="--checkpoint") from None
+
+
+def check_vocabulary(tokenizer, config: "ref.MuseGlimmerTextConfig") -> None:
+    """Token ids address embedding rows with no bounds check on the device, so every id the
+    tokenizer can produce needs a row."""
+    top = max(tokenizer.get_vocab().values())
+    if top >= config.vocab_size:
+        raise typer.BadParameter(
+            f"the tokenizer's id {top} has no row in the {config.vocab_size}-row embedding",
+            param_hint="--checkpoint",
+        )
+
+
+def kv_format(checkpoint: "ref.Checkpoint", kv_cache: str) -> str:
+    """What the target's cache stores for --kv-cache. ``auto`` keeps the serving default of the
+    NVFP4 package, BF16; ``nvfp4`` needs NVFP4 weights (``ref.Checkpoint.precision``) trained
+    for it (``modelopt.kv_cache_spec``): BF16 or FP8 weights were not, whatever spec lies beside
+    them."""
+    if kv_cache != "nvfp4":
+        return "bf16"
+    from .modelopt import KV_SPEC, kv_cache_spec
+
+    try:
+        declared = kv_cache_spec(checkpoint.path, checkpoint.config)
+    except (OSError, TypeError, ValueError) as error:
+        raise typer.BadParameter(str(error), param_hint="--kv-cache") from None
+    if checkpoint.precision != "nvfp4":
+        raise typer.BadParameter(
+            f"nvfp4 needs NVFP4 weights, and this checkpoint's text projections are "
+            f"{checkpoint.precision}",
+            param_hint="--kv-cache",
+        )
+    if declared != "nvfp4":
+        raise typer.BadParameter(
+            f"nvfp4 needs a checkpoint whose {KV_SPEC} declares an NVFP4 KV cache",
+            param_hint="--kv-cache",
+        )
+    return declared
 
 
 def checkpoint_revision(model: str) -> str:
@@ -115,28 +220,36 @@ class GlimmerChatModel:
         from .layer import b200_block
         from .runner import Target
 
+        package = check_checkpoint(checkpoint, options)
+        kv = kv_format(package, options.kv_cache)
+        assistant = checkpoint / "assistant"
+        if options.backend == "megakernel-spec" and not assistant.is_dir():
+            repo, revision = (
+                (NVFP4_ASSISTANT, NVFP4_ASSISTANT_REVISION)
+                if package.precision == "nvfp4"
+                else (ASSISTANT, ASSISTANT_REVISION)
+            )
+            assistant = driver.download(
+                repo, partial(checkpoint_dir, revision=revision, options=options)
+            )
+            check_assistant(assistant, package.config, options)
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+        check_vocabulary(self.tokenizer, package.config)
         self.stops = {self.tokenizer.eos_token_id, self.tokenizer.convert_tokens_to_ids("<|eot|>")}
         self.effort = options.reasoning_effort
         self.max_len = options.max_len
         self.label = f"the {options.backend} backend"
         self.weights = ref.load_weights(
-            checkpoint,
+            package,
             device=device,
             pack_if=partial(b200_block, tokens=options.verify_tokens or 1, device=device),
         )
         self.device = self.weights.embed.device
-        self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device)
+        self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device, kv=kv)
         self.drafter = None
         if options.backend == "megakernel-spec":
             from .dflash import DFlash
 
-            assistant = checkpoint / "assistant"
-            if not assistant.is_dir():
-                assistant = driver.download(
-                    ASSISTANT,
-                    partial(checkpoint_dir, revision=ASSISTANT_REVISION, options=options),
-                )
             self.drafter = DFlash(assistant, self.weights, self.max_len, options.verify_tokens)
             self.target = target = Target(
                 self.weights, self.cache, options.verify_tokens, self.drafter.taps
@@ -177,7 +290,18 @@ class GlimmerChatModel:
         )
 
     def warm_prefill(self) -> torch.Tensor:
-        return self.prefill([0] * min(self.max_len, 32), 0)
+        chunk = min(self.prefill_chunk, self.max_len)
+        # Resume past the sliding window when possible. Short suffixes also select
+        # small-index BF16 embedding and the small NVFP4 projection tile.
+        short = min(15, self.max_len - 2)
+        start = min(chunk, self.max_len - short - 1)
+        pool = current_pool.get()
+        if isinstance(pool, DynamicPool):
+            # Dynamic pages back only each slot's first 64 positions until it grows.
+            pool.ensure_all(start + short + 1)
+        self.prefill([0] * chunk, 0)
+        self.prefill([0] * short, start)
+        return self.prefill([0], start + short)
 
     def prompt_ids(self, messages: list[dict]) -> list[int]:
         return serve.prompt_ids(self.tokenizer, messages, self.effort)

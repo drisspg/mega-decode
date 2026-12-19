@@ -72,6 +72,7 @@ def pins() -> dict[str, str]:
         GLIMMER_MODEL: glimmer_chat.REVISION,
         glimmer_chat.NVFP4_MODEL: glimmer_chat.NVFP4_REVISION,
         glimmer_chat.ASSISTANT: glimmer_chat.ASSISTANT_REVISION,
+        glimmer_chat.NVFP4_ASSISTANT: glimmer_chat.NVFP4_ASSISTANT_REVISION,
     }
 
 

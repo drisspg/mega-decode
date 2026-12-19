@@ -24,7 +24,7 @@ from .inkling.chat import parse_effort
 from .megakernel.dynamic import dynamic_kv
 from .megakernel.paging import paged_kv
 from .megakernel.serve import make_handler
-from .runtime import Backend, Model, Precision, Profile, profile
+from .runtime import Backend, KVCache, Model, Precision, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
 HERE = Path(__file__).parent
@@ -74,7 +74,7 @@ def configure(
         Precision | None,
         typer.Option(
             help="Hub checkpoint. Qwen4: fp8 (default, the official FP8 release) or bf16. "
-            "Glimmer: bf16 (default) or nvfp4 (NVIDIA's ModelOpt NVFP4/FP8 release)."
+            "Glimmer: bf16 (default) or nvfp4 (Meta's Muse Glimmer 1.5 NVFP4 release)."
         ),
     ] = None,
     temperature: Annotated[
@@ -132,6 +132,13 @@ def configure(
             "Glimmer: low, medium, high (default) or xhigh."
         ),
     ] = None,
+    kv_cache: Annotated[
+        KVCache,
+        typer.Option(
+            help="KV cache storage: auto (bf16 for now), bf16 or nvfp4, which stores the "
+            "full-attention layers of a Glimmer checkpoint trained for it in NVFP4."
+        ),
+    ] = "auto",
 ):
     ctx.obj = partial(
         profile,
@@ -147,6 +154,7 @@ def configure(
         parallel_prefill=parallel_prefill,
         adapter=adapter,
         reasoning_effort=reasoning_effort,
+        kv_cache=kv_cache,
     )
 
 

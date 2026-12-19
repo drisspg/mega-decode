@@ -31,6 +31,7 @@ from .qwen4.serve import Qwen4Server
 Model = Literal["inkling", "qwen4", "glimmer"]
 Backend = Literal["megakernel", "megakernel-spec", "spark"]
 Precision = Literal["fp8", "bf16", "nvfp4"]
+KVCache = Literal["auto", "bf16", "nvfp4"]
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,9 @@ class Profile(ABC):
             pool.reset(server.session_tensors(64))
         target = chat.model.backend if self.provider == "qwen4" else chat.model
         create = partial(batch_driver(self.provider), target.weights, sampling=sampling)
+        if self.provider == "glimmer":
+            # Batch caches store what the chat's cache does, which sized slot_bytes below.
+            create = partial(create, kv=target.cache.kv_format)
         draft = chat.model.backend.drafter if self.settings.backend == "megakernel-spec" else None
         draft_bytes = 0
         if draft is not None:
@@ -218,7 +222,8 @@ class Glimmer(Profile):
 
 def cache_bytes(cache) -> int:
     """One full history, including recurrent rings and index tensors."""
-    return sum(t.nbytes for t in vars(cache).values())
+    nbytes = getattr(cache, "nbytes", None)  # a layered cache counts its own planes
+    return sum(t.nbytes for t in vars(cache).values()) if nbytes is None else nbytes
 
 
 def inkling_slots(
@@ -283,6 +288,7 @@ def profile(
     reasoning_effort: str | None = None,
     show_thinking: bool = False,
     batch_size: int | None = None,
+    kv_cache: KVCache = "auto",
 ) -> Profile:
     if batch_size is not None:
         try:
@@ -302,6 +308,8 @@ def profile(
             )
     if checkpoint is not None and not (checkpoint / "config.json").is_file():
         raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
+    if kv_cache == "nvfp4" and model != "glimmer":
+        raise typer.BadParameter("--kv-cache nvfp4 applies only to --model glimmer")
     device = current_device()
     hw = available_hardware(device)
     spark = hw is not None and hw.gb10
@@ -360,14 +368,19 @@ def profile(
             verify_tokens = glimmer_chat.BLOCK
         settings = driver.ChatOptions(
             backend=selected,
-            max_len=glimmer_chat.MAX_LEN if max_len is None else max_len,
+            max_len=glimmer_chat.DEFAULT_MAX_LEN if max_len is None else max_len,
             sampling=sampling,
             verify_tokens=verify_tokens,
             reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
+            kv_cache=kv_cache,
         )
         check_precision(checkpoint, precision, ("bf16", "nvfp4"), "glimmer")
         if checkpoint is not None:
-            glimmer_chat.check_checkpoint(checkpoint)
+            glimmer_chat.check_checkpoint(checkpoint, settings)
+        elif kv_cache == "nvfp4" and precision != "nvfp4":
+            raise typer.BadParameter(
+                "--kv-cache nvfp4 needs --precision nvfp4 or a --checkpoint trained for it"
+            )
         glimmer_chat.check_options(settings, device=device)
         if batch_size is not None and selected == "megakernel-spec" and checkpoint is None:
             from .glimmer.batch import check_spec_width

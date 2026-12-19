@@ -9,6 +9,7 @@ All eight run the non-matrix phases.
 While warp 0 hands results to the activation loader, warps 1..7 can prefetch weights.
 Warp 11 warms the instruction stream on selected CTAs, or streams NVFP4
 weights to the decode warps when the checkpoint needs W4A16 (target_sm100_quant).
+A W4 target on an NVFP4 cache, which has no warp 11, warms from warp 9 (load_activations).
 """
 
 from dataclasses import dataclass
@@ -57,6 +58,8 @@ from mega_decode.megakernel.constants import (
     STRICT_CHECKS,
 )
 from mega_decode.megakernel.device import B200_SMS
+from mega_decode.megakernel.formats import BF16, NVFP4
+from mega_decode.megakernel.kv_quant import prefetch_nvfp4_row
 from mega_decode.megakernel.regmath import swiglu
 
 M, T, K = 64, 16, 128
@@ -191,8 +194,8 @@ class Params:
     norms: tuple
     x: cute.Tensor
     scratch: tuple
-    keys: cute.Tensor
-    values: cute.Tensor
+    keys: cute.Tensor | tuple  # BF16, or NVFP4 (codes, scales)
+    values: cute.Tensor | tuple
     pos: cute.Tensor
     freq: cute.Tensor
     state: cute.Tensor
@@ -236,19 +239,23 @@ class TargetKernel(WarpSpecialized):
         ctas: int = FULL_CTAS,
         packing: tuple[int, ...] = (),
         full: bool = False,
+        kv: str = BF16,
     ):
         # Only full-attention layers carry the split-KV path: even untaken, its code
         # slows the rest of the layer.
         self.full = full
+        self.kv = kv
         if full:
             self.widths = FULL_WIDTHS
         self.mixed = bool(packing)
         self.factors = packing or (1,) * len(SHAPES)
-        self.direct = tuple(i for i, factor in enumerate(self.factors) if factor != 4)
+        self.direct = tuple(
+            i for i, factor in enumerate(self.factors) if not layer_quant.is_w4(factor)
+        )
         if packing:
             self.shapes = SHAPES
             # The direct ring can describe BF16 and FP8, not separate W4 codes and scales.
-            if 4 in packing[: self.lookahead]:
+            if any(layer_quant.is_w4(f) for f in packing[: self.lookahead]):
                 self.lookahead = 0
         # Lookahead uses a common K extent for all four projections.
         assert len(set(self.factors[: self.lookahead])) <= 1
@@ -259,7 +266,7 @@ class TargetKernel(WarpSpecialized):
         )
         assert ctas in (FULL_CTAS, QKVG_CTAS)
         self.ctas = ctas
-        self.waves = GateWaves(ctas) if self.factors[5] == 4 else None
+        self.waves = GateWaves(ctas) if layer_quant.is_w4(self.factors[5]) else None
         self.owners = tuple(
             ctas if self.waves and i in (5, 6) else n for i, n in enumerate(OWNERS)
         )
@@ -269,7 +276,7 @@ class TargetKernel(WarpSpecialized):
         self.tile = (M, T, K)
         self.eps, self.post_eps, self.scale = eps, post_eps, scale
         self.smem_plan = SmemPlan()
-        self.w4_down = self.factors[7] == 4
+        self.w4_down = layer_quant.is_w4(self.factors[7])
         self.down_tile = (M, T, DOWN_K)
         a = self.smem_plan.buffer("A", BFloat16, align=1024)
         buffers = {"A": a}
@@ -307,12 +314,15 @@ class TargetKernel(WarpSpecialized):
             QKVG_CTAS,
             packing=self.factors if self.mixed else (),
             full=self.full,
+            kv=self.kv,
             **STRICT_CHECKS,
         )
 
     def get_name(self) -> str:
         storage = "mixed_" + "".join(map(str, self.factors)) if self.mixed else "packed"
         full = "_full" if self.full else ""
+        if self.kv != BF16:
+            full += f"_kv{self.kv}"
         return f"glimmer_layer_target_tc64_{storage}_pair_{self.ctas}_k{K}_w{self.direct_stages}_b{self.b.n}{full}"
 
     @cute.jit
@@ -364,6 +374,14 @@ class TargetKernel(WarpSpecialized):
     @role(warps=9)
     @cute.jit
     def load_activations(self, p: Params, *, b: Producer):
+        # An NVFP4-KV kernel is a second binary among its stack's BF16-KV sliding layers, cold
+        # at each launch: the same code under another name costs a full-attention layer 6 us.
+        # A W4 target has no idle warp for ``warm``, so this one streams the text while it waits
+        # for the input norm (GB300 16-token step over 4K, 32K and 128K keys: 1.8%, 2.4% and
+        # 1.2% faster).
+        if cutlass.const_expr(self.warm is None and self.kv == NVFP4 and not self.checked):
+            rank = cute.arch.grid_dim()[0] - 1 - cute.arch.block_idx()[0]
+            prefetch_code(rank, warps=1, stride=8, replicas=2, first_warp=False)
         for i in PROJECTIONS:
             if cutlass.const_expr(i != 7 or not self.w4_down):
                 b = self.load_input(p, b, i)
@@ -633,7 +651,8 @@ class TargetKernel(WarpSpecialized):
             if cutlass.const_expr(i == 5):
                 self.scale_result(other, p.scales[6], self.factors[6])
         fp8_down = i == 5 and self.factors[7] == 2
-        if cutlass.const_expr(fp8_down):
+        w4a4_down = i == 5 and self.factors[7] == 5
+        if cutlass.const_expr(fp8_down or w4a4_down):
             results = cute.make_rmem_tensor(dst.shape, BFloat16)
         else:
             results = dst
@@ -644,13 +663,21 @@ class TargetKernel(WarpSpecialized):
                 results[j] = BFloat16(value[j])
         if cutlass.const_expr(fp8_down):
             layer_quant.store_fp8(dst, results.load(), p.scales[7][0])
+        elif cutlass.const_expr(w4a4_down):
+            # Ld16x64bOp maps one warp's 16 even- or odd-token lanes to 16 contiguous features.
+            layer_quant.store_nvfp4(dst, results.load(), p.scales[7][2], (1, 4, 8, 16))
 
     @cute.jit
     def scale_result(self, values, scales, factor: cutlass.Constexpr):
-        for j in cutlass.range_constexpr(cute.size(values)):
-            if cutlass.const_expr(factor == 2):
-                values[j] = values[j] * scales[0][0]
-            values[j] = values[j] * scales[1][0]
+        if cutlass.const_expr(factor == 5):
+            scale = scales[1][0] * scales[2][0]
+            for j in cutlass.range_constexpr(cute.size(values)):
+                values[j] = values[j] * scale
+        else:
+            for j in cutlass.range_constexpr(cute.size(values)):
+                if cutlass.const_expr(factor == 2):
+                    values[j] = values[j] * scales[0][0]
+                values[j] = values[j] * scales[1][0]
 
     @cute.jit
     def prepare(self, p: Params, me: Local, token, start, rotation):
@@ -791,9 +818,19 @@ class TargetKernel(WarpSpecialized):
         row = first + me.lane // 2
         # Only committed history, never the pending append.
         if (t < ATTENTION_TASKS) & (row < start):
-            col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
-            for cache in (p.keys, p.values):
-                cute.arch.prefetch((cache[row, None].iterator + col).llvm_ptr, cache_level="L1")
+            if cutlass.const_expr(self.kv == NVFP4):
+                # A head's NVFP4 K or V row sits in one line: even lanes take K, odd V.
+                ch = ((t // 2) % 2) * HEAD_DIM
+                if me.lane % 2 == 0:
+                    prefetch_nvfp4_row(p.keys[0][row, None], p.keys[1][row, None], ch, "L1")
+                else:
+                    prefetch_nvfp4_row(p.values[0][row, None], p.values[1][row, None], ch, "L1")
+            else:
+                col = ((t // 2) % 2) * HEAD_DIM + 64 * (me.lane % 2)
+                for cache in (p.keys, p.values):
+                    cute.arch.prefetch(
+                        (cache[row, None].iterator + col).llvm_ptr, cache_level="L1"
+                    )
 
     @cute.jit
     def attend_window(self, p: Params, me: Local, t, q, gate, attn, db, attn_scale, act, start,
@@ -839,6 +876,10 @@ class TargetKernel(WarpSpecialized):
         if cutlass.const_expr(self.factors[i] == 2):
             dst = layer_norm.stripe(layer_quant.fp8_view(out)[t, None], me)
             layer_quant.store_fp8(dst, value, p.scales[i][0])
+        elif cutlass.const_expr(self.factors[i] == 5):
+            # Each half-warp of stripe holds 16 contiguous columns of the normalized row.
+            dst = layer_norm.stripe(out[t, None], me)
+            layer_quant.store_nvfp4(dst, value, p.scales[i][2], (1, 2, 4, 8))
         else:
             layer_norm.stripe(out[t, None], me).store(value)
 
@@ -862,7 +903,7 @@ class TargetKernel(WarpSpecialized):
         pre = cute.make_rmem_tensor(shape, BFloat16)
         # Keep the shorter kernel for packed BF16 and W4 Q: even when the runtime
         # split is off, the larger body slows down short-prefix verification there.
-        paired = self.mixed and self.factors[0] != 4
+        paired = self.mixed and not layer_quant.is_w4(self.factors[0])
         if cutlass.const_expr(paired):
             saved = cute.make_rmem_tensor(H // COMPUTE_THREADS // 2, Int32)
         else:
@@ -925,6 +966,12 @@ class TargetKernel(WarpSpecialized):
                     self.attend_window(p, me, t, q, gate, attn, db, attn_scale, act, start, paired)
             else:
                 self.attend_window(p, me, t, q, gate, attn, db, attn_scale, act, start, paired)
+            if cutlass.const_expr(self.factors[4] == 5):
+                self.sync.sync()
+                if (t < ATTENTION_TASKS) & (me.tid < 64):
+                    layer_quant.quantize_nvfp4_inplace(
+                        attn[t // 4, None], (t % 4) * (8 * HEAD_DIM) + me.tid * 16, p.scales[4][2]
+                    )
         with self.trace_region("handoff"):
             self.handoff(p, me, ATTENTION)
         if cutlass.const_expr(paired):
@@ -1106,8 +1153,8 @@ class TargetKernel(WarpSpecialized):
         norms: tuple,
         x: cute.Tensor,
         scratch: tuple,
-        keys: cute.Tensor,
-        values: cute.Tensor,
+        keys: cute.Tensor | tuple,  # BF16, or NVFP4 (codes, scales)
+        values: cute.Tensor | tuple,
         pos: cute.Tensor,
         freq: cute.Tensor,
         state: cute.Tensor,

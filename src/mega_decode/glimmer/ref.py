@@ -7,7 +7,6 @@ Both paths write the same position-indexed cache layout as block decode.
 """
 
 import json
-import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,16 +15,28 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 from torch.nn.attention.varlen import varlen_attn
-from transformers import MuseGlimmerAssistantConfig, MuseGlimmerTextConfig
+from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import modelopt
+from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
 from mega_decode.megakernel.device import can_parallel_h2d, load_safetensors_cuda
+from mega_decode.megakernel.formats import BF16, KV_FORMATS, NVFP4
+from mega_decode.megakernel.kv_cache import (
+    KVGroup,
+    KVStore,
+    LayeredKV,
+    NVFP4Planes,
+    dequantize_nvfp4_kv,
+    planes,
+    quantize_nvfp4_kv,
+)
 from mega_decode.megakernel.paging import kv_pair
 
 TEXT_PREFIX = "model.language_model."
 # A whole MLP matrix fits, without retaining a multi-GiB pinned block for the embedding.
 STAGE_ELEMENTS = 1 << 27  # 256 MiB of BF16
+DEQUANT_ROWS = 4096  # positions dequantized at a time, which bounds the FP32 temporaries
 
 
 @dataclass(frozen=True)
@@ -49,7 +60,7 @@ class Layer:
 @dataclass(frozen=True)
 class Weights:
     config: MuseGlimmerTextConfig
-    embed: torch.Tensor
+    embed: torch.Tensor | modelopt.NVFP4
     lm_head: modelopt.Projection
     layers: tuple[Layer, ...]
     norm: torch.Tensor
@@ -70,6 +81,56 @@ def _projections(config: MuseGlimmerTextConfig) -> dict[str, tuple[str, int, int
         "mlp.up_proj": ("up_proj", m, h),
         "mlp.down_proj": ("down_proj", h, m),
     }
+
+
+def _projection_names(config: MuseGlimmerTextConfig) -> set[str]:
+    """Every projection ``weights_from_state_dict`` reads, as ModelOpt recipes name them."""
+    layers = (f"{TEXT_PREFIX}layers.{i}." for i in range(config.num_hidden_layers))
+    return {prefix + name for prefix in layers for name in _projections(config)} | {
+        TEXT_PREFIX + "embed_tokens",
+        "lm_head",
+    }
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    """What a target checkpoint's config.json declares, read once for the loader and the
+    choices that depend on its weights."""
+
+    path: Path
+    config: MuseGlimmerTextConfig
+    recipes: dict[str, dict] | None  # modelopt.checkpoint_recipes
+    legacy: bool = False  # Glimmer 1.0's target, whatever chat template sits beside it
+
+    @classmethod
+    def read(cls, path: Path) -> "Checkpoint":
+        """Raise OSError if config.json is unreadable, TypeError if it is malformed and
+        ValueError for an unsupported quantization (``modelopt.checkpoint_recipes``)."""
+        metadata = json.loads((path / "config.json").read_text())
+        recipes = modelopt.checkpoint_recipes(metadata)
+        text = metadata.get("text_config")
+        if not isinstance(text, dict):
+            raise TypeError("config.json needs a text_config object")
+        # Both Glimmer 1.0 30B targets declare 131072 positions and no padding token, the 1.5
+        # ones 1048576 and one. Read the file's own values: the config class fills in defaults.
+        legacy = (
+            text.get("hidden_size") == 6656
+            and text.get("num_hidden_layers") == 52
+            and text.get("max_position_embeddings") == 131072
+            and text.get("pad_token_id") is None
+        )
+        return cls(path, MuseGlimmerTextConfig.from_dict(text), recipes, legacy)
+
+    @property
+    def precision(self) -> str:
+        """The weights' precision as far as the projections the loader reads tell: ``nvfp4`` if
+        each one quantized is NVFP4, ``fp8`` if any is FP8 and ``bf16`` if none is quantized.
+        Recipes for other modules, the vision tower's included, do not count."""
+        names = _projection_names(self.config)
+        read = [recipe for name, recipe in (self.recipes or {}).items() if name in names]
+        if not read:
+            return BF16
+        return "fp8" if modelopt.FP8_RECIPE in read else NVFP4
 
 
 def weights_from_state_dict(
@@ -123,9 +184,17 @@ def weights_from_state_dict(
             },
         )
 
+    embed_name = TEXT_PREFIX + "embed_tokens"
+    if recipes is not None and embed_name in recipes:
+        embed = modelopt.projection(state, embed_name, config.vocab_size, h, recipes[embed_name])
+        if not isinstance(embed, modelopt.NVFP4) or embed.input_scale is not None:
+            raise ValueError(f"{embed_name}: expected W4A16_NVFP4 embedding recipe")
+    else:
+        embed = weight(embed_name, config.vocab_size, h)
+
     return Weights(
         config=config,
-        embed=weight(TEXT_PREFIX + "embed_tokens", config.vocab_size, h),
+        embed=embed,
         lm_head=projection("lm_head", config.vocab_size, h),
         layers=tuple(layer(i) for i in range(config.num_hidden_layers)),
         norm=weight(TEXT_PREFIX + "norm", h),
@@ -144,7 +213,7 @@ def _transfer(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
 
 
 def load_weights(
-    checkpoint: Path,
+    checkpoint: Path | Checkpoint,
     *,
     device: str | torch.device,
     pack_if: Callable[[MuseGlimmerTextConfig], bool] | None = None,
@@ -156,10 +225,10 @@ def load_weights(
     at a time during transfer. ModelOpt projections keep the checkpoint layout for
     both prefill and decode.
     """
-    metadata = json.loads((checkpoint / "config.json").read_text())
-    config = MuseGlimmerTextConfig.from_dict(metadata["text_config"])
+    if not isinstance(checkpoint, Checkpoint):
+        checkpoint = Checkpoint.read(checkpoint)
+    config, recipes = checkpoint.config, checkpoint.recipes
     device = torch.device(device)
-    recipes = modelopt.checkpoint_recipes(metadata)
     mixed = recipes is not None
     packed = not mixed and pack_if is not None and pack_if(config)
     # A local checkpoint may also contain adapters ending in _proj.weight.
@@ -170,8 +239,12 @@ def load_weights(
             for name in _projections(config)
             for i in range(config.num_hidden_layers)
         }
-    shards = sorted(checkpoint.glob("*.safetensors"))
+    shards = sorted(checkpoint.path.glob("*.safetensors"))
     scale_suffixes = (".weight_scale", ".weight_scale_2", ".input_scale")
+
+    def is_scalar_scale(key: str, shape: tuple[int, ...]) -> bool:
+        return key.endswith(scale_suffixes) and shape in ((), (1,))
+
     state = {}
     if can_parallel_h2d(device):
 
@@ -180,11 +253,7 @@ def load_weights(
             for key in source.offset_keys():
                 if not key.startswith((TEXT_PREFIX, "lm_head.")):
                     continue
-                if (
-                    mixed
-                    and key.endswith(scale_suffixes)
-                    and not source.get_slice(key).get_shape()
-                ):
+                if mixed and is_scalar_scale(key, tuple(source.get_slice(key).get_shape())):
                     continue
                 selected.append(key)
             return selected
@@ -194,14 +263,11 @@ def load_weights(
             for path in shards:
                 with safe_open(path, framework="pt", device="cpu") as source:
                     for key in source.offset_keys():
-                        if (
-                            key.startswith((TEXT_PREFIX, "lm_head."))
-                            and key.endswith(scale_suffixes)
-                            and not source.get_slice(key).get_shape()
+                        if key.startswith((TEXT_PREFIX, "lm_head.")) and is_scalar_scale(
+                            key, tuple(source.get_slice(key).get_shape())
                         ):
                             tensor = source.get_tensor(key)
-                            if tensor.ndim == 0 and not 0 < tensor.item() < math.inf:
-                                raise ValueError(f"{key}: expected a finite positive scale")
+                            modelopt.check_scale(key, tensor)
                             state[key] = _transfer(tensor, device)
         for key in pack_keys:
             if key in state:
@@ -214,13 +280,8 @@ def load_weights(
                 for key in source.offset_keys():
                     if key.startswith((TEXT_PREFIX, "lm_head.")):
                         tensor = source.get_tensor(key)
-                        if (
-                            mixed
-                            and tensor.ndim == 0
-                            and key.endswith(scale_suffixes)
-                            and not 0 < tensor.item() < math.inf
-                        ):
-                            raise ValueError(f"{key}: expected a finite positive scale")
+                        if mixed and is_scalar_scale(key, tuple(tensor.shape)):
+                            modelopt.check_scale(key, tensor)
                         tensor = _transfer(tensor, device)
                         if key in pack_keys:
                             if tensor.ndim != 2:
@@ -230,41 +291,105 @@ def load_weights(
     return weights_from_state_dict(config, state, packed=packed, recipes=recipes)
 
 
-@dataclass
-class Cache:
-    """BF16 rotated keys and raw values, [layer, (sequence), position, KV head, channel].
+class Cache(LayeredKV):
+    """Rotated keys and raw values, [layer, (sequence), position, KV head, channel], each layer
+    holding every position.
 
-    A batch keeps each layer compact. Prefill sees the same storage one sequence at a time.
+    ``Cache(k, v)`` is one BF16 group, whose tensors ``k`` and ``v`` return. A hybrid target
+    can instead keep its full-attention layers in NVFP4 (``empty(kv="nvfp4")``), which only
+    ``layer`` reads. A batch keeps each layer compact. Prefill sees the same storage one sequence
+    at a time.
     """
 
-    k: torch.Tensor
-    v: torch.Tensor
+    def __init__(self, k: torch.Tensor, v: torch.Tensor):
+        group = KVGroup(BF16, k.shape[-3], k, v)
+        self._init((group,), tuple((0, i) for i in range(group.layers)), [])
+
+    def _init(
+        self,
+        groups: tuple[KVGroup, ...],
+        where: tuple[tuple[int, int], ...],
+        scratch: list[torch.Tensor],
+    ) -> None:
+        super().__init__(groups, where)
+        # Holds the BF16 workspace once allocated. Slot views share the list.
+        object.__setattr__(self, "scratch", scratch)
 
     @property
     def max_len(self) -> int:
-        return self.k.shape[-3]
+        return self.groups[0].rows
 
-    def slot(self, index: int) -> "Cache":
-        return Cache(self.k[:, index], self.v[:, index])
+    @property
+    def kv_format(self) -> str:
+        """``nvfp4`` if any layer stores it, else ``bf16``."""
+        return NVFP4 if any(group.fmt == NVFP4 for group in self.groups) else BF16
+
+    def slot(self, index: int | slice) -> "Cache":
+        view = super().slot(index)
+        cache = Cache.__new__(Cache)
+        cache._init(view.groups, view.where, self.scratch)
+        return cache
+
+    def workspace(self) -> torch.Tensor:
+        """BF16 [K or V, position, KV head, channel] for one NVFP4 layer of one sequence at a
+        time. Allocate it before capturing a CUDA graph that reads such a layer."""
+        if not self.scratch:
+            k = next(group.k for group in self.groups if group.fmt == NVFP4)
+            rows, heads = k.codes.shape[-3:-1]
+            shape = (2, rows, heads, k.head_dim)
+            self.scratch.append(torch.empty(shape, dtype=torch.bfloat16, device=k.codes.device))
+        return self.scratch[0]
+
+    def dequantized(
+        self, k: NVFP4Planes, v: NVFP4Planes, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The first ``rows`` positions of one sequence's NVFP4 layer as BF16 keys and values of
+        the full capacity, in the workspace: valid until the next call."""
+        out = self.workspace()
+        for dst, src in zip(out, (k, v), strict=True):
+            for first in range(0, rows, DEQUANT_ROWS):
+                span = slice(first, min(rows, first + DEQUANT_ROWS))
+                dst[span] = dequantize_nvfp4_kv(src.map(lambda t: t[span]))  # noqa: B023
+        return out[0], out[1]
 
     @classmethod
     def empty(
         cls,
-        config: MuseGlimmerTextConfig | MuseGlimmerAssistantConfig,
+        config: MuseGlimmerTextConfig | DFlash2Config,
         max_len: int,
         *,
         device: str | torch.device,
         sequences: int | None = None,
+        kv: str = BF16,
     ) -> "Cache":
+        """``kv="nvfp4"`` stores the full-attention layers in NVFP4, zeroed, and leaves the sliding
+        ones in BF16: a model without full-attention layers stays one BF16 group."""
+        if kv not in KV_FORMATS:
+            raise ValueError(f"KV format {kv!r} is not one of {KV_FORMATS}")
         batch = () if sequences is None else (sequences,)
-        shape = (
-            config.num_hidden_layers,
-            *batch,
-            max_len,
-            config.num_key_value_heads,
-            config.head_dim,
+        tail = (*batch, max_len, config.num_key_value_heads, config.head_dim)
+        axis = 1 + len(batch)
+        formats = [BF16] * config.num_hidden_layers
+        if kv == NVFP4:
+            formats = [NVFP4 if t == "full_attention" else BF16 for t in config.layer_types]
+        if NVFP4 not in formats:
+            return cls(*kv_pair((len(formats), *tail), device, axis=axis, zero=False))
+        order = [fmt for fmt in KV_FORMATS if fmt in formats]
+        groups = []
+        for fmt in order:
+            shape = (formats.count(fmt), *tail)
+            if fmt == BF16:
+                k, v = kv_pair(shape, device, axis=axis, zero=False)
+            else:
+                k, v = (NVFP4Planes.empty(shape, device, axis=axis) for _ in range(2))
+            groups.append(KVGroup(fmt, max_len, k, v))
+        cache = cls.__new__(cls)
+        cache._init(
+            tuple(groups),
+            tuple((order.index(fmt), formats[:i].count(fmt)) for i, fmt in enumerate(formats)),
+            [],
         )
-        return cls(*kv_pair(shape, device, axis=1 + len(batch), zero=False))
+        return cache
 
 
 def rms_norm(x: torch.Tensor, eps: float, weight: torch.Tensor | None = None) -> torch.Tensor:
@@ -295,7 +420,7 @@ def softcap(raw: torch.Tensor, multiplier: float, cap: float) -> torch.Tensor:
 
 
 def inverse_frequency(
-    config: MuseGlimmerTextConfig | MuseGlimmerAssistantConfig, device: str | torch.device
+    config: MuseGlimmerTextConfig | DFlash2Config, device: str | torch.device
 ) -> torch.Tensor:
     """Initialize frequencies in FP32 on CPU like the HF rotary embedding buffer."""
     exponent = torch.arange(0, config.head_dim, 2, device="cpu", dtype=torch.float32)
@@ -338,6 +463,17 @@ def _eager_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, left: in
     return (probs @ values).transpose(0, 1)
 
 
+def _write(store: KVStore, rows: slice | torch.Tensor, new: KVStore) -> None:
+    """Store ``new`` at ``rows`` of one layer: a slice, or device positions a CUDA graph replays."""
+    for dst, src in zip(planes(store), planes(new), strict=True):
+        if dst.dtype == torch.float8_e4m3fn:  # which index_copy_ does not implement
+            dst, src = dst.view(torch.uint8), src.view(torch.uint8)
+        if isinstance(rows, slice):
+            dst[rows] = src
+        else:
+            dst.index_copy_(0, rows, src)
+
+
 @dataclass(frozen=True)
 class _Block:
     """Device indices and FlashAttention offsets shared by all layers of a replay."""
@@ -361,7 +497,11 @@ def attention(
     rotary: tuple[torch.Tensor, torch.Tensor] | None = None,
     eager: bool = False,
 ) -> torch.Tensor:
-    """Write projected KV and return gated attention, before the output projection."""
+    """Write projected KV and return gated attention, before the output projection.
+
+    An NVFP4 layer stores the keys and values as its cache holds them (``kv_cache``: K after its
+    norm and any rotation, V as projected) and attends over the stored values, the new rows
+    included."""
     rows, d = q.shape[0], config.head_dim
     q = rms_norm(q.view(rows, -1, d), config.rms_norm_eps) * config.qk_scale_factor
     k = rms_norm(k.view(rows, -1, d), config.rms_norm_eps)
@@ -370,22 +510,30 @@ def attention(
             assert isinstance(start, int)  # Replay supplies the angles for the entire block.
             rotary = _rotary(config, start, start + rows, q.device)
         q, k = rotate(q, *rotary), rotate(k, *rotary)
-    keys, values = cache.k[layer_idx], cache.v[layer_idx]
+    v = v.view_as(k)
+    fmt, keys, values = cache.layer(layer_idx)
+    if fmt == NVFP4:
+        k, v = quantize_nvfp4_kv(k), quantize_nvfp4_kv(v)
 
     # Flash's left extent excludes the query itself. Clip the prefix at the first
     # row's oldest key and let the kernel advance the window for successive rows.
     local = config.layer_types[layer_idx] == "sliding_attention"
     left = config.sliding_window - 1 if local else -1
     if isinstance(start, _Block):
-        keys.index_copy_(0, start.positions, k)
-        values.index_copy_(0, start.positions, v.view_as(k))
+        _write(keys, start.positions, k)
+        _write(values, start.positions, v)
+        if fmt == NVFP4:
+            # The live length is on the device: dequantize the full capacity.
+            keys, values = cache.dequantized(keys, values, cache.max_len)
         cu_q = start.cu_q
         cu_k = start.sliding if local else start.full
         n = min(cache.max_len, left + rows) if local else cache.max_len
     else:
         end = start + rows
-        keys[start:end] = k
-        values[start:end] = v.view_as(k)
+        _write(keys, slice(start, end), k)
+        _write(values, slice(start, end), v)
+        if fmt == NVFP4:
+            keys, values = cache.dequantized(keys, values, end)
         first = max(0, start - left) if local else 0
         keys, values = keys[first:end], values[first:end]
         if eager or not q.is_cuda:
@@ -445,6 +593,8 @@ class ReferenceTarget:
         self.offsets = torch.arange(tokens, device=device)
         self.cu_q = torch.tensor([0, tokens], dtype=torch.int32, device=device)
         self.inv = inverse_frequency(weights.config, device)
+        if cache.kv_format == NVFP4:
+            cache.workspace()  # before a CUDA graph captures the first call
 
     @torch.no_grad()
     def __call__(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -470,7 +620,7 @@ def _forward(
     eager: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     config = weights.config
-    x = rms_norm(F.embedding(ids, weights.embed), config.rms_norm_eps)
+    x = rms_norm(modelopt.embedding(ids, weights.embed), config.rms_norm_eps)
     hidden = {}
     for i, layer in enumerate(weights.layers):
         y = centered_norm(x, layer.input_norm, config.rms_norm_eps)

@@ -1,7 +1,7 @@
 """Muse Glimmer's text chat template and streamed ATEM replies.
 
 The prompt ends at ``<|start|>assistant``. Each message continues with
-`` to=RECIPIENT<|message|>BODY``. The model can address itself, a tool or the user;
+`` to=RECIPIENT<|message|>BODY``. The model can address itself, ``commentary``, a tool or the user;
 ``<|eom|>`` separates messages within a reply, whereas ``<|eot|>`` stops generation.
 """
 
@@ -9,6 +9,7 @@ import json
 import re
 import uuid
 from collections.abc import Iterator
+from datetime import date
 from io import StringIO
 from typing import TYPE_CHECKING
 
@@ -20,10 +21,13 @@ from mega_decode.megakernel import serve
 if TYPE_CHECKING:
     from . import ref
 
-MODEL = "meta-models/Muse-Glimmer-30B"
+MODEL = "meta-models/Muse-Glimmer-1.5-30B"
 EFFORTS = ("low", "medium", "high", "xhigh")
+# Fixed at startup: a date that changed at midnight would rewrite the system turn and so
+# invalidate every session's cached prefix.
+CURRENT_DATE = date.today().isoformat()
 START, MESSAGE, EOM = "<|start|>", "<|message|>", "<|eom|>"
-TEXT_FIELDS = {"self": "reasoning_content", "user": "content"}
+TEXT_FIELDS = {"self": "reasoning_content", "commentary": "content", "user": "content"}
 
 
 def functions(tools: list[dict] | None) -> list[dict]:
@@ -57,7 +61,8 @@ def render(
     return tokenizer.apply_chat_template(
         messages,
         tools=functions(tools) or None,
-        reasoning_strength=effort,
+        reasoning_effort=effort,
+        current_date=CURRENT_DATE,
         add_generation_prompt=generation_prompt,
         tokenize=True,
         return_dict=False,
@@ -74,17 +79,26 @@ def prompt_ids(
 INVOKE = re.compile(r'\s*<atem:function_calls>\s*<atem:invoke name="([^"]+)">')
 PARAMETER = re.compile(r'\s*<atem:parameter name="([^"]+)">(.*?)</atem:parameter>', re.DOTALL)
 END = re.compile(r"\s*</atem:invoke>\s*</atem:function_calls>\s*")
+# What the template's esc_attr writes for each character in a function or parameter name.
+ATTRIBUTE_ESCAPES = {"&amp;": "&", "&quot;": '"', "&#39;": "'", "&lt;": "<", "&gt;": ">"}
+ATTRIBUTE_ESCAPE = re.compile("|".join(ATTRIBUTE_ESCAPES))
+
+
+def attribute(value: str) -> str:
+    """A name as the template's esc_attr received it, in one pass: ``&amp;lt;`` is ``&lt;``."""
+    return ATTRIBUTE_ESCAPE.sub(lambda escape: ATTRIBUTE_ESCAPES[escape[0]], value)
 
 
 def tool_call(recipient: str, body: str, parameters: dict) -> dict | None:
     """Accept only a complete invocation addressed to the named tool."""
     invoke = INVOKE.match(body)
-    if not invoke or invoke[1] != recipient:
+    if not invoke or attribute(invoke[1]) != recipient:
         return None
     pos = invoke.end()
     arguments = {}
     while parameter := PARAMETER.match(body, pos):
         key, value = parameter.groups()
+        key = attribute(key)
         schema = parameters.get(key)
         if not isinstance(schema, dict) or schema.get("type") != "string":
             try:
@@ -123,6 +137,7 @@ class ReplyParser(serve.StreamingReply):
         self.consumed = 0
         self.recipient: str | None = None  # None while reading the header
         self.buffer = StringIO()
+        self.content_separator = ""  # divides this message's content from an earlier one's
         self.text = {field: StringIO() for field in TEXT_FIELDS.values()}
         self.calls: list[dict] = []
 
@@ -175,6 +190,7 @@ class ReplyParser(serve.StreamingReply):
             if tag == MESSAGE:
                 header = text.strip().removeprefix("assistant ")
                 self.recipient = header.removeprefix("to=") if header.startswith("to=") else "user"
+                self.content_separator = "\n\n" if self.text["content"].tell() else ""
                 return None
             if recipient in self.parameters and (
                 call := tool_call(recipient, text, self.parameters[recipient])
@@ -184,6 +200,8 @@ class ReplyParser(serve.StreamingReply):
             field = "content"  # A malformed or incomplete call is text, not an action.
         if not text:
             return None
+        if field == "content":
+            text, self.content_separator = self.content_separator + text, ""
         self.text[field].write(text)
         return {field: text}
 
@@ -199,11 +217,11 @@ def assistant_message(tokenizer, ids: list[int], effort: str) -> dict:
 def session_views(
     cache: "ref.Cache", draft: "ref.Cache | None", length: int
 ) -> Iterator[torch.Tensor]:
-    yield cache.k[:, :length]
-    yield cache.v[:, :length]
+    """Every plane of the target and then of the draft cache: a hybrid target has more than
+    a K and a V tensor."""
+    yield from cache.session_views(length)
     if draft is not None:
-        yield draft.k[:, :length]
-        yield draft.v[:, :length]
+        yield from draft.session_views(length)
 
 
 class GlimmerServer(serve.Server):
