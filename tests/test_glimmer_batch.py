@@ -165,7 +165,7 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
             assert torch.equal(first.float(), second.float())  # as values: NaN equals nothing
 
 
-def test_only_prefill_dispatches_target_and_draft_projections(
+def test_only_prefill_dispatches_bound_kernels(
     tmp_path,
     dflash2_models,  # noqa: F811
     monkeypatch,
@@ -193,7 +193,16 @@ def test_only_prefill_dispatches_target_and_draft_projections(
         seen.add(id(weight))
         return ref.linear(x, weight)
 
-    monkeypatch.setattr(prefill, "KERNELS", ref.Kernels(linear=linear))
+    def qk(q, k, eps, scale, rope):
+        d = weights.config.head_dim
+        return q.view(len(q), -1, d), k.view(len(k), -1, d)
+
+    ops = {
+        name: Mock(wraps=getattr(ref, name))
+        for name in ("centered_norm", "post_norm", "post_pre", "swiglu", "attention_gate")
+    }
+    ops["qk"] = Mock(wraps=qk)
+    monkeypatch.setattr(prefill, "KERNELS", ref.Kernels(linear=linear, **ops))
     layer, context = weights.layers[0], draft.weights.layers[0]
     required = {
         id(w) for w in (layer.q, layer.down_proj, draft.weights.fc, context.k_proj, context.v_proj)
@@ -201,6 +210,9 @@ def test_only_prefill_dispatches_target_and_draft_projections(
     for feed in (lambda: solo.prefill(ids, 0), lambda: batch.prefill(0, ids)):
         feed()
         assert required <= seen
+        for op in ops.values():
+            assert op.called
+            op.reset_mock()
         seen.clear()
 
     tokens = torch.tensor(ids)
@@ -212,6 +224,8 @@ def test_only_prefill_dispatches_target_and_draft_projections(
     draft.commit(features, torch.arange(len(ids)))
     batch.drafter.commit(features, start)
     assert not seen
+    for op in ops.values():
+        op.assert_not_called()
 
 
 def test_batch_is_not_a_b200_verification_block(monkeypatch):

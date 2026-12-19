@@ -146,7 +146,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
     ),
     "glimmer chunked prefill": (
         "tests/test_glimmer_prefill_rows.py::test_row_dispatch_requires_validated_hardware_and_shape",
-        "tests/test_glimmer_batch.py::test_only_prefill_dispatches_target_and_draft_projections",
+        "tests/test_glimmer_batch.py::test_only_prefill_dispatches_bound_kernels",
         "tests/test_glimmer_batch.py::test_resume_chunked_prefill_via_solo",
         "tests/test_glimmer_dflash.py::test_chunked_prefill_and_proposals_match_oracle_cpu[2]",
     ),

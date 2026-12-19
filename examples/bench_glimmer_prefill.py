@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated
 from unittest.mock import patch
@@ -25,7 +25,7 @@ from huggingface_hub import constants
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 from mega_decode import runtime
-from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, ref
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, prefill_rows, ref
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
 from mega_decode.megakernel.device import current_device
@@ -129,7 +129,6 @@ def phases(weights: ref.Weights) -> Iterator[None]:
             return linear(x, w)
 
     with ExitStack() as stack:
-        stack.enter_context(patch.object(prefill, "KERNELS", ref.Kernels(linear=projection)))
 
         def mark(module, name: str, phase: str | Callable) -> None:
             original = getattr(module, name)
@@ -151,6 +150,11 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")
         mark(modelopt, "embedding", "embedding")
         mark(ref, "centered_norm", "centered_norm")
+        ops = ref.Kernels(linear=projection, centered_norm=ref.centered_norm)
+        stack.enter_context(patch.object(prefill, "KERNELS", ops))
+        mark(prefill_rows.Rows, "prepare_angles", "qk_norm_rope_gate")
+        for name in ("centered_norm", "post_norm", "post_pre"):
+            mark(prefill_rows.Rows, name, "centered_norm")
         mark(ref, "attention", "qk_norm_rope_gate")
         mark(ref, "quantize_nvfp4_kv", "kv_write")
         mark(ref, "_write", "kv_write")
@@ -168,12 +172,11 @@ def phases(weights: ref.Weights) -> Iterator[None]:
 
 def profile_chunk(arm: Arm, ids: list[int], start: int) -> dict[str, float]:
     """Sum device milliseconds by the innermost phase enclosing each CPU launch."""
-    with (
-        torch.cuda.device(arm.weights.embed.device),
-        phases(arm.weights),
-        torch.profiler.profile() as prof,
-    ):
-        arm.feed(ids, start)
+    with torch.cuda.device(arm.weights.embed.device), phases(arm.weights):
+        # Bind after installing markers: the production binding holds bound methods.
+        annotated = replace(arm, binding=prefill.bind(arm.weights, arm.draft.weights))
+        with torch.profiler.profile() as prof:
+            annotated.feed(ids, start)
     events = prof.profiler.kineto_results.events()
     device = torch.autograd.DeviceType
     cpu = (e for e in events if e.device_type() == device.CPU)

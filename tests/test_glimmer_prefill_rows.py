@@ -1,5 +1,8 @@
 """One CUDA graph for every live prefix; no weights or decode setup needed."""
 
+import json
+from pathlib import Path
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -18,6 +21,14 @@ def test_row_dispatch_requires_validated_hardware_and_shape(capability):
     assert prefill.supports_rows(config, hw) == (capability != (12, 1))
     config.num_key_value_heads = 8  # The assistant has the same query shape.
     assert not prefill.supports_rows(config, hw)
+
+
+@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
+def test_nvfp4_prefill_hashes_are_split_invariant(kv: str) -> None:
+    fixture = Path(__file__).parents[1] / "examples" / "glimmer_prefill_gb300.json"
+    cases = json.loads(fixture.read_text())["hashes"][f"nvfp4/{kv}"]
+    assert cases["1+2048"] == cases["2048+1"]
+    assert cases["1024+1024"] == cases["2048"]
 
 
 def exact(a: torch.Tensor, b: torch.Tensor) -> None:

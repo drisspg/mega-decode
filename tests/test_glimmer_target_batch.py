@@ -15,6 +15,7 @@ from mega_decode.glimmer import (
     modelopt,
     packing,
     prefill_gemm,
+    prefill_rows,
     ref,
 )
 from mega_decode.glimmer.batch import DecodeBatch
@@ -216,7 +217,9 @@ def test_batch_inventory_covers_greedy_and_sampled_steps(nvfp4_batch, record_com
     batch = nvfp4_batch
     inventory = set(batch.kernels())
     prefill = set(batch.prefill_binding.kernels())
-    calls = record_compiles(layer, head_sm100, draft_selector, mlp, commit_kv, prefill_gemm)
+    calls = record_compiles(
+        layer, head_sm100, draft_selector, mlp, commit_kv, prefill_gemm, prefill_rows
+    )
     batch.prefill(0, list(range(17)))
     assert calls == prefill
     assert prefill <= inventory

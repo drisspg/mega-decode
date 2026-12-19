@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
+from torch import Tensor
 from torch.nn.attention.varlen import varlen_attn
 from transformers import MuseGlimmerTextConfig
 
@@ -493,7 +494,62 @@ class _Block:
     sliding: torch.Tensor
 
 
-Attention = Callable[[torch.Tensor, torch.Tensor, torch.Tensor, int], torch.Tensor]
+def linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
+    if isinstance(weight, torch.Tensor):
+        return F.linear(x, unpack_projection(weight) if weight.ndim == 4 else weight)
+    return weight.linear(x)
+
+
+def post_norm(
+    residual: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    return residual + centered_norm(x, weight, eps)
+
+
+def post_pre(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    next_weight: torch.Tensor,
+    next_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x = post_norm(residual, x, weight, eps)
+    return x, centered_norm(x, next_weight, next_eps)
+
+
+def swiglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    return F.silu(gate) * up
+
+
+def attention_gate(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    return out * gate.sigmoid()
+
+
+Attention = Callable[[Tensor, Tensor, Tensor, int], Tensor]
+
+
+@dataclass(frozen=True)
+class Kernels:
+    """Target rows and attention, plus projections shared with the DFlash context encoder.
+
+    A bound Q/K kernel owns its own rotary table. Otherwise use the eager
+    angles for this chunk or the verifier's device positions.
+    """
+
+    linear: Callable[[Tensor, modelopt.Projection], Tensor] = linear
+    attention: Attention | None = None
+    centered_norm: Callable[[Tensor, Tensor, float], Tensor] = centered_norm
+    post_norm: Callable[[Tensor, Tensor, Tensor, float], Tensor] = post_norm
+    post_pre: Callable[[Tensor, Tensor, Tensor, float, Tensor, float], tuple[Tensor, Tensor]] = (
+        post_pre
+    )
+    qk: Callable[[Tensor, Tensor, float, float, bool], tuple[Tensor, Tensor]] | None = None
+    swiglu: Callable[[Tensor, Tensor], Tensor] = swiglu
+    attention_gate: Callable[[Tensor, Tensor], Tensor] = attention_gate
+
+
+REFERENCE = Kernels()
 
 
 def attention(
@@ -508,7 +564,7 @@ def attention(
     *,
     rotary: tuple[torch.Tensor, torch.Tensor] | None = None,
     eager: bool = False,
-    kernel: Attention | None = None,
+    kernels: Kernels = REFERENCE,
 ) -> torch.Tensor:
     """Write projected KV and return gated attention, before the output projection.
 
@@ -516,13 +572,17 @@ def attention(
     norm and any rotation, V as projected) and attends over the stored values, the new rows
     included."""
     rows, d = q.shape[0], config.head_dim
-    q = rms_norm(q.view(rows, -1, d), config.rms_norm_eps) * config.qk_scale_factor
-    k = rms_norm(k.view(rows, -1, d), config.rms_norm_eps)
-    if config.layer_rope_theta[layer_idx]:
-        if rotary is None:
-            assert isinstance(start, int)  # Replay supplies the angles for the entire block.
-            rotary = _rotary(config, start, start + rows, q.device)
-        q, k = rotate(q, *rotary), rotate(k, *rotary)
+    rope = bool(config.layer_rope_theta[layer_idx])
+    if kernels.qk is not None:
+        q, k = kernels.qk(q, k, config.rms_norm_eps, config.qk_scale_factor, rope)
+    else:
+        q = rms_norm(q.view(rows, -1, d), config.rms_norm_eps) * config.qk_scale_factor
+        k = rms_norm(k.view(rows, -1, d), config.rms_norm_eps)
+        if rope:
+            if rotary is None:
+                assert isinstance(start, int)  # Replay supplies the angles for the entire block.
+                rotary = _rotary(config, start, start + rows, q.device)
+            q, k = rotate(q, *rotary), rotate(k, *rotary)
     v = v.view_as(k)
     fmt, keys, values = cache.layer(layer_idx)
     if fmt == NVFP4:
@@ -546,38 +606,21 @@ def attention(
         _write(values, slice(start, end), v)
         if fmt == NVFP4:
             keys, values = cache.dequantized(keys, values, end)
-        if kernel is not None and q.is_cuda and not eager:
+        if kernels.attention is not None and q.is_cuda and not eager:
             # The chunk kernel owns the live lengths and takes full-capacity K/V.
-            out = kernel(q, keys, values, left)
-            return out.flatten(1) * gate.sigmoid()
+            out = kernels.attention(q, keys, values, left)
+            return kernels.attention_gate(out.flatten(1), gate)
         # The reference clips the prefix at the first row's oldest key.
         first = max(0, start - left) if local else 0
         keys, values = keys[first:end], values[first:end]
         if eager or not q.is_cuda:
             out = _eager_attention(q, keys, values, left)
-            return out.flatten(1) * gate.sigmoid()
+            return kernels.attention_gate(out.flatten(1), gate)
         cu = torch.arange(2, dtype=torch.int32, device=q.device)
         n = end - first
         cu_q, cu_k = cu * rows, cu * n
     out = varlen_attn(q, keys, values, cu_q, cu_k, rows, n, window_size=(left, 0), enable_gqa=True)
-    return out.flatten(1) * gate.sigmoid()
-
-
-def linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
-    if isinstance(weight, torch.Tensor):
-        return F.linear(x, unpack_projection(weight) if weight.ndim == 4 else weight)
-    return weight.linear(x)
-
-
-@dataclass(frozen=True)
-class Kernels:
-    """Shared projections and optional CUDA target attention bound to one prefill chunk."""
-
-    linear: Callable[[torch.Tensor, modelopt.Projection], torch.Tensor] = linear
-    attention: Attention | None = None
-
-
-REFERENCE = Kernels()
+    return kernels.attention_gate(out.flatten(1), gate)
 
 
 @torch.no_grad()
@@ -602,7 +645,7 @@ def forward_tokens(
     end = start + ids.numel()
     if ids.ndim != 1 or not 0 <= start < end <= cache.max_len:
         raise ValueError(f"expected a nonempty token vector within cache length {cache.max_len}")
-    rotary = _rotary(config, start, end, ids.device)
+    rotary = _rotary(config, start, end, ids.device) if kernels.qk is None else None
     return _forward(
         weights, cache, ids, start, rotary, taps, last_only=last_only, eager=eager, kernels=kernels
     )
@@ -644,7 +687,7 @@ def _forward(
     cache: Cache,
     ids: torch.Tensor,
     start: int | _Block,
-    rotary: tuple[torch.Tensor, torch.Tensor],
+    rotary: tuple[torch.Tensor, torch.Tensor] | None,
     taps: tuple[int, ...],
     *,
     last_only: bool = False,
@@ -655,8 +698,9 @@ def _forward(
     config = weights.config
     x = rms_norm(modelopt.embedding(ids, weights.embed), config.rms_norm_eps)
     hidden = {}
+    if weights.layers:
+        y = kernels.centered_norm(x, weights.layers[0].input_norm, config.rms_norm_eps)
     for i, layer in enumerate(weights.layers):
-        y = centered_norm(x, layer.input_norm, config.rms_norm_eps)
         out = attention(
             config,
             i,
@@ -668,13 +712,29 @@ def _forward(
             linear(y, layer.gate),
             rotary=rotary,
             eager=eager,
-            kernel=kernels.attention,
+            kernels=kernels,
         )
-        x = x + centered_norm(linear(out, layer.o), layer.post_attn_norm, config.post_norm_eps)
-        y = centered_norm(x, layer.pre_ffn_norm, config.rms_norm_eps)
-        y = F.silu(linear(y, layer.gate_proj)) * linear(y, layer.up_proj)
+        x, y = kernels.post_pre(
+            x,
+            linear(out, layer.o),
+            layer.post_attn_norm,
+            config.post_norm_eps,
+            layer.pre_ffn_norm,
+            config.rms_norm_eps,
+        )
+        y = kernels.swiglu(linear(y, layer.gate_proj), linear(y, layer.up_proj))
         y = linear(y, layer.down_proj)
-        x = x + centered_norm(y, layer.post_ffn_norm, config.post_norm_eps)
+        if i + 1 < len(weights.layers):
+            x, y = kernels.post_pre(
+                x,
+                y,
+                layer.post_ffn_norm,
+                config.post_norm_eps,
+                weights.layers[i + 1].input_norm,
+                config.rms_norm_eps,
+            )
+        else:
+            x = kernels.post_norm(x, y, layer.post_ffn_norm, config.post_norm_eps)
         if i in taps:
             hidden[i] = x
 

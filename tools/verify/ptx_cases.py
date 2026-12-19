@@ -255,10 +255,6 @@ def glimmer_assistant(*, quantized: bool) -> "dflash.DFlash2Weights":
 def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
     from mega_decode.glimmer.draft_selector import DraftSelector
 
-    if find_spec("mega_decode.glimmer.prefill_rows") is not None:
-        from mega_decode.glimmer import prefill_rows
-
-        yield from prefill_rows.kernels(arch)
     c = glimmer_ref.MuseGlimmerTextConfig()
     assistant = glimmer_assistant(quantized=False)
     with torch.device(META):

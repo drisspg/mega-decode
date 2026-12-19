@@ -374,7 +374,7 @@ def test_solo_prefill_reuses_warm_inventory(
     monkeypatch.setattr(chat.GlimmerChatModel, "independent_prefill", True)
     model = chat.load_chat_model(tmp_path, options, device=models.device)
     binding = model.target.prefill_binding
-    assert binding is not None
+    assert binding.rows is not None
     inventory = binding.kernels()
     assert set(inventory) <= set(model.backend.kernels())
     primed = {fn: fn.cache_info() for fn, *_ in inventory}

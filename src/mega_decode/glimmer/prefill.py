@@ -46,11 +46,26 @@ class Binding:
     """One stream's kernels and persistent device lengths shared by every layer."""
 
     def __init__(
-        self, device: torch.device, matrices: list[modelopt.NVFP4], varlen: Varlen | None
+        self,
+        device: torch.device,
+        matrices: list[modelopt.NVFP4],
+        varlen: Varlen | None,
+        inv: torch.Tensor | None = None,
     ):
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
         self.projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
+        self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         self.ops = KERNELS
+        if self.rows is not None:
+            self.ops = replace(
+                self.ops,
+                centered_norm=self.rows.centered_norm,
+                post_norm=self.rows.post_norm,
+                post_pre=self.rows.post_pre,
+                qk=self.rows.qk,
+                swiglu=self.rows.swiglu,
+                attention_gate=self.rows.attention_gate,
+            )
         if self.projections is not None:
             self.ops = replace(self.ops, linear=self.projections.linear)
         if varlen is not None:
@@ -58,7 +73,10 @@ class Binding:
             self.ops = replace(self.ops, attention=attention)
 
     def kernels(self) -> list[tuple]:
-        return self.projections.kernels() if self.projections is not None else []
+        calls = self.projections.kernels() if self.projections is not None else []
+        if self.rows is not None:
+            calls.extend(prefill_rows.kernels(self.rows.arch))
+        return calls
 
     def prepare(self, weights: ref.Weights, cache: ref.Cache, *, overlap: bool) -> None:
         """Finish compilation and disk loads before a warm-up worker can launch."""
@@ -80,17 +98,33 @@ class Binding:
         if self.ops.attention is not None:
             self.cu_q[1:].copy_(self.meta[1:])
             torch.add(self.meta[:1], self.meta[1:], out=self.cu_k[1:])
+        if self.rows is not None:
+            self.rows.prepare_angles()
         return self.ops
+
+
+@cache
+def _report_rows(gpu: Hardware, fused: bool) -> None:
+    major, minor = gpu.capability
+    reason = "unsupported target shape" if gpu.tcgen05 else f"compute capability {major}.{minor}"
+    path = "Warpdrive" if fused else f"eager ({reason})"
+    console.print(f"[dim]Glimmer prefill rows: {path}[/]")
 
 
 def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding | None:
     """Choose the target and DFlash context kernels once per prefill stream."""
     device = weights.embed.device
-    if device.type == "cpu" or not weights.layers:
+    if device.type not in {"cuda", "meta"} or not weights.layers:
         return None
+    hw = hardware(device)
     varlen = flash_attention(device)
-    if not hardware(device).tcgen05:
-        return None
+    # Build rows offline on GB10 too, but don't enable them there at runtime.
+    fused = device.type == "meta" or supports_rows(weights.config, hw)
+    if device.type == "cuda":
+        _report_rows(hw, fused)
+    inv = ref.inverse_frequency(weights.config, device) if fused else None
+    if not hw.tcgen05:
+        return Binding(device, [], varlen, inv) if fused else None
     fields = ref._projections(weights.config).values()
     matrices = [getattr(layer, field) for layer in weights.layers for field, _, _ in fields]
     if draft is not None:
@@ -98,7 +132,7 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         for layer in draft.layers:
             matrices.extend((layer.k_proj, layer.v_proj))
     supported = [w for w in matrices if prefill_gemm.supports(w, device)]
-    return Binding(device, supported, varlen)
+    return Binding(device, supported, varlen, inv)
 
 
 @cache
