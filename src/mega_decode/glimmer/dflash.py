@@ -776,6 +776,9 @@ class DraftHead:
             # The selector indexes its codebooks with the head's candidate IDs.
             raise ValueError("DFlash's candidate selector and LM head need one vocabulary")
         self.lm_head, self.vocab = lm_head, vocab
+        # Up to four blocks share one pass over the vocabulary weights.
+        self.per_block = len(shape) == 2 and shape[0] > 4
+        self.rows_per_pass = shape[-1] if self.per_block else math.prod(shape)
         # Its grid barrier counts stream-ordered launches: each runner builds its own.
         self.selector = DraftSelector(selector)
         device = selector.hidden_projection.device
@@ -784,7 +787,10 @@ class DraftHead:
         self.q = torch.empty((*shape, words), dtype=torch.float32, device=device)
 
     def kernels(self) -> list[tuple]:
-        return self.selector.kernels()
+        calls = self.selector.kernels()
+        if self.vocab is not None:
+            calls.append(self.vocab.topk_kernel(self.rows_per_pass))
+        return calls
 
     def _lists(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The selector's partials: (int32 IDs, BF16 scores) ``[..., E, lists, 16]``."""
@@ -793,8 +799,7 @@ class DraftHead:
             scores, ids = _linear(h.flatten(0, -2), self.lm_head).topk(16)
             shape = (*h.shape[:-1], 1, 16)
             return ids.int().view(shape), scores.view(shape)
-        if h.ndim == 2 or len(h) <= 4:
-            # One list per CTA, and one pass over the head's weights for up to four blocks.
+        if not self.per_block:
             return self.vocab.topk(h)
         ids, scores = zip(*(self.vocab.topk(block) for block in h), strict=True)
         return torch.stack(ids), torch.stack(scores)
@@ -950,7 +955,7 @@ class DFlash(ReferenceDFlash):
         for stage in (self.context, self.kv, self.layers, self.vocab, self.head, self.block):
             if stage is not None:
                 calls += stage.kernels()
-        return calls
+        return list(dict.fromkeys(calls))
 
     def _denoise(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
         if self.layers is None:

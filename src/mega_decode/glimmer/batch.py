@@ -25,6 +25,7 @@ from mega_decode.glimmer.layer import (
 from mega_decode.glimmer.layer_quant import UnsupportedRecipe
 from mega_decode.glimmer.mlp import CommitContext
 from mega_decode.megakernel import batch
+from mega_decode.megakernel.chat import compile_kernels
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import BF16
 from mega_decode.megakernel.sampling import GREEDY, Sampling
@@ -92,7 +93,17 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         ):
             self.vocab = head_sm100.VocabHead(weights.lm_head, config, slots=width)
             self.greedy = head_sm100.GreedyHead(weights, self.vocab)
+        compile_kernels(self.kernels())
         self.capture(sampling)
+
+    def kernels(self) -> list[tuple]:
+        """All target and drafter compilations for this slot count, in either sampling mode."""
+        target = self.layers if self.layers is not None else self.solo[0]
+        calls = target.kernels()
+        for stage in (self.vocab, self.greedy, self.drafter):
+            if stage is not None:
+                calls.extend(stage.kernels())
+        return list(dict.fromkeys(calls))
 
     def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
         draft = self.drafter.cache.slot(index) if self.drafter is not None else None
@@ -205,6 +216,13 @@ class BatchDFlash:
             self.head = DraftHead(
                 self.weights.candidate_selector, self.lm_head, draft.vocab, (width, steps - 1)
             )
+
+    def kernels(self) -> list[tuple]:
+        calls = []
+        for stage in (self.context, self.kv, self.layers, self.head):
+            if stage is not None:
+                calls.extend(stage.kernels())
+        return calls
 
     def _denoise(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         if self.layers is not None:

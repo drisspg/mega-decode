@@ -625,6 +625,13 @@ class VocabHead:
     def kernels(self) -> list[tuple]:
         return [(compile_head, op, self.arch) for op in (*self.ops, *self.topk_ops)]
 
+    def topk_kernel(self, rows: int) -> tuple:
+        """The one compilation a (possibly padded) draft pass will use."""
+        if not self.topk_ops:
+            raise ValueError("topk requires a draft head on a B200-class device")
+        op = next(op for op in self.topk_ops if rows <= op.capacity)
+        return compile_head, op, self.arch
+
     def topk(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Draft (IDs, scores) in [..., E, strips, 16], best first, for B <= 4."""
         if (
@@ -637,12 +644,10 @@ class VocabHead:
         assert x.dtype == torch.bfloat16 and x.is_contiguous()
         assert x.device == self.device and x.data_ptr() % 16 == 0
         flat = x.view(-1, H)
-        if not self.topk_ops:
-            raise ValueError("topk requires a draft head on a B200-class device")
-        op = next(op for op in self.topk_ops if len(flat) <= op.capacity)
+        compile_fn, op, arch = self.topk_kernel(len(flat))
         shape = (len(flat), op.ctas, TOP_K)
         out = x.new_empty(shape, dtype=torch.int32), x.new_empty(shape)
-        compile_head(op, self.arch)(flat, *self.weights, self.keys, out)
+        compile_fn(op, arch)(flat, *self.weights, self.keys, out)
         shape = (*x.shape[:-1], op.ctas, TOP_K)
         return out[0].view(shape), out[1].view(shape)
 

@@ -6,13 +6,22 @@ import pytest
 import torch
 from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
-from mega_decode.glimmer import layer, modelopt, packing, ref
+from mega_decode.glimmer import (
+    commit_kv,
+    draft_selector,
+    head_sm100,
+    layer,
+    mlp,
+    modelopt,
+    packing,
+    ref,
+)
 from mega_decode.glimmer.batch import DecodeBatch
 from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
 from mega_decode.megakernel.device import Hardware
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import planes
-from mega_decode.megakernel.sampling import GREEDY
+from mega_decode.megakernel.sampling import GREEDY, Sampling
 
 from .test_glimmer_dflash import full_head_draft
 from .test_glimmer_layer import _graph_names, _nvfp4_matrix, capture_layer_graph
@@ -198,6 +207,20 @@ def nvfp4_batch(tmp_path) -> DecodeBatch:
     batch = DecodeBatch(weights, 3, 64, draft=draft)
     assert batch.vocab is not None
     return batch
+
+
+@on_b200
+@torch.no_grad()
+def test_batch_inventory_covers_greedy_and_sampled_steps(nvfp4_batch, record_compiles):
+    batch = nvfp4_batch
+    inventory = set(batch.kernels())
+    calls = record_compiles(layer, head_sm100, draft_selector, mlp, commit_kv)
+    logits, _, _ = batch._verify(GREEDY)
+    committed = batch.step(GREEDY)
+    assert torch.equal(committed[:, 1:], logits.argmax(-1))
+    assert any(isinstance(op, head_sm100.WinnerKernel) for _, op, *_ in calls)
+    batch.step(Sampling(0.7))
+    assert calls == inventory
 
 
 @on_b200
