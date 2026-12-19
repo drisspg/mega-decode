@@ -11,6 +11,16 @@
 
 The loader skips either target's vision tensors. With `--checkpoint DIR`, omit `--precision`: `DIR/config.json` determines the target format, and a local `DIR/assistant/` takes precedence over the Hub assistant. Otherwise a target whose quantized text projections are all NVFP4 gets the NVFP4 assistant and any other target (BF16, or with any FP8 projection) the BF16 one. Use `--backend megakernel` to run without an assistant.
 
+## Local Checkpoints
+
+With `--checkpoint DIR`, the loader checks the target metadata and, for speculative decoding, any local `assistant/` before loading weights or downloading a missing assistant. It checks the tokenizer vocabulary after resolving the assistant but before loading target weights. Target-only decode ignores `assistant/`. The checks:
+
+- **Glimmer 1.0 is rejected.** A target whose `text_config` has the 1.0 signature (hidden size 6656, 52 layers, 131,072 positions, no `pad_token_id`), or whose chat template takes `reasoning_strength`, fails with "Muse Glimmer 1.0 is not supported; use Muse Glimmer 1.5 …". So does an `assistant/` whose `architectures` names `MuseGlimmerAssistantModel` rather than a DFlash-2 draft model. Any other template that does not take `reasoning_effort` is refused too; a checkpoint that ships no template passes this check.
+- **Capacity:** `--max-len` may not exceed the target's `text_config.max_position_embeddings` ("DIR holds up to N positions") or the assistant's.
+- **Assistant:** a local `assistant/` must be a valid DFlash-2 configuration whose block size covers `--verify-tokens` and whose hidden size, vocabulary, mask token and tapped layers fit the target. A downloaded assistant gets the same check.
+- **Tokenizer:** every id the tokenizer can produce must be below the embedding's `vocab_size`, since the device does not bounds-check token ids.
+- **Precision:** only the text projections the loader reads count: `nvfp4` if every quantized one is NVFP4, `fp8` if any is FP8, otherwise `bf16`. Recipes for other modules, such as the vision tower, are ignored.
+
 ## Common Invocations
 
 ```bash
@@ -20,10 +30,10 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 serve --max-len 26
 ```
 
 - **Reasoning effort:** `--reasoning-effort` accepts `low`, `medium`, `high` (default), or `xhigh`. Glimmer has no reasoning-off mode.
-- **Context:** The cache defaults to 131,072 tokens. Set `--max-len` after the command for up to 1,048,576 tokens, subject to available GPU memory.
+- **Context:** The cache defaults to 131,072 tokens. Set `--max-len` after the command for up to 1,048,576 tokens (the pinned checkpoints' `max_position_embeddings`), subject to available GPU memory.
 - **Verification width:** The default is `16`; use `--verify-tokens` to pick `2` to `16`. A smaller width reduces target work, though [DFlash-2](../../src/mega_decode/glimmer/dflash.py) still processes all 16 positions. Both assistants use grouped dynamic convolutions and a low-rank candidate selector that scores each candidate in the context of its predecessor. They share the target's token embeddings and vocabulary head.
-- **KV cache:** `--kv-cache` (before the command) is `auto` (default), `bf16` or `nvfp4`. `auto` is `bf16` for now; `nvfp4` needs the NVFP4 checkpoint and stores its full-attention layers in [NVFP4](#nvfp4-kv-cache).
-- **Warm-up:** Startup compiles every kernel the backend lists, then runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. No request compiles a Triton kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below.
+- **KV cache:** `--kv-cache` (before the command) is `auto` (default), `bf16` or `nvfp4`. `auto` is `bf16` for now; `nvfp4` needs the NVFP4 checkpoint and stores its full-attention layers in [NVFP4](#nvfp4-kv-cache). A local checkpoint with any FP8 text projection, or no quantized text projections, cannot use `--kv-cache nvfp4` ("nvfp4 needs NVFP4 weights, and this checkpoint's text projections are fp8", or `bf16`). The pinned checkpoint's mixture of W4A16 and W4A4 is supported.
+- **Warm-up:** Startup compiles every kernel the backend lists, then runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. No request compiles a Triton kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below. With dynamic [`--paged-kv`](../usage.md#streaming-http-server), prefill warm-up backs the startup chat's first `min(--max-len, 2064)` positions (2,048 + 15 + 1) before writing them. Batch slots are allocated afterwards and grow on demand.
 
 ## What a Speculative Step Launches
 
@@ -34,10 +44,10 @@ At the default width a step drafts 15 tokens after the current one, verifies the
 | Draft: 5 denoising layers | One cooperative launch per layer | [Chosen per device and batch](#drafter-layers); otherwise PyTorch and Triton |
 | Draft: head | On the fused route, one top-16 launch and one cooperative selector launch | [Chosen per device and `lm_head` format](#drafter-head) |
 | Target: 52 layers | One cooperative launch per layer | [Packed, mixed or portable layer](#bf16-decode-vs-prefill) |
-| Target: head | Final RMSNorm, then the vocabulary projection | On a B200-class GPU at width 16, [`VocabHead`](../../src/mega_decode/glimmer/head_sm100.py) for an NVFP4 `lm_head`; otherwise the Triton NVFP4 projection for an NVFP4 `lm_head` and a PyTorch projection for a BF16 one |
+| Target: head | Final RMSNorm, then the vocabulary projection | For solo verification at width 16 on a B200-class GPU, [`VocabHead`](../../src/mega_decode/glimmer/head_sm100.py) for an NVFP4 `lm_head`; otherwise the Triton NVFP4 projection for an NVFP4 `lm_head` and a PyTorch projection for a BF16 one |
 | Commit | Two launches for the whole block | [`CommitContext`](../../src/mega_decode/glimmer/mlp.py) projects the tapped target features and normalizes them; [`CommitKV`](../../src/mega_decode/glimmer/commit_kv.py) writes K and V of all five assistant layers (and of every batch slot) |
 
-Embedding lookups, the RMSNorm before each head, the target's softcap and, when sampling, the noise draw are separate small launches. A CUDA graph replays the whole step.
+Embedding lookups, normalization and sampled noise draws are separate launches. The solo NVFP4 greedy head uses precomputed softcap ordering; the full-logit path applies softcap separately. A CUDA graph replays the whole step. On a GB300, one profiled replay of a solo NVFP4 step launched 73 kernels when greedy (52 target layers, 5 drafter layers, 2 heads, the selector, 2 commit kernels and 11 small ones) and 100 when sampling; the [step benchmark](#step-benchmark) gives the counts of the other configurations and their source.
 
 ### Drafter layers
 
@@ -50,6 +60,8 @@ Embedding lookups, the RMSNorm before each head, the target's softcap and, when 
 | 1 to 4 batch slots | B200-class | BF16: [`BatchDraftKernel`](../../src/mega_decode/glimmer/draft_sm100_tmem.py). NVFP4: `W4DraftKernel` with one 16-row block per slot. |
 | Batch slots | Any other GPU, or more than 4 slots | [`denoise_blocks`](../../src/mega_decode/glimmer/dflash.py), the PyTorch and Triton path |
 | Any | CPU, or a checkpoint whose block size, convolution groups, head or tile geometry the kernels do not cover | `denoise_blocks` |
+
+Even on a B200-class GPU, a batch whose per-layer assistant K/V tensor reaches `2**31` elements falls back to `denoise_blocks` without disabling batching. At width 16 this includes two slots of 1,048,576 positions or four of 524,288.
 
 Portable batches stay on the PyTorch path because the portable kernel measured slower than it at four slots on a GB300 ([timings below](#drafter-layer-timings)).
 
@@ -94,13 +106,13 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 pi
 uv run --locked mega-decode --model glimmer --precision nvfp4 --temperature 0 chat
 ```
 
-With 16-token verification on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy target selection into the projection instead of writing full logits. Other widths and GPUs, including GB10 and smaller SM100 parts, use the [portable layer](../../src/mega_decode/glimmer/layer.py) on the same packed weights. Portable and B200 reductions can round differently.
+For solo verification at width 16 on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy target selection into the projection instead of writing full logits. Other widths and GPUs, including GB10 and smaller SM100 parts, use the [portable layer](../../src/mega_decode/glimmer/layer.py) on the same packed weights. Portable and B200 reductions can round differently.
 
 The [SM100 target schedule](../../src/mega_decode/glimmer/target_sm100.py) keeps attention, normalization and the MLP in one launch per layer:
 
 - [Two groups of warps](../../src/mega_decode/glimmer/target_sm100_quant.py) expand NVFP4 weights directly into tensor memory for BF16 tensor cores.
 - MLP gate and up share one matrix multiply. Warp 8 reuses the direct-weight ring to stream activations for the down projection.
-- In full-attention layers, a separate variant splits the block's keys over 136 CTAs once the block starts at 4,096 or more keys: 8 units (a K/V head and 4 tokens) times 17 splits of 32-key tiles. Each split keeps its own FP32 online softmax, and one warp per token and head merges the splits' log2 states. This changes the reduction order, so long greedy continuations can diverge. The host picks the split stack per run, from its first fed position. Chat captures a graph for each stack.
+- In full-attention layers, a separate variant splits the block's keys over 136 CTAs once the block starts at 4,096 or more keys: 8 units (a K/V head and 4 tokens) times 17 splits of 32-key tiles. Each split keeps its own FP32 online softmax, and one warp per token and head merges the splits' log2 states. This changes the reduction order, so long greedy continuations can diverge. The host picks the split stack per graph replay from the block's starting position, the number of keys already cached: a block that starts at 4,095 runs unsplit even though it attends to more than 4,096 keys by its last token. Chat captures a graph for each stack, and builds the split one only when the cache can hold a block starting at 4,096.
 
 **Custom recipe constraints:** Gate and up must use matching formats. Within each shared input group (Q/K/V/attention gate or MLP gate/up), if any projection uses W4A4 or FP8, all must use that format with the same input scale. Otherwise the fused runner raises `layer_quant.UnsupportedRecipe`; use `ref.ReferenceTarget` for unfused verification.
 
