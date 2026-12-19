@@ -267,6 +267,12 @@ class GlimmerChatModel:
             self.backend = self.target = Target(self.weights, self.cache)
 
     @property
+    def independent_prefill(self) -> bool:
+        # Warm-up uses only Torch and Triton. Overlap it with the full-width
+        # B200 decode compiles; GB10 shares its memory with the CPU workers.
+        return self.drafter is not None and self.target.fast_head
+
+    @property
     def long_prefix(self) -> int | None:
         # A run's first fed position is its block's start, which the split decision tests.
         return self.target.layers.split_from

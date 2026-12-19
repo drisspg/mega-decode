@@ -255,6 +255,12 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
     with (
         patch.object(dflash.DFlash2Config, "from_pretrained", return_value=assistant.config),
         patch.object(dflash, "load_dflash2_weights", return_value=assistant),
+        # The GPU builds this table with the same softcap captured by glimmer_launches.
+        patch.object(
+            head_sm100,
+            "greedy_keys",
+            return_value=torch.empty(65536, device=META, dtype=torch.int32),
+        ),
     ):
         for tokens in range(1, glimmer_chat.BLOCK + 1):
             packed = layer.b200_block(c, tokens, META)

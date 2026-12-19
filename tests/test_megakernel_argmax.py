@@ -9,6 +9,7 @@ import triton
 from mega_decode.glimmer import head_sm100, ref
 from mega_decode.inkling import dspark
 from mega_decode.inkling.draft import DSparkMegakernel
+from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.spec import split_argmax
 from mega_decode.qwen4.mtp_kernel import ARGMAX_TILE, draft_argmax
 
@@ -16,8 +17,9 @@ from .test_inkling_draft_kernel import CONFIG
 
 
 def glimmer_argmax(scores: torch.Tensor, *, target: bool) -> torch.Tensor:
-    """Feed the fused head's CPU key table and final reduction with per-warp partials."""
-    keys = head_sm100.greedy_keys(ref.MuseGlimmerTextConfig() if target else None, scores.device)
+    """Feed the fused head's key table and final reduction with per-warp partials."""
+    config = ref.MuseGlimmerTextConfig() if target else None
+    keys = head_sm100.greedy_keys(config, current_device() if target else scores.device).cpu()
     ctas = 152
     partials = torch.full((len(scores), ctas, 4), torch.iinfo(torch.int32).min, dtype=torch.int32)
     # The short vocabulary reaches only the first two CTAs. Each warp owns 32
@@ -61,7 +63,9 @@ def inkling_argmax(scores: torch.Tensor) -> torch.Tensor:
     [
         pytest.param(split_argmax, None, 1023, id="split"),
         pytest.param(partial(glimmer_argmax, target=False), None, 1023, id="glimmer-draft"),
-        pytest.param(partial(glimmer_argmax, target=True), None, 1023, id="glimmer-target"),
+        pytest.param(
+            partial(glimmer_argmax, target=True), "requires_cuda", 1023, id="glimmer-target"
+        ),
         pytest.param(qwen4_argmax, "requires_qwen4_gpu", 1023, id="qwen4-mtp"),
         # DSpark masks NaNs to -inf after softcapping, unlike the other greedy heads.
         pytest.param(inkling_argmax, "requires_sm100_or_sm121", 4, id="inkling-dspark"),

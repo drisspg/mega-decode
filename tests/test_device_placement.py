@@ -367,8 +367,9 @@ def compiler(monkeypatch):
 @pytest.mark.usefixtures("fake_tensors", "launches")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
-    gpus_apart, sms, compiler, monkeypatch
+    gpus_apart, sms, compiler, monkeypatch, launches
 ):
+    launches(heads._softcap)
     monkeypatch.setattr(torch, "compile", lambda *a, **kw: pytest.fail("unexpected torch.compile"))
     c = glimmer_ref.MuseGlimmerTextConfig()
     with torch.device(GPU0):
@@ -385,6 +386,7 @@ def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
             ("HeadKernel", "sm_100a"),
         ]
         logits, partials = head(x), head.project(x, greedy=True)
+    assert launches.seen == [0]
     assert head.ctas == sms and set(gpus_apart) == {GPU0}
     assert misplaced(head) == {}
     assert logits.device == partials.device == GPU0

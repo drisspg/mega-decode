@@ -1,6 +1,7 @@
 """Glimmer warm-up: no Triton compilation for a new prompt length afterwards, and no write
 through a dynamic page it has not reserved."""
 
+import sys
 from dataclasses import replace
 
 import pytest
@@ -18,7 +19,12 @@ from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_layer import _nvfp4_matrix
 
 
-def test_prefill_reuses_warm_kernels(checkpoint, monkeypatch, triton_compiles):  # noqa: F811
+def test_prefill_reuses_warm_kernels(
+    checkpoint,  # noqa: F811
+    monkeypatch,
+    triton_compiles,
+    record_compiles,
+):
     monkeypatch.setattr(chat, "CHUNK", 64)
     assistant = checkpoint / "assistant"
     save_dflash2_checkpoint(
@@ -39,7 +45,13 @@ def test_prefill_reuses_warm_kernels(checkpoint, monkeypatch, triton_compiles): 
     # Other tests may already have run these shapes. The hook counts disk hits too.
     for kernel in (modelopt._nvfp4_embedding, modelopt._quantize_nvfp4, modelopt._w4a16):
         kernel.device_caches.clear()
+    # This warm-up can run concurrently with decode compilation. Even a
+    # cache hit would use the decode compiler on the wrong thread.
+    calls = model.backend.kernels()
+    assert calls
+    decode = record_compiles(*(sys.modules[fn.__module__] for fn, *_ in calls))
     model.warm_prefill()
+    assert not decode
     assert triton_compiles["_w4a16"]
     triton_compiles.clear()
     for start, rows in ((0, 64), (0, 53), (53, 15), (68, 16), (84, 1)):

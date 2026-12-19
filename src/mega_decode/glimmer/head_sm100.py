@@ -40,7 +40,7 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
-from mega_decode.glimmer import ref
+from mega_decode.glimmer import heads, ref
 from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
 from mega_decode.megakernel.constants import EVICT_FIRST, STRICT_CHECKS
 from mega_decode.megakernel.device import B200_SMS, hardware
@@ -421,16 +421,22 @@ def compile_head(op: HeadKernel, gpu_arch: str):
 
 def greedy_keys(config: ref.MuseGlimmerTextConfig | None, device: torch.device) -> torch.Tensor:
     """Order all BF16 encodings by draft score or the target's four softcap roundings."""
-    scores = torch.arange(65536, device=device).short().view(torch.bfloat16)
+    # Use the sampling kernel's own tanh, not the host's. Only pack keys on
+    # the CPU: CUDA tensor ops for this 256 KiB table cost ~20 s of ATen
+    # module loading and JIT on a GB300 with an empty driver cache.
+    scores = torch.arange(65536, device="cpu").short().view(torch.bfloat16)
     if config is not None:
-        scores = ref.softcap(
-            scores, config.output_multiplier, config.final_logit_softcapping
-        ).bfloat16()
+        assert device.type == "cuda"
+        capped = heads.softcap(
+            scores.to(device), config.output_multiplier, config.final_logit_softcapping
+        )
+        scores = capped.cpu().bfloat16()
     bits = scores.view(torch.int16).int()
     ordered = torch.where(bits < 0, -(bits & 0x7FFF), bits)
     # NaNs win, +/-0 tie. The low half counts down from 65535 so earlier
     # words win a tie within the CTA's contiguous slice of the vocabulary.
-    return (ordered.masked_fill_(scores.isnan(), 0x7FFF) << 16) | 0xFFFF
+    keys = (ordered.masked_fill_(scores.isnan(), 0x7FFF) << 16) | 0xFFFF
+    return keys.to(device)
 
 
 def _winners(partials: torch.Tensor) -> torch.Tensor:

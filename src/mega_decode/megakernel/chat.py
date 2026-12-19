@@ -7,8 +7,9 @@ caches) and a ``DecodeBackend`` that decodes one token per step, or a ``MultiTok
 commits a variable number of tokens per step (speculative decoding).
 
 Before the first prompt, the chat compiles the backend's decode kernels that are not in the compile
-cache (``kernels()``; after a code change, all of them), several in parallel worker processes,
-then warms representative prefill shapes and captures its decode step. Each turn still pays
+cache (``kernels()``; after a code change, all of them), several in parallel worker processes.
+It warms representative prompt shapes during compilation for an ``IndependentPrefillModel``
+that opts in, otherwise afterwards. Both finish before decode capture. Each turn still pays
 for processing its actual prompt; uncommon shapes can incur additional setup.
 
 Each turn prefills the new prompt tokens, then decodes. A backend whose step is CUDA-graph
@@ -29,7 +30,9 @@ import sys
 import time
 import warnings
 from collections.abc import Callable
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -156,6 +159,17 @@ class LongPrefixModel(Protocol):
     long_prefix: int | None
 
     def use_long(self, long: bool) -> None: ...
+
+
+@runtime_checkable
+class IndependentPrefillModel(Protocol):
+    """A model that can warm prefill on a worker thread during decode compilation.
+
+    Opt in only when warm_prefill uses no decode compiler, even on a cache miss.
+    """
+
+    @property
+    def independent_prefill(self) -> bool: ...
 
 
 class ChatModel(Protocol):
@@ -680,11 +694,30 @@ def compile_kernels(calls: list[tuple]):
 def prepare(chat: Chat, sampling: Sampling):
     """Prepare the family's prompt kernels and its decode graph before accepting requests."""
     sampling = check_sampling(sampling)
-    compile_kernels(chat.model.backend.kernels())
+    calls = chat.model.backend.kernels()
+    overlap = isinstance(chat.model, IndependentPrefillModel) and chat.model.independent_prefill
+    if not overlap:
+        compile_kernels(calls)
     start = time.perf_counter()
-    with console.status("warming up prefill") as status:
-        chat.cached = []  # warm-up overwrites real cache rows
-        logits = chat.model.warm_prefill()
+    chat.cached = []  # warm-up overwrites real cache rows
+    with ExitStack() as startup:
+        prefill = chat.model.warm_prefill
+        if overlap:
+            # Keep precompile_calls on the main thread for signal handling.
+            # The first Ctrl-C waits for the worker before releasing its KV pages.
+            # A second can interrupt the join while the worker still writes to them.
+            stream = torch.cuda.current_stream(chat.pos.device)
+
+            def warm():
+                with torch.cuda.device(chat.pos.device), torch.cuda.stream(stream):
+                    return chat.model.warm_prefill()
+
+            worker = startup.enter_context(ThreadPoolExecutor(max_workers=1))
+            # Inherit the caller's KV allocation context as well as its CUDA stream.
+            prefill = worker.submit(copy_context().run, warm).result
+            compile_kernels(calls)
+        status = startup.enter_context(console.status("warming up prefill"))
+        logits = prefill()
         status.update("warming up decode")
         if logits is not None:
             # Warm the full-vocab seed (including greedy argmax) even with a shortlist.
@@ -693,7 +726,9 @@ def prepare(chat: Chat, sampling: Sampling):
                 sample(logits, sampling)
         chat.decoder(sampling)
         torch.cuda.synchronize(chat.pos.device)
-    console.print(f"[dim]warmed up prefill and decode in {time.perf_counter() - start:.1f} s[/]")
+    elapsed = time.perf_counter() - start
+    note = " (including kernel preparation)" if overlap else ""
+    console.print(f"[dim]warmed up prefill and decode in {elapsed:.1f} s{note}[/]")
 
 
 def run_turn(chat: Chat, prompt: str, max_new_tokens: int | None, sampling: Sampling):

@@ -3,6 +3,8 @@
 import os
 import warnings
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from threading import Event
 from types import SimpleNamespace
 
 import numpy as np
@@ -193,6 +195,53 @@ def test_invalid_sampling_fails_before_work(sampling, entry):
             chat.decoder(sampling)
         else:
             chat_module.prepare(chat, sampling)
+
+
+@needs_cuda
+@pytest.mark.parametrize("failure", [None, "prefill", "interrupt"])
+def test_independent_prefill_overlaps_compile_and_joins_before_capture(monkeypatch, failure):
+    model = FakeModel(stop_at=12)
+    chat = Chat(model)
+    chat.cached = [1]
+    stream = torch.cuda.Stream(device=chat.pos.device)
+    allocation = ContextVar("allocation")
+    allocation.set(object())
+    owner = allocation.get()
+    compiling, warming, finished = Event(), Event(), Event()
+
+    def compile_kernels(calls):
+        assert warming.wait(timeout=10)
+        compiling.set()
+        if failure == "interrupt":
+            raise KeyboardInterrupt
+
+    def warm():
+        warming.set()
+        assert compiling.wait(timeout=10)
+        assert torch.cuda.current_stream(chat.pos.device) == stream
+        assert allocation.get() is owner
+        if failure == "prefill":
+            raise RuntimeError("prefill failed")
+        logits = model.prefill([1, 2], 0)
+        finished.set()
+        return logits
+
+    monkeypatch.setattr(chat_module, "compile_kernels", compile_kernels)
+    model.independent_prefill = True
+    model.warm_prefill = warm
+    with torch.cuda.stream(stream):
+        if failure == "interrupt":
+            with pytest.raises(KeyboardInterrupt):
+                chat_module.prepare(chat, Sampling())
+            assert finished.is_set() and not chat.graphs
+        elif failure == "prefill":
+            with pytest.raises(RuntimeError, match="prefill failed"):
+                chat_module.prepare(chat, Sampling())
+            assert not chat.graphs
+        else:
+            chat_module.prepare(chat, Sampling())
+            assert model.prefills == [(0, 2)] and Sampling() in chat.graphs
+    assert not chat.cached
 
 
 def test_sampling_is_immutable_and_accepts_numpy_float64():

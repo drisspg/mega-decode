@@ -49,16 +49,7 @@ def test_only_full_width_specialized_heads():
     assert not heads.supported(16, 16, packed)
 
 
-@pytest.mark.parametrize("target", [False, True], ids=["draft", "target"])
-def test_greedy_keys_order_all_bf16_encodings(target):
-    config = ref.MuseGlimmerTextConfig() if target else None
-    raw = torch.arange(65536).short().view(torch.bfloat16)
-    scores = (
-        ref.softcap(raw, config.output_multiplier, config.final_logit_softcapping)
-        if target
-        else raw.float()
-    )
-    keys = head_sm100.greedy_keys(config, raw.device)
+def assert_key_order(keys: torch.Tensor, scores: torch.Tensor) -> None:
     # Sorting puts NaNs last. The high half must advance exactly at score
     # boundaries, including the first NaN but not between NaN payloads or ±0.
     scores, order = scores.sort()
@@ -66,6 +57,11 @@ def test_greedy_keys_order_all_bf16_encodings(target):
     changes = (scores[1:] != scores[:-1]) & ~scores[:-1].isnan()
     assert torch.equal((ordered[1:] >> 16) > (ordered[:-1] >> 16), changes)
     assert torch.equal(ordered[1:] == ordered[:-1], ~changes)
+
+
+def test_draft_keys_order_all_bf16_encodings():
+    raw = torch.arange(65536).short().view(torch.bfloat16)
+    assert_key_order(head_sm100.greedy_keys(None, raw.device), raw.float())
 
 
 @pytest.mark.parametrize("ctas, start", [(148, 6784), (152, 6528)])
@@ -190,17 +186,29 @@ def test_b200_heads_replay_bitwise():
 
 
 @pytest.mark.usefixtures("requires_cuda")
+@pytest.mark.parametrize(
+    "settings",
+    [{}, {"output_multiplier": 0.37, "final_logit_softcapping": 13.7}],
+    ids=["default", "custom"],
+)
 @torch.no_grad()
-def test_softcap_replay_all_bf16_encodings():
-    c = ref.MuseGlimmerTextConfig()
+def test_softcap_replay_all_bf16_encodings(settings):
+    c = ref.MuseGlimmerTextConfig(**settings)
     args = c.output_multiplier, c.final_logit_softcapping
     raw = torch.zeros(65536, device="cuda", dtype=torch.bfloat16)
     replay = capture(lambda: heads.softcap(raw, *args), reps=1, device=raw.device)
     raw.view(torch.int16).copy_(torch.arange(65536, device="cuda"))
     replay.graph.replay()
     actual = replay.output.view(torch.int32)
-    expected = ref.softcap(raw, *args).view(torch.int32)
-    assert torch.equal(actual, expected)
+    scores = ref.softcap(raw, *args)
+    assert torch.equal(actual, scores.view(torch.int32))
+    # Every entry must match the device score bits, with negative scores
+    # reversed, NaNs first, and ±0 tied.
+    bits = scores.bfloat16().view(torch.int16).int()
+    ordered = torch.where(bits < 0, -(bits & 0x7FFF), bits)
+    keys = head_sm100.greedy_keys(c, raw.device)
+    assert torch.equal(keys >> 16, ordered.masked_fill(scores.isnan(), 0x7FFF))
+    assert_key_order(keys, scores)
 
 
 def random_head(c: ref.MuseGlimmerTextConfig) -> modelopt.NVFP4:
