@@ -505,13 +505,10 @@ def draft_fast_path(config: DFlash2Config, cache: ref.Cache) -> bool:
         independent, _, _ = _geometry(config, cache, slots * config.block_size)
     except ValueError:
         return False
-    # One layer of the pinned assistants on a GB300, kernel / PyTorch us at a 63- and a
-    # 2112-token prefix. Fixed grids: solo 204/327 and 219/380 BF16, 142/304 and 154/357 W4;
-    # four slots 232/339 and 268/392 BF16, 176/494 and 217/521 W4. The same GPU forced onto
-    # the portable schedule still wins solo (285/327 and 303/381 BF16, 250/303 and 269/358
-    # W4) but loses with four slots (509/366 BF16, 594/522 W4). So one block takes a kernel
-    # everywhere, GB10 and smaller SM100 grids on that proxy alone, and batches only on the
-    # B200 grid's one to four slots.
+    # See docs/models/glimmer.md, "Drafter layer timings". On a GB300 the fixed grids
+    # beat PyTorch both solo and with four slots. In BF16 the portable schedule on the
+    # same GPU wins solo but loses with four slots. Use that as a proxy for GB10 and
+    # smaller SM100 grids: keep portable batches on the PyTorch path.
     return not independent or (slots <= 4 and hw.b200_class)
 
 

@@ -247,8 +247,8 @@ class NVFP4:
     def embedding(self, ids: torch.Tensor) -> torch.Tensor:
         if ids.device != self.weight.device:
             raise ValueError("NVFP4 embedding ids and weights must share a device")
-        # Unlike F.embedding, the CUDA kernel reads rows unchecked: the tokenizer's ids are
-        # checked against the vocabulary at startup (chat.check_vocabulary).
+        # CPU raises IndexError for out-of-range ids. CUDA reads rows unchecked;
+        # chat.check_vocabulary checks only the tokenizer's largest id at startup.
         if ids.dtype not in (torch.int32, torch.int64):
             raise ValueError(f"NVFP4 embedding ids must be int32 or int64, not {ids.dtype}")
         h = self.weight.shape[1] * 2
