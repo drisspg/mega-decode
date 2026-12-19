@@ -25,7 +25,7 @@ from huggingface_hub import constants
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 from mega_decode import runtime
-from mega_decode.glimmer import chat, dflash, modelopt, prefill, ref
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, ref
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
 from mega_decode.megakernel.device import current_device
@@ -47,15 +47,18 @@ class Arm:
     weights: ref.Weights
     cache: ref.Cache
     draft: dflash.DFlash
+    projections: prefill_gemm.Projections | None
 
     def feed(
         self, ids: list[int], start: int = 0, *, taps: list[torch.Tensor] | None = None
     ) -> torch.Tensor:
         commit = prefill.context(self.draft.weights, self.draft.cache)
 
-        def observe(features: torch.Tensor, positions: torch.Tensor) -> None:
+        def observe(
+            features: torch.Tensor, positions: torch.Tensor, *, kernels: ref.Kernels
+        ) -> None:
             taps.append(features)
-            commit(features, positions)
+            commit(features, positions, kernels=kernels)
 
         logits = prefill.prompt(
             self.weights,
@@ -65,6 +68,7 @@ class Arm:
             chunk_size=chat.CHUNK,
             taps=self.draft.taps,
             commit=commit if taps is None else observe,
+            projections=self.projections,
         )
         driver.sample(logits, driver.GREEDY)
         return logits
@@ -97,9 +101,10 @@ def load(capacity: int) -> tuple[dict[str, Arm], list[int]]:
         if ids is not None and ids != prompt:
             raise ValueError("target tokenizers disagree on the prompt")
         ids = prompt
-        arms[f"{precision}/bf16"] = Arm(model.weights, model.cache, model.drafter)
+        projections = model.target.projections
+        arms[f"{precision}/bf16"] = Arm(model.weights, model.cache, model.drafter, projections)
         cache = ref.Cache.empty(model.weights.config, capacity, device=model.device, kv="nvfp4")
-        arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter)
+        arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter, projections)
     return arms, ids
 
 
@@ -136,6 +141,11 @@ def phases(weights: ref.Weights) -> Iterator[None]:
 
             stack.enter_context(patch.object(module, name, wrapped))
 
+        mark(
+            prefill_gemm.Projections,
+            "linear",
+            lambda _, x, w: projections.get(id(w), "dflash_context"),
+        )
         mark(ref, "_forward", "rows_and_taps")
         mark(ref, "unpack_projection", "unpack")
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")

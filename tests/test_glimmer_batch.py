@@ -101,7 +101,7 @@ def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_mo
     slot = cache.slot(1)
     slot.k.fill_(torch.nan)
 
-    def commit(rows: torch.Tensor, positions: torch.Tensor) -> None:
+    def commit(rows: torch.Tensor, positions: torch.Tensor, kernels: ref.Kernels) -> None:
         committed.index_copy_(0, positions, rows)
 
     def feed(suffix: list[int], start: int) -> torch.Tensor:
@@ -125,6 +125,7 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
     # Use the real packed cache views and prefill without capturing a GPU graph.
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights = weights
+    batch.projections = None
     batch.prefill_chunk = chat.CHUNK
     batch.taps = config.target_layer_ids
     packed = ref.Cache.empty(weights.config, 1088, device="cpu", sequences=2, kv=kv)
@@ -179,6 +180,7 @@ def test_only_prefill_dispatches_target_and_draft_projections(
     solo.weights, solo.cache, solo.target, solo.drafter = weights, cache, oracle, draft
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights, batch.prefill_chunk, batch.taps = weights, chat.CHUNK, draft.taps
+    batch.projections = oracle.projections = None
     batch.slots = [ref.Cache.empty(weights.config, 32, device="cpu")]
     batch.drafter = BatchDFlash.__new__(BatchDFlash)
     batch.drafter.weights = draft.weights
@@ -686,7 +688,7 @@ def test_paired_dflash_replay(tmp_path, monkeypatch, checkpoint, quantized_draft
             start,
             chunk_size=chat.CHUNK,
             taps=source.taps,
-            commit=solo_drafts[i].commit,
+            commit=prefill.context(solo_drafts[i].weights, solo_drafts[i].cache),
         )
         torch.testing.assert_close(last, expected, rtol=0, atol=0)
         lengths[i] = start + len(ids)

@@ -190,7 +190,7 @@ class GlimmerChatModel:
     def __init__(self, checkpoint: Path, options: driver.ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
 
-        from . import ref
+        from . import prefill, ref
         from .layer import b200_block
         from .runner import GlimmerStep, Target
 
@@ -225,7 +225,11 @@ class GlimmerChatModel:
 
             self.drafter = DFlash(assistant, self.weights, self.max_len, options.verify_tokens)
             self.target = target = Target(
-                self.weights, self.cache, options.verify_tokens, self.drafter.taps
+                self.weights,
+                self.cache,
+                options.verify_tokens,
+                self.drafter.taps,
+                projections=prefill.bind(self.weights, self.drafter.weights),
             )
             self.backend = driver.SpecBackend(
                 target,
@@ -235,13 +239,17 @@ class GlimmerChatModel:
                 kernel_sources=(target.kernels, self.drafter.kernels),
             )
         else:
-            self.backend = self.target = Target(self.weights, self.cache)
+            self.backend = self.target = Target(
+                self.weights, self.cache, projections=prefill.bind(self.weights, None)
+            )
 
     @property
     def independent_prefill(self) -> bool:
-        # Warm-up uses only Torch and Triton. Overlap it with the full-width
-        # B200 decode compiles; GB10 shares its memory with the CPU workers.
-        return self.drafter is not None and self.target.fast_head
+        # A Warpdrive prefill must wait for its inventory to compile. GB10
+        # shares its memory with the CPU workers, so keep that serial too.
+        return (
+            self.drafter is not None and self.target.fast_head and self.target.projections is None
+        )
 
     @property
     def long_prefix(self) -> int | None:
@@ -268,6 +276,7 @@ class GlimmerChatModel:
             chunk_size=self.prefill_chunk,
             taps=self.target.taps,
             commit=prefill.context(draft.weights, draft.cache) if draft is not None else None,
+            projections=self.target.projections,
         )
 
     def warm_prefill(self) -> torch.Tensor:

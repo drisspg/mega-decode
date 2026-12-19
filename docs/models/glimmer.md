@@ -33,7 +33,7 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 serve --max-len 26
 - **Context:** The cache defaults to 131,072 tokens. Set `--max-len` after the command for up to 1,048,576 tokens (the pinned checkpoints' `max_position_embeddings`), subject to available GPU memory.
 - **Verification width:** The default is `16`; use `--verify-tokens` to pick `2` to `16`. A smaller width reduces target work, though [DFlash-2](../../src/mega_decode/glimmer/dflash.py) still processes all 16 positions. Both assistants use grouped dynamic convolutions and a low-rank candidate selector that scores each candidate in the context of its predecessor. They share the target's token embeddings and vocabulary head.
 - **KV cache:** `--kv-cache` (before the command) is `auto` (default), `bf16` or `nvfp4`. `auto` is `bf16` for now; `nvfp4` needs the NVFP4 checkpoint and stores its full-attention layers in [NVFP4](#nvfp4-kv-cache). A local checkpoint with any FP8 text projection, or no quantized text projections, cannot use `--kv-cache nvfp4` ("nvfp4 needs NVFP4 weights, and this checkpoint's text projections are fp8", or `bf16`). The pinned checkpoint's mixture of W4A16 and W4A4 is supported.
-- **Warm-up:** Startup compiles every kernel the backend lists and runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. At width 16 on B200-class GPUs, the independent PyTorch/Triton prefill runs during Warpdrive compilation; both finish before decode graph capture. The logged warm-up time then includes kernel preparation, so do not add the two times. Ctrl-C interrupts compilation but waits for any running prefill warm-up before releasing its KV pages. This can take the remainder of a full cold prefill (about 36 seconds on a GB300). A second Ctrl-C interrupts the join and can release KV pages while the worker is still writing to them. No request compiles a Triton kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below. With dynamic [`--paged-kv`](../usage.md#streaming-http-server), prefill warm-up backs the startup chat's first `min(--max-len, 2064)` positions (2,048 + 15 + 1) before writing them. Batch slots are allocated afterwards and grow on demand.
+- **Warm-up:** Startup compiles every kernel the backend lists and runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. At width 16 on B200-class GPUs, a PyTorch/Triton-only prefill can run during Warpdrive compilation; a prefill using Warpdrive waits for its kernels to compile. Both finish before decode graph capture. The logged warm-up time then includes kernel preparation, so do not add the two times. Ctrl-C interrupts compilation but waits for any running prefill warm-up before releasing its KV pages. This can take the remainder of a full cold prefill (about 36 seconds on a GB300). A second Ctrl-C interrupts the join and can release KV pages while the worker is still writing to them. No request compiles a Triton kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below. With dynamic [`--paged-kv`](../usage.md#streaming-http-server), prefill warm-up backs the startup chat's first `min(--max-len, 2064)` positions (2,048 + 15 + 1) before writing them. Batch slots are allocated afterwards and grow on demand.
 
 ## What a Speculative Step Launches
 
@@ -178,7 +178,7 @@ This is the project's own contract, not a copy of one ModelOpt build, whose kern
 
 ## Hardware Coverage
 
-Glimmer 1.5 support was developed and run on GB300 (SM103, compiled for `sm_103a`). Those GPUs report 152 SMs, so every B200-class path above ran on real hardware there: the packed and mixed targets with and without split keys, the 136-CTA grids, the one- to four-slot batched targets and NVFP4 vocabulary head, the fused heads and selector, the fixed-grid drafter layers, the commit kernels and the NVFP4 KV cache. The row-major layer kernel ran there too, for other widths and for batches, with its SM100 settings (six ring stages, split KV). The portable drafter kernel ran on GB300 only where a test or benchmark forced it.
+Glimmer 1.5 support was developed and run on GB300 (SM103, compiled for `sm_103a`). Those GPUs report 152 SMs, so every B200-class path above ran on real hardware there: the packed and mixed targets with and without split keys, the 136-CTA grids, the one- to four-slot batched targets and NVFP4 vocabulary head, the fused heads and selector, the fixed-grid drafter layers, the commit kernels, the NVFP4 prefill GEMM and the NVFP4 KV cache. The row-major layer kernel ran there too, for other widths and for batches, with its SM100 settings (six ring stages, split KV). The portable drafter kernel ran on GB300 only where a test or benchmark forced it.
 
 Not run on real hardware:
 
@@ -198,7 +198,7 @@ It also prints a "useful BF16 TB/s" figure: matrix bytes — including repeated 
 Every number below is from a GB300 (SM103, compiled for `sm_103a`, 152 SMs). The harnesses are not in the repository, so each caption gives the method. What does not exist:
 
 - **Other hardware:** no B200, GB200 or GB10 has run this code ([hardware coverage](#hardware-coverage)).
-- **Optimised prefill:** prompts go through the chunked PyTorch path, and NVFP4 prefill takes about twice as long as BF16 ([prefill timings](#prefill-timings)).
+- **Graphing whole prefill chunks:** the projection kernels can replay with a device row count, but the surrounding PyTorch loop still runs eagerly.
 - **Tokens per second:** every server run of the final code was either a short `tools.verify real` conversation or shared its GPU with other jobs, so no rate is quoted.
 
 ### Whole step
@@ -288,7 +288,9 @@ GB300, synthetic inputs at the checkpoint's shapes, CUDA-graph replay medians in
 
 ### Prefill replay and benchmark
 
-Solo chat and batch slots select target and DFlash context projections together in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py) (`KERNELS`); [`ref.py`](../../src/mega_decode/glimmer/ref.py) stays the oracle.
+Solo chat and batch slots bind target and DFlash context projections together in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py); [`ref.py`](../../src/mega_decode/glimmer/ref.py) stays the oracle. On SM100 and SM103, [Warpdrive GEMM](../../src/mega_decode/glimmer/prefill_gemm.py) streams the Meta NVFP4 checkpoint's packed codes and block scales into BF16 tensor memory. The MLP quantizes the live activations before the GEMM. The dot product accumulates in FP32 in ascending K16 order, applies the tensor scales, then rounds to BF16.
+
+The grid covers 2,048 rows for both solo and batched prefill, even when a slot feeds fewer tokens. A device count stops empty tiles, clips activation loads and narrows the last MMA to a multiple of eight rows; stores never reach padding. The eager loop still selects the original small tile for chunks of at most 16 rows to preserve its rounding. GB10 keeps its original path. A mixed checkpoint uses the original path for each unsupported projection, including FP8.
 
 Run from the repo root on one reserved 152-SM GB300, with the pinned targets and assistants in the Hugging Face cache:
 
@@ -317,7 +319,7 @@ GB300, real pinned checkpoints and assistants, BF16 KV cache, 131,072-token cach
 | 32,768 | 4,981 | 6,578 | 2,323 | 14,105 |
 | 131,072 | 23,578 | 5,559 | 12,927 | 10,139 |
 
-NVFP4 prefill is slower than BF16 because its PyTorch-path projections expand the 4-bit weights to BF16 inside every K loop: the MLP projections took 183 ms of the 291 ms at 2,048 tokens.
+In that version, NVFP4 prefill expanded the 4-bit weights to BF16 inside every Triton K loop: the MLP projections took 183 ms of the 291 ms at 2,048 tokens.
 
 ### Warm-up timings
 

@@ -7,6 +7,7 @@ runs: the compilers get CuTe fake tensors or bound Triton signatures.
 
 from collections.abc import Iterator
 from dataclasses import fields, is_dataclass, replace
+from importlib.util import find_spec
 from inspect import signature
 from itertools import product
 from pathlib import Path
@@ -296,6 +297,9 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                             embed, norm, c.rms_norm_eps, draft=draft
                         ).kernels()
                 calls = runner.Target(weights, cache).kernels()
+                # Older --revision trees use Triton for every NVFP4 projection.
+                if find_spec("mega_decode.glimmer.prefill_gemm") is not None:
+                    yield from glimmer_prefill(weights)
                 yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)
                 if not layer.b200_block(c, glimmer_chat.BLOCK, META):
@@ -353,6 +357,22 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                                 yield fn, mixed, gpu_arch
                         else:
                             yield fn, op.with_settings(packing=factors, kv=kv), gpu_arch
+
+
+def glimmer_prefill(weights) -> Iterator[tuple]:
+    from mega_decode.glimmer import prefill
+    from tests.test_glimmer_layer import _nvfp4_matrix
+
+    matrices = {
+        field: _nvfp4_matrix(
+            n, k, device=META, input_scale=0.01 if field.endswith("_proj") else None
+        )
+        for field, n, k in glimmer_ref._projections(weights.config).values()
+    }
+    target = replace(weights, layers=(replace(weights.layers[0], **matrices),))
+    projections = prefill.bind(target, glimmer_assistant(quantized=True))
+    if projections is not None:
+        yield from projections.kernels()
 
 
 def glimmer_drafts(assistant) -> Iterator[tuple]:

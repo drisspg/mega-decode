@@ -59,6 +59,7 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
 
     class Drafter:
         taps = (0, 2)
+        weights = None
 
         def __init__(self, checkpoint, weights, max_len, tokens):
             self.num_drafts = tokens - 1
@@ -67,8 +68,9 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
         def kernels(self):
             return [("shared-head",), ("draft",)]
 
-    def target(weights, cache, tokens=1, taps=()):
+    def target(weights, cache, tokens=1, taps=(), *, projections=None):
         return SimpleNamespace(
+            projections=projections,
             cache=cache,
             tokens=tokens,
             taps=taps,
@@ -339,7 +341,9 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
         placed["weights"] = device
         assert checkpoint.precision == precision
         assert pack_if(MuseGlimmerTextConfig())  # the 30B target's shape
-        return SimpleNamespace(config=None, embed=SimpleNamespace(device=device))
+        return SimpleNamespace(
+            config=checkpoint.config, embed=SimpleNamespace(device=device), layers=()
+        )
 
     def empty(config, max_len, *, device, kv):
         assert kv == "bf16"
@@ -359,13 +363,20 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(ref.Cache, "empty", empty)
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(
-        dflash, "DFlash", lambda *_: SimpleNamespace(taps=(0,), num_drafts=15, kernels=list)
+        dflash,
+        "DFlash",
+        lambda *_: SimpleNamespace(taps=(0,), num_drafts=15, weights=None, kernels=list),
     )
     monkeypatch.setattr(
         runner,
         "Target",
-        lambda weights, cache, *_: SimpleNamespace(
-            cache=cache, tokens=16, fast_head=False, vocab=None, kernels=list
+        lambda weights, cache, *_, projections: SimpleNamespace(
+            cache=cache,
+            tokens=16,
+            fast_head=False,
+            vocab=None,
+            kernels=list,
+            projections=projections,
         ),
     )
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)

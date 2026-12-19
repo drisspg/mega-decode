@@ -20,7 +20,16 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_leaves
 
-from mega_decode.glimmer import commit_kv, dflash, head_sm100, heads, modelopt, packing
+from mega_decode.glimmer import (
+    commit_kv,
+    dflash,
+    head_sm100,
+    heads,
+    modelopt,
+    packing,
+    prefill,
+    prefill_gemm,
+)
 from mega_decode.glimmer import layer as glimmer_layer
 from mega_decode.glimmer import mlp as glimmer_mlp
 from mega_decode.glimmer import ref as glimmer_ref
@@ -390,6 +399,69 @@ def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
     assert head.ctas == sms and set(gpus_apart) == {GPU0}
     assert misplaced(head) == {}
     assert logits.device == partials.device == GPU0
+
+
+@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler):
+    with torch.device(GPU0):
+        weight = modelopt.NVFP4(
+            torch.empty(256, 256, dtype=torch.uint8),
+            torch.empty(256, 32, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+            torch.ones(()),
+        )
+        x = torch.empty(17, 512, dtype=torch.bfloat16)
+        live = torch.zeros(1, dtype=torch.int32)
+    with on_gpu1():
+        projections = prefill_gemm.Projections([weight], live)
+        assert compiler(projections.kernels()) == [
+            ("Gemm", "sm_100a"),
+            ("Activations", "sm_100a"),
+        ]
+        assert projections.linear(x, weight).device == GPU0
+    assert set(gpus_apart) == {GPU0}
+    assert misplaced(projections) == {}
+
+
+@pytest.mark.usefixtures("fake_tensors", "launches", "gpus_apart")
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+@pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
+def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypatch):
+    config, layers, _ = glimmer_target_layer(packed=False)
+    with torch.device(GPU0):
+
+        def nvfp4(rows):
+            return modelopt.NVFP4(
+                torch.empty(rows, 3328, dtype=torch.uint8),
+                torch.empty(rows, 416, dtype=torch.float8_e4m3fn),
+                torch.ones(()),
+            )
+
+        q, short = nvfp4(4096), nvfp4(64)
+        fp8 = modelopt.FP8(
+            torch.empty(256, 6656, dtype=torch.float8_e4m3fn), torch.ones(()), torch.ones(())
+        )
+        x = torch.empty(17, 6656, dtype=torch.bfloat16)
+        draft = SimpleNamespace(fc=torch.empty(6656, 33280, dtype=torch.bfloat16), layers=())
+    layer = dataclasses.replace(layers[0], k=fp8, v=short)
+    weights = glimmer_ref.Weights(config, x, x, (layer,), x[0])
+    assert prefill.bind(weights, draft) is None
+    mixed = dataclasses.replace(weights, layers=(dataclasses.replace(layer, q=q),))
+    with on_gpu1():
+        projections = prefill.bind(mixed, draft)
+        if primary == (12, 1):
+            assert projections is None
+            return
+        assert projections is not None
+        assert compiler(projections.kernels()) == [("Gemm", "sm_103a")]
+        fallback = MagicMock(return_value=x)
+        monkeypatch.setattr(glimmer_ref, "linear", fallback)
+        assert projections.linear(x, q).shape == (17, 4096)
+        fallback.assert_not_called()
+        for weight in (short, fp8, draft.fc):
+            assert projections.linear(x, weight) is x
+            fallback.assert_called_with(x, weight)
 
 
 def glimmer_target_layer(packed: bool = True):
