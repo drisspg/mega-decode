@@ -169,11 +169,12 @@ def test_bind_7_matrix_draft_and_w4a4_groups():
         layer_quant.bind(tuple(bad_target_attn), target_shapes, device)
 
 
-def _before_down(config, layers, x, pos):
+def _before_down(config, layers, x, pos, sequences=None):
     """Run the same stack with W4A16 Down last, leaving its exact BF16 input in scratch."""
     *prefix, last = layers
     block = replace(last, down_proj=replace(last.down_proj, input_scale=None))
-    cache = ref.Cache.empty(config, len(x), device=x.device)
+    steps = len(x) // (sequences or 1)
+    cache = ref.Cache.empty(config, steps, device=x.device, sequences=sequences)
     stack = layer.Layers(config, (*prefix, block), cache, len(x))
     stack(x.clone(), pos)
     return stack.scratch[-2 if stack.op.draft else -1]
@@ -344,9 +345,16 @@ def test_quantized_7_matrix_draft_layer(requires_sm100_or_sm121, seed_cpu, w4a4_
 
 # Glimmer 1.5's input scales: neither reciprocal, the NVFP4 global scale, is a power of two.
 @pytest.mark.parametrize("input_scale", [0.0455729179084301, 0.1949404776096344])
-@pytest.mark.parametrize("intermediate", [1536, 256])
+@pytest.mark.parametrize(
+    "intermediate,sequences,steps",
+    # 7 x 7 and 4 x 16 rows: unclamped rows in all but the last MMA group and, on SM100, the
+    # loader's register donation; 49 rows also end in a partial group.
+    [(1536, None, 16), (256, None, 16), (1536, 7, 7), (1536, 4, 16)],
+)
 @torch.no_grad()
-def test_w4a4_portable_exact_quantization(mixed_weights, input_scale, intermediate):
+def test_w4a4_portable_exact_quantization(
+    mixed_weights, input_scale, intermediate, sequences, steps
+):
     """Portable W4A4 activations match quantize_nvfp4_activations bit for bit, including zero,
     underflowing, subnormal and saturated block scales."""
     torch.manual_seed(17)
@@ -377,11 +385,16 @@ def test_w4a4_portable_exact_quantization(mixed_weights, input_scale, intermedia
         torch.tensor(input_scale, device="cuda"),
     )
     test_block = replace(block, gate_proj=gate, up_proj=up, down_proj=down)
-    stack = layer.Layers(config, (test_block,), ref.Cache.empty(config, 16, device="cuda"), 16)
+    tokens = steps * (sequences or 1)
+    cache = ref.Cache.empty(config, steps, device="cuda", sequences=sequences)
+    stack = layer.Layers(config, (test_block,), cache, tokens)
     assert stack.mixed_ops[0].factors == (1, 1, 1, 1, 1, 5, 5, 5)
-    x = torch.randn(16, h, device="cuda", dtype=torch.bfloat16)
-    pos = torch.zeros(1, device="cuda", dtype=torch.long)
-    act = _before_down(config, (test_block,), x, pos)
+    x = torch.randn(tokens, h, device="cuda", dtype=torch.bfloat16)
+    # Independent slots take int32 positions, as the batch passes them.
+    pos = torch.zeros(
+        sequences or 1, device="cuda", dtype=torch.int32 if sequences else torch.long
+    )
+    act = _before_down(config, (test_block,), x, pos, sequences)
     stack(x, pos)
 
     # Down quantizes the SwiGLU scratch with the same code as Gate and Up.
