@@ -36,6 +36,7 @@ from attn_gym.warpdrive import (
     WarpSpecialized,
     role,
 )
+from attn_gym.warpdrive.tmem import TMEM_COLS
 from cutlass import BFloat16, Float32, Int64, Uint8, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
@@ -83,8 +84,6 @@ from mega_decode.megakernel.ring import tma_atom
 PACKED = (QUERY, KEY, VALUE, OUTPUT, GATE, UP, DOWN)  # The layer ABI's seven matrices.
 DIRECT = (CONV_ATTENTION, CONV_MLP)
 assert all(SHAPES[i][1] % (4 * K) == 0 for i in PACKED)
-DECODED_COLUMNS = 2 * K
-TMEM_COLUMNS = 512
 # The CTAs without a third gate/up pair publish Down's K prefix on a counter
 # of their own, past draft_sm100's edges, as in the target.
 PREFIX = OUTPUT_READY + 1
@@ -157,13 +156,17 @@ class W4DraftKernel(TmemDraft, WarpSpecialized):
             commit_fence="tmem_store",
             wait="spin",
         )
+
+        def tmem_plan(slots: int) -> TmemPlan:
+            plan = TmemPlan()
+            for name in self.acc_names:
+                plan.region(name, n, slots)
+            return plan.region("Decoded", K, self.decoded.n)
+
         # A second tile's accumulators fit beside the decoded weights up to two blocks.
-        fits = len(self.acc_names) * n * 2 + DECODED_COLUMNS <= TMEM_COLUMNS
+        fits = tmem_plan(2).used_cols <= TMEM_COLS
         self.acc = Ring(2 if fits else 1, Umma, Warps, release_fence="tmem_load")
-        self.tmem_plan = TmemPlan()
-        for name in self.acc_names:
-            self.tmem_plan.region(name, n, self.acc.n)
-        self.tmem_plan.region("Decoded", K, self.decoded.n)
+        self.tmem_plan = tmem_plan(self.acc.n)
         self.sync = NamedBarrier(threads=COMPUTE_WARPS * 32)
         # The compute warps hand each published activation to its loader warp.
         self.ready = NamedBarrier(threads=(COMPUTE_WARPS + 1) * 32)
