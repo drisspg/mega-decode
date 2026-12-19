@@ -485,13 +485,33 @@ def _write(store: KVStore, rows: slice | torch.Tensor, new: KVStore) -> None:
 
 
 @dataclass(frozen=True)
-class _Block:
-    """Device indices and FlashAttention offsets shared by all layers of a replay."""
+class Chunk:
+    """Device positions and cumulative lengths shared by every layer of a replay.
+
+    The verifier clips the sliding prefix. Prefill uses the same key origin
+    for both windows, and masks inactive rows with the query length.
+    """
 
     positions: torch.Tensor
     cu_q: torch.Tensor
     full: torch.Tensor
     sliding: torch.Tensor
+
+
+def kv(
+    cache: Cache, layer: int, start: int | Chunk, k: Tensor, v: Tensor
+) -> tuple[Tensor, Tensor]:
+    """Append the projected rows and attend to the values actually stored."""
+    fmt, keys, values = cache.layer(layer)
+    end = cache.max_len if isinstance(start, Chunk) else start + len(k)
+    rows = start.positions if isinstance(start, Chunk) else slice(start, end)
+    if fmt == NVFP4:
+        k, v = quantize_nvfp4_kv(k), quantize_nvfp4_kv(v)
+    _write(keys, rows, k)
+    _write(values, rows, v)
+    if fmt == NVFP4:
+        return cache.dequantized(keys, values, end)
+    return keys, values
 
 
 def linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
@@ -527,6 +547,42 @@ def attention_gate(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
 
 
 Attention = Callable[[Tensor, Tensor, Tensor, int], Tensor]
+Tap = tuple[Callable[[int, Tensor], None], Callable[[Tensor], Tensor]]
+DraftAppend = Callable[[int, Tensor, Tensor, Tensor], None]
+
+
+def tap(layers: tuple[int, ...]) -> Tap:
+    hidden = {}
+
+    def save(layer: int, x: Tensor) -> None:
+        hidden[layer] = x
+
+    def stack(x: Tensor) -> Tensor:
+        if not layers:
+            return x.new_empty((len(x), 0, x.shape[-1]))
+        return torch.stack([hidden[i] for i in layers], dim=1)
+
+    return save, stack
+
+
+def context_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
+    """Assistant RMSNorm rounds normalized activations before applying the weight."""
+    y = x.float()
+    y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + eps)
+    return weight * y.to(x.dtype)
+
+
+def draft_kv(cache: Cache, positions: Tensor | Chunk, inv: Tensor, eps: float) -> DraftAppend:
+    if isinstance(positions, Chunk):
+        positions = positions.positions
+    cos, sin = _angles(positions.float(), inv)
+
+    def append(layer: int, k: Tensor, v: Tensor, weight: Tensor) -> None:
+        k = context_norm(k, weight, eps)
+        cache.k[layer].index_copy_(0, positions, rotate(k, cos, sin))
+        cache.v[layer].index_copy_(0, positions, v)
+
+    return append
 
 
 @dataclass(frozen=True)
@@ -537,6 +593,13 @@ class Kernels:
     angles for this chunk or the verifier's device positions.
     """
 
+    embed: Callable[[Tensor, Tensor | modelopt.NVFP4], Tensor] = modelopt.embedding
+    rms_norm: Callable[[Tensor, float], Tensor] = rms_norm
+    kv: Callable[[Cache, int, int | Chunk, Tensor, Tensor], tuple[Tensor, Tensor]] = kv
+    tap: Callable[[tuple[int, ...]], Tap] = tap
+    logits: Callable[[Weights, Tensor], Tensor] = lambda weights, x: logits(weights, x[-1:])
+    context_norm: Callable[[Tensor, Tensor, float], Tensor] = context_norm
+    draft_kv: Callable[[Cache, Tensor | Chunk, Tensor, float], DraftAppend] = draft_kv
     linear: Callable[[Tensor, modelopt.Projection], Tensor] = linear
     attention: Attention | None = None
     centered_norm: Callable[[Tensor, Tensor, float], Tensor] = centered_norm
@@ -558,7 +621,7 @@ def attention(
     config: MuseGlimmerTextConfig,
     layer_idx: int,
     cache: Cache,
-    start: int | _Block,
+    start: int | Chunk,
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -585,33 +648,21 @@ def attention(
                 assert isinstance(start, int)  # Replay supplies the angles for the entire block.
                 rotary = _rotary(config, start, start + rows, q.device)
             q, k = rotate(q, *rotary), rotate(k, *rotary)
-    v = v.view_as(k)
-    fmt, keys, values = cache.layer(layer_idx)
-    if fmt == NVFP4:
-        k, v = quantize_nvfp4_kv(k), quantize_nvfp4_kv(v)
+    keys, values = kernels.kv(cache, layer_idx, start, k, v.view_as(k))
 
     # Flash's left extent excludes the query itself.
     local = config.layer_types[layer_idx] == "sliding_attention"
     left = config.sliding_window - 1 if local else -1
-    if isinstance(start, _Block):
-        _write(keys, start.positions, k)
-        _write(values, start.positions, v)
-        if fmt == NVFP4:
-            # The live length is on the device: dequantize the full capacity.
-            keys, values = cache.dequantized(keys, values, cache.max_len)
+    if kernels.attention is not None and q.is_cuda and not eager:
+        # The chunk kernel owns the live lengths and takes full-capacity K/V.
+        out = kernels.attention(q, keys, values, left)
+        return kernels.attention_gate(out.flatten(1), gate)
+    if isinstance(start, Chunk):
         cu_q = start.cu_q
         cu_k = start.sliding if local else start.full
         n = min(cache.max_len, left + rows) if local else cache.max_len
     else:
         end = start + rows
-        _write(keys, slice(start, end), k)
-        _write(values, slice(start, end), v)
-        if fmt == NVFP4:
-            keys, values = cache.dequantized(keys, values, end)
-        if kernels.attention is not None and q.is_cuda and not eager:
-            # The chunk kernel owns the live lengths and takes full-capacity K/V.
-            out = kernels.attention(q, keys, values, left)
-            return kernels.attention_gate(out.flatten(1), gate)
         # The reference clips the prefix at the first row's oldest key.
         first = max(0, start - left) if local else 0
         keys, values = keys[first:end], values[first:end]
@@ -643,13 +694,11 @@ def forward_tokens(
     [rows, taps, hidden] residuals *after* the requested zero-based layers. The caller
     chunks long prompts. Use ``eager`` for short comparisons with Transformers.
     """
-    config = weights.config
     end = start + ids.numel()
     if ids.ndim != 1 or not 0 <= start < end <= cache.max_len:
         raise ValueError(f"expected a nonempty token vector within cache length {cache.max_len}")
-    rotary = _rotary(config, start, end, ids.device) if kernels.qk is None else None
     return _forward(
-        weights, cache, ids, start, rotary, taps, last_only=last_only, eager=eager, kernels=kernels
+        weights, cache, ids, start, None, taps, last_only=last_only, eager=eager, kernels=kernels
     )
 
 
@@ -679,7 +728,7 @@ class ReferenceTarget:
         full = torch.cat((self.cu_q[:1], end))
         left = (self.weights.config.sliding_window or 1) - 1
         sliding = torch.cat(((positions[:1] - left).clamp_min(0).int(), end))
-        block = _Block(positions, self.cu_q, full, sliding)
+        block = Chunk(positions, self.cu_q, full, sliding)
         rotary = _angles(positions.float(), self.inv)
         return _forward(self.weights, self.cache, ids, block, rotary, self.taps)
 
@@ -688,7 +737,7 @@ def _forward(
     weights: Weights,
     cache: Cache,
     ids: torch.Tensor,
-    start: int | _Block,
+    start: int | Chunk,
     rotary: tuple[torch.Tensor, torch.Tensor] | None,
     taps: tuple[int, ...],
     *,
@@ -698,8 +747,11 @@ def _forward(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     linear = kernels.linear
     config = weights.config
-    x = rms_norm(modelopt.embedding(ids, weights.embed), config.rms_norm_eps)
-    hidden = {}
+    if rotary is None and kernels.qk is None:
+        assert isinstance(start, int)  # The verifier supplies angles, bound Q/K owns its table.
+        rotary = _rotary(config, start, start + len(ids), ids.device)
+    x = kernels.rms_norm(kernels.embed(ids, weights.embed), config.rms_norm_eps)
+    save, features = kernels.tap(taps)
     if weights.layers:
         y = kernels.centered_norm(x, weights.layers[0].input_norm, config.rms_norm_eps)
     for i, layer in enumerate(weights.layers):
@@ -744,11 +796,7 @@ def _forward(
         else:
             x = kernels.post_norm(x, y, layer.post_ffn_norm, config.post_norm_eps)
         if i in taps:
-            hidden[i] = x
+            save(i, x)
 
-    features = (
-        torch.stack([hidden[i] for i in taps], dim=1)
-        if taps
-        else x.new_empty((len(ids), 0, config.hidden_size))
-    )
-    return logits(weights, x[-1:] if last_only else x), features
+    project = kernels.logits if last_only else logits
+    return project(weights, x), features(x)

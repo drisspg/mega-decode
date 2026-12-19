@@ -34,11 +34,7 @@ if TYPE_CHECKING:
     from .head_sm100 import VocabHead
 
 
-def _rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """Qwen3 / assistant uncentered RMSNorm (rounds normalized activations before weight)."""
-    y = x.float()
-    y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + eps)
-    return weight * y.to(x.dtype)
+_rms_norm = ref.context_norm
 
 
 _linear = ref.linear  # BF16 or ModelOpt, on any device
@@ -660,41 +656,27 @@ def bidirectional_sliding_attn(
     return torch.stack(outputs, dim=0)
 
 
-def _write_kv(
-    weights: DFlash2Weights,
-    cache: ref.Cache,
-    i: int,
-    x: torch.Tensor,
-    positions: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    kernels: ref.Kernels,
-) -> None:
-    layer = weights.layers[i]
-    config = weights.config
-    shape = (len(x), config.num_key_value_heads, config.head_dim)
-    k = _rms_norm(kernels.linear(x, layer.k_proj).view(shape), layer.k_norm, config.rms_norm_eps)
-    cache.k[i].index_copy_(0, positions, ref.rotate(k, cos, sin))
-    cache.v[i].index_copy_(0, positions, kernels.linear(x, layer.v_proj).view(shape))
-
-
 @torch.no_grad()
 def prefill_context(
     weights: DFlash2Weights,
     cache: ref.Cache,
     features: torch.Tensor,
-    positions: torch.Tensor,
+    positions: torch.Tensor | ref.Chunk,
     *,
     kernels: ref.Kernels = ref.REFERENCE,
 ) -> None:
     """Commit a variable-length prompt chunk to one sequence's cache."""
     config = weights.config
-    context = _rms_norm(
-        kernels.linear(features.flatten(1), weights.fc), weights.hidden_norm, config.rms_norm_eps
+    eps = config.rms_norm_eps
+    context = kernels.context_norm(
+        kernels.linear(features.flatten(1), weights.fc), weights.hidden_norm, eps
     )
-    cos, sin = _rotary_angles(positions, weights.inv_freq)
-    for i in range(len(weights.layers)):
-        _write_kv(weights, cache, i, context, positions, cos, sin, kernels)
+    append = kernels.draft_kv(cache, positions, weights.inv_freq, eps)
+    shape = (-1, config.num_key_value_heads, config.head_dim)
+    for i, layer in enumerate(weights.layers):
+        k = kernels.linear(context, layer.k_proj).view(shape)
+        v = kernels.linear(context, layer.v_proj).view(shape)
+        append(i, k, v, layer.k_norm)
 
 
 @torch.no_grad()

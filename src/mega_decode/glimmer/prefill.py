@@ -28,7 +28,12 @@ Varlen = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
 
 class Commit(Protocol):
     def __call__(
-        self, features: torch.Tensor, positions: torch.Tensor, /, *, kernels: ref.Kernels
+        self,
+        features: torch.Tensor,
+        positions: torch.Tensor | ref.Chunk,
+        /,
+        *,
+        kernels: ref.Kernels,
     ) -> None: ...
 
 
@@ -293,6 +298,29 @@ def context(weights: dflash.DFlash2Weights, cache: ref.Cache) -> Commit:
     return partial(dflash.prefill_context, weights, cache)
 
 
+def chunk(
+    weights: ref.Weights,
+    cache: ref.Cache,
+    ids: torch.Tensor,
+    start: int | ref.Chunk,
+    taps: tuple[int, ...],
+    commit: Commit | None,
+    kernels: ref.Kernels,
+) -> torch.Tensor:
+    """One target forward and, for speculative decoding, one context commit."""
+    logits, features = ref._forward(
+        weights, cache, ids, start, None, taps, last_only=True, kernels=kernels
+    )
+    if commit is not None:
+        positions = (
+            start
+            if isinstance(start, ref.Chunk)
+            else torch.arange(start, start + len(ids), device=ids.device)
+        )
+        commit(features, positions, kernels=kernels)
+    return logits[0]
+
+
 @torch.no_grad()
 def prompt(
     weights: ref.Weights,
@@ -311,13 +339,8 @@ def prompt(
     if binding is not None and chunk_size > CAPACITY:
         raise ValueError(f"Glimmer prefill capacity is {CAPACITY} rows")
     tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
-    for chunk in tokens.split(chunk_size):
-        kernels = binding.begin(start, len(chunk)) if binding is not None else KERNELS
-        logits, features = ref.forward_tokens(
-            weights, cache, chunk, start, taps=taps, last_only=True, kernels=kernels
-        )
-        end = start + len(chunk)
-        if commit is not None:
-            commit(features, torch.arange(start, end, device=tokens.device), kernels=kernels)
-        start = end
-    return logits[0]
+    for part in tokens.split(chunk_size):
+        kernels = binding.begin(start, len(part)) if binding is not None else KERNELS
+        logits = chunk(weights, cache, part, start, taps, commit, kernels)
+        start += len(part)
+    return logits
