@@ -299,7 +299,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 calls = runner.Target(weights, cache).kernels()
                 # Older --revision trees use Triton for every NVFP4 projection.
                 if find_spec("mega_decode.glimmer.prefill_gemm") is not None:
-                    yield from glimmer_prefill(weights)
+                    yield from glimmer_prefill(weights, arch)
                 yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)
                 if not layer.b200_block(c, glimmer_chat.BLOCK, META):
@@ -359,9 +359,15 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                             yield fn, op.with_settings(packing=factors, kv=kv), gpu_arch
 
 
-def glimmer_prefill(weights) -> Iterator[tuple]:
+def glimmer_prefill(weights, arch: str) -> Iterator[tuple]:
     from mega_decode.glimmer import prefill, prefill_gemm
     from tests.test_glimmer_layer import _nvfp4_matrix
+
+    # Probe rows independently of the runtime hardware and shape checks.
+    if find_spec("mega_decode.glimmer.prefill_rows") is not None:
+        from mega_decode.glimmer import prefill_rows
+
+        yield from prefill_rows.kernels(arch)
 
     matrices = {
         field: _nvfp4_matrix(
@@ -376,9 +382,12 @@ def glimmer_prefill(weights) -> Iterator[tuple]:
         prefill_gemm, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
     ):
         binding = prefill.bind(target, glimmer_assistant(quantized=True))
-    if binding is not None:
-        yield from binding.kernels()
-        projections = binding.projections
+    if encoder := getattr(binding, "encoder", None):
+        yield prefill_gemm.compile_activations, encoder, arch
+    # Older revisions returned the projections directly.
+    projections = getattr(binding, "projections", binding)
+    if projections is not None:
+        yield from projections.kernels()
         if getattr(projections, "native_scales", None):
             # Signed scales still require BF16 products at these sizes.
             with patch.object(prefill_gemm, "_native_scales", return_value={}):

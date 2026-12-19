@@ -327,7 +327,7 @@ Four binaries make 261 row launches per 52-layer chunk: two single centered norm
 
 For those fixture chunks, evaluating each operation on the same inputs against FP64, mean absolute error on the 398 changed norm elements went from 0.001442046 to 0.001442057. On the 97 changed post-add elements it went from 0.003448 to 0.003178. The reference here evaluates the norm and residual sum in FP64 without the intermediate BF16 round.
 
-Against `4a20733` the [fixture](../../examples/glimmer_prefill_gb300.json) changed **96 of 416 hashes**: all hashes for `1+2048`, `2048+1` and `2048+15` in all four arms. The other 40 cases were identical. Maximum absolute change in the final logits / relative L2 difference, by split:
+Fusing rows changed **96 of 416 hashes** in the [fixture](../../examples/glimmer_prefill_gb300.json) relative to `5511523`: all hashes for `1+2048`, `2048+1` and `2048+15` in all four arms. The other 40 cases were identical. Maximum absolute change in the final logits / relative L2 difference, by split:
 
 | Weights / KV | 1+2048 | 2048+1 | 2048+15 |
 |---|---:|---:|---:|
@@ -368,10 +368,13 @@ The benchmark keeps both checkpoints resident. Use `--length 512 --length 1024 -
 
 ### Prefill timings
 
-**Fused rows vs `4a20733`.** Synchronized wall ms, lower is better. Median of eight warmed pairs per cell, alternating order on one 152-SM GB300 (`sm_103a`), with a 32,768-token cache. The [benchmark](#prefill-replay-and-benchmark) timed the same prompt, weights and caches for each pair. No other GPU process was seen before or after any sample. The row kernels were faster in 157 of 160 pairs.
+**Fused rows vs `4a20733`.** Synchronized wall ms, lower is better. Median of eight warmed pairs per cell, alternating order on one 152-SM GB300 (`sm_103a`), with a 32,768-token cache. The [benchmark](#prefill-replay-and-benchmark) timed the same prompt, weights and caches for each pair. The first three rows resume after 2,048 cached tokens on a second GB300. No other GPU process was seen before or after any sample. The row kernels were faster in 157 of 160 fresh-prompt pairs.
 
 | Tokens | BF16 / BF16 KV | BF16 / NVFP4 KV | NVFP4 / BF16 KV | NVFP4 / NVFP4 KV |
 |---:|---:|---:|---:|---:|
+| +1 | 96.5 → 65.1 | 122.6 → 90.7 | 71.1 → 35.5 | 95.9 → 61.4 |
+| +15 | 99.4 → 66.5 | 127.1 → 93.3 | 74.0 → 37.3 | 101.3 → 63.8 |
+| +16 | 95.8 → 64.2 | 122.5 → 90.9 | 71.7 → 36.1 | 96.4 → 61.0 |
 | 169 | 97.4 → 66.7 | 124.8 → 99.9 | 74.9 → 38.1 | 100.0 → 70.0 |
 | 512 | 100.5 → 67.9 | 129.6 → 95.3 | 76.0 → 38.5 | 101.6 → 67.3 |
 | 1,024 | 97.2 → 67.8 | 127.0 → 93.3 | 74.4 → 46.7 | 101.3 → 64.0 |

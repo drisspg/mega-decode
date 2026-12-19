@@ -40,6 +40,7 @@ from attn_gym.warpdrive.tmem import TMEM_COLS
 from cutlass import BFloat16, Float32, Int64, Uint8, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
+from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.draft_sm100 import ACTIVATED, CONV_ROWS, CTAS, OUTPUT_READY, edges
 from mega_decode.glimmer.draft_sm100_tmem import (
     CONV_ATTENTION,
@@ -62,7 +63,6 @@ from mega_decode.glimmer.target_sm100 import (
     DOWN_STEPS,
     PAIR_NAMES,
     GateWaves,
-    H,
     I,
     K,
     M,

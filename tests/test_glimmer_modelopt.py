@@ -13,6 +13,7 @@ from safetensors.torch import load_file, save_file
 from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import chat, modelopt, ref, serve
+from mega_decode.glimmer.dims import H
 
 # A Glimmer 1.5 input scale: its reciprocal, the NVFP4 global scale, is not a power of two.
 INPUT_SCALE = 0.0455729179084301
@@ -606,7 +607,7 @@ def test_short_blocks_and_prefill_across_scale_tiles(requires_sm100_or_sm121, se
 @torch.no_grad()
 def test_spark_vocab_tiles(requires_gb10, monkeypatch):
     """The Spark and datacenter tiles must give identical logits on the same GPU."""
-    n, k = modelopt.VOCAB, modelopt.H
+    n, k = modelopt.VOCAB, H
     rng = torch.Generator(device="cuda").manual_seed(841)
     head = modelopt.NVFP4(
         torch.randint(256, (n, k // 2), dtype=torch.uint8, device="cuda", generator=rng),
@@ -661,7 +662,7 @@ def test_w4a4_linear_and_nvfp4_embedding_cuda(requires_sm100_or_sm121):
         assert_projection_accuracy(w4a4.linear(x), expected)
 
     # Exercise both BLOCK_H = 128 (H = 256) and BLOCK_H = 512 (H = 6656) on CUDA.
-    for h in (256, modelopt.H):
+    for h in (256, H):
         codes = torch.randint(256, (64, h // 2), dtype=torch.uint8, device="cuda", generator=rng)
         scales = torch.rand(64, h // 16, device="cuda", generator=rng)
         # Every row starts with 3 at block scale 1. With this global scale its FP32 product

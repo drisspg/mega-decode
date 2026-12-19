@@ -9,7 +9,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H, Projection
+from mega_decode.glimmer.dims import H
+from mega_decode.glimmer.modelopt import NVFP4, VOCAB, Projection
 
 
 def supported(

@@ -10,12 +10,13 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from mega_decode.glimmer import dims
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv
 
 from .prefill_config import WIDE_ROWS
 
-VOCAB, H = 202_048, 6656
+VOCAB = 202_048
 
 
 @triton.jit(do_not_specialize=["num_groups"], do_not_specialize_on_alignment=["num_groups"])
@@ -305,7 +306,7 @@ class NVFP4:
         if wide and m >= WIDE_ROWS:
             # Spark MLP: reuse decoded weights across twice as many rows.
             bm, bn, bk, warps, stages = 128, 64, 64, 4, 3
-        elif m <= 16 and (n, k) == (VOCAB, H) and not hardware(x.device).gb10:
+        elif m <= 16 and (n, k) == (VOCAB, dims.H) and not hardware(x.device).gb10:
             # Datacenter Blackwell: reuse X across more words and halve K for occupancy.
             bn, bk, warps, stages = 64, 256, 4, 3
         elif m <= 16 and k % 512 == 0:

@@ -30,6 +30,7 @@ from mega_decode.glimmer import (
     prefill,
     prefill_gemm,
 )
+from mega_decode.glimmer import dims as glimmer_dims
 from mega_decode.glimmer import layer as glimmer_layer
 from mega_decode.glimmer import mlp as glimmer_mlp
 from mega_decode.glimmer import ref as glimmer_ref
@@ -340,7 +341,7 @@ def test_glimmer_vocab_uses_the_weights_gpu(primary, gpus_apart, monkeypatch):
         calls.append((torch.cuda.current_device(), grid))
 
     monkeypatch.setattr(modelopt._w4a16, "run", record)
-    n, k = modelopt.VOCAB, modelopt.H
+    n, k = modelopt.VOCAB, glimmer_dims.H
     with torch.device(GPU0):
         head = modelopt.NVFP4(
             torch.empty(n, k // 2, dtype=torch.uint8),

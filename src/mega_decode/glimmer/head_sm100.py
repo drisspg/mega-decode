@@ -41,7 +41,8 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 from mega_decode.glimmer import heads, ref
-from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
+from mega_decode.glimmer.dims import H
+from mega_decode.glimmer.modelopt import NVFP4, VOCAB
 from mega_decode.megakernel.constants import EVICT_FIRST, STRICT_CHECKS
 from mega_decode.megakernel.device import B200_SMS, hardware
 from mega_decode.megakernel.quant_gemv import nvfp4_k64

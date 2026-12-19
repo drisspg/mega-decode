@@ -6,9 +6,10 @@ import pytest
 import torch
 
 from mega_decode.glimmer.dflash import CandidateSelector
+from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.draft_selector import DraftSelector, SelectorKernel, compile_selector
 from mega_decode.glimmer.head_sm100 import MAX_LISTS, TILES, HeadKernel, M, VocabHead, compile_head
-from mega_decode.glimmer.modelopt import NVFP4, VOCAB, H
+from mega_decode.glimmer.modelopt import NVFP4, VOCAB
 from mega_decode.megakernel.constants import SMEM_BYTES, STRICT_CHECKS
 from mega_decode.megakernel.sampling import Sampling
 from tools.verify.ptx_worker import cute_ptx

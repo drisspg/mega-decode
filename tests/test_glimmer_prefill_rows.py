@@ -8,7 +8,8 @@ import torch
 import torch.nn.functional as F
 
 from mega_decode.glimmer import chat, modelopt, prefill, prefill_gemm, ref
-from mega_decode.glimmer.prefill_rows import MLP, D, H, K, Q, Rows, compile_rows, kernels
+from mega_decode.glimmer.dims import H
+from mega_decode.glimmer.prefill_rows import MLP, D, K, Q, Rows, compile_rows, kernels
 from mega_decode.megakernel.device import Hardware, capture_graph, hardware
 
 on_gpu = pytest.mark.usefixtures("requires_sm100_or_sm121")

@@ -19,6 +19,7 @@ from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
 
 from . import dflash, modelopt, prefill_gemm, prefill_rows, ref
+from .dims import H
 from .prefill_config import CAPACITY, WIDE_ROWS
 
 KERNELS = ref.Kernels()
@@ -34,7 +35,7 @@ class Commit(Protocol):
 def supports_rows(config: ref.MuseGlimmerTextConfig, hw: Hardware) -> bool:
     return (
         (hw.tcgen05 or hw.gb10)
-        and config.hidden_size == prefill_rows.H
+        and config.hidden_size == H
         and config.intermediate_size == prefill_rows.MLP
         and config.head_dim == prefill_rows.D
         and config.num_attention_heads == prefill_rows.NQ
@@ -176,7 +177,7 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         return None
     hw = hardware(device)
     varlen = flash_attention(device)
-    fused = device.type == "meta" or supports_rows(weights.config, hw)
+    fused = supports_rows(weights.config, hw)
     if device.type == "cuda":
         _report_rows(hw, fused)
     inv = ref.inverse_frequency(weights.config, device) if fused else None
@@ -206,7 +207,9 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
     supported = [w for w in matrices if prefill_gemm.supports(w, device)]
     binding = Binding(device, supported, varlen, inv)
     if device.type == "cuda" and binding.projections is not None:
-        path = "native FP4 for W4A4" if binding.projections.native_scales else "BF16 products"
+        path = "BF16 products"
+        if binding.projections.native_scales:
+            path = "native FP4 for unsigned-scale W4A4, BF16 products otherwise"
         _report_projections(f"Warpdrive NVFP4 ({path})")
     return binding
 

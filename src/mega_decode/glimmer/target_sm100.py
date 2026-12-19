@@ -40,6 +40,7 @@ from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Int64, Uint32, cute
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 from mega_decode.glimmer import layer_attention, layer_norm, layer_quant
+from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.layer_sync import (
     COHORT_SIZE,
     COUNTER_STRIDE,
@@ -66,7 +67,7 @@ from mega_decode.megakernel.kv_quant import prefetch_nvfp4_row
 from mega_decode.megakernel.regmath import swiglu
 
 M, T, K = 64, 16, 128
-H, I, Q, KV = 6656, 19968, 4096, 256
+I, Q, KV = 19968, 4096, 256
 # One direct-weight slot holds a T x K512 BF16 activation, enough for two
 # consecutive K256 decoded slots. Both views use the same SW128 swizzle.
 DOWN_K = M * K // T

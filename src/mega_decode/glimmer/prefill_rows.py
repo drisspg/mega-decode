@@ -19,7 +19,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
 
-from mega_decode.glimmer.modelopt import H
+from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.prefill_config import CAPACITY
 from mega_decode.megakernel.act_quant import f32_op
 from mega_decode.megakernel.constants import HEAD_DIM, STRICT_CHECKS

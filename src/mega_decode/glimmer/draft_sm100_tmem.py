@@ -32,6 +32,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, cute
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from mega_decode.glimmer import draft_conv, layer_norm
+from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.draft_sm100 import (
     ACTIVATED,
     ATTENDED,
@@ -56,7 +57,6 @@ from mega_decode.glimmer.layer_sync import join_groups
 from mega_decode.glimmer.target_sm100 import (
     ACC_NAMES,
     MLP_CTAS,
-    H,
     I,
     K,
     M,

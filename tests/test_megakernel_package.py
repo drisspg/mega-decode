@@ -61,6 +61,14 @@ def test_model_import_boundaries():
                 assert parts[1] not in families or owner == parts[1], origin
 
 
+def test_glimmer_prefill_rows_compile_without_model_or_loader():
+    package = PACKAGE / "glimmer"
+    closure = module_closure(package / "prefill_rows.py", (("mega_decode", PACKAGE),))
+    assert not {package / "chat.py", package / "ref.py", package / "modelopt.py"}.intersection(
+        closure
+    )
+
+
 def test_qwen4_kernels_compile_from_kernel_modules_only():
     """The compile keys of the Qwen4 launches hash no Qwen4 host module: editing the runners,
     chat, speculative steps, prefill, MTP, benches or server recompiles nothing. The kernels that

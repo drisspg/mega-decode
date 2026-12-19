@@ -38,6 +38,7 @@ from cutlass import BFloat16, Float32, Int32, cute
 from cutlass.cute.nvgpu import cpasync
 
 from mega_decode.glimmer import draft_conv, layer_attention, layer_norm
+from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.layer_params import LayerParams, ProjectionParams
 from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 from mega_decode.megakernel.attention import (
@@ -69,7 +70,7 @@ from mega_decode.megakernel.multi_gemv import lane_units, mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import group_sum, load_frag, load_words16, swiglu
 from mega_decode.megakernel.ring import box_layout, load_tiles, tma_partition
 
-TOKENS, H, M, NQ, NKV = 16, 6656, 19968, 32, 8
+TOKENS, M, NQ, NKV = 16, 19968, 32, 8
 GROUP, STRIPE = NQ // NKV, HEAD_DIM // 4
 assert GROUP == 4 and STRIPE == 32
 ROWS, WARPS = 48, 12
