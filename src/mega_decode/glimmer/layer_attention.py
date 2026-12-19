@@ -590,9 +590,11 @@ def _stage_tile(kc, vc, ring, layout, first, end, tile, tid):
     kb = first + tile * SPLIT_TILE
     if kb < end:
         dst = cute.make_tensor(slot, layout)
-        stage_rows(kc, dst, kb, end, tid, COMPUTE_THREADS)
+        # compile_layer declares the 16-byte base alignment TVM-FFI checks at each launch.
+        # Both head and row offsets are multiples of 128 BF16.
+        stage_rows(kc, dst, kb, end, tid, COMPUTE_THREADS, aligned=True)
         dst = cute.make_tensor((slot + elems).align(16), layout)
-        stage_rows(vc, dst, kb, end, tid, COMPUTE_THREADS)
+        stage_rows(vc, dst, kb, end, tid, COMPUTE_THREADS, aligned=True)
     cute.arch.cp_async_commit_group()
 
 

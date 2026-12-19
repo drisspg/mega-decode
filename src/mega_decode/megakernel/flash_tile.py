@@ -36,9 +36,12 @@ def tile_layout(rows: int) -> cute.Layout:
 
 
 @cute.jit
-def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
+def stage_rows(
+    src, dst, first, end, tid, threads: cutlass.Constexpr, *, aligned: cutlass.Constexpr = False
+):
     """Issue cp.async copies of rows ``first ..`` of ``src`` (row, HEAD_DIM) into ``dst``.
 
+    ``aligned`` requires every source row to start on a 16-byte boundary.
     Needs ``first < end``. Rows from ``end`` on replicate the last valid row: zero
     probabilities do not neutralize NaN padding in V. Each 16-byte chunk is XORed with
     ``row % 8`` so ldmatrix hits distinct bank groups. The caller commits the group.
@@ -52,7 +55,9 @@ def stage_rows(src, dst, first, end, tid, threads: cutlass.Constexpr):
         src_row = src[cutlass.min(first + row, end - 1), None]
         vec = cute.local_tile(src_row, (8,), (col,))
         dest = dst[None, col ^ (row & 7), row]
-        if (vec.iterator.toint() & 15) == 0:
+        if cutlass.const_expr(aligned):  # noqa: SIM114 - specialize out the runtime check
+            cute.copy(atom, cute.make_tensor(vec.iterator.align(16), vec.layout), dest)
+        elif (vec.iterator.toint() & 15) == 0:
             cute.copy(atom, cute.make_tensor(vec.iterator.align(16), vec.layout), dest)
         else:
             cute.autovec_copy(vec, dest)

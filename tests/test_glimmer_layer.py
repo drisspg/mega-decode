@@ -698,6 +698,17 @@ def hybrid(weights: ref.Weights) -> ref.Weights:
     return replace(weights, config=config)
 
 
+def test_bf16_kv_binds_only_compact_and_aligned():
+    """Every 128-channel BF16 head must start on a 16-byte boundary in a compact plane."""
+    storage = torch.empty(1 + 4 * 2 * 128, dtype=torch.bfloat16)
+    plane = storage[:-1].view(4, 2, 128)
+    assert layer._kernel_kv(plane).data_ptr() == storage.data_ptr()
+    with pytest.raises(ValueError, match="contiguous"):
+        layer._kernel_kv(plane[::2])
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        layer._kernel_kv(storage[1:].view(4, 2, 128))
+
+
 def test_nvfp4_kv_planes_bind_only_compact_and_aligned():
     """The kernels compile for compact planes with 16- and 8-byte aligned bases: a strided or
     offset view raises instead of reading misaligned rows."""
@@ -739,8 +750,8 @@ def test_nvfp4_kv_planes_bind_as_views_of_the_cache():
 
 @pytest.mark.parametrize("allocate", [paged_kv, dynamic_kv])
 @pytest.mark.parametrize("rows", [16384, 1000])
-def test_nvfp4_kv_planes_on_kv_pages_bind(requires_cuda, allocate, rows):
-    """Every NVFP4 layer of a cache on a page pool, solo or one slot of a batch, has the base
+def test_kv_planes_on_kv_pages_bind(requires_cuda, allocate, rows):
+    """Every layer of a mixed cache on a page pool, solo or one slot of a batch, has the base
     alignment the kernels compile for, whether its rows fill whole pages (16384) or not."""
     device = current_device()
     config = ref.MuseGlimmerTextConfig(num_hidden_layers=8, head_dim=128, num_key_value_heads=2)
@@ -750,11 +761,11 @@ def test_nvfp4_kv_planes_on_kv_pages_bind(requires_cuda, allocate, rows):
         ]
     for cache in (caches[0], caches[1], caches[1].slot(2)):
         stores = [store for i in range(8) for store in cache.layer(i)[1:]]
-        bound = [layer._kernel_kv(store) for store in stores if isinstance(store, NVFP4Planes)]
-        assert len(bound) == 4  # K and V of layers 3 and 7
-        for codes, scales in bound:
-            assert codes.untyped_storage().data_ptr() in pool.regions
-            assert scales.untyped_storage().data_ptr() in pool.regions
+        bound = [layer._kernel_kv(store) for store in stores]
+        assert sum(isinstance(kv, tuple) for kv in bound) == 4  # K and V of layers 3 and 7
+        for kv in bound:
+            for plane in kv if isinstance(kv, tuple) else (kv,):
+                assert plane.untyped_storage().data_ptr() in pool.regions
 
 
 @pytest.mark.parametrize("width", [1, 16])

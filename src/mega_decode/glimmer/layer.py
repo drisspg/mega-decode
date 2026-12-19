@@ -570,7 +570,7 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     def store(*shape):
         # A K or V cache: one BF16 tensor, or NVFP4 code and scale byte planes.
         if not (isinstance(op, (LayerKernel, TargetKernel)) and op.kv == NVFP4):
-            return bf(*shape)
+            return make_fake_compact_tensor(BFloat16, shape, assumed_align=16)
         *rows, width = shape
         return (
             make_fake_compact_tensor(Uint8, (*rows, width // 2)),
@@ -624,8 +624,8 @@ def _kernel_kv(store: KVStore) -> torch.Tensor | tuple[torch.Tensor, torch.Tenso
     """A layer's K or V as its kernel takes it, heads flattened: BF16, or NVFP4 code and scale
     bytes."""
     if isinstance(store, torch.Tensor):
-        if not store.is_contiguous():
-            raise ValueError("BF16 K/V must be contiguous")
+        if not store.is_contiguous() or store.data_ptr() % 16:
+            raise ValueError("BF16 K/V must be contiguous and 16-byte aligned")
         return store.flatten(-2)
     # The kernels compile for compact planes at these base alignments (``compile_layer``). Check
     # the planes themselves: flattening one with padding between its heads returns a compact
