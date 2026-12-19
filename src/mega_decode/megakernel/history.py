@@ -76,7 +76,16 @@ class Histories:
         if not ids or not live:
             return
         pool = self.pool
-        cost = sum((pool and pool.page_bytes(t)) or t.nbytes for t in live)
+        # Which views the snapshot keeps as whole pages; it copies the rest. A shared one
+        # keeps the first two pooled views, target K and V. Keep draft state private:
+        # Qwen's MTP suffix also writes the preceding row.
+        paged = range(len(live)) if pool else ()
+        if shared:
+            pooled = [
+                i for i, t in enumerate(live) if t.untyped_storage().data_ptr() in pool.regions
+            ]
+            paged = pooled[:2]
+        cost = sum(((i in paged) and pool.page_bytes(t)) or t.nbytes for i, t in enumerate(live))
         # A solo swap needs both snapshots until the old state is parked.
         available = self.budget - restoring
         if cost > available:
@@ -89,19 +98,12 @@ class Histories:
             self.saved.pop()
         try:
             state = []
-            # The first two KV views are target K and V. Keep draft state private:
-            # Qwen's MTP suffix also writes the preceding row.
-            kv = 0
-            for view in live:
-                if shared:
-                    pages = None
-                    if kv < 2 and view.untyped_storage().data_ptr() in pool.regions:
-                        pages = self.dynamic.share(view)
-                        if pages is None:
-                            return
-                        kv += 1
-                else:
-                    pages = pool.detach(view) if pool else None
+            for i, view in enumerate(live):
+                pages = None
+                if i in paged:
+                    pages = self.dynamic.share(view) if shared else pool.detach(view)
+                    if pages is None and shared:
+                        return
                 state.append(pages if pages is not None else view.clone())
         except torch.OutOfMemoryError:
             # The outgoing slot is dead. Never advertise a partially saved history.

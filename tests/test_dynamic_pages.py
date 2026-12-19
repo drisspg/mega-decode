@@ -214,6 +214,30 @@ def test_nvfp4_planes_move_between_slots_by_page(requires_cuda, monkeypatch):
     assert torch.equal(slots.codes[:, 1, :length], written.codes)
 
 
+def test_shared_checkpoint_charges_the_bytes_it_keeps(requires_cuda):
+    """A shared checkpoint keeps target K and V as pages but copies a hybrid cache's further
+    planes, here NVFP4 scales an eighth of a page long, so a budget that holds those copies
+    holds the checkpoint."""
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256  # positions in a page of K, V or codes
+        k, v = kv_pair((1, 8 * n, 1, 128), device, axis=1, zero=False)
+        planes = NVFP4Planes.empty((1, 8 * n, 2, 256), device, axis=1)
+        histories = Histories(device, 2)
+    views = [t[:, :n] for t in (k, v, planes.codes, planes.scales)]
+    assert all(t.untyped_storage().data_ptr() in pool.regions for t in views)
+    histories.resize(views)
+    for t in views:
+        t.view(torch.uint8).fill_(1)
+    kept = 2 * pool.size + views[2].nbytes + views[3].nbytes
+    assert views[3].nbytes == pool.size // 8
+    histories.budget = kept
+    histories.park([1] * n, views, shared=True)
+    [saved] = histories.saved
+    assert saved.nbytes == kept
+    assert [isinstance(t, torch.Tensor) for t in saved.state] == [False, False, True, True]
+
+
 def test_unaligned_rows_stay_private_and_static(requires_cuda):
     device = current_device()
     with dynamic_kv(device) as pool:
