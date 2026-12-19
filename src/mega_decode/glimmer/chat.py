@@ -14,6 +14,7 @@ from mega_decode.megakernel.dynamic import DynamicPool
 from mega_decode.megakernel.paging import current_pool
 
 from . import serve
+from .prefill_config import CAPACITY
 
 if TYPE_CHECKING:
     from . import ref
@@ -28,7 +29,7 @@ NVFP4_ASSISTANT_REVISION = "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
 DEFAULT_MAX_LEN = 131072
 MAX_LEN = 1048576
 BLOCK = 16
-CHUNK = 2048
+CHUNK = CAPACITY
 
 
 def check_options(options: driver.ChatOptions, *, device: torch.device) -> None:
@@ -219,7 +220,6 @@ class GlimmerChatModel:
         )
         self.device = self.weights.embed.device
         self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device, kv=kv)
-        prefill.prepare_attention(self.weights, self.cache, self.prefill_chunk)
         self.drafter = None
         if options.backend == "megakernel-spec":
             from .dflash import DFlash
@@ -230,7 +230,7 @@ class GlimmerChatModel:
                 self.cache,
                 options.verify_tokens,
                 self.drafter.taps,
-                projections=prefill.bind(self.weights, self.drafter.weights),
+                prefill_binding=prefill.bind(self.weights, self.drafter.weights),
             )
             self.backend = driver.SpecBackend(
                 target,
@@ -241,17 +241,17 @@ class GlimmerChatModel:
             )
         else:
             self.backend = self.target = Target(
-                self.weights, self.cache, projections=prefill.bind(self.weights, None)
+                self.weights, self.cache, prefill_binding=prefill.bind(self.weights, None)
             )
+
+        if (binding := self.target.prefill_binding) is not None:
+            binding.prepare(self.weights, self.cache, overlap=self.independent_prefill)
 
     @property
     def independent_prefill(self) -> bool:
-        # FA4 is already prepared on the loading thread. A Warpdrive prefill
-        # must wait for its inventory to compile. GB10 shares its memory with
-        # the CPU workers, so keep that serial too.
-        return (
-            self.drafter is not None and self.target.fast_head and self.target.projections is None
-        )
+        # The loading thread primes FA4 and all prefill binaries before any
+        # worker can launch. GB10 shares its memory with CPU workers.
+        return self.drafter is not None and self.target.fast_head
 
     @property
     def long_prefix(self) -> int | None:
@@ -278,7 +278,7 @@ class GlimmerChatModel:
             chunk_size=self.prefill_chunk,
             taps=self.target.taps,
             commit=prefill.context(draft.weights, draft.cache) if draft is not None else None,
-            projections=self.target.projections,
+            binding=self.target.prefill_binding,
         )
 
     def warm_prefill(self) -> torch.Tensor:

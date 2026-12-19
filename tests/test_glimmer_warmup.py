@@ -80,22 +80,21 @@ def test_prefill_reuses_warm_kernels(
         embed=_nvfp4_matrix(*weights.embed.shape, device=model.device),
         layers=(replace(first, down_proj=down), *rest),
     )
-    projections = prefill.bind(model.weights, model.drafter.weights)
-    model.target.projections = projections
-    if projections is not None:
-        assert not model.independent_prefill
+    binding = prefill.bind(model.weights, model.drafter.weights)
+    model.target.prefill_binding = binding
     # Other tests may already have run these shapes. The hook counts disk hits too.
     for kernel in (modelopt._nvfp4_embedding, modelopt._quantize_nvfp4, modelopt._w4a16):
         kernel.device_caches.clear()
     # The warm-up must reach its inventory, but no decode compiler.
     calls = model.backend.kernels()
-    expected = set(projections.kernels()) if projections is not None else set()
+    expected = set(binding.kernels()) if binding is not None else set()
     assert expected.issubset(calls)
     observed = record_compiles(*(sys.modules[fn.__module__] for fn, *_ in calls))
     model.warm_prefill()
     assert observed == expected
     # This fixture has a BF16 vocabulary head. Only the fallback needs Triton.
-    assert bool(triton_compiles["_w4a16"]) == (projections is None)
+    fallback = binding is None or binding.projections is None
+    assert bool(triton_compiles["_w4a16"]) == fallback
     misses = {fn: fn.cache_info().misses for fn, *_ in expected}
     triton_compiles.clear()
     loaded = {}
@@ -106,6 +105,13 @@ def test_prefill_reuses_warm_kernels(
     warmed = set(loaded)
     for start, rows in ((0, 64), (0, 53), (53, 15), (68, 16), (84, 1)):
         model.prefill(list(range(rows)), start)
+        if binding is not None:
+            assert binding.meta.tolist() == [start, rows]
+            if binding.projections is not None:
+                assert binding.projections.live.tolist() == [rows]
+            if binding.ops.attention is not None:
+                assert binding.cu_q.tolist() == [0, rows]
+                assert binding.cu_k.tolist() == [0, start + rows]
         assert not triton_compiles, (start, rows, triton_compiles)
         assert all(fn.cache_info().misses == count for fn, count in misses.items())
         assert set(loaded) == warmed

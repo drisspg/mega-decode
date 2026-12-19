@@ -125,7 +125,7 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
     # Use the real packed cache views and prefill without capturing a GPU graph.
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights = weights
-    batch.projections = None
+    batch.prefill_binding = None
     batch.prefill_chunk = chat.CHUNK
     batch.taps = config.target_layer_ids
     packed = ref.Cache.empty(weights.config, 1088, device="cpu", sequences=2, kv=kv)
@@ -180,7 +180,7 @@ def test_only_prefill_dispatches_target_and_draft_projections(
     solo.weights, solo.cache, solo.target, solo.drafter = weights, cache, oracle, draft
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights, batch.prefill_chunk, batch.taps = weights, chat.CHUNK, draft.taps
-    batch.projections = oracle.projections = None
+    batch.prefill_binding = oracle.prefill_binding = None
     batch.slots = [ref.Cache.empty(weights.config, 32, device="cpu")]
     batch.drafter = BatchDFlash.__new__(BatchDFlash)
     batch.drafter.weights = draft.weights
@@ -502,7 +502,7 @@ def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
             chunk_size=chat.CHUNK,
             taps=(),
             commit=None,
-            projections=batch.projections,
+            binding=batch.prefill_binding,
         )
         torch.testing.assert_close(last, expected, rtol=0, atol=0)
         batch.tokens[i] = last.argmax()
@@ -572,7 +572,7 @@ def test_mixed_dflash_at_gb10_grid_limit(
             chunk_size=chat.CHUNK,
             taps=draft.taps,
             commit=prefill.context(draft.weights, draft.cache),
-            projections=batch.projections,
+            binding=batch.prefill_binding,
         )
         torch.testing.assert_close(last, logits, rtol=0, atol=0)
         batch.positions[i] = length
@@ -700,7 +700,7 @@ def test_paired_dflash_replay(tmp_path, monkeypatch, checkpoint, quantized_draft
             chunk_size=chat.CHUNK,
             taps=source.taps,
             commit=prefill.context(solo_drafts[i].weights, solo_drafts[i].cache),
-            projections=batch.projections,
+            binding=batch.prefill_binding,
         )
         torch.testing.assert_close(last, expected, rtol=0, atol=0)
         lengths[i] = start + len(ids)

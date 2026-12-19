@@ -95,8 +95,8 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         if draft is not None:
             shared = wider.drafter if wider is not None else None
             self.drafter = BatchDFlash(draft, width, max_len, shared)
-        self.projections = (
-            wider.projections
+        self.prefill_binding = (
+            wider.prefill_binding
             if wider is not None
             else prefill.bind(weights, draft.weights if draft else None)
         )
@@ -118,7 +118,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         """All target and drafter compilations for this slot count, in either sampling mode."""
         target = self.layers if self.layers is not None else self.solo[0]
         calls = target.kernels()
-        for stage in (self.vocab, self.greedy, self.drafter, self.projections):
+        for stage in (self.vocab, self.greedy, self.drafter, self.prefill_binding):
             if stage is not None:
                 calls.extend(stage.kernels())
         return list(dict.fromkeys(calls))
@@ -139,7 +139,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             chunk_size=self.prefill_chunk,
             taps=self.taps,
             commit=commit,
-            projections=self.projections,
+            binding=self.prefill_binding,
         )
 
     def _hidden(self, ids: torch.Tensor) -> torch.Tensor:

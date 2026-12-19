@@ -68,9 +68,9 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
         def kernels(self):
             return [("shared-head",), ("draft",)]
 
-    def target(weights, cache, tokens=1, taps=(), *, projections=None):
+    def target(weights, cache, tokens=1, taps=(), *, prefill_binding=None):
         return SimpleNamespace(
-            projections=projections,
+            prefill_binding=prefill_binding,
             cache=cache,
             tokens=tokens,
             taps=taps,
@@ -350,7 +350,7 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
         placed["cache"] = device
         return SimpleNamespace(k=SimpleNamespace(device=device))
 
-    def prepare_attention(weights, cache, chunk_size):
+    def prepare(weights, cache, *, overlap):
         assert weights.embed.device == cache.k.device
         placed["attention"] = cache.k.device
 
@@ -365,7 +365,7 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(ref, "load_weights", load_weights)
     monkeypatch.setattr(ref.Cache, "empty", empty)
-    monkeypatch.setattr(prefill, "prepare_attention", prepare_attention)
+    monkeypatch.setattr(prefill, "bind", lambda *_: SimpleNamespace(prepare=prepare))
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(
         dflash,
@@ -375,13 +375,13 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(
         runner,
         "Target",
-        lambda weights, cache, *_, projections: SimpleNamespace(
+        lambda weights, cache, *_, prefill_binding: SimpleNamespace(
             cache=cache,
             tokens=16,
             fast_head=False,
             vocab=None,
             kernels=list,
-            projections=projections,
+            prefill_binding=prefill_binding,
         ),
     )
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)

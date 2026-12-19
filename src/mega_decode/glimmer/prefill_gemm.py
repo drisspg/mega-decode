@@ -47,6 +47,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import dsl_user_op
 
 from mega_decode.glimmer import layer_quant, modelopt, ref
+from mega_decode.glimmer.prefill_config import CAPACITY
 from mega_decode.glimmer.target_sm100 import token_mma
 from mega_decode.megakernel.act_quant import store_block_values
 from mega_decode.megakernel.constants import STRICT_CHECKS
@@ -55,7 +56,6 @@ from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
 
-CAPACITY = 2048
 M, K = 128, 64
 CODES = (M, 64)  # Four E2M1 codes per BF16 storage element.
 SCALES = (M, 16)

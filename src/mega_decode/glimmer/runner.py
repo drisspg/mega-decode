@@ -8,7 +8,7 @@ import torch
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 from mega_decode.megakernel.spec import SpecStep
 
-from . import heads, modelopt, prefill_gemm, ref
+from . import heads, modelopt, prefill, ref
 from .block import BlockIO
 from .dflash import DFlash
 from .head_sm100 import GreedyHead, VocabHead
@@ -26,10 +26,10 @@ class Target:
         tokens: int = 1,
         taps: tuple[int, ...] = (),
         *,
-        projections: prefill_gemm.Projections | None = None,
+        prefill_binding: prefill.Binding | None = None,
     ):
         self.weights, self.cache = weights, cache
-        self.projections = projections
+        self.prefill_binding = prefill_binding
         self.tokens, self.taps = tokens, taps
         self.layers = Layers(weights.config, weights.layers, cache, tokens, taps)
         self.fast_head = heads.supported(
@@ -50,7 +50,7 @@ class Target:
 
     def kernels(self) -> list[tuple]:
         calls = self.layers.kernels()
-        for stage in (self.vocab, self.greedy, self.block, self.projections):
+        for stage in (self.vocab, self.greedy, self.block, self.prefill_binding):
             if stage is not None:
                 calls += stage.kernels()
         return calls

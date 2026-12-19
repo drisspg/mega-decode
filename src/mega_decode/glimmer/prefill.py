@@ -13,11 +13,12 @@ from typing import Protocol
 import torch
 from attn_gym.warpdrive.cache import get_cache_path
 
-from mega_decode.megakernel.chat import console
+from mega_decode.megakernel.chat import compile_kernels, console
 from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
 
-from . import chat, dflash, prefill_gemm, ref
+from . import dflash, modelopt, prefill_gemm, ref
+from .prefill_config import CAPACITY
 
 KERNELS = ref.Kernels()
 Varlen = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
@@ -29,12 +30,54 @@ class Commit(Protocol):
     ) -> None: ...
 
 
-def bind(
-    weights: ref.Weights, draft: dflash.DFlash2Weights | None
-) -> prefill_gemm.Projections | None:
-    """Choose the projection path once, sharing a workspace across a history's layers."""
+class Binding:
+    """One stream's kernels and persistent device lengths shared by every layer."""
+
+    def __init__(
+        self, device: torch.device, matrices: list[modelopt.NVFP4], varlen: Varlen | None
+    ):
+        self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
+        self.projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
+        self.ops = KERNELS
+        if self.projections is not None:
+            self.ops = replace(self.ops, linear=self.projections.linear)
+        if varlen is not None:
+            attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
+            self.ops = replace(self.ops, attention=attention)
+
+    def kernels(self) -> list[tuple]:
+        return self.projections.kernels() if self.projections is not None else []
+
+    def prepare(self, weights: ref.Weights, cache: ref.Cache, *, overlap: bool) -> None:
+        """Finish compilation and disk loads before a warm-up worker can launch."""
+        if overlap:
+            calls = self.kernels()
+            compile_kernels(calls)
+            for fn, *args in calls:
+                fn(*args)  # Parallel compilation populates disk, not process memory.
+        if self.ops.attention is not None:
+            self.begin(0, 1)
+            prepare_attention(weights, cache, self.ops.attention)
+
+    def begin(self, start: int, live: int) -> ref.Kernels:
+        """Publish [start, live] once. Projections read live, FA4 reads [0, live] and [0, end]."""
+        self.meta.copy_(
+            torch.tensor([start, live], dtype=torch.int32, device="cpu", pin_memory=True),
+            non_blocking=True,
+        )
+        if self.ops.attention is not None:
+            self.cu_q[1:].copy_(self.meta[1:])
+            torch.add(self.meta[:1], self.meta[1:], out=self.cu_k[1:])
+        return self.ops
+
+
+def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding | None:
+    """Choose the target and DFlash context kernels once per prefill stream."""
     device = weights.embed.device
-    if device.type == "cpu" or not hardware(device).tcgen05:
+    if device.type == "cpu" or not weights.layers:
+        return None
+    varlen = flash_attention(device)
+    if not hardware(device).tcgen05:
         return None
     fields = ref._projections(weights.config).values()
     matrices = [getattr(layer, field) for layer in weights.layers for field, _, _ in fields]
@@ -43,10 +86,7 @@ def bind(
         for layer in draft.layers:
             matrices.extend((layer.k_proj, layer.v_proj))
     supported = [w for w in matrices if prefill_gemm.supports(w, device)]
-    if not supported:
-        return None
-    assert chat.CHUNK <= prefill_gemm.CAPACITY
-    return prefill_gemm.Projections(supported, torch.empty(1, dtype=torch.int32, device=device))
+    return Binding(device, supported, varlen)
 
 
 @cache
@@ -85,7 +125,6 @@ def fa4(
     varlen: Varlen,
     cu_q: torch.Tensor,
     cu_k: torch.Tensor,
-    max_q: int,
 ) -> torch.Tensor:
     """Lower-right causal GQA over a live prefix of full-capacity K/V."""
     # Keep key tile zero fixed even for sliding layers. Cropping to the window
@@ -97,7 +136,7 @@ def fa4(
             v,
             cu_seqlens_q=cu_q,
             cu_seqlens_k=cu_k,
-            max_seqlen_q=max_q,
+            max_seqlen_q=CAPACITY,
             max_seqlen_k=k.shape[0],
             window_size=(left, 0),
             num_splits=1,
@@ -107,33 +146,8 @@ def fa4(
     return out
 
 
-def for_chunk(
-    projections: prefill_gemm.Projections | None,
-    device: torch.device,
-    start: int,
-    rows: int,
-    chunk_size: int,
-) -> ref.Kernels:
-    """Bind the same device offsets to every attention layer in this chunk."""
-    kernels = KERNELS
-    if projections is not None:
-        projections.live.fill_(rows)
-        kernels = replace(kernels, linear=projections.linear)
-    varlen = flash_attention(device)
-    if varlen is None:
-        return kernels
-    cu = torch.arange(2, device=device, dtype=torch.int32)
-    attention = partial(
-        fa4, varlen=varlen, cu_q=cu * rows, cu_k=cu * (start + rows), max_q=chunk_size
-    )
-    return replace(kernels, attention=attention)
-
-
-def prepare_attention(weights: ref.Weights, cache: ref.Cache, chunk_size: int) -> None:
-    """Import and compile on the main thread before prefill overlaps decode compilation."""
-    device = weights.embed.device
-    if flash_attention(device) is None:
-        return
+def prepare_attention(weights: ref.Weights, cache: ref.Cache, attention: ref.Attention) -> None:
+    """Compile on the main thread before prefill overlaps decode compilation."""
     config = weights.config
     # Only row zero must be backed, even on a dynamic pool. Use the real KV
     # capacity and query bound so a warm-up worker only launches cached code.
@@ -143,8 +157,6 @@ def prepare_attention(weights: ref.Weights, cache: ref.Cache, chunk_size: int) -
     k[:1].zero_()
     v[:1].zero_()
     q = k.new_zeros((1, config.num_attention_heads, config.head_dim))
-    attention = for_chunk(None, device, 0, 1, chunk_size).attention
-    assert attention is not None
     for layer_type in set(config.layer_types):
         left = config.sliding_window - 1 if layer_type == "sliding_attention" else -1
         attention(q, k, v, left)
@@ -164,14 +176,16 @@ def prompt(
     chunk_size: int,
     taps: tuple[int, ...],
     commit: Commit | None,
-    projections: prefill_gemm.Projections | None = None,
+    binding: Binding | None = None,
 ) -> torch.Tensor:
     """Fill one history, committing every tapped row but returning only the final logits."""
     if not ids or start < 0 or start + len(ids) > cache.max_len:
         raise ValueError("expected a nonempty Glimmer prompt suffix within the cache")
+    if binding is not None and chunk_size > CAPACITY:
+        raise ValueError(f"Glimmer prefill capacity is {CAPACITY} rows")
     tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
     for chunk in tokens.split(chunk_size):
-        kernels = for_chunk(projections, chunk.device, start, len(chunk), chunk_size)
+        kernels = binding.begin(start, len(chunk)) if binding is not None else KERNELS
         logits, features = ref.forward_tokens(
             weights, cache, chunk, start, taps=taps, last_only=True, kernels=kernels
         )

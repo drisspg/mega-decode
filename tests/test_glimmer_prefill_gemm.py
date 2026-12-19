@@ -78,12 +78,11 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act):
 def test_short_resumes_use_full_chunk_rounding(seed_torch):
     device = current_device()
     weight = _nvfp4_matrix(4096, 6656, device=device)
-    live = torch.empty(1, dtype=torch.int32, device=device)
-    projections = prefill_gemm.Projections([weight], live)
+    binding = prefill.Binding(device, [weight], None)
     x = torch.randn((chat.CHUNK, 6656), dtype=torch.bfloat16, device=device)
 
     def project(rows):
-        kernels = prefill.for_chunk(projections, device, 0, rows, chat.CHUNK)
+        kernels = binding.begin(0, rows)
         return kernels.linear(x[:rows], weight)
 
     full = project(chat.CHUNK)

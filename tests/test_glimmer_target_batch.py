@@ -215,7 +215,7 @@ def nvfp4_batch(tmp_path) -> DecodeBatch:
 def test_batch_inventory_covers_greedy_and_sampled_steps(nvfp4_batch, record_compiles):
     batch = nvfp4_batch
     inventory = set(batch.kernels())
-    prefill = set(batch.projections.kernels())
+    prefill = set(batch.prefill_binding.kernels())
     calls = record_compiles(layer, head_sm100, draft_selector, mlp, commit_kv, prefill_gemm)
     batch.prefill(0, list(range(17)))
     assert calls == prefill

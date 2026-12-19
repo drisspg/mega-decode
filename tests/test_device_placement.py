@@ -428,6 +428,7 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler):
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
 def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypatch):
+    monkeypatch.setattr(prefill, "flash_attention", lambda _: None)
     config, layers, _ = glimmer_target_layer(packed=False)
     with torch.device(GPU0):
 
@@ -446,15 +447,17 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
         draft = SimpleNamespace(fc=torch.empty(6656, 33280, dtype=torch.bfloat16), layers=())
     layer = dataclasses.replace(layers[0], k=fp8, v=short)
     weights = glimmer_ref.Weights(config, x, x, (layer,), x[0])
-    assert prefill.bind(weights, draft) is None
+    binding = prefill.bind(weights, draft)
+    assert binding is None or binding.projections is None
     mixed = dataclasses.replace(weights, layers=(dataclasses.replace(layer, q=q),))
     with on_gpu1():
-        projections = prefill.bind(mixed, draft)
+        binding = prefill.bind(mixed, draft)
         if primary == (12, 1):
-            assert projections is None
+            assert binding is None
             return
-        assert projections is not None
-        assert compiler(projections.kernels()) == [("Gemm", "sm_103a")]
+        assert binding is not None
+        assert compiler(binding.kernels()) == [("Gemm", "sm_103a")]
+        projections = binding.projections
         fallback = MagicMock(return_value=x)
         monkeypatch.setattr(glimmer_ref, "linear", fallback)
         assert projections.linear(x, q).shape == (17, 4096)

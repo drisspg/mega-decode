@@ -73,13 +73,21 @@ def test_prompt_uses_warmed_fa4_on_a_batch_slot(
             return fa4(q, k, v, left, **kwargs)
 
         monkeypatch.setattr(prefill, "fa4", check)
+        binding = prefill.bind(weights, None)
         start = 0
         for end in (4097, length):
             if paged:
                 pool.ensure(slot.session_views(end))
             ids = [i % 200 for i in range(start, end)]
             actual = prefill.prompt(
-                weights, slot, ids, start, chunk_size=chat.CHUNK, taps=(), commit=None
+                weights,
+                slot,
+                ids,
+                start,
+                chunk_size=chat.CHUNK,
+                taps=(),
+                commit=None,
+                binding=binding,
             )
             for chunk in torch.tensor(ids, device=device).split(chat.CHUNK):
                 expected, _ = ref.forward_tokens(
@@ -123,12 +131,10 @@ def test_prefill_attention_replays_live_lengths_without_changing_sdpa(
     for plane in (k, v):
         plane[end::2] = torch.nan
         plane[end + 1 :: 2] = torch.inf
-    cu_q = torch.tensor([0, rows], device=device, dtype=torch.int32)
-    cu_k = torch.tensor([0, end], device=device, dtype=torch.int32)
-    max_q = 2048
+    binding = prefill.Binding(device, [], varlen)
 
     def chunk(first: int, last: int, left: int) -> torch.Tensor:
-        kernels = prefill.for_chunk(None, device, end - rows + first, last - first, max_q)
+        kernels = binding.begin(end - rows + first, last - first)
         assert kernels.attention is not None
         return kernels.attention(q[first:last], k, v, left)
 
@@ -154,7 +160,8 @@ def test_prefill_attention_replays_live_lengths_without_changing_sdpa(
         # One graph must handle a resumed suffix as well as the original chunk.
         graph = torch.cuda.CUDAGraph(keep_graph=True)
         with torch.cuda.graph(graph):
-            out = prefill.fa4(q, k, v, left, varlen=varlen, cu_q=cu_q, cu_k=cu_k, max_q=max_q)
+            assert binding.ops.attention is not None
+            out = binding.ops.attention(q, k, v, left)
         graph.instantiate()
         assert any("FlashAttentionForwardSm100" in name for name in _graph_names(graph))
         warmed = set(_flash_attn_fwd.compile_cache.cache)
@@ -164,8 +171,7 @@ def test_prefill_attention_replays_live_lengths_without_changing_sdpa(
             assert torch.equal(
                 torch.cat((prefix, suffix)).view(torch.int16), full.view(torch.int16)
             )
-            cu_q[1] = split
-            cu_k[1] = end - rows + split
+            binding.begin(end - rows, split)
             graph.replay()
             assert torch.equal(out[:split].view(torch.int16), prefix.view(torch.int16))
         assert set(_flash_attn_fwd.compile_cache.cache) == warmed

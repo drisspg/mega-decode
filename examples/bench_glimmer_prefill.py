@@ -47,7 +47,7 @@ class Arm:
     weights: ref.Weights
     cache: ref.Cache
     draft: dflash.DFlash
-    projections: prefill_gemm.Projections | None
+    binding: prefill.Binding | None
 
     def feed(
         self, ids: list[int], start: int = 0, *, taps: list[torch.Tensor] | None = None
@@ -68,7 +68,7 @@ class Arm:
             chunk_size=chat.CHUNK,
             taps=self.draft.taps,
             commit=commit if taps is None else observe,
-            projections=self.projections,
+            binding=self.binding,
         )
         driver.sample(logits, driver.GREEDY)
         return logits
@@ -101,10 +101,10 @@ def load(capacity: int) -> tuple[dict[str, Arm], list[int]]:
         if ids is not None and ids != prompt:
             raise ValueError("target tokenizers disagree on the prompt")
         ids = prompt
-        projections = model.target.projections
-        arms[f"{precision}/bf16"] = Arm(model.weights, model.cache, model.drafter, projections)
+        binding = model.target.prefill_binding
+        arms[f"{precision}/bf16"] = Arm(model.weights, model.cache, model.drafter, binding)
         cache = ref.Cache.empty(model.weights.config, capacity, device=model.device, kv="nvfp4")
-        arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter, projections)
+        arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter, binding)
     return arms, ids
 
 

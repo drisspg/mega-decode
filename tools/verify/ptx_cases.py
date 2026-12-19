@@ -370,9 +370,9 @@ def glimmer_prefill(weights) -> Iterator[tuple]:
         for field, n, k in glimmer_ref._projections(weights.config).values()
     }
     target = replace(weights, layers=(replace(weights.layers[0], **matrices),))
-    projections = prefill.bind(target, glimmer_assistant(quantized=True))
-    if projections is not None:
-        yield from projections.kernels()
+    binding = prefill.bind(target, glimmer_assistant(quantized=True))
+    if binding is not None:
+        yield from binding.kernels()
 
 
 def glimmer_drafts(assistant) -> Iterator[tuple]:

@@ -362,6 +362,38 @@ def loaded_kernels() -> dict:
     return caches
 
 
+@pytest.mark.usefixtures("release_cuda_memory")
+@pytest.mark.parametrize("recipe", ["bf16", "nvfp4"])
+@torch.no_grad()
+def test_solo_prefill_reuses_warm_inventory(
+    models, recipe, tmp_path, monkeypatch, triton_compiles
+):
+    """Real target widths, sliding and full layers and a DFlash commit on every chunk."""
+    options = chat_options(models, FORMATS[recipe], tmp_path, monkeypatch)
+    # Only the vocabulary head is too small for normal overlap selection.
+    monkeypatch.setattr(chat.GlimmerChatModel, "independent_prefill", True)
+    model = chat.load_chat_model(tmp_path, options, device=models.device)
+    binding = model.target.prefill_binding
+    assert binding is not None
+    inventory = binding.kernels()
+    assert set(inventory) <= set(model.backend.kernels())
+    primed = {fn: fn.cache_info() for fn, *_ in inventory}
+    driver.prepare(driver.Chat(model), GREEDY)
+    # The worker must take memory hits, not compile or load from disk.
+    for fn, before in primed.items():
+        after = fn.cache_info()
+        assert after.hits > before.hits
+        assert (after.misses, after.currsize) == (before.misses, before.currsize)
+    warm = loaded_kernels()
+    triton_compiles.clear()
+    for n in (1, 15, 16, 17, 169, 512, 1024, 1217, 2047, 2048, 2049):
+        model.prefill([1] * n, 0)
+    model.prefill([2] * 9, 2049)
+    assert not triton_compiles
+    assert loaded_kernels() == warm
+    assert all(fn.cache_info().misses == before.misses for fn, before in primed.items())
+
+
 def assert_greedy(weights: ref.Weights, kv: str, prompt: list[int], tokens: list[int]) -> None:
     """Each token is the oracle's greedy choice after the prompt and the tokens before it, or
     as good within the kernels' rounding: W4A4 activations turn a rounding difference into a
