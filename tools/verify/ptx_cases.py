@@ -360,7 +360,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
 
 
 def glimmer_prefill(weights) -> Iterator[tuple]:
-    from mega_decode.glimmer import prefill
+    from mega_decode.glimmer import prefill, prefill_gemm
     from tests.test_glimmer_layer import _nvfp4_matrix
 
     matrices = {
@@ -370,9 +370,20 @@ def glimmer_prefill(weights) -> Iterator[tuple]:
         for field, n, k in glimmer_ref._projections(weights.config).values()
     }
     target = replace(weights, layers=(replace(weights.layers[0], **matrices),))
-    binding = prefill.bind(target, glimmer_assistant(quantized=True))
+    # The synthetic planes have nonnegative scales and equal gate/up input
+    # scales. Don't read their meta storage; older snapshots lack this check.
+    with patch.object(
+        prefill_gemm, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
+    ):
+        binding = prefill.bind(target, glimmer_assistant(quantized=True))
     if binding is not None:
         yield from binding.kernels()
+        projections = binding.projections
+        if getattr(projections, "native_scales", None):
+            # Signed scales still require BF16 products at these sizes.
+            with patch.object(prefill_gemm, "_native_scales", return_value={}):
+                fallback = prefill_gemm.Projections(projections.args, projections.live)
+            yield from fallback.kernels()
 
 
 def glimmer_drafts(assistant) -> Iterator[tuple]:

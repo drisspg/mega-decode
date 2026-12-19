@@ -171,9 +171,12 @@ def _nvfp4_scaled(x, global_scale, block_scale) -> Float32:
 
 
 @cute.jit
-def quantize_nvfp4_block(b0, b1, global_scale) -> tuple[list, list]:
-    """Quantize one 16-element BF16 block (two 4-word bf16x2 halves in one lane) to exact
-    NVFP4 ``e2m1 * e4m3`` BF16 block values (before multiplying by ``input_scale``)."""
+def quantize_nvfp4_block(b0, b1, global_scale, *, packed: cutlass.Constexpr = False) -> tuple:
+    """Quantize one 16-element BF16 block (two 4-word bf16x2 halves in one lane).
+
+    Return either eight E2M1 code bytes and the E4M3 scale byte, or two halves
+    of exact BF16 block values, both before multiplying by ``input_scale``.
+    """
     xs = []
     for j in cutlass.range_constexpr(4):
         lo, hi = halves(b0[j])
@@ -185,17 +188,20 @@ def quantize_nvfp4_block(b0, b1, global_scale) -> tuple[list, list]:
         xs.append(hi)
     amax = block_max(xs, 16)
     raw = _nvfp4_raw_scale(amax, global_scale)
-    scale_word, _ = round_pair("e4m3", raw, raw)
+    scale_word, scales = round_pair("e4m3", raw, raw)
     s_block, _ = halves(scale_word)
     words = []
     for j in cutlass.range_constexpr(8):
-        q, _ = round_pair(
+        q, code = round_pair(
             "e2m1",
             _nvfp4_scaled(xs[2 * j], global_scale, s_block),
             _nvfp4_scaled(xs[2 * j + 1], global_scale, s_block),
         )
-        words.append(mul_bf16x2(q, scale_word))
-    return words[:4], words[4:]
+        words.append(code if cutlass.const_expr(packed) else mul_bf16x2(q, scale_word))
+    if cutlass.const_expr(packed):
+        return words, Uint8(scales)
+    else:
+        return words[:4], words[4:]
 
 
 @cute.jit

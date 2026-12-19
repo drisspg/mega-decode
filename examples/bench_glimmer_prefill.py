@@ -142,12 +142,13 @@ def phases(weights: ref.Weights) -> Iterator[None]:
 
         mark(
             prefill_gemm.Projections,
-            "linear",
-            lambda _, x, w: projections.get(id(w), "dflash_context"),
+            "_project",
+            lambda _, x, matrix: projections.get(id(matrix.weight), "dflash_context"),
         )
         mark(ref, "_forward", "rows_and_taps")
         mark(ref, "unpack_projection", "unpack")
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")
+        mark(prefill_gemm.Projections, "encode", "activation_encode")
         mark(modelopt, "embedding", "embedding")
         mark(ref, "centered_norm", "centered_norm")
         ops = ref.Kernels(linear=projection, centered_norm=ref.centered_norm)

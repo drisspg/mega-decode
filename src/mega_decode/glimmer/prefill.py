@@ -67,7 +67,9 @@ class Binding:
                 attention_gate=self.rows.attention_gate,
             )
         if self.projections is not None:
-            self.ops = replace(self.ops, linear=self.projections.linear)
+            self.ops = replace(
+                self.ops, linear=self.projections.linear, gate_up=self.projections.gate_up
+            )
         if varlen is not None:
             attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
             self.ops = replace(self.ops, attention=attention)
@@ -111,6 +113,11 @@ def _report_rows(gpu: Hardware, fused: bool) -> None:
     console.print(f"[dim]Glimmer prefill rows: {path}[/]")
 
 
+@cache
+def _report_projections(path: str) -> None:
+    console.print(f"[dim]Glimmer prefill projections: {path}[/]")
+
+
 def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding | None:
     """Choose the target and DFlash context kernels once per prefill stream."""
     device = weights.embed.device
@@ -123,16 +130,22 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
     if device.type == "cuda":
         _report_rows(hw, fused)
     inv = ref.inverse_frequency(weights.config, device) if fused else None
-    if not hw.tcgen05:
-        return Binding(device, [], varlen, inv) if fused else None
     fields = ref._projections(weights.config).values()
     matrices = [getattr(layer, field) for layer in weights.layers for field, _, _ in fields]
     if draft is not None:
         matrices.append(draft.fc)
         for layer in draft.layers:
             matrices.extend((layer.k_proj, layer.v_proj))
+    if not hw.tcgen05:
+        if device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
+            _report_projections("portable NVFP4 (no tcgen05)")
+        return Binding(device, [], varlen, inv) if fused else None
     supported = [w for w in matrices if prefill_gemm.supports(w, device)]
-    return Binding(device, supported, varlen, inv)
+    binding = Binding(device, supported, varlen, inv)
+    if device.type == "cuda" and binding.projections is not None:
+        path = "native FP4 for W4A4" if binding.projections.native_scales else "BF16 products"
+        _report_projections(f"Warpdrive NVFP4 ({path})")
+    return binding
 
 
 @cache

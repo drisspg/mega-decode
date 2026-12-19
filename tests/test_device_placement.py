@@ -403,7 +403,8 @@ def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
 
 @pytest.mark.usefixtures("fake_tensors", "launches")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
-def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler):
+@pytest.mark.parametrize("native", [False, True])
+def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native, monkeypatch):
     with torch.device(GPU0):
         weight = modelopt.NVFP4(
             torch.empty(256, 256, dtype=torch.uint8),
@@ -413,10 +414,12 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler):
         )
         x = torch.empty(17, 512, dtype=torch.bfloat16)
         live = torch.zeros(1, dtype=torch.int32)
+    # Fake tensors have no scale data. The device tests exercise this check.
+    monkeypatch.setattr(prefill_gemm, "_native_scales", lambda ws: {weight: 1.0} if native else {})
     with on_gpu1():
         projections = prefill_gemm.Projections([weight], live)
         assert compiler(projections.kernels()) == [
-            ("Gemm", "sm_100a"),
+            ("NativeGemm" if native else "Gemm", "sm_100a"),
             ("Activations", "sm_100a"),
         ]
         assert projections.linear(x, weight).device == GPU0

@@ -545,6 +545,7 @@ class Kernels:
         post_pre
     )
     qk: Callable[[Tensor, Tensor, float, float, bool], tuple[Tensor, Tensor]] | None = None
+    gate_up: Callable[[Tensor, Layer], tuple[Tensor, Tensor]] | None = None
     swiglu: Callable[[Tensor, Tensor], Tensor] = swiglu
     attention_gate: Callable[[Tensor, Tensor], Tensor] = attention_gate
 
@@ -722,7 +723,11 @@ def _forward(
             layer.pre_ffn_norm,
             config.rms_norm_eps,
         )
-        y = kernels.swiglu(linear(y, layer.gate_proj), linear(y, layer.up_proj))
+        if kernels.gate_up is None:
+            gate, up = linear(y, layer.gate_proj), linear(y, layer.up_proj)
+        else:
+            gate, up = kernels.gate_up(y, layer)
+        y = kernels.swiglu(gate, up)
         y = linear(y, layer.down_proj)
         if i + 1 < len(weights.layers):
             x, y = kernels.post_pre(
