@@ -294,22 +294,32 @@ def oracle_dflash2(
     h = norm(r, weights.norm)
     h_draft = h[1:tokens]
     raw_logits = lin(h_draft, target_weights.lm_head).float()
+    drafts = oracle_walk(weights.candidate_selector, h_draft, raw_logits, anchor, dtype)
+    return h_draft, raw_logits, drafts
 
-    # Low-rank candidate selector greedy walk
-    sel = weights.candidate_selector
+
+def oracle_walk(
+    sel: CandidateSelector,
+    h_draft: torch.Tensor,
+    raw_logits: torch.Tensor,
+    anchor: torch.Tensor,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """The low-rank candidate selector's greedy walk, one draft at a time, projecting the
+    hidden rows in ``dtype``."""
     k_top = min(sel.top_k, raw_logits.shape[-1])
-    unary, cand_ids = raw_logits.topk(k_top, dim=-1)
+    unary, cand_ids = raw_logits.float().topk(k_top, dim=-1)
     u = F.linear(h_draft.to(dtype), sel.hidden_projection.to(dtype)).float()
     prev_id = int(anchor.item())
     drafts = []
-    for e in range(tokens - 1):
+    for e in range(len(h_draft)):
         a_vec = sel.predecessor_codebook[prev_id].float()
         b_mat = sel.successor_codebook[cand_ids[e]].float()
         score = unary[e] + ((a_vec * u[e]) * b_mat).sum(-1)
         idx = int(score.argmax().item())
         prev_id = int(cand_ids[e, idx].item())
         drafts.append(prev_id)
-    return h_draft, raw_logits, torch.tensor(drafts, device=device, dtype=torch.long)
+    return torch.tensor(drafts, device=h_draft.device, dtype=torch.long)
 
 
 @pytest.fixture
@@ -572,6 +582,12 @@ def test_candidate_selector_triton_matches_cpu(requires_cuda, batch_size, num_dr
     torch.testing.assert_close(q.sum(-1), torch.ones_like(q.sum(-1)), rtol=1e-5, atol=1e-5)
     assert (q.gather(-1, draws.unsqueeze(-1)) > 0).all()
     assert ((q > 0).sum(-1) <= top_k).all()
+    # Each draft's distribution is the score row of the previous draw (the anchor's first).
+    from .test_glimmer_draft_selector import draw_rows  # It imports this module's importers.
+
+    scores, ids = w_gpu.candidate_selector.scores(h_draft.cuda(), logits.cuda(), anchor.cuda())
+    _, row = draw_rows(scores, ids, draws)
+    torch.testing.assert_close(q.gather(-1, ids), (row / 0.8).softmax(-1))
 
 
 @pytest.mark.parametrize("head_dim", [128, 64])
@@ -671,7 +687,7 @@ def test_graph_replays_commit_rejection_and_rewind(
         _, eager_logits, _ = oracle_dflash2(
             draft.weights, target_weights, anchor, pos, live_ctx, tokens, dtype=torch.bfloat16
         )
-        _, precise_logits, precise_drafts = oracle_dflash2(
+        _, precise_logits, _ = oracle_dflash2(
             draft.weights, target_weights, anchor, pos, live_ctx, tokens, dtype=torch.float64
         )
         assert_bf16_accuracy(logits, eager_logits, precise_logits)
@@ -681,10 +697,13 @@ def test_graph_replays_commit_rejection_and_rewind(
             q.sum(-1), torch.ones(tokens - 1, device="cuda"), rtol=1e-5, atol=1e-5
         )
         assert (q.gather(1, draws[:, None]) > 0).all()
-        # Greedy proposals should match the selector on the produced hidden/logits; also verify
-        # against the high-precision oracle when scores are not near-tied.
         assert ((q > 0).sum(-1) <= draft_cfg.selector_top_k).all()
-        assert precise_drafts.shape == proposals.shape
+        # Greedy proposals walk the selector over the replayed hidden rows and logits, which
+        # an eager projection of the same block reproduces.
+        h, raw = draft._project(anchor, positions[:1] + accepted + 1)
+        assert torch.equal(raw.float(), logits)
+        walk = oracle_walk(draft.weights.candidate_selector, h, raw, anchor, torch.bfloat16)
+        assert torch.equal(proposals, walk)
     # The commit kernels listed for precompilation are the ones that ran.
     assert compiled == commits
 

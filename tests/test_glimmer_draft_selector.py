@@ -44,6 +44,19 @@ def selector(vocab: int, hidden: int = H, rank: int = 256) -> CandidateSelector:
     )
 
 
+def draw_rows(
+    scores: torch.Tensor, ids: torch.Tensor, drafts: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each draft's candidate slot and the score row it was drawn from: the row of the previous
+    draft's slot, row zero (the anchor's) for the first."""
+    chosen = ids == drafts[..., None]
+    assert chosen.any(-1).all()
+    slot = chosen.int().argmax(-1)
+    prev = torch.nn.functional.pad(slot[..., :-1], (1, 0))
+    row = scores.gather(-2, prev[..., None, None].expand_as(ids.unsqueeze(-2))).squeeze(-2)
+    return slot, row
+
+
 def check_walk(
     model, h, logits, anchor, drafts, *, q=None, noise=None, sampling=None, ties_by_id=False
 ):
@@ -57,11 +70,7 @@ def check_walk(
         scores = model.pair_scores(h, unary, ids, anchor)
     else:
         scores, ids = model.scores(h, logits, anchor)
-    chosen = ids == drafts[..., None]
-    assert chosen.any(-1).all()
-    slot = chosen.int().argmax(-1)
-    prev = torch.nn.functional.pad(slot[..., :-1], (1, 0))
-    row = scores.gather(-2, prev[..., None, None].expand_as(ids.unsqueeze(-2))).squeeze(-2)
+    slot, row = draw_rows(scores, ids, drafts)
 
     # A different FP32 tree can put u on the other side of a BF16 midpoint.
     # Around an independent FP64 projection take four RMS accumulation errors

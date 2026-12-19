@@ -26,13 +26,14 @@ from mega_decode.glimmer.draft_sm100_quant import W4DraftKernel
 from mega_decode.glimmer.draft_sm100_tmem import BatchDraftKernel
 from mega_decode.glimmer.runner import Target
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel import spec
 from mega_decode.megakernel.batch import UnsupportedBatch
 from mega_decode.megakernel.bench_support import capture
 from mega_decode.megakernel.device import Hardware, current_device, hardware
 from mega_decode.megakernel.dynamic import dynamic_kv
 from mega_decode.megakernel.history import transfer
 from mega_decode.megakernel.kv_cache import planes
-from mega_decode.megakernel.sampling import GREEDY, Sampling
+from mega_decode.megakernel.sampling import GREEDY, Sampling, categorical, probabilities
 from mega_decode.megakernel.scheduler import CHECKPOINT, Scheduler
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
@@ -457,13 +458,6 @@ def test_mixed_dflash_at_gb10_grid_limit(
         batch.positions[i] = length
         batch.tokens[i] = last.argmax()
 
-    # Run solo proposals and batch advance, verifying outputs and KV caches.
-    proposals = torch.stack(
-        [
-            draft.propose(batch.tokens[i : i + 1], batch.tokens.new_tensor([length]))
-            for i, (draft, length) in enumerate(zip(drafts, lengths, strict=True))
-        ]
-    )
     hidden = batch.drafter._hidden(batch.tokens, batch.positions)
     for i, (draft, length) in enumerate(zip(drafts, lengths, strict=True)):
         expected = oracle_hidden(draft, batch.tokens[i], length)
@@ -475,7 +469,7 @@ def test_mixed_dflash_at_gb10_grid_limit(
         assert cosine.min() < 0.999  # the tolerance tells the slots apart
     batch_proposals, q_none = batch.drafter.propose(batch.tokens, batch.positions, GREEDY)
     assert q_none is None
-    assert proposals.shape == batch_proposals.shape == (len(lengths), steps - 1)
+    assert batch_proposals.shape == (len(lengths), steps - 1)
     # Each slot's drafts are the reference walk over its own rows' dense logits.
     raw = ref.linear(hidden.flatten(0, 1), weights.lm_head).view(*hidden.shape[:2], -1)
     selector = batch.drafter.weights.candidate_selector
@@ -521,8 +515,9 @@ def test_mixed_dflash_at_gb10_grid_limit(
 @pytest.mark.parametrize("quantized_draft", [False, True])
 @pytest.mark.parametrize("steps,sampling", [(2, GREEDY), (7, Sampling(1.0)), (16, GREEDY)])
 @torch.no_grad()
-def test_paired_dflash_replay(tmp_path, checkpoint, quantized_draft, steps, sampling):  # noqa: F811
-    """Compare batched DFlash-2 caches and outputs to solo forwards, including rewind/replace."""
+def test_paired_dflash_replay(tmp_path, monkeypatch, checkpoint, quantized_draft, steps, sampling):  # noqa: F811
+    """Compare batched DFlash-2 caches and outputs to solo forwards, including rewind/replace,
+    with different accepted counts per slot."""
     device = current_device()
     weights = ref.load_weights(checkpoint, device=device)
     assistant_dir = _make_dflash2_dir(tmp_path, weights, quantized=quantized_draft)
@@ -541,10 +536,24 @@ def test_paired_dflash_replay(tmp_path, checkpoint, quantized_draft, steps, samp
     ]
     solo_drafts = [DFlash(assistant_dir, weights, max_len, steps) for _ in range(2)]
 
-    batch = DecodeBatch(weights, 2, max_len, draft=source, sampling=sampling)
-    graph = torch.cuda.CUDAGraph(keep_graph=True)
-    with torch.cuda.graph(graph):
-        batch.step(sampling)
+    # Sampled acceptance uniforms of 0 keep slot 0's drafts; 1 rejects slot 1's, whose
+    # shortlist puts more mass on each than the target does. Keep the distribution each slot
+    # draws its last token from in the replayed graph.
+    uniforms = torch.tensor([0.0, 1.0], device=device).view(2, 1, 1)
+    residuals = []
+
+    def draw(residual: torch.Tensor) -> torch.Tensor:
+        residuals.append(residual)
+        return categorical(residual)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "rand_like", lambda x: uniforms.expand_as(x))
+        patch.setattr(spec, "categorical", draw)
+        batch = DecodeBatch(weights, 2, max_len, draft=source, sampling=sampling)
+        residual = residuals[-1] if residuals else None
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            batch.step(sampling)
     graph.instantiate()
     names = _graph_names(graph)
     assert sum("glimmer_layer_target" in name for name in names) == len(weights.layers)
@@ -603,46 +612,88 @@ def test_paired_dflash_replay(tmp_path, checkpoint, quantized_draft, steps, samp
     for i, (draft, start) in enumerate(zip(solo_drafts, lengths, strict=True)):
         assert_draft_rows(hidden[i], oracle_hidden(draft, batch.tokens[i], start))
 
-    if sampling == GREEDY:
-        offsets = torch.arange(steps, device=device)
-        for step in range(3):
-            if step == 2:
-                feed(0, [35, 37], 15)  # Rewind into the prompt.
-                feed(1, [1, 2, 3])  # Replace just this slot.
-            anchors = batch.tokens.tolist()
-            batch.advance()
-            replies = batch.readout()
-            for i, start in enumerate(lengths):
-                reply = replies[i]
-                assert 1 <= len(reply) <= steps
-                # Whatever was drafted, a slot commits its own target's greedy continuation:
-                # a solo block over the anchor and the committed tokens decodes each of them.
-                ids = [anchors[i], *reply[:-1]] + [0] * (steps - len(reply))
-                pos = torch.tensor([start], device=device)
-                logits, taps = solo_targets[i](torch.tensor(ids, device=device), pos)
-                assert logits[: len(reply)].argmax(-1).tolist() == reply
-                solo_drafts[i].commit(taps, pos + offsets, last=pos.new_tensor(len(reply) - 1))
-                lengths[i] = start + len(reply)
-            assert batch.positions.tolist() == lengths
-            assert batch.tokens.tolist() == [row[-1] for row in replies]
-        # Rejected rows, the rewind and the replaced slot left each slot its solo history.
-        for i, end in enumerate(lengths):
-            for actual, expected in (
-                (batch.slots[i], solo_targets[i].cache),
-                (batch.drafter.cache.slot(i), solo_drafts[i].cache),
-            ):
-                for got, want in ((actual.k, expected.k), (actual.v, expected.v)):
-                    torch.testing.assert_close(got[:, :end], want[:, :end], rtol=1e-2, atol=1e-2)
-        hidden = batch.drafter._hidden(batch.tokens, batch.positions)
-        for i, (draft, start) in enumerate(zip(solo_drafts, lengths, strict=True)):
-            assert_draft_rows(hidden[i], oracle_hidden(draft, batch.tokens[i], start))
-    else:
+    greedy = sampling == GREEDY
+    if greedy:
+        # Token 1 takes token 0's logit negated and every other word zero, so the target and
+        # the drafter's top candidate are the same one of two words: drafts often match, and
+        # anchors can give the slots different counts and first words.
+        head = weights.lm_head
+        assert head.data_ptr() != weights.embed.data_ptr()
+        head[1].copy_(-head[0])
+        head[2:].zero_()
+
+    def verify(
+        i: int, start: int, search: bool, other: int | None = None
+    ) -> tuple[list[int], torch.Tensor]:
+        """The maximal prefix of slot i's drafts that its solo target's block verifier
+        decodes, and that block's taps. A search picks an anchor that accepts a draft in slot 0
+        and none in slot 1, whose first word differs from ``other``, without assuming a random
+        checkpoint's IDs are portable across GPUs."""
+        pos = torch.tensor([start], device=device)
+        for candidate in range(64 if search else 1):
+            if search:
+                batch.tokens[i] = candidate
+            guesses, _ = batch.drafter.propose(batch.tokens, batch.positions, GREEDY)
+            block = torch.cat((batch.tokens[i : i + 1], guesses[i]))
+            logits, taps = solo_targets[i](block, pos)
+            verified = logits.argmax(-1).tolist()
+            mismatches = (j for j, word in enumerate(guesses[i].tolist()) if word != verified[j])
+            count = 1 + next(mismatches, steps - 1)
+            if not search or ((count > 1) == (i == 0) and verified[0] != other):
+                return verified[:count], taps
+        pytest.fail("no anchor gives slot 0 an accepted draft and slot 1 none")
+
+    offsets = torch.arange(steps, device=device)
+    for step in range(3 if greedy else 2):
+        if step == 2:
+            feed(0, [35, 37], 15)  # Rewind into the prompt.
+            feed(1, [1, 2, 3])  # Replace just this slot.
+        anchors = batch.tokens.tolist()
+        if greedy:
+            expected, taps = verify(0, lengths[0], step == 0)
+            rejected, rejected_taps = verify(1, lengths[1], step == 0, expected[0])
+            expected, taps = [expected, rejected], [taps, rejected_taps]
+        else:
+            # Slot 1's first proposal distribution depends only on its anchor.
+            _, q = batch.drafter.propose(batch.tokens, batch.positions, sampling)
+            first_q = q[1, 0].clone()
         batch.advance()
         replies = batch.readout()
-        for i, start in enumerate(lengths):
-            assert 1 <= len(replies[i]) <= steps
-            assert batch.positions[i].item() == start + len(replies[i])
-            assert batch.tokens[i].item() == replies[i][-1]
+        if greedy:
+            assert replies == expected
+        else:
+            assert [len(reply) for reply in replies] == [steps, 1]
+            # The committed rows of a block over the anchor and the reply are the batch's.
+            blocks = [
+                [a, *reply[:-1]] + [0] * (steps - len(reply)) for a, reply in zip(anchors, replies)
+            ]
+            logits, taps = zip(
+                *(
+                    target(torch.tensor(ids, device=device), torch.tensor([start], device=device))
+                    for target, ids, start in zip(solo_targets, blocks, lengths, strict=True)
+                )
+            )
+            # Slot 0 draws from its verifier's bonus row, slot 1 from its first row less q.
+            p = [probabilities(row.float(), *sampling) for row in logits]
+            want = torch.stack((p[0][-1], (p[1][0] - first_q).clamp_min(0)))
+            torch.testing.assert_close(residual[:, 0], want, rtol=2e-2, atol=1e-5)
+        for i, (start, reply) in enumerate(zip(lengths, replies, strict=True)):
+            pos = torch.tensor([start], device=device)
+            solo_drafts[i].commit(taps[i], pos + offsets, last=pos.new_tensor(len(reply) - 1))
+            lengths[i] = start + len(reply)
+        assert batch.positions.tolist() == lengths
+        assert batch.tokens.tolist() == [row[-1] for row in replies]
+    # Rejected rows, the rewind and the replaced slot left each slot its solo history.
+    for i, end in enumerate(lengths):
+        for actual, want in (
+            (batch.slots[i], solo_targets[i].cache),
+            (batch.drafter.cache.slot(i), solo_drafts[i].cache),
+        ):
+            for got, ref_kv in ((actual.k, want.k), (actual.v, want.v)):
+                torch.testing.assert_close(got[:, :end], ref_kv[:, :end], rtol=1e-2, atol=1e-2)
+    hidden = batch.drafter._hidden(batch.tokens, batch.positions)
+    for i, (draft, start) in enumerate(zip(solo_drafts, lengths, strict=True)):
+        assert_draft_rows(hidden[i], oracle_hidden(draft, batch.tokens[i], start))
 
     assert all(tensor.isnan().all() for tensor in untouched)
 
