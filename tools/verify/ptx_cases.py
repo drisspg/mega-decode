@@ -206,8 +206,9 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 ).kernels()
 
 
-# Recipes whose checkpoints may store an NVFP4 KV cache (``glimmer.chat.kv_format``): Meta's
-# Glimmer 1.5 NVFP4 package, and the mixed-precision one of the NVFP4 KV tests.
+# Recipes whose target kernels are built on an NVFP4 KV cache: Meta's Glimmer 1.5 NVFP4
+# package, the one ``glimmer.chat.kv_format`` admits, then a mixed FP8/W4 recipe of the
+# kernel tests, whose checkpoints chat rejects for --kv-cache nvfp4.
 GLIMMER_KV_RECIPES = ("44444555", "22222444")
 
 # Q, K, V, attention gate, O, MLP gate, up, down; 1=BF16, 2=FP8, 4=W4A16, 5=W4A4.
@@ -267,8 +268,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
             )
             if tokens == 1:
                 calls = runner.Target(weights, cache).kernels()
-                if hasattr(cache, "slot"):
-                    yield from glimmer_batch(weights, assistant)
+                yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)
                 if not layer.b200_block(c, glimmer_chat.BLOCK, META):
                     # GB10 assembles the selector, which DFlash dispatches on B200-class GPUs only.
