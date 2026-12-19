@@ -74,6 +74,8 @@ def test_unshareable_checkpoint_evicts_nothing_and_keeps_pages_writable(monkeypa
     views = [codes[:, :, :n], scales[:, :, :n]]
     histories.park([1] * n, views, shared=True)
     assert [h.ids for h in histories.saved] == [[7]]
+    histories.park([1] * n, views, shared=True, copy_only=True)
+    assert [h.ids for h in histories.saved] == [[1] * n]
     assert not published and set(pool.readonly) == {pool.zero}
     assert pool.share(views[1]) is None and pool.share(views[0]) is not None
 

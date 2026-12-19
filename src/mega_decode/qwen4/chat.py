@@ -150,6 +150,9 @@ class StepPrefill(Reference):
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, width: int):
         super().__init__(weights, cache)
+        if self.gb10:
+            # On GB10, parallel prefill overtakes graph replay around eight tokens.
+            self.BATCH_PREFILL_MIN_TOKENS = min(self.BATCH_PREFILL_MIN_TOKENS, 8)
         self.prompt_tokens = cache.tokens.new_zeros(width)
         self.prompt_pos = cache.tokens.new_zeros(1, dtype=torch.int32)
         self.prompt_graph: tuple[torch.cuda.CUDAGraph, torch.Tensor] | None = None
@@ -195,8 +198,6 @@ class Megakernel(StepPrefill):
 
         super().__init__(weights, cache, 1)
         self.runner = Qwen4Megakernel(weights, cache, layer_mode=layer_mode)
-        if self.gb10:
-            self.BATCH_PREFILL_MIN_TOKENS = min(self.BATCH_PREFILL_MIN_TOKENS, 32)
         if any(mode != "halves" for mode in self.runner.layer_modes):  # unmeasured schedules
             self.BATCH_PREFILL_MIN_TOKENS = 0
         if self.runner.epochs is not None:
@@ -477,11 +478,18 @@ class Qwen4ChatModel:
             )
             pool.ensure_all(rows)
         if self.backend.gb10:
+            # Load both tile sizes in this process. The warm prompt alone is too
+            # short to exercise the long FP8 tile, even after disk precompilation.
+            weights = self.backend.weights
+            arch = hardware(weights.embed.device).gpu_arch
+            for compile_fn, op, target in prefill.prefill_moe.kernels(weights.layers[0].moe, arch):
+                compile_fn(op, target)
             end = min(self.max_len, self.backend.weights.config.index_budget + 64)
-            logits = self.backend.batched_prefill([0] * end, 0)
-            if self.backend.prefill_context is not None:
-                # Dynamo specializes a single-row MTP projection separately.
-                logits = self.backend.batched_prefill([0], 0)
+            # Solo-to-batch handoff refeeds one anchor. Warm its single-row projections
+            # and, when capacity permits, the sparse-only indexer at a live prefix.
+            if end > 1:
+                self.backend.batched_prefill([0] * (end - 1), 0)
+            logits = self.backend.batched_prefill([0], end - 1)
             if isinstance(self.backend, StepPrefill):
                 return self.prefill([0], 0)
             return logits

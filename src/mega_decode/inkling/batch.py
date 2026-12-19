@@ -41,18 +41,11 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
         verify_tokens: int | None = None,
     ):
         config, device = weights.config, weights.embed.device
-        super().__init__(device, width)
+        super().__init__(device, width, max_len, wider)
         self.prompt = prompt
         if wider is None:
             self.cache = InklingCache.empty(config, max_len, device=device, sequences=width)
         else:
-            if width > len(wider.slots) or max_len != wider.cache.max_len:
-                raise ValueError(
-                    "shared Inkling slots must fit the wider cache at the same capacity"
-                )
-            self.wider = wider
-            self.tokens = wider.tokens[:width]
-            self.positions = wider.positions[:width]
             # Each visit owns contiguous groups of heads and convolution rows.
             self.cache = InklingCache(
                 *(
@@ -127,6 +120,11 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
     def session_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
         draft = self.drafters[index].cache if self.drafters else None
         return serve.session_views(self.slots[index], draft, length)
+
+    def live_tensors(self, index: int, length: int) -> Iterator[torch.Tensor]:
+        yield from self.session_tensors(index, length)
+        if self.drafters:
+            yield self.drafters[index].f_rnn
 
     @torch.no_grad()
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:

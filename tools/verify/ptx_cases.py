@@ -170,6 +170,15 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
         patch.object(geometry, "streams_fp8", return_value=sm100),
     ):
         for weights in (dense, packed):
+            if not sm100 and hasattr(qwen4_chat.prefill, "prefill_moe"):
+                # The prefill module is absent on older --revision baselines.
+                module = qwen4_chat.prefill.prefill_moe
+                moe = weights.layers[0].moe
+                for matrix in (moe.gate_up, moe.down):
+                    fp8 = moe.gate_up_scale is not None
+                    for tall in (False, True) if fp8 else (False,):
+                        op = module.ExpertMM.get_or_build(*matrix.shape, fp8, tall)
+                        yield module.compile_expert_mm, op, arch
             yield from qwen4_chat.Megakernel(weights, cache).kernels()
             if sm100:
                 yield from qwen4_chat.Megakernel(weights, cache, layer_mode="visit").kernels()

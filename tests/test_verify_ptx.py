@@ -63,6 +63,16 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     calls = kernels(arch, list(get_args(Family)))
     assert {key.rsplit("/", 1)[0] for key in calls} == {f"{arch}/{m}" for m in get_args(Model)}
     triton = [call for call in calls.values() if isinstance(call, TritonBuild)]
+    # Spark prefill consumes dense or FP8 gate-up and down weights directly.
+    assert {key.split("/")[-1] for key in calls if "/qwen4_expert_256_" in key} == (
+        set()
+        if sm100
+        else {
+            f"qwen4_expert_256_{n}_{k}_{fmt}"
+            for n, k in ((1024, 2048), (2048, 512))
+            for fmt in ("bf16", "fp8", "fp8_long")
+        }
+    )
     # Both phases of MTP input normalization specialize for aligned and 8-byte-offset tokens.
     assert sum(call.source.name == "_norm_rows" for call in triton) == 4
     # Solo MTP repair uses int64 positions. The second batched int32 pair starts 8 bytes in.

@@ -378,6 +378,54 @@ def test_batch_server_builds_slots_in_the_chat_cache_format(monkeypatch, fake_gp
     assert factory.call_args.args[1:] == (3, 512)
 
 
+@pytest.mark.parametrize("speculative", [False, True])
+@torch.no_grad()
+def test_shared_width_replay(checkpoint, speculative, tmp_path):  # noqa: F811
+    weights = ref.load_weights(checkpoint, device=current_device())
+    capacity = 32
+    draft = None
+    if speculative:
+        draft = DFlash(_make_dflash2_dir(tmp_path, weights), weights, capacity, 3)
+
+    wide = DecodeBatch(weights, 4, capacity, draft=draft)
+    triple = DecodeBatch(weights, 3, capacity, draft=draft, wider=wide)
+    pair = DecodeBatch(weights, 2, capacity, draft=draft, wider=triple)
+    isolated = {n: DecodeBatch(weights, n, capacity, draft=draft) for n in (2, 3, 4)}
+    for i in range(4):
+        for tensor in wide.session_tensors(i, capacity):
+            tensor.fill_(torch.nan)
+        ids = list(range(3 + i))
+        wide.tokens[i] = wide.prefill(i, ids).argmax()
+        wide.positions[i] = len(ids)
+
+    def copy_prefix(src: DecodeBatch, dst: DecodeBatch) -> None:
+        n = min(len(src.slots), len(dst.slots))
+        dst.tokens[:n].copy_(src.tokens[:n])
+        dst.positions[:n].copy_(src.positions[:n])
+        for i in range(n):
+            transfer(src.session_tensors(i, capacity), dst.session_tensors(i, capacity))
+
+    oracle = isolated[4]
+    copy_prefix(wide, oracle)
+    for batch in (pair, pair.wider, triple.wider, triple, pair):
+        # Copy instead of sharing, matching the launch width for identical head reductions.
+        expected = isolated[len(batch.slots)]
+        if expected is not oracle:
+            copy_prefix(oracle, expected)
+        expected.advance()
+        if expected is not oracle:
+            copy_prefix(expected, oracle)
+        batch.advance()
+        assert batch.readout() == expected.readout()
+        assert torch.equal(wide.tokens, oracle.tokens)
+        assert torch.equal(wide.positions, oracle.positions)
+        for i in range(4):
+            actual = wide.session_tensors(i, capacity)
+            want = oracle.session_tensors(i, capacity)
+            for a, b in zip(actual, want, strict=True):
+                torch.testing.assert_close(a, b, rtol=0, atol=0, equal_nan=True)
+
+
 @torch.no_grad()
 def test_fused_mixed_batch_with_unequal_prompts(mixed_weights):  # noqa: F811
     weights = mixed_weights

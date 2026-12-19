@@ -81,6 +81,8 @@ AUTO_WIDTH = 4
 ADMISSION_CHUNK = 1024
 # Whole 2 MiB pages for both 128- and 256-wide BF16 heads.
 CHECKPOINT = 8192
+# Moving a history and refeeding its anchor costs more than a few wide replays.
+SOLO_TAIL = 12
 
 
 class Scheduler:
@@ -178,13 +180,31 @@ class Scheduler:
                         candidate = batch if None in slots else batch.wider
                         admit = head is not None and (solo or self._fits(candidate, head))
                         if admit and candidate is not batch:
-                            # The wider graph shares the live prefix. Stay wide until
-                            # drain: a target-only fallback stops updating draft state.
+                            # Wider graphs share the leading live histories.
                             batch = candidate
                             slots.extend([None] * (len(batch.tokens) - len(slots)))
                         if admit and None in slots:
-                            incoming = slots.index(None)
+                            free = [i for i, slot in enumerate(slots) if slot is None]
+                            incoming = 0 if solo else self.histories.preferred_slot(head.ids, free)
                             slots[incoming] = self._pending.popleft()
+                    if not solo and self.solo_prefix is not None:
+                        live = [i for i, slot in enumerate(slots) if slot is not None]
+                        # Returning to solo prefills the anchor alone. A decode-only
+                        # handoff must keep using the verifier for that row.
+                        if (
+                            incoming is None
+                            and len(live) == 1
+                            and batch.output is not None
+                            and not batch.decode_handoff
+                        ):
+                            i = live[0]
+                            request = slots[i]
+                            if request.cap - len(request.tokens) >= SOLO_TAIL:
+                                self._to_solo(batch, i, request)
+                                slots = [request]
+                                solo = True
+                        if not solo:
+                            batch, incoming = self._shrink(batch, slots, live, incoming)
                     if solo:
                         if self._solo(slots[0]):
                             slots[0] = None
@@ -208,6 +228,56 @@ class Scheduler:
                         request.future.set_exception(error)
                 self._pending.clear()
 
+    def _to_solo(self, batch: DecodeBatch, index: int, request: _Request) -> None:
+        # The sampled anchor hasn't been fed. Refeed it once in Chat.generate.
+        ids = request.ids + request.tokens[:-1]
+        transfer(
+            batch.session_tensors(index, len(ids)), self.solo_prefix(len(ids)), self.histories
+        )
+        self.solo.cached = ids
+        request.mapped = 0
+        self.histories.resize(batch.session_tensors(index, 64), reset=True)
+
+    def _shrink(
+        self,
+        batch: DecodeBatch,
+        slots: list[_Request | None],
+        live: list[int],
+        incoming: int | None,
+    ) -> tuple[DecodeBatch, int | None]:
+        smaller = self.batch
+        while smaller is not batch:
+            # Target-only promotion loses the draft history. Don't resurrect it.
+            if (
+                len(smaller.slots) >= len(live)
+                and (smaller.output is None or batch.output is not None)
+                and all(self._fits(smaller, slots[i]) for i in live)
+            ):
+                break
+            smaller = smaller.wider
+        if smaller is batch:
+            return batch, incoming
+        width = len(smaller.slots)
+        for i in live:
+            if i < width:
+                continue
+            dest = slots.index(None)
+            request = slots[i]
+            if i == incoming:
+                # Count the new prompt when choosing width, but it has no live KV yet.
+                slots[dest], slots[i] = request, None
+                incoming = dest
+                continue
+            used = len(request.ids) + len(request.tokens) - 1
+            transfer(batch.live_tensors(i, used), smaller.live_tensors(dest, used), self.histories)
+            smaller.tokens[dest].copy_(batch.tokens[i])
+            smaller.positions[dest].copy_(batch.positions[i])
+            slots[dest], slots[i] = request, None
+            request.mapped = 0
+            self.histories.resize(batch.session_tensors(i, 64), reset=True)
+        del slots[width:]
+        return smaller, incoming
+
     def _fits(self, batch: DecodeBatch | None, request: _Request) -> bool:
         # Explicit batches always have the full advertised context. Only automatic
         # mode can keep an oversized turn queued for the full-size solo graph.
@@ -220,6 +290,14 @@ class Scheduler:
         output = batch.output
         steps = 1 if output is None else output.shape[1] - 1  # [count, tokens...]
         return request.required + max(0, steps - 2) <= batch.slots[0].max_len
+
+    def _checkpoint(self, length: int) -> int:
+        # One reusable fork at an exact prefill boundary. Long paged prompts
+        # can share physical target pages; shorter prefixes use private copies.
+        if self.histories.dynamic and length > CHECKPOINT:
+            return CHECKPOINT
+        # Don't introduce a new prefill boundary for rounding-sensitive verifiers.
+        return 0 if self.batch is None or self.batch.decode_handoff else ADMISSION_CHUNK
 
     def _grow(self, request: _Request, prefix: Prefix, used: int) -> None:
         # Cover speculative writes, including the next replay already in flight
@@ -243,8 +321,17 @@ class Scheduler:
                 interrupted = True
             return not interrupted
 
+        previous = request.tokens
+        prompt = request.ids + previous if previous else request.ids
+
+        combined = previous.copy()
+
         def stream(tokens, elapsed):
             nonlocal handoff
+            if previous:
+                combined.extend(tokens[len(combined) - len(previous) :])
+                tokens = combined
+                elapsed = perf_counter() - request.start
             if not notify(request.on_token, tokens, elapsed):
                 return False
             head = self._next()
@@ -259,29 +346,45 @@ class Scheduler:
                 self._grow(request, self.solo_prefix, len(request.ids) + len(tokens))
             return not handoff
 
-        if self.solo_prefix is not None:
+        if self.solo_prefix is not None and not previous:
             self.solo.cached = self.histories.resume(
                 request.ids, self.solo_prefix, self.solo.cached
             )
         start = perf_counter()
-        self._grow(request, self.solo_prefix, len(request.ids))
-        cached = len(self.solo.cached) if self.histories.dynamic else 0
-        if self.histories.dynamic and cached < CHECKPOINT < len(request.ids):
-            self.solo.prefill(request.ids[:CHECKPOINT])
-            self.histories.park(self.solo.cached, self.solo_prefix(CHECKPOINT), shared=True)
+        self._grow(request, self.solo_prefix, len(prompt))
+        cached = len(self.solo.cached) if self.solo_prefix else 0
+        fork = self._checkpoint(len(prompt))
+        # A solo prefill has no natural admission boundary. Don't run the entire
+        # model twice on an unseen short prefix just to speculate about reuse.
+        if (
+            not previous
+            and self.solo_prefix
+            and not cached
+            and 0 < fork < len(prompt)
+            and (fork == CHECKPOINT or self.histories.seen_prefix(prompt[:fork]))
+        ):
+            self.solo.prefill(prompt[:fork])
+            self.histories.park(
+                self.solo.cached, self.solo_prefix(fork), shared=True, copy_only=fork != CHECKPOINT
+            )
         extra = perf_counter() - start
         reply = self.solo.generate(
-            request.ids,
-            request.cap,
+            prompt,
+            request.cap - len(previous),
             self.sampling,
             stream,
-            on_prefill=lambda: notify(request.on_prefill),
+            on_prefill=None if previous else lambda: notify(request.on_prefill),
         )
-        if self.histories.dynamic:
+        if self.solo_prefix:
             reply.prefill_s += extra
             reply.prompt_tokens = len(request.ids) - cached
             if interrupted:
                 self.histories.resize(self.solo_prefix(64), reset=True)
+        if previous:
+            reply.tokens = previous + reply.tokens
+            reply.decode_s = perf_counter() - request.start
+            reply.prefill_s = request.prefill_s
+            reply.prompt_tokens = len(request.ids) - request.cached
         if interrupted or (handoff and not reply.stopped):
             # Only the batch owns this continuation after handoff.
             self.solo.cached = []
@@ -335,19 +438,22 @@ class Scheduler:
         if offset is None:
             offset = request.cached = len(self.histories.resume(ids, prefix))
         self._grow(request, prefix, len(ids))
+        fork = self._checkpoint(len(ids)) if not offset else 0
         while True:
             interleave = slots is not None and any(
                 other for other in slots if other is not request
             )
             end = min(offset + chunk, len(ids)) if interleave else len(ids)
-            if self.histories.dynamic and offset < CHECKPOINT < len(ids):
-                end = min(end, CHECKPOINT)
+            if offset < fork < len(ids):
+                end = min(end, fork)
             if end == len(ids):
                 break
             batch.prefill(index, ids[offset:end], offset)
             offset = end
-            if self.histories.dynamic and end == CHECKPOINT:
-                self.histories.park(ids[:end], prefix(end), shared=True)
+            if end == fork:
+                self.histories.park(
+                    ids[:end], prefix(end), shared=True, copy_only=fork != CHECKPOINT, slot=index
+                )
             if not interleave:
                 continue
             # The shared replay must not reset this row to position zero. Feed the
@@ -370,7 +476,7 @@ class Scheduler:
     def _park(self, batch: DecodeBatch, index: int, request: _Request) -> None:
         if request.reusable:
             ids = (request.ids + request.tokens)[: request.reusable]
-            self.histories.park(ids, batch.session_tensors(index, request.reusable))
+            self.histories.park(ids, batch.session_tensors(index, request.reusable), slot=index)
 
         if self.histories.dynamic:
             # A wider target-only graph may have stopped using the pair's draft.

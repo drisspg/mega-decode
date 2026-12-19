@@ -55,6 +55,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         sampling: Sampling = GREEDY,
         draft: DFlash | None = None,
         kv: str = BF16,
+        wider: "DecodeBatch | None" = None,
     ):
         """``kv`` is the target cache's storage (``ref.Cache.empty``)."""
         config, device = weights.config, weights.embed.device
@@ -63,7 +64,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
                 check_spec_width(width, draft.config.block_size, hardware(device).sms)
             except LayerCapacityError as error:
                 raise batch.UnsupportedBatch(str(error)) from error
-        super().__init__(device, width)
+        super().__init__(device, width, max_len, wider)
         steps, self.taps = (draft.num_drafts + 1, draft.taps) if draft is not None else (1, ())
         if weights.packed and (
             kv != BF16 or not b200_block(config, steps, device, sequences=width)
@@ -75,7 +76,13 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             )
         self.weights = weights
         self.prefill_chunk = chat.CHUNK
-        cache = ref.Cache.empty(config, max_len, device=device, sequences=width, kv=kv)
+        if wider is None:
+            cache = ref.Cache.empty(config, max_len, device=device, sequences=width, kv=kv)
+        else:
+            if (draft is None) != (wider.drafter is None) or kv != wider.cache.kv_format:
+                raise ValueError("shared Glimmer slots require the same draft mode and KV format")
+            cache = wider.cache.slot(slice(width))
+        self.cache = cache
         self.slots = [cache.slot(i) for i in range(width)]
         try:
             self.layers = Layers(config, weights.layers, cache, width * steps, self.taps)
@@ -85,7 +92,10 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             # Keep the original per-slot schedule beyond the projection or int32 KV limit.
             self.layers = None
             self.solo = [Layers(config, weights.layers, slot, 1) for slot in self.slots]
-        self.drafter = None if draft is None else BatchDFlash(draft, width, max_len)
+        self.drafter = None
+        if draft is not None:
+            shared = wider.drafter if wider is not None else None
+            self.drafter = BatchDFlash(draft, width, max_len, shared)
         self.vocab = self.greedy = None
         if (
             self.layers is not None
@@ -185,7 +195,9 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
 class BatchDFlash:
     """Share only the assistant weights and constant inputs, not the solo cache or scratch."""
 
-    def __init__(self, draft: DFlash, width: int, max_len: int):
+    def __init__(
+        self, draft: DFlash, width: int, max_len: int, wider: "BatchDFlash | None" = None
+    ):
         self.weights = draft.weights
         self.config = draft.config
         self.embed, self.lm_head = draft.embed, draft.lm_head
@@ -200,7 +212,11 @@ class BatchDFlash:
         self.block_offsets = draft.offsets
         self.masks = draft.masks.expand(width, -1)
         capacity = max_len + config.block_size - steps
-        self.cache = ref.Cache.empty(config, capacity, device=device, sequences=width)
+        self.cache = (
+            ref.Cache.empty(config, capacity, device=device, sequences=width)
+            if wider is None
+            else wider.cache.slot(slice(width))
+        )
         self.slot_bases = (torch.arange(width, device=device, dtype=torch.long) * capacity)[
             :, None
         ]

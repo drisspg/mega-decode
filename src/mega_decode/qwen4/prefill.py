@@ -8,10 +8,9 @@ from functools import cache, partial
 import torch
 import torch.nn.functional as F
 from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope
-from torch._higher_order_ops.flex_gemm import flex_gemm
 
 from mega_decode.megakernel.device import hardware
-from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, ref
+from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, prefill_moe, ref
 
 # Bound the routed activations (eight rows per token) independently of the KV capacity.
 CHUNK = 16384
@@ -50,20 +49,8 @@ KERNELS = ref.Kernels(
 )
 
 
-# GB10's eager grouped_mm reads offsets on the host. QuACK consumes them on device.
-@torch.compile(fullgraph=True, dynamic=True)
-def quack_grouped_mm(x: torch.Tensor, w: torch.Tensor, *, offs: torch.Tensor) -> torch.Tensor:
-    return flex_gemm(
-        F.grouped_mm,
-        (x, w),
-        lambda y: y,
-        gemm_kwargs={"offs": offs},
-        kernel_options={"backend": "QUACK"},
-    )
-
-
 SPARK_KERNELS = replace(
-    KERNELS, moe=partial(fast.grouped_moe, grouped_mm=quack_grouped_mm), ple=ref.ple
+    KERNELS, moe=partial(fast.grouped_moe, grouped_mm=prefill_moe.grouped_mm), ple=ref.ple
 )
 SPARK_CHUNK = 8192
 
@@ -118,9 +105,7 @@ def prefill_prompt(
         for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
             end = start + chunk.numel()
             rows = torch.arange(start, end, device=tokens.device)
-            # Choose per chunk: a long prompt can end in a one-row suffix.
-            ops = fast.FAST if kernels is SPARK_KERNELS and chunk.numel() < 32 else kernels
-            h = ref.hidden_states(weights, chunk, rows, start, cache, ops)
+            h = ref.hidden_states(weights, chunk, rows, start, cache, kernels)
             if commit is not None:
                 commit(h, rows)
             start = end

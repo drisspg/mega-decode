@@ -43,6 +43,7 @@ class _History:
     state: list[torch.Tensor | DetachedPages]
     nbytes: int
     shared: bool
+    slot: int | None
 
 
 class Histories:
@@ -70,7 +71,14 @@ class Histories:
         resize(live)
 
     def park(
-        self, ids: list[int], views: Views, *, restoring: int = 0, shared: bool = False
+        self,
+        ids: list[int],
+        views: Views,
+        *,
+        restoring: _History | None = None,
+        shared: bool = False,
+        copy_only: bool = False,
+        slot: int | None = None,
     ) -> None:
         live = list(views)
         if not ids or not live:
@@ -80,7 +88,9 @@ class Histories:
         # keeps the first two pooled views, target K and V. Keep draft state private:
         # Qwen's MTP suffix also writes the preceding row.
         paged = range(len(live)) if pool else ()
-        if shared:
+        if shared and (copy_only or not self.dynamic):
+            paged = ()
+        elif shared:
             pooled = [
                 i for i, t in enumerate(live) if t.untyped_storage().data_ptr() in pool.regions
             ]
@@ -90,14 +100,12 @@ class Histories:
                 return
         cost = sum(((i in paged) and pool.page_bytes(t)) or t.nbytes for i, t in enumerate(live))
         # A solo swap needs both snapshots until the old state is parked.
-        available = self.budget - restoring
-        if cost > available:
+        available = self.budget - (restoring.nbytes if restoring else 0)
+        slots = self.capacity - int(restoring is not None and restoring.shared)
+        if not slots or cost > available:
             return
-        self.saved = [h for h in self.saved if h.ids != ids]
-        while (
-            len(self.saved) >= self.capacity
-            or sum(h.nbytes for h in self.saved) + cost > available
-        ):
+        self.saved = [h for h in self.saved if h.ids != ids and not (shared and h.shared)]
+        while len(self.saved) >= slots or sum(h.nbytes for h in self.saved) + cost > available:
             self.saved.pop()
         try:
             state = []
@@ -110,7 +118,20 @@ class Histories:
             # The outgoing slot is dead. Never advertise a partially saved history.
             self.saved.clear()
             return
-        self.saved.insert(0, _History(ids, state, cost, shared))
+        self.saved.insert(0, _History(ids, state, cost, shared, slot))
+
+    def seen_prefix(self, prefix: list[int]) -> bool:
+        """A previous longer turn justifies making a reusable fork on the next prefill."""
+        return any(extends(history.ids, prefix) for history in self.saved)
+
+    def preferred_slot(self, ids: list[int], free: list[int]) -> int:
+        """Prefer the longest matching snapshot's slot if free, otherwise the first hole."""
+        best = max(
+            (history for history in self.saved if extends(ids, history.ids)),
+            key=lambda history: len(history.ids),
+            default=None,
+        )
+        return best.slot if best and best.slot in free else free[0]
 
     def _match(
         self, ids: list[int], prefix: Prefix, current: list[int] | None
@@ -143,7 +164,7 @@ class Histories:
             return current
         saved = self.saved.pop(incoming) if incoming is not None else None
         if current:
-            self.park(current, prefix(len(current)), restoring=saved.nbytes if saved else 0)
+            self.park(current, prefix(len(current)), restoring=saved)
             self.resize(prefix(64), reset=True)
         if saved:
             if saved.shared:

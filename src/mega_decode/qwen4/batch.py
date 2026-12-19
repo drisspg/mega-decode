@@ -32,16 +32,15 @@ class DecodeBatch(batch.DecodeBatch[Qwen4Cache]):
         wider: "DecodeBatch | None" = None,
     ):
         device = weights.embed.device
-        super().__init__(device, width)
+        super().__init__(device, width, max_len, wider)
         steps = 2 if draft is not None else 1
         self.prefill_chunk = prefill.SPARK_CHUNK if hardware(device).gb10 else prefill.CHUNK
         if wider is None:
             cache = Qwen4Cache.empty(weights.config, max_len, device=device, sequences=width)
         else:
-            self.wider = wider
-            self.tokens = wider.tokens[:width]
-            self.positions = wider.positions[:width]
-            cache = wider.target.cache
+            # Validate the original contiguous stack, not an intermediate slice.
+            cache = wider.storage
+        self.storage = cache
         self.target = BlockTarget(weights, cache, width * steps, sequences=width)
         self.slots = [self.target.cache.slot(i) for i in range(width)]
         self.epochs = LaunchEpochs(
@@ -112,9 +111,10 @@ class BatchMTP:
             self.repairs = [MTPRepair(ctx) for ctx in self.contexts]
         else:
             # Promotion needs the feature rings as well as the draft KV prefix.
-            cache = shared.layer.cache
+            cache = shared.storage
             self.contexts = shared.contexts[:width]
             self.repairs = shared.repairs[:width]
+        self.storage = cache
         self.layer = BlockTarget(decoder, cache, width, sequences=width)
         self.epochs = LaunchEpochs(
             (), 1, generations=self.layer.generations, scratch=self.layer.epoch_scratch()
