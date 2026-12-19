@@ -5,25 +5,28 @@ distribution. Filters default to off for Inkling and Glimmer and to the checkpoi
 HTTP and Pi ignore per-request sampling fields; set them here at startup.
 """
 
+import asyncio
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
-from contextlib import nullcontext, redirect_stderr
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext, redirect_stderr
 from functools import partial
-from http.server import HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated
 
 import typer
+import uvicorn
 
 from .inkling.chat import parse_effort
 from .megakernel.dynamic import dynamic_kv
 from .megakernel.paging import paged_kv
-from .megakernel.serve import make_handler
+from .megakernel.serve import make_app
 from .runtime import Backend, KVCache, Model, Precision, Profile, profile
 
 app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
@@ -200,27 +203,10 @@ def chat(
     selected.chat(max_tokens)
 
 
-class BatchHTTPServer(ThreadingHTTPServer):
-    def __init__(self, address: tuple[str, int], selected: Profile):
-        server, scheduler = selected.batch_server()
-        self.scheduler = None  # TCPServer also calls server_close if binding fails.
-        try:
-            super().__init__(address, make_handler(server, scheduler=scheduler))
-        except BaseException:
-            scheduler.close()
-            raise
-        self.scheduler = scheduler
-
-    def server_close(self) -> None:
-        super().server_close()
-        if self.scheduler is not None:
-            self.scheduler.close()
-            self.scheduler = None
-
-
+@contextmanager
 def endpoint(
     selected: Profile, port: int, sessions: int | None = 1, paged: bool = False
-) -> HTTPServer:
+) -> Iterator[tuple[socket.socket, uvicorn.Server]]:
     batch = selected.batch_size is not None
     auto = not batch and sessions is None and selected.settings.backend == "megakernel-spec"
     if batch and sessions not in (None, 1):
@@ -230,9 +216,19 @@ def endpoint(
     allocate = dynamic_kv if batch or auto else paged_kv
     with allocate(selected.device) if paged else nullcontext():
         if batch or auto:
-            return BatchHTTPServer(("127.0.0.1", port), selected)
-        handler = selected.handler(sessions)
-    return HTTPServer(("127.0.0.1", port), handler)
+            server, scheduler = selected.batch_server()
+        else:
+            server = selected.server(selected.load(), selected.settings.sampling)
+            scheduler = None
+    with (
+        closing(scheduler) if scheduler is not None else nullcontext(),
+        socket.create_server(("127.0.0.1", port)) as listener,
+    ):
+        api = make_app(server, sessions if scheduler is None else 1, scheduler=scheduler)
+        config = uvicorn.Config(
+            api, ws="none", log_config=None, access_log=False, proxy_headers=False
+        )
+        yield listener, uvicorn.Server(config)
 
 
 @app.command()
@@ -250,10 +246,10 @@ def serve(
     selected = ctx.obj(
         max_len=max_len, verify_tokens=verify_tokens, thinking=thinking, batch_size=batch_size
     )
-    with endpoint(selected, port, sessions, paged) as httpd:
-        url = f"http://127.0.0.1:{httpd.server_port}/v1/chat/completions"
+    with endpoint(selected, port, sessions, paged) as (listener, httpd):
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/v1/chat/completions"
         typer.echo(f"Listening on {url}", err=True)
-        httpd.serve_forever()
+        httpd.run(sockets=[listener])
 
 
 def pi_config(selected: Profile, port: int) -> tuple[dict, str]:
@@ -441,6 +437,19 @@ def print_session_decode_summary(log_path: Path, start_offset: int) -> None:
         )
 
 
+async def serve_pi(
+    listener: socket.socket, httpd: uvicorn.Server, client: subprocess.Popen
+) -> None:
+    """Serve until Pi exits, or return early if the server shuts down first."""
+    serving = asyncio.create_task(httpd.serve(sockets=[listener]))
+    try:
+        while client.poll() is None and not serving.done():
+            await asyncio.wait([serving], timeout=0.25)
+    finally:
+        httpd.should_exit = True
+        await serving
+
+
 @app.command()
 def pi(
     ctx: typer.Context,
@@ -472,10 +481,10 @@ def pi(
     parent = pi_overlay_parent(source)
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
     with (
-        endpoint(selected, 0, sessions, paged) as httpd,
+        endpoint(selected, 0, sessions, paged) as (listener, httpd),
         TemporaryDirectory(prefix=".mega-decode-pi-", dir=parent) as directory,
     ):
-        config, level = pi_config(selected, httpd.server_port)
+        config, level = pi_config(selected, listener.getsockname()[1])
         model = config["providers"][selected.provider]["models"][0]
         stage_pi_agent_dir(
             source, Path(directory), config, context=selected.settings.max_len, codemode=codemode
@@ -496,7 +505,6 @@ def pi(
             args.append("--no-tools")
         if prompt is not None:
             args.extend(["--no-session", "--print", "--", prompt])
-        httpd.timeout = 0.25
         log_path = state / "serve.log"
         with (
             log_path.open("a", buffering=1) as log,
@@ -505,8 +513,7 @@ def pi(
         ):
             start_offset = log.tell()
             try:
-                while client.poll() is None:
-                    httpd.handle_request()
+                asyncio.run(serve_pi(listener, httpd, client))
             except KeyboardInterrupt:
                 pass
             finally:

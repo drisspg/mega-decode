@@ -1,5 +1,5 @@
 from contextlib import nullcontext
-from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from socket import create_server
 from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import ref
@@ -90,15 +90,17 @@ def test_batch_launch(
     chat = SimpleNamespace(model=loaded)
     load = Mock(return_value=chat)
     batch, scheduler = Mock(), Mock()
-    handler = Mock(return_value=BaseHTTPRequestHandler)
+    handler = Mock()
     monkeypatch.setattr(driver, "load_chat", load)
     monkeypatch.setattr(family, "DecodeBatch", batch)
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
-    monkeypatch.setattr(cli, "make_handler", handler)
-
+    monkeypatch.setattr(cli, "make_app", handler)
     bound = []
-    monkeypatch.setattr(HTTPServer, "serve_forever", lambda server: bound.append(server))
-    monkeypatch.setattr(HTTPServer, "handle_request", lambda server: bound.append(server))
+
+    async def serve(httpd, sockets):
+        bound.append((httpd.config.app, sockets[0].getsockname()))
+
+    monkeypatch.setattr(cli.uvicorn.Server, "serve", serve)
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(cli, "pi_command", lambda: ["unused-pi"])
@@ -109,8 +111,8 @@ def test_batch_launch(
     args += ["--port", "0"] if command == "serve" else ["Hi"]
     result = CliRunner().invoke(cli.app, args)
     assert result.exit_code == 0, (result.output, result.exception)
-    (httpd,) = bound
-    assert isinstance(httpd, ThreadingHTTPServer)
+    ((api, address),) = bound
+    assert api is handler.return_value and address[0] == "127.0.0.1" and address[1]
     assert load.call_args.args[2].backend == "megakernel"
     sampling = driver.Sampling(0.7, 7, 0.9)
     glimmer = {"kv": "bf16"} if model == "glimmer" else {}
@@ -323,26 +325,30 @@ def test_paged_batch_allocates_and_captures_inside_the_pool(monkeypatch, fake_gp
         return object(), scheduler
 
     monkeypatch.setattr(runtime.Profile, "batch_server", capture)
-    monkeypatch.setattr(cli, "make_handler", lambda *a, **kw: BaseHTTPRequestHandler)
-    with cli.endpoint(selected, 0, sessions=None, paged=True) as server:
-        assert isinstance(server, ThreadingHTTPServer)
+    monkeypatch.setattr(cli, "make_app", Mock())
+    with cli.endpoint(selected, 0, sessions=None, paged=True):
         assert current_pool.get() is None
     scheduler.close.assert_called_once_with()
 
 
 def test_default_endpoint_stays_serial(monkeypatch):
-    monkeypatch.setattr(runtime.Profile, "handler", lambda self, sessions: BaseHTTPRequestHandler)
-    with cli.endpoint(runtime.profile("inkling"), 0) as httpd:
-        assert type(httpd) is HTTPServer
+    selected = runtime.profile("inkling")
+    server = Mock()
+    monkeypatch.setattr(runtime.Profile, "load", Mock(return_value=server.chat))
+    monkeypatch.setattr(type(selected), "server", Mock(return_value=server))
+    make_app = Mock()
+    monkeypatch.setattr(cli, "make_app", make_app)
+    with cli.endpoint(selected, 0):
+        make_app.assert_called_once_with(server, 1, scheduler=None)
 
 
-def test_failed_bind_closes_scheduler(monkeypatch):
+def test_failed_bind_closes_scheduler():
     scheduler = Mock()
     selected = SimpleNamespace(batch_size=2, batch_server=lambda: (object(), scheduler))
-    monkeypatch.setattr(cli, "make_handler", lambda *a, **kw: BaseHTTPRequestHandler)
     with (
-        HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as occupied,
+        create_server(("127.0.0.1", 0)) as occupied,
         pytest.raises(OSError),
+        cli.endpoint(selected, occupied.getsockname()[1]),
     ):
-        cli.endpoint(selected, occupied.server_port)
+        pytest.fail("bound an occupied port")
     scheduler.close.assert_called_once_with()

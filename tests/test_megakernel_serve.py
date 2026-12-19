@@ -1,28 +1,28 @@
 """Stream a scripted reply over HTTP and feed the client's message back as a tool-loop turn."""
 
-import io
+import asyncio
 import json
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from http.client import HTTPConnection
-from http.server import HTTPServer, ThreadingHTTPServer
-from itertools import count
-from socket import SHUT_WR
+from http.client import HTTPConnection, RemoteDisconnected
+from socket import SHUT_WR, create_server
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+import uvicorn
+from starlette.requests import ClientDisconnect
 
 from mega_decode.glimmer import ref as glimmer_ref
 from mega_decode.glimmer.serve import GlimmerServer
 from mega_decode.inkling.serve import Server as InklingServer
 from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
 from mega_decode.megakernel.scheduler import Scheduler
-from mega_decode.megakernel.serve import EchoedReply, make_handler, template_messages
+from mega_decode.megakernel.serve import EchoedReply, make_app, template_messages
 from mega_decode.qwen4.serve import Qwen4Server
 
 
@@ -96,26 +96,67 @@ class ScriptedChat(Chat):
 
 @contextmanager
 def listening(server, sessions=1, *, scheduler=None):
-    http = HTTPServer if scheduler is None else ThreadingHTTPServer
-    with http(("127.0.0.1", 0), make_handler(server, sessions, scheduler=scheduler)) as httpd:
-        thread = Thread(target=httpd.serve_forever)
+    app = make_app(server, sessions, scheduler=scheduler)
+    httpd = uvicorn.Server(uvicorn.Config(app, ws="none", log_level="warning", log_config=None))
+    with create_server(("127.0.0.1", 0)) as listener:
+        thread = Thread(target=httpd.run, kwargs={"sockets": [listener]})
         thread.start()
         try:
-            yield httpd.server_port
+            yield listener.getsockname()[1]
         finally:
-            httpd.shutdown()
-            thread.join()
+            httpd.should_exit = True
+            thread.join(timeout=10)
+            assert not thread.is_alive()
 
 
-def post(handler_type, write, **options):
-    """Drive one POST with a controlled socket writer, including failures on the final event."""
-    handler = handler_type.__new__(handler_type)
+async def asgi_post(app, write, *, disconnected=False, **options):
+    """Drive one ASGI POST, including failures while writing the final event."""
     body = json.dumps({"messages": [], "stream": True, **options}).encode()
-    handler.rfile = io.BytesIO(body)
-    handler.headers = {"Content-Length": str(len(body))}
-    handler.send_response = handler.send_header = handler.end_headers = Mock()
-    handler.wfile = SimpleNamespace(write=write, flush=lambda: None)
-    handler.do_POST()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [(b"content-length", str(len(body)).encode())],
+    }
+
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": body}
+        if not disconnected:
+            await asyncio.Future()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if disconnected:
+            return
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        elif message["body"]:
+            await write(message["body"])
+
+    try:
+        await app(scope, receive, send)
+    except ClientDisconnect:
+        pass
+
+
+def post(app, write, **options):
+    async def send(chunk):
+        write(chunk)
+
+    asyncio.run(asgi_post(app, send, **options))
+
+
+def test_disconnect_after_body_does_not_start_prefill():
+    chat = ScriptedChat()
+    post(make_app(Qwen4Server(chat)), None, disconnected=True, tools=[LOOKUP])
+    assert not chat.model.prefills
 
 
 def test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo():
@@ -133,7 +174,7 @@ def test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo():
         if chunk == b"data: [DONE]\n\n":
             raise BrokenPipeError
 
-    post(make_handler(server), close_on_done, **body)
+    post(make_app(server), close_on_done, **body)
     assert chat.model.prefills == [(len(ids) - 1, ids[-1:])]
     assert server.echo is previous
     chat.prefill(ids + [42])
@@ -165,7 +206,7 @@ def test_disconnect_mid_reply_stops_decoding(call):
         raise BrokenPipeError
 
     tools = [{"type": "function", "function": {"name": "lookup"}}]
-    post(make_handler(Qwen4Server(chat)), close_on_first_write, tools=tools)
+    post(make_app(Qwen4Server(chat)), close_on_first_write, tools=tools)
     assert chat.refused  # the GPU stops decoding for a client that is gone
 
 
@@ -260,21 +301,16 @@ def test_automatic_admits_a_slow_prompt_before_a_later_short_one(monkeypatch):
 
     chat = ScriptedChat([ord("a")])
     server = Qwen4Server(chat)
-    admitted = [Event() for _ in range(4)]
-    entered = Event()
-    loads = json.loads
+    entered = {name: Event() for name in ("long", "bad", "second", "third")}
+    prepare = serve.prepare
 
-    def tickets():
-        for i, event in enumerate(admitted):
-            event.set()
-            yield i
-        yield from count(len(admitted))
-
-    def parse(payload, **kwargs):
-        if isinstance(payload, bytes) and b'"long"' in payload:
-            entered.set()
-            assert admitted[-1].wait(5)
-        return loads(payload, **kwargs)
+    def render(server, payload, recent):
+        name = json.loads(payload)["messages"][0]["content"]
+        entered[name].set()
+        if name == "long":
+            # A later render can finish before this one, but must not start decode.
+            assert entered["third"].wait(5)
+        return prepare(server, payload, recent)
 
     def send(name):
         with request(
@@ -285,15 +321,14 @@ def test_automatic_admits_a_slow_prompt_before_a_later_short_one(monkeypatch):
             response.read()
             return response.status
 
-    monkeypatch.setattr(serve, "count", tickets)
-    monkeypatch.setattr(serve.json, "loads", parse)
+    monkeypatch.setattr(serve, "prepare", render)
     with automatic(server) as port, ThreadPoolExecutor(4) as clients:
         first = clients.submit(send, "long")
-        assert entered.wait(5)
+        assert entered["long"].wait(5)
         queued = []
-        for name, event in zip(["bad", "second", "third"], admitted[1:], strict=True):
+        for name in ["bad", "second", "third"]:
             queued.append(clients.submit(send, name))
-            assert event.wait(5)
+            assert entered[name].wait(5)
         assert [call.result(timeout=5) for call in [first, *queued]] == [200, 400, 200, 200]
     assert [bytes(ids).split(b"user:")[1] for _, ids in chat.model.prefills] == [
         b"long!\n",
@@ -303,22 +338,25 @@ def test_automatic_admits_a_slow_prompt_before_a_later_short_one(monkeypatch):
 
 
 def test_scheduled_disconnect_during_prefill_does_not_promote_retry(monkeypatch):
-    from mega_decode.megakernel import serve
-
     chat = ScriptedChat([ord("a")])
     server = Qwen4Server(chat)
-    closed = Event()
-    write, prefill = serve.write_events, chat.model.prefill
+    entered = Event()
+    prefill = chat.model.prefill
+    submit = Scheduler.submit
 
-    def writer(*args, **kwargs):
-        write(*args, **kwargs)
-        closed.set()
+    def capture(self, *args, disconnected, **kwargs):
+        nonlocal closed
+        if closed is None:
+            closed = disconnected
+        return submit(self, *args, disconnected=disconnected, **kwargs)
 
     def wait_for_disconnect(ids, start):
         prefill(ids, start)
+        entered.set()
         assert closed.wait(5)
 
-    monkeypatch.setattr(serve, "write_events", writer)
+    closed = None
+    monkeypatch.setattr(Scheduler, "submit", capture)
     monkeypatch.setattr(chat.model, "prefill", wait_for_disconnect)
     with (
         closing(Scheduler(None, chat.model.stops, server.sampling, solo=chat)) as scheduler,
@@ -326,6 +364,7 @@ def test_scheduled_disconnect_during_prefill_does_not_promote_retry(monkeypatch)
     ):
         with request(port, []) as response:
             assert response.status == 200
+            assert entered.wait(5)
             response.close()  # abandon before the first generated token
         retry = stream(port, [])
         assert retry[-2]["choices"][0]["finish_reason"] == "stop"
@@ -343,12 +382,58 @@ def test_incomplete_body_does_not_start_prefill():
             "POST", "/v1/chat/completions", body, {"Content-Length": str(len(body) + 1)}
         )
         client.sock.shutdown(SHUT_WR)
-        with client.getresponse() as response:
-            assert response.status == 400
+        # Uvicorn closes the transport on an incomplete HTTP message.
+        with pytest.raises(RemoteDisconnected):
+            client.getresponse()
     assert not chat.model.prefills
 
 
-def test_failed_scheduler_ends_stream_and_refuses_later_requests():
+def test_stalled_writer_releases_serial_session(monkeypatch):
+    from mega_decode.megakernel import serve
+
+    monkeypatch.setattr(serve, "IO_TIMEOUT_S", 0.05)
+    chat = ScriptedChat([ord("x")])
+    app = make_app(Qwen4Server(chat))
+
+    async def stall(chunk):
+        await asyncio.Future()  # the client stays connected but stops reading
+
+    async def run():
+        await asgi_post(app, stall, tools=[LOOKUP])
+        assert chat.model.prefills and not chat.cached
+        chunks = []
+
+        async def receive(chunk):
+            chunks.append(chunk)
+
+        await asgi_post(app, receive, tools=[LOOKUP])
+        assert chunks[-1] == b"data: [DONE]\n\n"
+
+    asyncio.run(asyncio.wait_for(run(), timeout=3))
+
+
+def test_completed_stream_survives_a_later_worker_failure():
+    chat = ScriptedChat([ord("x")])
+    server = Qwen4Server(chat)
+    chunks, failed = [], []
+
+    async def fail(chunk):
+        failed.append(json.loads(chunk.removeprefix(b"data: ")))
+
+    async def write(chunk):
+        if not chunks:  # pause delivery until the next turn has failed
+            chat.generate = Mock(side_effect=ValueError("compute failed"))
+            await asgi_post(app, fail, tools=[LOOKUP])
+        chunks.append(chunk)
+
+    with closing(Scheduler(None, chat.model.stops, server.sampling, solo=chat)) as scheduler:
+        app = make_app(server, scheduler=scheduler)
+        asyncio.run(asyncio.wait_for(asgi_post(app, write, tools=[LOOKUP]), timeout=3))
+    assert failed[0]["error"]["type"] == "server_error"
+    assert chunks[-1] == b"data: [DONE]\n\n"
+
+
+def test_failed_scheduler_ends_stream_and_refuses_later_requests(capsys):
     chat = ScriptedChat()
     chat.generate = Mock(side_effect=ValueError("compute failed"))
     with automatic(Qwen4Server(chat)) as port:
@@ -359,6 +444,7 @@ def test_failed_scheduler_ends_stream_and_refuses_later_requests():
         with request(port, []) as retry:
             assert retry.status == 503
     chat.generate.assert_called_once()
+    assert capsys.readouterr().err.count("ValueError: compute failed") == 1
 
 
 # Only the tool's schema tells the parser that the model's 3 is a number, not text.
@@ -415,7 +501,7 @@ def test_prefill_oom_frees_parked_storage_for_retry(monkeypatch):
     server = Qwen4Server(chat)
     live = torch.zeros(1)
     monkeypatch.setattr(server, "session_tensors", lambda length: [live])
-    handler = make_handler(server, sessions=None)
+    handler = make_app(server, sessions=None)
     chat.cached = [999]
 
     def prefill(ids, start):
@@ -432,7 +518,7 @@ def test_prefill_oom_frees_parked_storage_for_retry(monkeypatch):
 
 def test_other_runtime_errors_do_not_disable_generation():
     chat = ScriptedChat()
-    handler = make_handler(Qwen4Server(chat))
+    handler = make_app(Qwen4Server(chat))
     chat.model.prefill = Mock(side_effect=[RuntimeError("CUDA out of memory"), None])
     chunks = []
     with pytest.raises(RuntimeError, match="out of memory"):
@@ -701,7 +787,7 @@ def test_disconnected_history_keeps_echo_without_a_snapshot():
     ids = server.prompt_ids(body)
     previous = EchoedReply(ids[:-2], [17])
     server.echo = previous
-    handler = make_handler(server, sessions=2)
+    handler = make_app(server, sessions=2)
 
     def disconnect(chunk):
         if chunk == b"data: [DONE]\n\n":
@@ -878,7 +964,7 @@ def test_malformed_request_gets_400_before_streaming(endpoint, body, error):
 def test_full_context_is_rejected_before_streaming(endpoint):
     port, model = endpoint
     with request(port, [{"role": "user", "content": "x" * model.max_len}]) as response:
-        assert response.status == 400 and "max_len" in response.reason
+        assert response.status == 400 and b"max_len" in response.read()
         assert not model.prefills
 
 
@@ -888,7 +974,7 @@ def test_a_context_without_room_for_a_token_is_rejected_before_streaming():
     messages = [{"role": "user", "content": "Hi"}]
     chat.model.max_len -= chat.room(server.prompt_ids({"messages": messages, "tools": [LOOKUP]}))
     with listening(server) as port, request(port, messages) as response:
-        assert response.status == 400 and "max_len" in response.reason
+        assert response.status == 400 and b"max_len" in response.read()
     assert not chat.model.prefills
 
 

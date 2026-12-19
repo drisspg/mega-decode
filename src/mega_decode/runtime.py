@@ -4,7 +4,6 @@ import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
-from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import ClassVar, Literal
 
@@ -57,9 +56,6 @@ class Profile(ABC):
 
     def chat(self, max_tokens: int | None) -> None:
         driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.sampling)
-
-    def handler(self, sessions: int | None = 1) -> type[BaseHTTPRequestHandler]:
-        return serve.make_handler(self.server(self.load(), self.settings.sampling), sessions)
 
     def batch_server(self) -> tuple[serve.Server, Scheduler]:
         chat = self.load()

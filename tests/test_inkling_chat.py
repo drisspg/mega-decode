@@ -17,7 +17,7 @@ import typer
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import TokenizersBackend
 
-from mega_decode import runtime
+from mega_decode import cli, runtime
 from mega_decode.inkling import chat, draft_bench, ref, serve
 from mega_decode.inkling.chat import (
     SPEC_TOKENS,
@@ -618,7 +618,8 @@ def test_server_uses_profile_sampling_for_requests(monkeypatch, temperature):
     monkeypatch.setattr(serve.ref, "chat_prompt_ids", Mock(return_value=[1]))
     sample = Mock(wraps=driver.sample)
     monkeypatch.setattr(driver, "sample", sample)
-    post(profile.handler(), Mock(), max_tokens=1, temperature=0.25, top_k=1, top_p=0.1)
+    with cli.endpoint(profile, 0) as (_, httpd):
+        post(httpd.config.app, Mock(), max_tokens=1, temperature=0.25, top_k=1, top_p=0.1)
     assert sample.call_args.args[1:] == (profile.settings.sampling,)
 
 
@@ -730,7 +731,7 @@ def test_server_stream_and_prompt_reuse(monkeypatch, disconnect):
     server.render = lambda body, messages, *, generation_prompt: (
         [99, *prompt[6:]] + ([] if generation_prompt else [9])
     )
-    post(http.make_handler(server), write)
+    post(http.make_app(server), write)
 
     if disconnect is None:
         assert chunks[-1] == b"data: [DONE]\n\n"

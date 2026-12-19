@@ -9,7 +9,7 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import AutoTokenizer, TokenizersBackend
 
 from mega_decode.glimmer import chat, serve
-from mega_decode.megakernel.serve import make_handler
+from mega_decode.megakernel.serve import make_app
 
 from .test_megakernel_serve import ScriptedChat, listening, post, request, stream
 
@@ -356,7 +356,7 @@ def test_disconnect_replays_the_final_prefill_chunk(tokenizer, chunk):
     with listening(server) as port:
         stream(port, MESSAGES, tools=[])
         ids = server.prompt_ids({"messages": history, "tools": []})
-        post(make_handler(server), disconnect, messages=history, tools=[])
+        post(make_app(server), disconnect, messages=history, tools=[])
         stream(port, history, tools=[])
     _, (start, suffix), retry = server.chat.model.prefills
     assert suffix == ids[start:] and start % chunk, "the reused prefix must end mid-chunk"

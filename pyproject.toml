@@ -22,6 +22,8 @@ dependencies = [
     "flash-attn-4[cu13]==4.0.0b44",
     "nvidia-cutlass-dsl[cu13]==4.8.1",
     "triton==3.9.0",
+    "fastapi>=0.118",
+    "uvicorn>=0.35",
 ]
 
 [project.scripts]

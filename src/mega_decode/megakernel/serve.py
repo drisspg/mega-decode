@@ -5,27 +5,31 @@ OpenAI deltas. One ``Chat`` keeps the conversation's caches on the GPU; ``Echoed
 the actual generated tokens when the client echoes back the message those deltas described.
 """
 
+import asyncio
 import json
 import sys
+import traceback
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler
-from itertools import count
-from queue import Empty, SimpleQueue
-from threading import Condition, Event, Thread
-from typing import BinaryIO
+from threading import Event
+from typing import Annotated
 
 import torch
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from jinja2 import TemplateError
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Send
 
-from .chat import Chat, extends
+from .chat import Chat, Reply, extends
 from .paging import PageTable, current_pool
 from .sampling import GREEDY, Sampling
 from .scheduler import Scheduler
 
+IO_TIMEOUT_S = 60
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
 COMMENT = b": \n\n"  # SSE comment, not a model delta
 
@@ -278,56 +282,22 @@ class Server(ABC):
             return ids
         return echo.restore(ids)
 
-    def remember(
-        self,
-        body: dict,
-        ids: list[int],
-        tokens: list[int],
-        message: dict,
-        *,
-        recent: deque[EchoedReply] | None = None,
-    ) -> None:
+    def rendered_reply(
+        self, body: dict, ids: list[int], tokens: list[int], message: dict
+    ) -> EchoedReply | None:
         messages = template_messages([*body["messages"], message])
         rendered = self.render(body, messages, generation_prompt=False)
         # Chat excludes the stop from its reply. Preserve the template's entire turn ending:
         # Inkling ends at the stop itself, Qwen follows it with a newline.
         for i in reversed(range(len(rendered))):
             if rendered[i] in self.chat.model.stops:
-                reply = EchoedReply(rendered, ids + tokens + rendered[i:], call_ids(messages))
-                if recent is None:
-                    self.echo = reply
-                else:
-                    retain_echo(recent, reply)
-                return
+                return EchoedReply(rendered, ids + tokens + rendered[i:], call_ids(messages))
             if self.tokenizer.decode([rendered[i]], skip_special_tokens=False).strip():
                 break  # a stop before the reply text is not its turn ending
         print(
             "reply has no turn ending: the next turn prefills from its divergence", file=sys.stderr
         )
-        if recent is None:
-            self.echo = None
-
-
-def write_events(
-    output: BinaryIO,
-    events: SimpleQueue[bytes | None],
-    disconnected: Event,
-    *,
-    keepalive: float = KEEPALIVE_S,
-) -> None:
-    """One socket writer, independent of the GPU thread even during prefill."""
-    try:
-        while True:
-            try:
-                chunk = events.get(timeout=keepalive)
-            except Empty:
-                chunk = COMMENT
-            if chunk is None:
-                return
-            output.write(chunk)
-            output.flush()
-    except OSError:
-        disconnected.set()
+        return None
 
 
 def token_limit(body: dict) -> int | None:
@@ -340,9 +310,185 @@ def token_limit(body: dict) -> int | None:
     return next((limit for limit in limits.values() if limit is not None), None)
 
 
-def make_handler(
+@dataclass
+class Prompt:
+    body: dict
+    ids: list[int]
+    cap: int
+    parser: StreamingReply
+
+
+def prepare(server: Server, payload: bytes, recent: deque[EchoedReply] | None) -> Prompt:
+    """Run JSON, chat template and tokenization off the HTTP loop."""
+    body = json.loads(payload)
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        raise TypeError("the request must be a JSON object with a messages array")
+    for message in body["messages"]:
+        if not isinstance(message, dict):
+            raise TypeError("each message must be an object")
+        if not isinstance(message.get("role"), str):
+            raise TypeError("each message's role must be a string")
+    limit = token_limit(body)
+    ids = server.prompt_ids(body, recent)
+    room = server.chat.room(ids)
+    if room <= 0:
+        raise ValueError(f"the conversation would pass max_len = {server.chat.model.max_len}")
+    return Prompt(body, ids, room if limit is None else min(limit, room), server.parser(body))
+
+
+def event(choice: dict | None = None, **extra) -> bytes:
+    chunk = {"object": "chat.completion.chunk", "choices": [choice] if choice else [], **extra}
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+class EventStream(StreamingResponse):
+    """A client that stops reading must not hold the serial session indefinitely."""
+
+    async def stream_response(self, send: Send) -> None:
+        async def write(message: Message) -> None:
+            async with asyncio.timeout(IO_TIMEOUT_S):
+                await send(message)
+
+        await super().stream_response(write)
+
+
+class Turn:
+    """One SSE stream. The decoder never waits for the client or the event loop."""
+
+    def __init__(
+        self, server: Server, prompt: Prompt, sessions: int | None, scheduler: Scheduler | None
+    ):
+        self.server = server
+        self.prompt = prompt
+        self.disconnected = Event()
+        self.loop = asyncio.get_running_loop()
+        self.events: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self.delivered = False
+        self.scheduler = scheduler
+        if scheduler is None:
+            self.pending = self.loop.run_in_executor(None, self.serial, sessions)
+        else:
+            work = scheduler.submit(
+                self.prompt.ids,
+                self.prompt.cap,
+                self.on_token,
+                on_prefill=lambda: not self.disconnected.is_set(),
+                disconnected=self.disconnected,
+            )
+            self.pending = asyncio.wrap_future(work)
+        self.pending.add_done_callback(self.completed)
+
+    def deltas(self, deltas: list[dict], count: int) -> Iterator[bytes]:
+        # The running count lets Pi show decode speed (mega_decode/tok_s.ts).
+        usage = {"prompt_tokens": len(self.prompt.ids), "completion_tokens": count}
+        for delta in deltas:
+            yield event({"index": 0, "delta": delta}, usage=usage)
+
+    def on_token(self, out: list[int], _elapsed: float) -> bool:
+        if self.disconnected.is_set():
+            return False
+        deltas = self.prompt.parser.deltas(out)
+        if not deltas:  # Keep probing the connection while buffering a tool call.
+            self.loop.call_soon_threadsafe(self.events.put_nowait, COMMENT)
+        for chunk in self.deltas(deltas, len(out)):
+            self.loop.call_soon_threadsafe(self.events.put_nowait, chunk)
+        return True
+
+    def on_prefill(self) -> bool:
+        self.server.save_prompt()
+        return not self.disconnected.is_set()
+
+    def serial(self, sessions: int | None) -> Reply:
+        device = self.server.chat.model.device
+        with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
+            self.server.activate(self.prompt.ids, sessions)
+            return self.server.chat.generate(
+                self.prompt.ids,
+                self.prompt.cap,
+                self.server.sampling,
+                self.on_token,
+                on_prefill=self.on_prefill,
+            )
+
+    def completed(self, pending: asyncio.Future[Reply]) -> None:
+        self.events.put_nowait(None)
+        error = pending.exception()
+        if error is None:
+            return
+        if self.scheduler is not None and self.server.fatal_error:
+            return  # the same worker failure completes every queued request
+        # Triton can report CUDA 715 as plain RuntimeError. The context cannot recover.
+        if "CUDA" in str(error) and "an illegal instruction was encountered" in str(error):
+            self.server.fatal_error = "CUDA 715: illegal instruction; restart mega-decode."
+        elif self.scheduler is not None and self.scheduler.closed:
+            self.server.fatal_error = "Decode worker failed; restart mega-decode."
+        if self.server.fatal_error:
+            traceback.print_exception(error)
+
+    async def stream(self, recent: deque[EchoedReply] | None) -> AsyncIterator[bytes]:
+        while True:
+            try:
+                async with asyncio.timeout(KEEPALIVE_S):
+                    chunk = await self.events.get()
+            except TimeoutError:
+                chunk = COMMENT
+            if chunk is None:
+                break
+            yield chunk
+        if self.pending.exception() is not None and self.server.fatal_error:
+            yield event(error={"message": self.server.fatal_error, "type": "server_error"})
+            return
+        reply = self.pending.result()
+        prompt = self.prompt
+        cached = len(prompt.ids) - reply.prompt_tokens
+        for chunk in self.deltas(prompt.parser.finish(), len(reply.tokens)):
+            yield chunk
+        message = prompt.parser.message
+        finish = "tool_calls" if "tool_calls" in message else "stop"
+        yield event(
+            {"index": 0, "delta": {}, "finish_reason": finish if reply.stopped else "length"}
+        )
+        yield event(
+            usage={
+                "prompt_tokens": len(prompt.ids),
+                "completion_tokens": len(reply.tokens),
+                "prompt_tokens_details": {"cached_tokens": cached},
+            }
+        )
+        echo = None
+        if reply.stopped:
+            echo = await asyncio.to_thread(
+                self.server.rendered_reply, prompt.body, prompt.ids, reply.tokens, message
+            )
+            if recent is not None and echo is not None:
+                # A follow-up can arrive as soon as the client sees DONE.
+                retain_echo(recent, echo)
+        yield b"data: [DONE]\n\n"
+        self.delivered = True
+        if recent is None:
+            self.server.echo = echo
+        rate = f" ({len(reply.tokens) / reply.decode_s:.0f} tok/s)" if reply.decode_s > 0 else ""
+        print(
+            f"prompt {len(prompt.ids)} ({cached} cached, prefill {reply.prefill_s:.2f} s), "
+            f"{len(reply.tokens)} tokens in {reply.decode_s:.2f} s{rate}",
+            file=sys.stderr,
+        )
+
+    async def abandon(self) -> None:
+        self.disconnected.set()
+        if self.scheduler is None:
+            # Keep exclusive ownership until even an in-flight prefill has drained.
+            await asyncio.wait([self.pending])
+            error = self.pending.exception()
+            if isinstance(error, torch.OutOfMemoryError):
+                self.server.parked.clear()
+            elif error is None:
+                self.server.rewind(self.prompt.ids, self.pending.result().prompt_tokens)
+
+
+def make_app(
     server: Server, sessions: int | None = 1, *, scheduler: Scheduler | None = None
-) -> type[BaseHTTPRequestHandler]:
+) -> FastAPI:
     if sessions is not None and sessions < 1:
         raise ValueError("sessions must be positive")
     if sessions != 1 and server.chat.model.device.type == "cuda":
@@ -350,180 +496,49 @@ def make_handler(
         free, _ = torch.cuda.mem_get_info(server.chat.model.device)
         server.snapshot_budget = free // 2
 
-    recent = None
-    if scheduler is not None:
-        recent = deque(maxlen=scheduler.histories.capacity)
+    app = FastAPI(openapi_url=None)
+    recent = deque(maxlen=scheduler.histories.capacity) if scheduler is not None else None
+    serial = asyncio.Lock()
+    admission = asyncio.Lock()
 
-    # A mutex alone lets later handlers overtake earlier waiters. Number complete
-    # bodies before parsing; even a rejected request must release the next ticket.
-    order = Condition()
-    tickets = count()
-    serving = 0
+    async def turn(request: Request) -> AsyncIterator[Turn]:
+        if "content-length" not in request.headers:
+            raise HTTPException(400, "Content-Length is required")
+        try:
+            async with asyncio.timeout(IO_TIMEOUT_S):
+                payload = await request.body()
+        except (TimeoutError, ClientDisconnect) as error:
+            raise HTTPException(400, "incomplete request body") from error
 
-    @contextmanager
-    def admission():
-        nonlocal serving
-        ticket = next(tickets)
-        with order:
-            order.wait_for(lambda: ticket == serving)
-            try:
-                yield
-            finally:
-                serving += 1
-                order.notify_all()
-
-    class Handler(BaseHTTPRequestHandler):
-        timeout = 60  # a stalled socket must not hold the only conversation indefinitely
-        protocol_version = "HTTP/1.0"  # the stream ends when the connection closes
-
-        def log_message(self, *_):
-            pass
-
-        def do_POST(self):
+        # Only the serial backend owns live cache state through the last SSE write.
+        async with serial if scheduler is None else nullcontext():
             if server.fatal_error or (scheduler is not None and scheduler.closed):
-                self.send_error(503, server.fatal_error or "Decode scheduler is closed")
-                return
-            events: SimpleQueue[bytes | None] = SimpleQueue()
-            disconnected = Event()
-
-            def send(choice: dict | None = None, **extra):
-                event = {"object": "chat.completion.chunk", "choices": [choice] if choice else []}
-                events.put(f"data: {json.dumps({**event, **extra})}\n\n".encode())
-
-            def send_deltas(deltas: list[dict], count: int):
-                # The running count lets Pi show decode speed (mega_decode/tok_s.ts).
-                usage = {"prompt_tokens": len(ids), "completion_tokens": count}
-                for delta in deltas:
-                    send({"index": 0, "delta": delta}, usage=usage)
-
-            def on_prefill() -> bool:
-                if scheduler is None:
-                    server.save_prompt()
-                return not disconnected.is_set()
-
-            def on_token(out: list[int], _elapsed: float) -> bool:
-                if disconnected.is_set():
-                    return False
-                deltas = parser.deltas(out)
-                send_deltas(deltas, len(out))
-                if not deltas:  # detect a closed connection mid tool call too
-                    events.put(COMMENT)
-                return True
-
-            try:
-                length = self.headers.get("Content-Length")
-                if length is None or not length.isascii() or not length.isdecimal():
-                    raise ValueError("a nonnegative Content-Length is required")
-                size = int(length)
-                payload = self.rfile.read(size)
-                if len(payload) != size:
-                    raise ValueError("incomplete request body")
-                with admission():
-                    body = json.loads(payload)
-                    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
-                        raise TypeError("the request must be a JSON object with a messages array")
-                    for message in body["messages"]:
-                        if not isinstance(message, dict):
-                            raise TypeError("each message must be an object")
-                        if not isinstance(message.get("role"), str):
-                            raise TypeError("each message's role must be a string")
-                    limit = token_limit(body)
-                    ids = server.prompt_ids(body, recent)
-                    room = server.chat.room(ids)
-                    cap = room if limit is None else min(limit, room)
-                    parser = server.parser(body)
-                    if cap > 0 and scheduler is not None:
-                        pending = scheduler.submit(
-                            ids, cap, on_token, on_prefill=on_prefill, disconnected=disconnected
-                        )
-            except (ValueError, TypeError, KeyError, OverflowError, TemplateError) as error:
-                # User text belongs in the escaped response body, not the HTTP status line.
-                self.send_error(400, explain=str(error))
-                return
-            except RuntimeError:
-                if scheduler is None or not scheduler.closed:
-                    raise
-                self.send_error(503, server.fatal_error or "Decode scheduler is closed")
-                return
-            if cap <= 0:
-                self.send_error(
-                    400, f"the conversation would pass max_len = {server.chat.model.max_len}"
-                )
-                return
-            try:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.end_headers()
-            except OSError:
-                disconnected.set()
-                return
-
-            # Probe for a disconnected client during prefill, before another
-            # arrival promotes its abandoned turn onto the batch graph.
-            writer = Thread(
-                target=write_events,
-                args=(self.wfile, events, disconnected),
-                kwargs={"keepalive": 0.5 if scheduler is not None else KEEPALIVE_S},
+                raise HTTPException(503, server.fatal_error or "Decode scheduler is closed")
+            loop = asyncio.get_running_loop()
+            work = loop.run_in_executor(
+                None, prepare, server, payload, recent.copy() if recent is not None else None
             )
-            writer.start()
+            # Start renders concurrently, then submit in complete-body order.
+            async with admission:
+                try:
+                    prompt = await work
+                    if await request.is_disconnected():
+                        raise HTTPException(400, "client disconnected before admission")
+                    current = Turn(server, prompt, sessions, scheduler)
+                except (ValueError, TypeError, KeyError, OverflowError, TemplateError) as error:
+                    raise HTTPException(400, str(error)) from error
+                except RuntimeError as error:
+                    if scheduler is None or not scheduler.closed:
+                        raise
+                    raise HTTPException(503, "Decode scheduler is closed") from error
             try:
-                if scheduler is None:
-                    server.activate(ids, sessions)
-                    reply = server.chat.generate(
-                        ids, cap, server.sampling, on_token, on_prefill=on_prefill
-                    )
-                else:
-                    reply = pending.result()
-                cached = len(ids) - reply.prompt_tokens
-                send_deltas(parser.finish(), len(reply.tokens))
-                message = parser.message
-                finish = "tool_calls" if "tool_calls" in message else "stop"
-                send(
-                    {
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": finish if reply.stopped else "length",
-                    }
-                )
-                usage = {"prompt_tokens": len(ids), "completion_tokens": len(reply.tokens)}
-                send(usage={**usage, "prompt_tokens_details": {"cached_tokens": cached}})
-                if scheduler is not None and reply.stopped and not disconnected.is_set():
-                    # Publish the exact generated prefix before the client can act
-                    # on DONE. No scheduled handler touches the live GPU caches.
-                    with admission():
-                        server.remember(body, ids, reply.tokens, message, recent=recent)
-                events.put(b"data: [DONE]\n\n")
-            except Exception as error:
-                if isinstance(error, torch.OutOfMemoryError) and scheduler is None:
-                    # A retry may need the memory held by inactive conversations.
-                    server.parked.clear()
-                # Triton can report CUDA 715 as plain RuntimeError. The context cannot recover.
-                if "CUDA" in str(error) and "an illegal instruction was encountered" in str(error):
-                    server.fatal_error = "CUDA 715: illegal instruction; restart mega-decode."
-                elif scheduler is not None and scheduler.closed:
-                    server.fatal_error = "Decode worker failed; restart mega-decode."
-                if server.fatal_error:
-                    send(error={"message": server.fatal_error, "type": "server_error"})
-                raise
+                yield current
             finally:
-                events.put(None)
-                writer.join()
+                if not current.delivered:
+                    await current.abandon()
 
-            if scheduler is None:
-                # Even the final write may fail. Keep the previous complete echo on disconnect.
-                if disconnected.is_set():
-                    server.rewind(ids, reply.prompt_tokens)
-                elif reply.stopped:
-                    server.remember(body, ids, reply.tokens, message)
-                else:  # a cut reply may end inside a tool call the client will not run
-                    server.echo = None
-            rate = (
-                f" ({len(reply.tokens) / reply.decode_s:.0f} tok/s)" if reply.decode_s > 0 else ""
-            )
-            print(
-                f"prompt {len(ids)} ({cached} cached, prefill {reply.prefill_s:.2f} s), "
-                f"{len(reply.tokens)} tokens in {reply.decode_s:.2f} s{rate}",
-                file=sys.stderr,
-            )
+    @app.post("/v1/chat/completions")
+    async def completions(current: Annotated[Turn, Depends(turn)]) -> StreamingResponse:
+        return EventStream(current.stream(recent), headers={"Content-Type": "text/event-stream"})
 
-    return Handler
+    return app

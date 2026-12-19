@@ -6,6 +6,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
+from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -322,14 +323,16 @@ def test_pi_serves_only_its_own_endpoint(
     context,
 ):
     # Exercise the real client launch, request and teardown without loading weights.
-    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from fastapi import FastAPI
+    from fastapi.responses import PlainTextResponse
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"connected")
+    app = FastAPI()
 
+    @app.get("/v1")
+    async def connected():
+        return PlainTextResponse("connected")
+
+    @contextmanager
     def endpoint(selected, port, sessions, paged):
         assert sessions is None and not paged
         assert port == 0 and selected.settings.max_len == context
@@ -338,7 +341,8 @@ def test_pi_serves_only_its_own_endpoint(
             if selected.provider == "qwen4"
             else driver.Sampling(1.0)
         )
-        return HTTPServer(("127.0.0.1", port), Handler)
+        with socket.create_server(("127.0.0.1", port)) as listener:
+            yield listener, cli.uvicorn.Server(cli.uvicorn.Config(app, log_config=None, ws="none"))
 
     binary = tmp_path / "pi"
     shebang = "#!/usr/bin/env python3"
@@ -519,7 +523,10 @@ def test_pi_overlay_handles_small_context_missing_source_codemode_and_unwritable
 
     @contextmanager
     def fake_endpoint(*_args):
-        yield SimpleNamespace(server_port=12345, timeout=0)
+        yield (
+            SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345)),
+            SimpleNamespace(serve=AsyncMock()),
+        )
 
     @contextmanager
     def fake_popen(_args, *, env):
@@ -547,24 +554,22 @@ def test_paged_kv_requires_multiple_sessions(command, monkeypatch, sm100_host):
 
 
 @pytest.mark.parametrize("pick", ["requested", "free"])
-def test_serve_listens_on_the_port_it_reports(monkeypatch, pick):
+def test_serve_listens_on_the_port_it_reports(monkeypatch, pick, sm100_host):
     """``--port 0`` must report the port it bound, in the line ``tools.verify real`` reads to
     connect."""
-    from http.server import BaseHTTPRequestHandler
-
     from mega_decode.runtime import Profile
 
     bound = []
-    monkeypatch.setattr(Profile, "handler", lambda self, sessions: BaseHTTPRequestHandler)
+    monkeypatch.setattr(Profile, "load", lambda self: ScriptedChat())
     monkeypatch.setattr(
-        cli.HTTPServer, "serve_forever", lambda self: bound.append(self.server_port)
+        cli.uvicorn.Server, "run", lambda self, sockets: bound.append(sockets[0].getsockname()[1])
     )
     port = 0
     if pick == "requested":
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
-    result = CliRunner().invoke(cli.app, ["serve", "--port", str(port)])
+    result = CliRunner().invoke(cli.app, ["--model", "qwen4", "serve", "--port", str(port)])
     assert result.exit_code == 0, result.output
     (listening,) = bound
     reported = real.LISTENING.search(result.output.encode())
@@ -1205,10 +1210,12 @@ def test_public_commands_use_and_display_loaded_sampling(
     @contextmanager
     def endpoint(selected, port, sessions, paged):
         assert sessions == 2 and not paged
-        handler = selected.handler(sessions)
+        handler = cli.make_app(
+            selected.server(selected.load(), selected.settings.sampling), sessions
+        )
         chunks = []
 
-        def request():
+        def request(sockets):
             post(
                 handler,
                 chunks.append,
@@ -1221,8 +1228,11 @@ def test_public_commands_use_and_display_loaded_sampling(
             assert b"data: [DONE]" in b"".join(chunks)
 
         if command == "pi":
-            request()
-        yield SimpleNamespace(server_port=12345, serve_forever=request)
+            request([])
+        yield (
+            SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345)),
+            SimpleNamespace(run=request, serve=AsyncMock()),
+        )
 
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-pi-agent"))
     monkeypatch.setattr(cli, "endpoint", endpoint)

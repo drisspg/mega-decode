@@ -395,7 +395,7 @@ def test_tool_loop_turn_keeps_generated_tokens_and_round_trips(tokenizer, effort
         ("write", '{"path": "b.py", "content": "x = 1\\n\\nprint(x)\\n"}'),
     ]
 
-    qwen4.remember(body, ids, tokens, message)
+    qwen4.echo = qwen4.rendered_reply(body, ids, tokens, message)
     # The client sends the reply back with its arguments serialized its own way, then the
     # results, here in the other order than the calls.
     echoed = json.loads(json.dumps(message))
