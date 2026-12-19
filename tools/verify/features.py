@@ -144,6 +144,12 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_glimmer_ref.py::test_quantized_embed_tokens_loads_and_matches_dequantized_oracle",
         "tests/test_glimmer_dflash.py::test_direct_loader_bf16_and_nvfp4",
     ),
+    "glimmer chunked prefill": (
+        "tests/test_glimmer_prefill_rows.py::test_row_dispatch_requires_validated_hardware_and_shape",
+        "tests/test_glimmer_batch.py::test_only_prefill_dispatches_target_and_draft_projections",
+        "tests/test_glimmer_batch.py::test_resume_chunked_prefill_via_solo",
+        "tests/test_glimmer_dflash.py::test_chunked_prefill_and_proposals_match_oracle_cpu[2]",
+    ),
     "glimmer --kv-cache": (
         "tests/test_app.py::test_glimmer_nvfp4_kv_cache_reaches_every_command",
         "tests/test_app.py::test_every_model_accepts_a_bf16_kv_cache",

@@ -17,7 +17,7 @@ from mega_decode.megakernel.chat import compile_kernels, console
 from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
 
-from . import dflash, modelopt, prefill_gemm, ref
+from . import dflash, modelopt, prefill_gemm, prefill_rows, ref
 from .prefill_config import CAPACITY
 
 KERNELS = ref.Kernels()
@@ -28,6 +28,18 @@ class Commit(Protocol):
     def __call__(
         self, features: torch.Tensor, positions: torch.Tensor, /, *, kernels: ref.Kernels
     ) -> None: ...
+
+
+def supports_rows(config: ref.MuseGlimmerTextConfig, hw: Hardware) -> bool:
+    """The tcgen05 predicate selects validated hardware, not an instruction we need."""
+    return (
+        hw.tcgen05
+        and config.hidden_size == prefill_rows.H
+        and config.intermediate_size == prefill_rows.MLP
+        and config.head_dim == prefill_rows.D
+        and config.num_attention_heads == prefill_rows.NQ
+        and config.num_key_value_heads == prefill_rows.NKV
+    )
 
 
 class Binding:
