@@ -1,6 +1,9 @@
 # mega-decode
 
-Run a local coding agent, chat in your terminal, or stream replies over HTTP on **one NVIDIA GPU**. Choose Muse Glimmer 1.5, Qwen4, or Inkling 2 Mini. Speculative decoding is on by default.
+Run a local coding agent, chat in your terminal, or stream replies over HTTP on **one NVIDIA GPU**. Choose Muse Glimmer 1.5, Qwen4, or Inkling 2 Mini. 
+
+im just having fun - no fancy quant tricks and focused 
+on 1 user (up to a few subagents) speed. cause thats how I wanna use it!
 
 ## Quick start
 
@@ -14,9 +17,9 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 --reasoning-effort
 
 The first run downloads tens of GB of weights from Hugging Face and compiles kernels. Once the prompt appears, type a message. Press **Ctrl-D** to quit.
 
-**Requirements:** Linux (Arm64 or x86-64), DGX Spark or [B200-class hardware](docs/usage.md#hardware--gpu-selection), a CUDA 13.2-compatible driver, Python 3.12–3.13, Git, a C compiler, and [uv](https://docs.astral.sh/uv/).
+glimmer appears highest quality from my vibes but tis a but slower
 
-## Code with Pi
+## Code with Pi cause you should 
 
 [Pi](https://pi.dev) connects to a local server that mega-decode starts for you. With Node.js 22+ installed, try a prompt without giving the agent access to shell or file tools:
 
