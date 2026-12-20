@@ -8,8 +8,8 @@ import torch
 import torch.nn.functional as F
 
 from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, ref
-from mega_decode.glimmer.dims import H
-from mega_decode.glimmer.prefill_rows import MLP, D, Embedding, K, Q, Rows, compile_rows, kernels
+from mega_decode.glimmer.dims import MLP, D, H, K, Q
+from mega_decode.glimmer.prefill_rows import Embedding, Rows, compile_rows, kernels
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, capture_graph, hardware
 

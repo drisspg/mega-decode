@@ -24,9 +24,8 @@ from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import NVFP4Planes, planes
 
 from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_rows, ref
-from .dims import H
+from .dims import DRAFT_HEADS, MLP, NKV, NQ, D, H, K, Q
 from .prefill_config import CAPACITY, WIDE_ROWS
-from .prefill_rows import MLP, NQ, D, K, Q
 
 KERNELS = ref.Kernels()
 Varlen = Callable[..., tuple[torch.Tensor, ...]]
@@ -47,10 +46,10 @@ def supports_rows(config: ref.MuseGlimmerTextConfig, hw: Hardware) -> bool:
     return (
         (hw.tcgen05 or hw.gb10)
         and config.hidden_size == H
-        and config.intermediate_size == prefill_rows.MLP
-        and config.head_dim == prefill_rows.D
-        and config.num_attention_heads == prefill_rows.NQ
-        and config.num_key_value_heads == prefill_rows.NKV
+        and config.intermediate_size == MLP
+        and config.head_dim == D
+        and config.num_attention_heads == NQ
+        and config.num_key_value_heads == NKV
     )
 
 
@@ -69,7 +68,7 @@ def spark_swiglu_down(
 ) -> torch.Tensor:
     assert isinstance(weight, modelopt.NVFP4) and weight.input_scale is not None
     rows._check(gate, up)
-    assert gate.shape == up.shape and gate.ndim == 2 and gate.shape[1] == prefill_rows.MLP
+    assert gate.shape == up.shape and gate.ndim == 2 and gate.shape[1] == MLP
     assert weight.device == gate.device
     out = torch.empty_like(gate)
     prefill_gemm.compile_activations(encoder, rows.arch)(
@@ -208,7 +207,7 @@ class Binding:
             c = draft.config
             if (c.hidden_size, c.num_key_value_heads, c.head_dim) != (
                 H,
-                prefill_kv.DRAFT_HEADS,
+                DRAFT_HEADS,
                 D,
             ):
                 return "unsupported assistant shape"

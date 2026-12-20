@@ -19,16 +19,14 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Uint8, cute
 
-from mega_decode.glimmer.dims import H
+from mega_decode.glimmer.dims import MLP, NKV, NQ, D, H, K, Q
 from mega_decode.glimmer.prefill_config import CAPACITY
 from mega_decode.megakernel.act_quant import f32_op
-from mega_decode.megakernel.constants import HEAD_DIM, STRICT_CHECKS
+from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.kv_quant import nvfp4_kv_words16
 from mega_decode.megakernel.regmath import load_frag, sigmoid_gate_bf16
 
-NQ, NKV, D = 32, 2, HEAD_DIM
-Q, K, MLP = NQ * D, NKV * D, 19968
 WARPS = 4
 THREADS = WARPS * 32
 HEAD_GROUPS = math.ceil((NQ + NKV) / WARPS)

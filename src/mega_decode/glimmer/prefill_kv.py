@@ -25,10 +25,9 @@ from mega_decode.megakernel.kv_cache import NVFP4Planes
 from mega_decode.megakernel.regmath import load_frag
 
 from . import ref
+from .dims import DRAFT_HEADS, D, K
 from .prefill_config import CAPACITY
-from .prefill_rows import WARPS, Angles, D, K, normalized_head, rotate_half
-
-DRAFT_HEADS = 8
+from .prefill_rows import WARPS, Angles, normalized_head, rotate_half
 
 
 @cute.jit

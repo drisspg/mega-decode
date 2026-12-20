@@ -11,7 +11,7 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, cute
 
 from mega_decode.glimmer import packing, prefill, prefill_gemm, prefill_rows, ref
-from mega_decode.glimmer.dims import H
+from mega_decode.glimmer.dims import MLP, H
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import current_device, hardware
 
@@ -140,7 +140,7 @@ def test_silu_on_every_bf16_input(requires_blackwell):
     fn(x, actual)
     meta = torch.tensor([0, 4], dtype=torch.int32, device=device)
     rows = prefill_rows.Rows(meta, torch.ones(64, device=device))
-    padded = x.new_zeros((4, prefill_rows.MLP))
+    padded = x.new_zeros((4, MLP))
     padded.flatten()[:65536].copy_(x)
     gate = rows.swiglu(padded, torch.ones_like(padded)).flatten()[:65536]
     assert torch.equal(actual.view(torch.int16), gate.view(torch.int16))
@@ -210,7 +210,7 @@ def test_incompatible_scale_splits_only_its_pair(seed_torch, monkeypatch, signed
 
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
 def test_paired_drain_keeps_the_gate_off_the_stack(arch, tmp_path):
-    widths = (prefill_rows.MLP,)
+    widths = (MLP,)
     ops = [
         prefill_gemm.NativeGemm(widths, H, prefill_gemm.SwiGLU, **STRICT_CHECKS),
         *(
