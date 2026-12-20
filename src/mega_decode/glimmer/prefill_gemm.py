@@ -29,6 +29,7 @@ from attn_gym.warpdrive import (
     Local,
     Producer,
     Ring,
+    RoleConfig,
     Sharing,
     SmemPlan,
     StageView,
@@ -50,6 +51,7 @@ from attn_gym.warpdrive.primitives.ragged_tma import (
     tma_slot_rows,
 )
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
+from attn_gym.warpdrive.tmem import TMEM_COLS
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float4E2M1FN, Float8E4M3FN, Float32, Int32, Uint8, cute
 from cutlass._mlir.dialects import llvm
@@ -155,6 +157,42 @@ def issue_panel(a, b, acc, rows, accumulate, source: Bf16Operand, *, loc=None, i
     )
 
 
+class Store:
+    """Drain FP32 in groups of eight tokens, scale and round each product once."""
+
+    arity = 1
+    finish = RoleConfig(range(4), 72)
+
+    @cute.jit
+    def drain(self, part, src, shape: cutlass.Constexpr, col, scale):
+        values = cute.make_rmem_tensor(shape, Float32)
+        tile = cute.make_tensor(src.iterator + col, src.layout)
+        cute.copy(part, part.partition_S(tile), values)
+        raw = cute.make_rmem_tensor(shape, BFloat16)
+        raw.store((values.load() * scale).to(BFloat16))
+        return raw
+
+    @cute.jit
+    def write(self, p, raw, col, tid):
+        for i in cutlass.range_constexpr(8):
+            if col + i < p.rows:
+                p.out[p.start + col + i, p.tile * M + tid] = raw[i]
+
+    @cute.jit
+    def run(self, p, acc, tmem, me, rows: cutlass.Constexpr):
+        layout = cute.make_layout((M, 8), stride=(1 << 16, 1))
+        src = cute.make_tensor(tmem.ptr("Acc"), layout)
+        load = tcgen05.Ld32x32bOp(tcgen05.Repetition.x8)
+        part = tcgen05.make_tmem_copy(cute.make_copy_atom(load, Float32), src).get_slice(me.tid)
+        shape = part.partition_D(cute.make_identity_tensor(src.shape)).shape
+        scale = p.scales[0][0] if cutlass.const_expr(p.scales is not None) else Float32(1.0)
+        with acc.consume() as stage:
+            for col in cutlass.range(0, p.rows, 8, unroll=4):
+                raw = self.drain(part, src, shape, stage.index * rows + col, scale)
+                self.write(p, raw, col, me.tid)
+        return acc
+
+
 class Pipeline(WarpSpecialized):
     """One token strip with source-specific operands and producer roles.
 
@@ -162,24 +200,30 @@ class Pipeline(WarpSpecialized):
     declares all its buffers, channels and regions first, then B, then Acc.
     Each B stage stores 128 bytes per row, whatever the operand precision.
 
-    A source supplies weight_storage, x_stages, load_weights and any extra
-    producer roles. Its weight_tma, weight_layouts and weight_views describe
-    the operands for token_mma. BF16 products specify operand and a_address
-    (and weight_consumer for staged views); native products override mma and
-    issue for the scale dependency. Supply description and get_name, plus
-    __call__ and fake_weights for the host ABI. Override fake_inputs
-    and input_tma when activations need more than one BF16 plane.
+    A source defines its description, fake_weights(n), weight_tma for the
+    operand tuple, weight_views, weight_storage, load_panel and any extra
+    producer roles.
+    Multi-plane inputs also need fake_inputs and input_tma. BF16 products
+    supply operand and a_address to token_mma; native products override
+    mma for the scale dependency. All hand one FP32 ring to the epilogue.
     """
 
     x_stages: int
     strip_first = False
     fixed_rows = None
     panel_k = K
+    weight_k = K
     x_dtype = BFloat16
     x_planes = 1
+    has_scale = False
 
-    def __init__(self, n: int, k: int):
-        self.n, self.k = n, k
+    def __init__(self, widths: tuple[int, ...], k: int):
+        if len(widths) != 1 or not valid_tiles(widths[0], k):
+            raise ValueError("expected one whole Glimmer projection")
+        self.widths, self.k = widths, k
+        self.n = n = sum(widths)
+        self.epilogue = Store()
+        self.roles = {"finish": self.epilogue.finish}
         # K and V have only two (target) or eight (assistant) feature tiles.
         # Shorter strips spread them across more SMs without extra waves.
         self.rows = self.fixed_rows or (64 if n == 256 else 128 if n == 1024 else 256)
@@ -190,8 +234,11 @@ class Pipeline(WarpSpecialized):
         self.weight_storage()
         b = self.smem_plan.buffer("B", self.x_dtype, align=1024)
         self.b = Ring(self.x_stages, Tma(self.rows * 128), Umma, buffer={"B": b})
-        self.acc = Ring(1, Umma, Warps, release_fence="tmem_load")
-        self.tmem_plan.region("Acc", self.rows)
+        available = TMEM_COLS - self.tmem_plan.used_cols
+        stages = min(self.epilogue.arity, available // self.rows)
+        assert stages >= 1
+        self.acc = Ring(stages, Umma, Warps, release_fence="tmem_load")
+        self.tmem_plan.region("Acc", self.rows, stages)
 
     @role(warps=5, regs=56)
     @cute.jit
@@ -200,10 +247,19 @@ class Pipeline(WarpSpecialized):
         # In that strip one warp per feature tile owns its slot for this launch.
         (desc,) = segment_descriptors((p.x[0],), p.start + p.rows, p.tile)
         b = b.views(B=p.box)
-        for k in cutlass.range(self.k // self.panel_k, unroll=1):
-            with b.produce() as h:
-                ragged_load(p.x[0], h.view("B"), (p.start, p.rows), (k,), h.barrier, desc)
+        for _ in cutlass.range_constexpr(self.epilogue.arity):
+            for k in cutlass.range(self.k // self.panel_k, unroll=1):
+                with b.produce() as h:
+                    ragged_load(p.x[0], h.view("B"), (p.start, p.rows), (k,), h.barrier, desc)
         return b
+
+    @cute.jit
+    def load_panels(self, p, producer):
+        for i in cutlass.range_constexpr(self.epilogue.arity):
+            for k in cutlass.range(self.k // self.weight_k, unroll=1):
+                with producer.produce() as h:
+                    self.load_panel(h, p.weights[i], p.tile, k)
+        return producer
 
     @cute.jit
     def weight_consumer(self, p, a):
@@ -225,47 +281,32 @@ class Pipeline(WarpSpecialized):
     @role(warps=6, regs=56)
     @cute.jit
     def mma(self, p, *, a: Consumer, b: Consumer, acc: Producer, tmem: Tmem):
-        dst = tmem.ptr("Acc").toint()
+        base = tmem.ptr("Acc")
         a = self.weight_consumer(p, a)
         b = b.views(B=p.fragment)
-        with acc.produce():
-            for k in cutlass.range(self.k // self.panel_k, unroll=1):
-                with a.consume() as w, b.consume() as x:
-                    self.issue(p, w, x, tmem, dst, k)
+        for _ in cutlass.range_constexpr(self.epilogue.arity):
+            with acc.produce() as stage:
+                dst = (base + stage.index * self.rows).toint()
+                for k in cutlass.range(self.k // self.panel_k, unroll=1):
+                    with a.consume() as w, b.consume() as x:
+                        self.issue(p, w, x, tmem, dst, k)
         return a, b, acc
 
-    @role(warps=range(4), regs=72)
+    @role(warps=Store.finish.warps, regs=Store.finish.regs)
     @cute.jit
     def finish(self, p, *, acc: Consumer, tmem: Tmem, me: Local):
-        layout = cute.make_layout((M, 8), stride=(1 << 16, 1))
-        src = cute.make_tensor(tmem.ptr("Acc"), layout)
-        load = tcgen05.Ld32x32bOp(tcgen05.Repetition.x8)
-        part = tcgen05.make_tmem_copy(cute.make_copy_atom(load, Float32), src).get_slice(me.tid)
-        shape = part.partition_D(cute.make_identity_tensor(src.shape)).shape
-        scale = p.scale[0] if cutlass.const_expr(p.scale is not None) else Float32(1.0)
-        with acc.consume():
-            for col in cutlass.range(0, p.rows, 8, unroll=4):
-                values = cute.make_rmem_tensor(shape, Float32)
-                cute.copy(
-                    part, part.partition_S(cute.make_tensor(src.iterator + col, layout)), values
-                )
-                raw = cute.make_rmem_tensor(shape, BFloat16)
-                raw.store((values.load() * scale).to(BFloat16))
-                for i in cutlass.range_constexpr(8):
-                    if col + i < p.rows:
-                        p.out[p.start + col + i, p.tile * M + me.tid] = raw[i]
-        return acc
+        return self.epilogue.run(p, acc, tmem, me, self.rows)
 
     def order(self, tile, strip):
         return (strip, tile) if self.strip_first else (tile, strip)
 
     @cute.kernel
-    def kernel(self, mma, weights, x, b_layout, scale, live, out):
+    def kernel(self, mma, weights, x, b_layout, scales, live, out):
         x_idx, y_idx, _ = cute.arch.block_idx()
         tile, strip = self.order(x_idx, y_idx)
-        start, rows = live_strip(live, out, strip, self.rows)
+        start, rows = live_strip(live, out[0], strip, self.rows)
         if rows > 0:
-            layouts = self.weight_layouts(mma, weights)
+            layouts = self.weight_layouts(mma, weights[0])
             layouts["B"] = b_layout
             self.begin_roles(layouts=layouts)
             b = self.buffer("B")
@@ -274,12 +315,12 @@ class Pipeline(WarpSpecialized):
                     tile=tile,
                     start=start,
                     rows=rows,
-                    weights=self.weight_views(mma, weights),
+                    weights=tuple(self.weight_views(mma, w) for w in weights),
                     x=x,
                     box=_storage_box(b, self.rows, self.b.n),
                     fragment=StageView(mma.make_fragment_B(b), axis=3),
-                    scale=scale,
-                    out=out,
+                    scales=scales,
+                    out=out[0],
                 )
             )
 
@@ -291,16 +332,17 @@ class Pipeline(WarpSpecialized):
         return (activation_tma(op, x, slots, self.rows, self.n // M),)
 
     @cute.jit
-    def launch(self, x, weight, scale, live, slots, out, stream):
+    def __call__(self, x, operands, live, slots, out, stream: cuda.CUstream):
         mma = self.token_mma()
         b_layout = sm100.make_smem_layout_b(mma, self.tile, self.x_dtype, self.b.n)
         op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         inputs = self.input_tma(op, x, slots)
         assert len(inputs) == self.x_planes
-        weights = self.weight_tma(mma, op, weight)
+        weights = tuple(self.weight_tma(mma, op, w) for w in operands)
+        scales = tuple(w[-1] for w in operands) if cutlass.const_expr(self.has_scale) else None
         grid = (*self.order(self.n // M, CAPACITY // self.rows), 1)
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel(mma, weights, inputs, b_layout, scale, live, out).launch(
+        self.kernel(mma, weights, inputs, b_layout, scales, live, out).launch(
             **self.launch_config(grid=grid), stream=stream
         )
 
@@ -309,26 +351,24 @@ class Nvfp4(Pipeline):
     """The same checkpoint ABI feeds both native and BF16-product kernels."""
 
     x_stages = 4
+    weight_k = 256
+    has_scale = True
 
     @cute.jit
     def weight_tma(self, mma, op, weight):
-        w, scales = weight
+        w, scales, _ = weight
         return cpasync.make_tiled_tma_atom(op, w, panel(M), CODES), tma_atom(scales, SCALES)
 
     def weight_views(self, mma, weights):
         codes, scales = weights
         return SimpleNamespace(codes=codes, scales=scales)
 
-    def fake_weights(self):
+    def fake_weights(self, n):
         return (
-            make_fake_compact_tensor(BFloat16, (self.n, self.k // 4)),
-            make_fake_compact_tensor(Uint8, (self.n, self.k // 16)),
+            make_fake_compact_tensor(BFloat16, (n, self.k // 4)),
+            make_fake_compact_tensor(Uint8, (n, self.k // 16)),
             make_fake_compact_tensor(Float32, (1,), assumed_align=4),
         )
-
-    @cute.jit
-    def __call__(self, x, w, scales, scale, live, slots, out, stream: cuda.CUstream):
-        self.launch(x, (w, scales), scale, live, slots, out, stream)
 
 
 class Gemm(Nvfp4):
@@ -357,15 +397,16 @@ class Gemm(Nvfp4):
     @role(warps=4, regs=56)
     @cute.jit
     def load_weights(self, p, *, raw: Producer):
-        wa, wt = p.weights.codes
-        sa, st = p.weights.scales
-        for k in cutlass.range(self.k // 256, unroll=1):
-            with raw.produce() as h:
-                wd, wg = tma_partition(wa, h.data["Codes"], wt, CODES)
-                sd, sg = tma_partition(sa, h.data["Scales"], st, SCALES)
-                cute.copy(wa, wg[None, p.tile, k], wd, tma_bar_ptr=h.barrier)
-                cute.copy(sa, sg[None, p.tile, k], sd, tma_bar_ptr=h.barrier)
-        return raw
+        return self.load_panels(p, raw)
+
+    @cute.jit
+    def load_panel(self, h, weight, tile, k):
+        wa, wt = weight.codes
+        sa, st = weight.scales
+        wd, wg = tma_partition(wa, h.data["Codes"], wt, CODES)
+        sd, sg = tma_partition(sa, h.data["Scales"], st, SCALES)
+        cute.copy(wa, wg[None, tile, k], wd, tma_bar_ptr=h.barrier)
+        cute.copy(sa, sg[None, tile, k], sd, tma_bar_ptr=h.barrier)
 
     @role(warps=DECODE_GROUPS, regs=88, shared_body=True)
     @cute.jit
@@ -376,7 +417,7 @@ class Gemm(Nvfp4):
         copy = tcgen05.make_tmem_copy(cute.make_copy_atom(store, Float32), target[None, None, 0])
         part = copy.get_slice(me.tid)
         shape = part.partition_S(cute.make_identity_tensor((M, K // 2))).shape
-        for _ in cutlass.range(self.k // 256, unroll=1):
+        for _ in cutlass.range(self.epilogue.arity * self.k // self.weight_k, unroll=1):
             with raw.consume() as packed:
                 row = packed.data["Codes"][me.tid, None]
                 words = [
@@ -466,30 +507,31 @@ class NativeGemm(Nvfp4):
     @role(warps=4, regs=56)
     @cute.jit
     def load_weights(self, p, *, a: Producer):
-        wa, wt = p.weights.codes
-        a = a.views(A=p.weights.box)
-        for k in cutlass.range(self.k // self.panel_k, unroll=1):
-            with a.produce() as h:
-                wd, wg = tma_partition(wa, h.view("A"), wt, CODES)
-                cute.copy(wa, wg[None, p.tile, k], wd, tma_bar_ptr=h.barrier)
-        return a
+        return self.load_panels(p, a.views(A=p.weights[0].box))
+
+    @cute.jit
+    def load_panel(self, h, weight, tile, k):
+        wa, wt = weight.codes
+        wd, wg = tma_partition(wa, h.view("A"), wt, CODES)
+        cute.copy(wa, wg[None, tile, k], wd, tma_bar_ptr=h.barrier)
 
     @role(warps=7, regs=56)
     @cute.jit
     def load_scales(self, p, *, raw: Producer):
-        sa, st = p.weights.scales
         (desc,) = segment_descriptors((p.x[1],), p.start + p.rows, p.tile)
-        for k in cutlass.range(self.k // self.panel_k, unroll=1):
-            with raw.produce() as h:
-                sd, sg = tma_partition(sa, h.data["SA"], st, SCALES)
-                cute.copy(sa, sg[None, p.tile, k], sd, tma_bar_ptr=h.barrier)
-                ragged_load(p.x[1], h.data["SB"], (p.start, p.rows), (k,), h.barrier, desc)
+        for i in cutlass.range_constexpr(self.epilogue.arity):
+            sa, st = p.weights[i].scales
+            for k in cutlass.range(self.k // self.panel_k, unroll=1):
+                with raw.produce() as h:
+                    sd, sg = tma_partition(sa, h.data["SA"], st, SCALES)
+                    cute.copy(sa, sg[None, p.tile, k], sd, tma_bar_ptr=h.barrier)
+                    ragged_load(p.x[1], h.data["SB"], (p.start, p.rows), (k,), h.barrier, desc)
         return raw
 
     @role(warps=range(8, 12), regs=112)
     @cute.jit
     def transpose_scales(self, p, *, raw: Consumer, prepared: Producer, tmem: Tmem, me: Local):
-        for _ in cutlass.range(self.k // self.panel_k, unroll=1):
+        for _ in cutlass.range(self.epilogue.arity * self.k // self.panel_k, unroll=1):
             with raw.consume() as h:
                 weights = _scale_words(h.data["SA"], me.lane)
                 inputs = _scale_words(h.data["SB"], me.lane)
@@ -502,12 +544,15 @@ class NativeGemm(Nvfp4):
     @role(warps=6, regs=56)
     @cute.jit
     def mma(self, p, *, a: Consumer, b: Consumer, prepared: Consumer, acc: Producer, tmem: Tmem):
-        dest = cute.make_tensor(tmem.ptr("Acc"), p.weights.acc_layout)
-        a, b = a.views(A=p.weights.fragment), b.views(B=p.fragment)
-        with acc.produce():
-            for k in cutlass.range(self.k // self.panel_k, unroll=1):
-                with a.consume() as w, b.consume() as x, prepared.consume() as s:
-                    self.issue(p, w, x, tmem, dest, k, s)
+        base = tmem.ptr("Acc")
+        a, b = a.views(A=p.weights[0].fragment), b.views(B=p.fragment)
+        for _ in cutlass.range_constexpr(self.epilogue.arity):
+            with acc.produce() as stage:
+                ptr = base + stage.index * self.rows
+                dest = cute.make_tensor(ptr, p.weights[0].acc_layout)
+                for k in cutlass.range(self.k // self.panel_k, unroll=1):
+                    with a.consume() as w, b.consume() as x, prepared.consume() as s:
+                        self.issue(p, w, x, tmem, dest, k, s)
         return a, b, prepared, acc
 
     @cute.jit
@@ -515,7 +560,7 @@ class NativeGemm(Nvfp4):
         sa = tmem.ptr("SA") + s.index * 16
         sb = tmem.ptr("SB") + s.index * 32
         for d in cutlass.range_constexpr(4):
-            issue = p.weights.mma.with_()
+            issue = p.weights[0].mma.with_()
             issue.set(tcgen05.Field.ACCUMULATE, (k != 0) | (d != 0))
             issue.set(tcgen05.Field.SFA, cute.recast_ptr(sa + d * 4, dtype=Float8E4M3FN))
             issue.set(tcgen05.Field.SFB, cute.recast_ptr(sb + d * 8, dtype=Float8E4M3FN))
@@ -579,10 +624,10 @@ class Dense(Pipeline):
     def x_stages(self) -> int:
         return self.stages[self.rows][1]
 
-    def __init__(self, n: int, k: int, packed: bool):
+    def __init__(self, widths: tuple[int, ...], k: int, packed: bool):
         self.packed = packed
         self.operand = Bf16Operand.SMEM_MN if packed else Bf16Operand.SMEM_K
-        super().__init__(n, k)
+        super().__init__(widths, k)
 
     def weight_storage(self) -> None:
         aw, _ = self.stages[self.rows]
@@ -596,20 +641,15 @@ class Dense(Pipeline):
     @role(warps=4, regs=56)
     @cute.jit
     def load_weights(self, p, *, a: Producer):
-        a = a.views(A=p.weights.dest)
-        for k in cutlass.range(self.k // self.panel_k, unroll=1):
-            with a.produce() as h:
-                cute.copy(
-                    p.weights.atom,
-                    p.weights.tiles[None, p.tile, k],
-                    h.view("A"),
-                    tma_bar_ptr=h.barrier,
-                )
-        return a
+        return self.load_panels(p, a.views(A=p.weights[0].dest))
+
+    @cute.jit
+    def load_panel(self, h, weight, tile, k):
+        cute.copy(weight.atom, weight.tiles[None, tile, k], h.view("A"), tma_bar_ptr=h.barrier)
 
     @cute.jit
     def weight_consumer(self, p, a):
-        return a.views(A=p.weights.fragment)
+        return a.views(A=p.weights[0].fragment)
 
     @cute.jit
     def a_address(self, w, tmem):
@@ -638,7 +678,8 @@ class Dense(Pipeline):
         return token_mma(M, self.rows, tcgen05.OperandSource.SMEM, major)
 
     @cute.jit
-    def weight_tma(self, mma, op, w):
+    def weight_tma(self, mma, op, operands):
+        (w,) = operands
         al = sm100.make_smem_layout_a(mma, self.tile, BFloat16, self.a.n)
         # issue_panel advances the shared descriptor in 16-byte units per K16.
         assert al.outer.stride[2] == self.operand.step * 8
@@ -646,8 +687,8 @@ class Dense(Pipeline):
         if cutlass.const_expr(self.packed):
             # Logical (N, K) over packing.pack_projection's [K/256, N/64, 256, 64].
             layout = cute.make_layout(
-                ((64, self.n // 64), (256, self.k // 256)),
-                stride=((1, 64 * 256), (64, 256 * self.n)),
+                ((64, w.shape[0] // 64), (256, self.k // 256)),
+                stride=((1, 64 * 256), (64, 256 * w.shape[0])),
             )
             weight = cute.make_tensor(w.iterator, layout)
         atom, tiles = cute.nvgpu.make_tiled_tma_atom_A(
@@ -655,12 +696,8 @@ class Dense(Pipeline):
         )
         return _DenseTma(atom, tiles, al)
 
-    def fake_weights(self):
-        return (make_fake_compact_tensor(BFloat16, (self.n, self.k)),)
-
-    @cute.jit
-    def __call__(self, x, w, live, slots, out, stream: cuda.CUstream):
-        self.launch(x, w, None, live, slots, out, stream)
+    def fake_weights(self, n):
+        return (make_fake_compact_tensor(BFloat16, (n, self.k)),)
 
 
 @jit_cache
@@ -669,10 +706,10 @@ def compile_gemm(op: Pipeline, gpu_arch: str):
     return compile_tvm_ffi(
         op,
         op.fake_inputs(rows),
-        *op.fake_weights(),
+        tuple(op.fake_weights(n) for n in op.widths for _ in range(op.epilogue.arity)),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
         make_fake_tma_slots(),
-        make_fake_compact_tensor(BFloat16, (rows, op.n)),
+        tuple(make_fake_compact_tensor(BFloat16, (rows, n)) for n in op.widths),
         gpu_arch=gpu_arch,
     )
 
@@ -827,9 +864,11 @@ def _native_scales(weights: list[modelopt.NVFP4]) -> dict[modelopt.NVFP4, float]
 
 
 @dataclass(frozen=True)
-class _Matrix:
+class Group:
+    """One input preparation, an operand tuple per product, and one grid of outputs."""
+
     op: Pipeline
-    operands: tuple[torch.Tensor, ...]
+    operands: tuple[tuple[torch.Tensor, ...], ...]
     act: torch.Tensor | None = None
     encoder: Activations | None = None
 
@@ -838,16 +877,16 @@ def plan(
     weight: torch.Tensor | modelopt.NVFP4,
     shape: tuple[int, int],
     native_scales: dict[modelopt.NVFP4, float],
-) -> _Matrix:
+) -> Group:
     """Bind a kernel, its weight views and any activation encoder once at load."""
     n, k = shape
     if isinstance(weight, torch.Tensor):
-        op = Dense.get_or_build(n, k, weight.ndim == 4, **STRICT_CHECKS)
+        op = Dense.get_or_build((n,), k, weight.ndim == 4, **STRICT_CHECKS)
         # This view carries storage only. Dense restores the packed strides for TMA.
-        return _Matrix(op, (weight.view(n, k),))
+        return Group(op, ((weight.view(n, k),),))
     native = weight in native_scales
     kernel = NativeGemm if native else Gemm
-    op = kernel.get_or_build(n, k, **STRICT_CHECKS)
+    op = kernel.get_or_build((n,), k, **STRICT_CHECKS)
     scale = weight.weight_scale_2
     act = weight.input_scale
     encoder = None
@@ -855,12 +894,12 @@ def plan(
         scale = scale * act
         act = act.view(1)
         encoder = Activations.get_or_build(native=native, **STRICT_CHECKS)
-    return _Matrix(
-        op,
-        (weight.weight.view(torch.bfloat16), weight.weight_scale.view(torch.uint8), scale.view(1)),
-        act,
-        encoder,
+    operands = (
+        weight.weight.view(torch.bfloat16),
+        weight.weight_scale.view(torch.uint8),
+        scale.view(1),
     )
+    return Group(op, (operands,), act, encoder)
 
 
 Operand = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -943,7 +982,7 @@ class Projections:
             )
         return Buffers(outputs, encoded)
 
-    def encode(self, x: torch.Tensor, matrix: _Matrix, buffers: Buffers | None = None) -> Prepared:
+    def encode(self, x: torch.Tensor, matrix: Group, buffers: Buffers | None = None) -> Prepared:
         """Validate and prepare BF16 inputs or the (packed codes, scales) TMA views."""
         op = matrix.op
         if (
@@ -980,13 +1019,15 @@ class Projections:
         compile_activations(matrix.encoder, self.arch)(x, matrix.act, self.live, quantized)
         return Prepared(quantized)
 
-    def _project(self, x: Prepared, matrix: _Matrix, out: torch.Tensor | None) -> torch.Tensor:
+    def _project(
+        self, x: Prepared, group: Group, out: tuple[torch.Tensor, ...] | None
+    ) -> tuple[torch.Tensor, ...]:
         data = x.data[0] if isinstance(x.data, tuple) else x.data
         if out is None:
-            out = data.new_empty((len(data), matrix.op.n))
-        elif len(data) != CAPACITY or data.data_ptr() == out.data_ptr():
+            out = tuple(data.new_empty((len(data), n)) for n in group.op.widths)
+        elif len(data) != CAPACITY or any(data.data_ptr() == t.data_ptr() for t in out):
             raise ValueError("expected distinct capacity-shaped projection input and output")
-        compile_gemm(matrix.op, self.arch)(x.data, *matrix.operands, self.live, self.slots, out)
+        compile_gemm(group.op, self.arch)(x.data, group.operands, self.live, self.slots, out)
         return out
 
     def linear(
@@ -995,8 +1036,8 @@ class Projections:
         matrix = self.args.get(weight)
         if matrix is None:
             return ref.linear(x, weight)
-        out = buffers.outputs[weight] if buffers is not None else None
-        return self._project(self.encode(x, matrix, buffers), matrix, out)
+        out = (buffers.outputs[weight],) if buffers is not None else None
+        return self._project(self.encode(x, matrix, buffers), matrix, out)[0]
 
     def mlp(
         self,
@@ -1017,7 +1058,8 @@ class Projections:
         if scale is None or scale != self.native_scales.get(up):
             return self.linear(x, gate, buffers=buffers), self.linear(x, up, buffers=buffers)
         encoded = self.encode(x, self.args[gate], buffers)
-        a, b = (
-            (buffers.outputs[gate], buffers.outputs[up]) if buffers is not None else (None, None)
-        )
-        return self._project(encoded, self.args[gate], a), self._project(encoded, self.args[up], b)
+        a = (buffers.outputs[gate],) if buffers is not None else None
+        b = (buffers.outputs[up],) if buffers is not None else None
+        return self._project(encoded, self.args[gate], a)[0], self._project(
+            encoded, self.args[up], b
+        )[0]
