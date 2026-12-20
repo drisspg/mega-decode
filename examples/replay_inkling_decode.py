@@ -1,6 +1,5 @@
 """Replay Inkling's GB200 checkpoint fixtures: target states and complete greedy replies."""
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Annotated
@@ -11,15 +10,11 @@ import typer
 from mega_decode.inkling import chat, quant, ref
 from mega_decode.inkling.megakernel import InklingDecoder
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import capture
+from mega_decode.megakernel.bench_support import capture, digest
 from mega_decode.megakernel.device import current_device
 
 FIXTURE = Path(__file__).with_name("inkling_decode_gb200.json")
 CACHE_FIELDS = ("k", "v", "conv_k", "conv_v", "conv_attn", "conv_mlp")
-
-
-def digest(tensor: torch.Tensor) -> str:
-    return hashlib.sha256(tensor.contiguous().cpu().view(torch.uint8).numpy()).hexdigest()
 
 
 def check_forward(decoder: InklingDecoder, cache: ref.InklingCache, expected: dict) -> None:

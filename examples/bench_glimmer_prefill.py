@@ -5,12 +5,10 @@ They exclude loading, tokenization and decode. BF16 weights with NVFP4 KV are a
 cache-cost control only: Glimmer does not serve that combination.
 """
 
-import hashlib
 import json
 import os
 import statistics
 import subprocess
-import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
@@ -37,7 +35,7 @@ from mega_decode.glimmer import (
     ref,
 )
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.bench_support import digest, provenance, wall_seconds
 from mega_decode.megakernel.device import current_device
 from tools.verify.real import FIRST, user
 
@@ -46,10 +44,6 @@ REVISIONS = {
     "bf16": [chat.REVISION, chat.ASSISTANT_REVISION],
     "nvfp4": [chat.NVFP4_REVISION, chat.NVFP4_ASSISTANT_REVISION],
 }
-
-
-def digest(t: torch.Tensor) -> str:
-    return hashlib.sha256(t.contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -260,16 +254,12 @@ def measure(arm: Arm, prompt: list[int], expected: torch.Tensor, uuid: str) -> d
     with co_tenants(uuid) as pids:
         torch.cuda.reset_peak_memory_stats(device)
         resident = torch.cuda.memory_allocated(device)
-        torch.cuda.synchronize(device)
-        start = time.perf_counter()
-        logits = arm.feed(prompt)
-        torch.cuda.synchronize(device)
-        ms = (time.perf_counter() - start) * 1e3
+        logits, seconds = wall_seconds(device, arm.feed, prompt)
     peak = torch.cuda.max_memory_allocated(device)
     if not torch.equal(logits.cpu().view(torch.int32), expected.view(torch.int32)):
         raise ValueError(f"logits changed at {len(prompt)} tokens")
     return {
-        "ms": ms,
+        "ms": seconds * 1e3,
         "co_tenants": sorted(pids),
         "peak_bytes": peak,
         "temporary_bytes": peak - resident,

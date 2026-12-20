@@ -88,6 +88,19 @@ def source_metadata(source: Path) -> dict:
     }
 
 
+def digest(tensor: torch.Tensor) -> str:
+    return hashlib.sha256(tensor.contiguous().view(torch.uint8).cpu().numpy()).hexdigest()
+
+
+def wall_seconds[T, R](device: torch.device, run: Callable[[T], R], arg: T) -> tuple[R, float]:
+    """Time one call through device completion, excluding earlier queued work."""
+    torch.cuda.synchronize(device)
+    start = time.perf_counter()
+    result = run(arg)
+    torch.cuda.synchronize(device)
+    return result, time.perf_counter() - start
+
+
 def provenance(sources: dict[str, Path], arguments: dict, *, device: torch.device) -> dict:
     """Record package versions, the GPU on ``device`` and the reservation, source metadata and
     benchmark arguments."""

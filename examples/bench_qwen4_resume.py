@@ -3,7 +3,6 @@
 import hashlib
 import json
 import statistics
-import time
 from pathlib import Path
 from typing import Annotated
 
@@ -12,7 +11,7 @@ import typer
 from bench_qwen4_prefill import CAPACITY, prompts
 
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.bench_support import provenance, wall_seconds
 from mega_decode.megakernel.device import current_device, hardware
 from mega_decode.qwen4 import chat
 
@@ -54,16 +53,12 @@ def main(
                 conversation.restart()
                 conversation.prefill(ids[:prefix])
                 full = ids[: prefix + n]
-                torch.cuda.synchronize(device)
-                start = time.perf_counter()
-                logits, count = conversation.prefill(full)
-                torch.cuda.synchronize(device)
-                ms = 1000 * (time.perf_counter() - start)
+                (logits, count), seconds = wall_seconds(device, conversation.prefill, full)
                 assert count == n and logits.isfinite().all()
                 digest = hashlib.sha256(logits.cpu().numpy().tobytes()).hexdigest()
                 assert digest == hashes[route].setdefault(n, digest)
                 if r:
-                    samples[route][n].append(ms)
+                    samples[route][n].append(1000 * seconds)
     assert torch._dynamo.utils.counters["stats"]["unique_graphs"] == warmed_graphs
     # On Spark the two probes straddle the intended cutoff. Check the default against
     # both forced routes independently of the backend's configured threshold.

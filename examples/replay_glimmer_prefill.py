@@ -8,8 +8,9 @@ from pathlib import Path
 import torch
 import typer
 
-from examples.bench_glimmer_prefill import REVISIONS, Arm, digest, load, repeat
+from examples.bench_glimmer_prefill import REVISIONS, Arm, load, repeat
 from mega_decode.glimmer import chat, prefill
+from mega_decode.megakernel.bench_support import digest
 from mega_decode.megakernel.device import current_device
 
 FIXTURE = Path(__file__).with_name("glimmer_prefill_gb300.json")

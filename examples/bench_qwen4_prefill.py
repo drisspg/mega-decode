@@ -18,7 +18,7 @@ import typer
 from transformers import PreTrainedTokenizerBase
 
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.bench_support import provenance, wall_seconds
 from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import chat, ref
 
@@ -173,11 +173,8 @@ def main(
         torch.cuda.reset_peak_memory_stats(device)
         for _ in range(samples):
             conversation.restart()
-            torch.cuda.synchronize(device)
-            start = time.perf_counter()
-            logits, count = conversation.prefill(ids)
-            torch.cuda.synchronize(device)
-            times.append(time.perf_counter() - start)
+            (logits, count), seconds = wall_seconds(device, conversation.prefill, ids)
+            times.append(seconds)
             actual = logits.cpu()
             if count != n or not torch.equal(actual.view(torch.int32), expected.view(torch.int32)):
                 raise ValueError(f"prefill did not repeat its warm FP32 logits at {n} tokens")
