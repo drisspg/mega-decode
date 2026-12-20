@@ -91,6 +91,15 @@ def assert_draft_rows(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert ((actual - expected).norm(dim=-1) <= 0.05 * expected.norm(dim=-1)).all()
 
 
+def _bind_cpu_slots(batch: DecodeBatch) -> None:
+    draft = batch.drafter
+    binding = prefill.for_serving(batch.weights, draft.weights if draft is not None else None)
+    batch.prefill_slots = [
+        binding.capture(slot, draft.cache.slot(i) if draft is not None else None)
+        for i, slot in enumerate(batch.slots)
+    ]
+
+
 def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_model):  # noqa: F811
     weights = ref.weights_from_state_dict(tiny_model.config.text_config, tiny_model.state_dict())
     ids = list(range(8))
@@ -125,7 +134,6 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
     # Use the real packed cache views and prefill without capturing a GPU graph.
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights = weights
-    batch.prefill_binding = None
     batch.prefill_chunk = chat.CHUNK
     batch.taps = config.target_layer_ids
     packed = ref.Cache.empty(weights.config, 1088, device="cpu", sequences=2, kv=kv)
@@ -146,10 +154,12 @@ def test_resume_chunked_prefill_via_solo(tmp_path, dflash2_models, speculative, 
     server = serve.GlimmerServer(SimpleNamespace(model=model))
     prefix = list(range(13))
     start = len(prefix)
+    _bind_cpu_slots(batch)
     batch.prefill(0, prefix)
     transfer(batch.session_tensors(0, start), server.session_tensors(start))
     if not speculative:
         batch.drafter, batch.taps = None, ()
+        _bind_cpu_slots(batch)
     transfer(server.session_tensors(start), batch.session_tensors(1, start))
 
     chunk = list(range(128)) * 8
@@ -180,7 +190,6 @@ def test_only_prefill_dispatches_bound_kernels(
     solo.weights, solo.cache, solo.target, solo.drafter = weights, cache, oracle, draft
     batch = DecodeBatch.__new__(DecodeBatch)
     batch.weights, batch.prefill_chunk, batch.taps = weights, chat.CHUNK, draft.taps
-    batch.prefill_binding = oracle.prefill_binding = None
     batch.slots = [ref.Cache.empty(weights.config, 32, device="cpu")]
     batch.drafter = BatchDFlash.__new__(BatchDFlash)
     batch.drafter.weights = draft.weights
@@ -203,6 +212,8 @@ def test_only_prefill_dispatches_bound_kernels(
     }
     ops["qk"] = Mock(wraps=qk)
     monkeypatch.setattr(prefill, "KERNELS", ref.Kernels(linear=linear, **ops))
+    solo.prefill_slot = prefill.for_serving(weights, draft.weights).capture(cache, draft.cache)
+    _bind_cpu_slots(batch)
     layer, context = weights.layers[0], draft.weights.layers[0]
     required = {
         id(w) for w in (layer.q, layer.down_proj, draft.weights.fc, context.k_proj, context.v_proj)

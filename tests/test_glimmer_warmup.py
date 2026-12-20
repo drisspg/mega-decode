@@ -82,8 +82,9 @@ def test_prefill_reuses_warm_kernels(
         embed=_nvfp4_matrix(*weights.embed.shape, device=model.device),
         layers=(replace(first, down_proj=down), *rest),
     )
-    binding = prefill.bind(model.weights, model.drafter.weights)
+    binding = prefill.for_serving(model.weights, model.drafter.weights)
     model.target.prefill_binding = binding
+    model.prefill_slot = binding.capture(model.cache, model.drafter.cache, chunk_size=chat.CHUNK)
     # Other tests may already have run these shapes. The hook counts disk hits too.
     for kernel in (modelopt._nvfp4_embedding, modelopt._quantize_nvfp4, modelopt._w4a16):
         kernel.device_caches.clear()
@@ -107,7 +108,7 @@ def test_prefill_reuses_warm_kernels(
     warmed = set(loaded)
     for start, rows in ((0, 64), (0, 53), (53, 15), (68, 16), (84, 1)):
         model.prefill(list(range(rows)), start)
-        if binding is not None:
+        if binding.ops is not prefill.KERNELS:
             assert binding.meta.tolist() == [start, rows]
             if binding.projections is not None:
                 assert binding.projections.live.tolist() == [rows]
@@ -143,13 +144,13 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
         assert model.cache.kv_format == kv
         assert model.drafter.cache.k.shape[-2:] == (8, 128)
         views = list(serve.session_views(model.cache, model.drafter.cache, model.max_len))
-        fed, feed = [], prefill.prompt
+        fed, feed = [], prefill.Slot.prefill
 
         def writable(t: torch.Tensor, position: int) -> bool:
             access = checked(cu.cuMemGetAccess(pool.prop.location, t[position].data_ptr()))
             return access == cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
 
-        def check_writable(weights, cache, ids, start, **kwargs):
+        def check_writable(slot, cache, ids, start, *, draft_cache):
             end = start + len(ids)
             for view in views:
                 for layer in view:
@@ -157,9 +158,9 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
                     positions = {*range(start, end, step), end - 1}
                     assert all(writable(layer, p) for p in positions), (tuple(layer.shape), start)
             fed.append(end)
-            return feed(weights, cache, ids, start, **kwargs)
+            return feed(slot, cache, ids, start, draft_cache=draft_cache)
 
-        monkeypatch.setattr(prefill, "prompt", check_writable)
+        monkeypatch.setattr(prefill.Slot, "prefill", check_writable)
         model.warm_prefill()
     assert max(fed) == chat.CHUNK + 16
 
@@ -202,6 +203,7 @@ def test_spark_mlp_warms_every_tile(
     model.cache = ref.Cache.empty(spark_weights.config, model.max_len, device=device)
     binding = prefill.bind(spark_weights, None)
     model.target.prefill_binding = binding
+    model.prefill_slot = binding.capture(model.cache, None)
     inventory = set(binding.kernels())
     assert any(fn is prefill_gemm.compile_activations for fn, *_ in inventory)
     launches = record_compiles(*(sys.modules[fn.__module__] for fn, *_ in inventory))

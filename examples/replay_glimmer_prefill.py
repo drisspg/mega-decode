@@ -41,8 +41,31 @@ def replay(arm: Arm, ids: list[int], chunks: tuple[int, ...]) -> dict[str, str]:
         plane.zero_()
     taps = []
     start = 0
+    captured = arm.slot.graph is not None
+    if captured != (arm.cache.kv_format == "bf16"):
+        raise RuntimeError(f"unexpected Glimmer prefill route for {arm.cache.kv_format} KV")
+    commit = prefill.context(arm.draft.weights, arm.draft.cache)
+
+    def observe(features, positions, *, kernels):
+        taps.append(features.clone())
+        commit(features, positions, kernels=kernels)
+
     for size in chunks:
-        logits = arm.feed(ids[start : start + size], start, taps=taps)
+        part = ids[start : start + size]
+        if captured:
+            logits = arm.feed(part, start)
+            taps.append(arm.slot.binding.features[:size].clone())
+        else:
+            logits = prefill.prompt(
+                arm.weights,
+                arm.cache,
+                part,
+                start,
+                chunk_size=chat.CHUNK,
+                taps=arm.draft.taps,
+                commit=observe,
+                binding=arm.slot.binding,
+            )
         start += size
     return {
         "logits": digest(logits),
@@ -116,7 +139,8 @@ def main(record: bool = typer.Option(False, "--record", help="Replace the checke
                 ]
                 raise ValueError(f"{name} {key}: changed {changed}")
         print(
-            f"{'Recorded' if record else 'Matched'} {name} in all {len(cases)} chunkings",
+            f"{'Recorded' if record else 'Matched'} {name} in all {len(cases)} chunkings "
+            f"({'captured' if arm.slot.graph is not None else 'eager'})",
             flush=True,
         )
     if record:

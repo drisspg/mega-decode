@@ -541,7 +541,7 @@ def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
     with on_gpu1():
         binding = prefill.bind(weights, draft)
         calls = compiler(binding.kernels())
-    assert binding.fixed is not None
+    assert binding.capturable
     assert set(gpus_apart) == {GPU0} and misplaced(binding) == {}
     assert {arch for _, arch in calls} == {"sm_100a"}
     assert [name for name, _ in calls if name != "Dense"] == [

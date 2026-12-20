@@ -231,7 +231,7 @@ class GlimmerChatModel:
                 self.cache,
                 options.verify_tokens,
                 self.drafter.taps,
-                prefill_binding=prefill.bind(self.weights, self.drafter.weights),
+                prefill_binding=prefill.for_serving(self.weights, self.drafter.weights),
             )
             self.backend = driver.SpecBackend(
                 target,
@@ -242,11 +242,15 @@ class GlimmerChatModel:
             )
         else:
             self.backend = self.target = Target(
-                self.weights, self.cache, prefill_binding=prefill.bind(self.weights, None)
+                self.weights, self.cache, prefill_binding=prefill.for_serving(self.weights, None)
             )
 
-        if (binding := self.target.prefill_binding) is not None:
-            binding.prepare(self.weights, self.cache, overlap=self.independent_prefill)
+        self.prefill_slot = self.target.prefill_binding.capture(
+            self.cache,
+            self.drafter.cache if self.drafter is not None else None,
+            chunk_size=self.prefill_chunk,
+            overlap=self.independent_prefill,
+        )
 
     @property
     def independent_prefill(self) -> bool:
@@ -268,19 +272,8 @@ class GlimmerChatModel:
         return CHUNK
 
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
-        from . import prefill
-
-        draft = self.drafter
-        return prefill.prompt(
-            self.weights,
-            self.cache,
-            ids,
-            start,
-            chunk_size=self.prefill_chunk,
-            taps=self.target.taps,
-            commit=prefill.context(draft.weights, draft.cache) if draft is not None else None,
-            binding=self.target.prefill_binding,
-        )
+        draft_cache = self.drafter.cache if self.drafter is not None else None
+        return self.prefill_slot.prefill(self.cache, ids, start, draft_cache=draft_cache)
 
     def warm_prefill(self) -> torch.Tensor:
         from . import prefill

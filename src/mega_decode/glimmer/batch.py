@@ -84,7 +84,9 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
                 raise ValueError("shared Glimmer slots require the same draft mode and KV format")
             cache = wider.cache.slot(slice(width))
         self.cache = cache
-        self.slots = [cache.slot(i) for i in range(width)]
+        self.slots = (
+            wider.slots[:width] if wider is not None else [cache.slot(i) for i in range(width)]
+        )
         try:
             self.layers = Layers(config, weights.layers, cache, width * steps, self.taps)
         except LayerCapacityError as error:
@@ -97,11 +99,14 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         if draft is not None:
             shared = wider.drafter if wider is not None else None
             self.drafter = BatchDFlash(draft, width, max_len, shared)
-        self.prefill_binding = (
-            wider.prefill_binding
-            if wider is not None
-            else prefill.bind(weights, draft.weights if draft else None)
-        )
+        if wider is not None:
+            self.prefill_binding = wider.prefill_binding
+        else:
+            self.prefill_binding = prefill.for_serving(weights, draft.weights if draft else None)
+        if self.prefill_binding.weights is not weights or self.prefill_binding.draft is not (
+            draft.weights if draft else None
+        ):
+            raise ValueError("shared Glimmer prefill requires the same target and draft weights")
         self.vocab = self.greedy = None
         if (
             self.layers is not None
@@ -114,6 +119,17 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             self.vocab = head_sm100.VocabHead(weights.lm_head, config, slots=width)
             self.greedy = head_sm100.GreedyHead(weights, self.vocab)
         compile_kernels(self.kernels())
+        if wider is not None:
+            self.prefill_slots = wider.prefill_slots[:width]
+        else:
+            self.prefill_slots = [
+                self.prefill_binding.capture(
+                    slot,
+                    self.drafter.cache.slot(i) if self.drafter is not None else None,
+                    chunk_size=self.prefill_chunk,
+                )
+                for i, slot in enumerate(self.slots)
+            ]
         self.capture(sampling)
 
     def kernels(self) -> list[tuple]:
@@ -130,19 +146,9 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         return serve.session_views(self.slots[index], draft, length)
 
     def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
-        commit = None
-        if self.drafter is not None:
-            commit = prefill.context(self.drafter.weights, self.drafter.cache.slot(index))
-        return prefill.prompt(
-            self.weights,
-            self.slots[index],
-            ids,
-            start,
-            chunk_size=self.prefill_chunk,
-            taps=self.taps,
-            commit=commit,
-            binding=self.prefill_binding,
-        )
+        slot = self.prefill_slots[index]
+        draft = self.drafter.cache.slot(index) if self.drafter is not None else None
+        return slot.prefill(self.slots[index], ids, start, draft_cache=draft)
 
     def _hidden(self, ids: torch.Tensor) -> torch.Tensor:
         w = self.weights

@@ -1,0 +1,292 @@
+"""The same per-slot graph must serve every start and live count."""
+
+import weakref
+from dataclasses import replace
+from threading import get_ident
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from mega_decode.glimmer import (
+    batch,
+    chat,
+    dflash,
+    prefill,
+    prefill_gemm,
+    prefill_kv,
+    prefill_rows,
+    ref,
+)
+from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel import device
+from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only
+
+from .test_glimmer_chat import checkpoint  # noqa: F401
+from .test_glimmer_layer import _nvfp4_matrix
+
+pytestmark = pytest.mark.usefixtures("requires_blackwell")
+
+
+def _models(quantized: bool):
+    gpu = device.current_device()
+    config = ref.MuseGlimmerTextConfig(
+        num_hidden_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+        layer_rope_theta=[500000.0, 0.0],
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
+    )
+    h = config.hidden_size
+
+    def matrix(n, k, mlp=False):
+        if quantized:
+            return _nvfp4_matrix(n, k, device=gpu, input_scale=0.017 if mlp else None)
+        return torch.randn(n, k, dtype=torch.bfloat16, device=gpu).mul_(k**-0.5)
+
+    matrices = {
+        field: matrix(n, k, name.startswith("mlp."))
+        for name, (field, n, k) in ref._projections(config).items()
+    }
+    norm = torch.randn(h, dtype=torch.bfloat16, device=gpu)
+    layer = ref.Layer(norm, norm, norm, norm, **matrices)
+    table = matrix(256, h)
+    weights = ref.Weights(config, table, table, (layer, layer), norm)
+    # The assistant may request the same residual more than once.
+    c = dflash.DFlash2Config(num_hidden_layers=1, target_layer_ids=(0, 0))
+    draft = SimpleNamespace(
+        config=c,
+        fc=matrix(h, len(c.target_layer_ids) * h),
+        hidden_norm=norm,
+        inv_freq=ref.inverse_frequency(c, gpu),
+        layers=(
+            SimpleNamespace(k_proj=matrix(1024, h), v_proj=matrix(1024, h), k_norm=norm[:128]),
+        ),
+    )
+    return weights, draft
+
+
+def test_slot_releases_capture_workspace(seed_torch):
+    weights, draft = _models(False)
+    gpu = weights.embed.device
+    binding = prefill.for_serving(weights, draft)
+    assert prefill.for_serving(weights, draft) is binding
+    cache = ref.Cache.empty(weights.config, 64, device=gpu)
+    assistant = ref.Cache.empty(draft.config, 64, device=gpu)
+    slot = binding.capture(cache, assistant)
+    assert slot.graph is not None
+    tensors = [weakref.ref(t) for t in (binding.meta, binding.features, slot.logits)]
+    del slot, binding
+    assert all(t() is None for t in tensors)  # No cyclic GC needed for teardown.
+
+
+def _planes(*caches):
+    return tuple(t.view(torch.uint8) for c in caches for t in c.session_views(c.max_len))
+
+
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "nvfp4"])
+@torch.no_grad()
+def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantized):
+    weights, draft = _models(quantized)
+    gpu = weights.embed.device
+    binding = prefill.bind(weights, draft)
+    start = weights.config.sliding_window + 33
+    capacity = start + prefill.CAPACITY + 7
+    target = ref.Cache.empty(weights.config, capacity, device=gpu)
+    assistant = ref.Cache.empty(draft.config, capacity, device=gpu)
+    views = _planes(target, assistant)
+    for t in views:
+        t.fill_(255)
+    inventory = set(binding.kernels())
+    observed = record_compiles(prefill_gemm, prefill_rows, prefill_kv)
+    slot = binding.capture(target, assistant)
+    assert slot.graph is not None
+    assert observed == inventory
+    assert all((plane == 255).all() for plane in views)  # zero-live priming
+    ids = [i % 256 for i in range(capacity)]
+    slot.prefill(target, ids[:start], draft_cache=assistant)
+    commit = prefill.context(draft, assistant)
+    whole = None
+    for live in (2048, 1, 15, 16, 17, 169, 512, 1024, 2047):
+        end = start + live
+        suffix = ids[start:end]
+        for t in views:
+            t[:, start:].fill_(255)
+        binding.begin(start, live)
+        binding.ids[:live].copy_(torch.tensor(suffix, dtype=torch.int32))
+        expected = prefill.chunk(
+            weights, target, binding.ids, binding.chunk, binding.taps, commit, binding.bound
+        )
+        assert expected.isfinite().all()
+        taps = binding.features[:live].clone()
+        assert torch.equal(taps[:, 0], taps[:, 1])
+        saved = [v.clone() for v in views]
+        if whole is None:
+            whole = saved
+        for got, full in zip(saved, whole, strict=True):
+            assert torch.equal(got[:, :end], full[:, :end])
+            assert (got[:, end:] == 255).all()
+        observed.clear()
+        for _ in range(2):
+            for t in views:
+                t[:, start:].fill_(255)
+            binding.ids.fill_(-1)
+            for t in (binding.x, binding.y, binding.proj, binding.features):
+                t.fill_(torch.nan)
+            got = slot.prefill(target, suffix, start, draft_cache=assistant)
+            assert not observed
+            assert torch.equal(got.view(torch.int32), expected.view(torch.int32))
+            assert torch.equal(binding.features[:live].view(torch.int16), taps.view(torch.int16))
+            for plane, want in zip(views, saved, strict=True):
+                assert torch.equal(plane, want)
+        before = got.clone()
+        slot.prefill(target, [121], start, draft_cache=assistant)
+        assert torch.equal(got, before)
+
+
+@torch.no_grad()
+def test_slot_survives_move_and_shared_prefix_restore(seed_torch):
+    weights, draft = _models(True)
+    gpu = weights.embed.device
+    start, capacity = 4096 + 17, 8192
+    ids = [i % 256 for i in range(start + 32)]
+    binding = prefill.bind(weights, draft)
+    target = ref.Cache.empty(weights.config, capacity, device=gpu)
+    assistant = ref.Cache.empty(draft.config, capacity, device=gpu)
+    control = binding.capture(target, assistant)
+    control.prefill(target, ids[:start], draft_cache=assistant)
+    with dynamic_kv(gpu) as pool:
+        caches = ref.Cache.empty(weights.config, capacity, sequences=2, device=gpu)
+        drafts = ref.Cache.empty(draft.config, capacity, sequences=2, device=gpu)
+        mark_append_only(caches.session_views(capacity))
+        slots = [binding.capture(caches.slot(i), drafts.slot(i)) for i in (0, 1)]
+        assert all(slot.graph is not None for slot in slots)
+
+        def views(slot, n):
+            return [*slot.cache.session_views(n), *slot.draft_cache.session_views(n)]
+
+        a, b = slots
+        pool.ensure(views(a, start))
+        a.prefill(a.cache, ids[:start], draft_cache=a.draft_cache)
+        for src, dst in pool.move(list(zip(views(a, start), views(b, start), strict=True))):
+            dst.copy_(src)
+        for slot in slots:
+            pool.ensure(views(slot, start + 32))
+        pairs = list(zip(views(b, start), views(a, start), strict=True))
+        spans = [(pool.plan(src, shared=True), src, dst) for src, dst in pairs]
+        pool.publish([span for span, _, _ in spans if span])
+        shared = [(span.copy_tail(src), dst) for span, src, dst in spans if span]
+        assert shared and all(prefix.pages.pages and prefix.tail.numel() for prefix, _ in shared)
+        assert pool.restore_many([prefix.binding(dst) for prefix, dst in shared])
+        for prefix, dst in shared:
+            prefix.restore_tail(dst)
+        for span, src, dst in spans:
+            if span is None:
+                dst.copy_(src)
+        for i, slot in enumerate(slots):
+            suffix = ids[start + i : start + 15 + i * 3]
+            actual = slot.prefill(slot.cache, suffix, start, draft_cache=slot.draft_cache)
+            expected = control.prefill(target, suffix, start, draft_cache=assistant)
+            assert torch.equal(actual, expected)
+            n = start + len(suffix)
+            for got, want in zip(views(slot, n), views(control, n), strict=True):
+                assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+        pool.reset(views(a, 64))
+        assert torch.equal(
+            a.prefill(a.cache, [7], draft_cache=a.draft_cache),
+            control.prefill(target, [7], draft_cache=assistant),
+        )
+
+
+@torch.no_grad()
+def test_slot_rejects_stale_or_foreign_storage_and_extra_allocations(seed_torch):
+    weights, _ = _models(False)
+    binding = prefill.bind(weights, None)
+    gpu = weights.embed.device
+    cache = ref.Cache.empty(weights.config, 17, device=gpu)
+    other = ref.Cache.empty(weights.config, 17, device=gpu)
+    slot = binding.capture(cache, None)
+    assert slot.graph is not None
+    with pytest.raises(ValueError, match="foreign"):
+        slot.prefill(other, [1])
+    with binding.submitting, pytest.raises(RuntimeError, match="concurrent"):
+        slot.prefill(cache, [1])
+    with pytest.raises(ValueError, match="matching Glimmer draft cache"):
+        binding.capture(cache, other)
+    for ids, start in (([], 0), ([0], -1), ([0, 1], 16)):
+        with pytest.raises(ValueError, match="nonempty"):
+            slot.prefill(cache, ids, start)
+    # One non-contiguous weight needs actual-M F.linear, not F.linear
+    # traced on the padded activation even if all other hooks can bind.
+    first, second = weights.layers
+    custom = replace(first, v=first.v.T.contiguous().T)
+    model = replace(weights, layers=(custom, second))
+    fallback = prefill.bind(model, None).capture(other, None)
+    assert fallback.graph is None
+    with pytest.raises(ValueError, match="foreign"):
+        fallback.prefill(cache, [1])
+    ids = torch.tensor([1], device=gpu)
+    expected, _ = ref.forward_tokens(model, cache, ids, 0, last_only=True, eager=True)
+    actual = fallback.prefill(other, [1])
+    assert (actual - expected[0]).norm() <= 0.05 * expected.norm()
+    cache.k.set_(other.k)
+    with pytest.raises(ValueError, match="stale"):
+        slot.prefill(cache, [1])
+
+    embed = binding.bound.embed
+
+    def unexpected(*args):
+        torch.empty(1, device=gpu)
+        return embed(*args)
+
+    binding.bound = replace(binding.bound, embed=unexpected)
+    with pytest.raises(RuntimeError, match="CUDA allocations"):
+        binding.capture(other, None)
+
+
+@torch.no_grad()
+def test_load_thread_captures_solo_and_batch_once(
+    checkpoint,  # noqa: F811
+    seed_torch,
+    monkeypatch,
+    record_compiles,
+    triton_compiles,
+):
+    weights, _ = _models(True)
+    gpu = weights.embed.device
+    monkeypatch.setattr(ref, "load_weights", lambda *args, **kwargs: weights)
+    main = get_ident()
+    capture = device.capture_graph
+    captures = []
+
+    def on_load(*args):
+        assert get_ident() == main
+        graph, result = capture(*args)
+        captures.append(graph)
+        return graph, result
+
+    monkeypatch.setattr(device, "capture_graph", on_load)
+    model = chat.load_chat_model(
+        checkpoint, driver.ChatOptions("megakernel", max_len=128), device=gpu
+    )
+    model.warm_prefill()
+    wide = batch.DecodeBatch(weights, 2, 128)
+    narrow = batch.DecodeBatch(weights, 1, 128, wider=wide)
+    assert narrow.prefill_slots[0] is wide.prefill_slots[0]
+    a, b = wide.prefill_slots
+    assert a.binding is b.binding is model.prefill_slot.binding
+    graphs = {a.graph, b.graph, model.prefill_slot.graph}
+    assert len(graphs) == 3 and graphs.issubset(captures)
+    calls = record_compiles(prefill_gemm, prefill_rows, prefill_kv)
+    triton_compiles.clear()
+    captures.clear()
+    ids = [5, 11, 22]
+    first = model.prefill(ids, 0)
+    assert torch.equal(narrow.prefill(0, ids), first)
+    different = wide.prefill(1, ids[::-1])
+    assert not torch.equal(different, first)
+    assert torch.equal(model.prefill(ids[::-1], 0), different)
+    assert torch.equal(wide.prefill(1, ids), first)
+    assert not captures and not calls and not triton_compiles
+    model.cache = wide.slots[0]
+    with pytest.raises(ValueError, match="foreign"):
+        model.prefill(ids, 0)

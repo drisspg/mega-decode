@@ -221,10 +221,15 @@ def test_batch_inventory_covers_greedy_and_sampled_steps(nvfp4_batch, record_com
     calls = record_compiles(
         layer, head_sm100, draft_selector, mlp, commit_kv, prefill_gemm, prefill_rows, prefill_kv
     )
-    batch.prefill(0, list(range(17)))
+    # Recording reaches the complete inventory. A request only replays it.
+    slot = batch.prefill_slots[0]
+    assert slot.graph is not None
+    batch.prefill_binding.capture(slot.cache, slot.draft_cache)
     assert calls == prefill
     assert prefill <= inventory
     calls.clear()
+    batch.prefill(0, list(range(17)))
+    assert not calls
 
     logits, _, _ = batch._verify(GREEDY)
     committed = batch.step(GREEDY)

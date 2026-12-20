@@ -14,7 +14,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 from unittest.mock import patch
@@ -25,7 +25,16 @@ from huggingface_hub import constants
 from huggingface_hub.errors import LocalEntryNotFoundError
 
 from mega_decode import runtime
-from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, prefill_rows, ref
+from mega_decode.glimmer import (
+    chat,
+    dflash,
+    modelopt,
+    prefill,
+    prefill_gemm,
+    prefill_kv,
+    prefill_rows,
+    ref,
+)
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.bench_support import provenance
 from mega_decode.megakernel.device import current_device
@@ -47,29 +56,10 @@ class Arm:
     weights: ref.Weights
     cache: ref.Cache
     draft: dflash.DFlash
-    binding: prefill.Binding | None
+    slot: prefill.Slot
 
-    def feed(
-        self, ids: list[int], start: int = 0, *, taps: list[torch.Tensor] | None = None
-    ) -> torch.Tensor:
-        commit = prefill.context(self.draft.weights, self.draft.cache)
-
-        def observe(
-            features: torch.Tensor, positions: torch.Tensor | ref.Chunk, *, kernels: ref.Kernels
-        ) -> None:
-            taps.append(features[: len(ids)].clone())
-            commit(features, positions, kernels=kernels)
-
-        logits = prefill.prompt(
-            self.weights,
-            self.cache,
-            ids,
-            start,
-            chunk_size=chat.CHUNK,
-            taps=self.draft.taps,
-            commit=commit if taps is None else observe,
-            binding=self.binding,
-        )
+    def feed(self, ids: list[int], start: int = 0) -> torch.Tensor:
+        logits = self.slot.prefill(self.cache, ids, start, draft_cache=self.draft.cache)
         driver.sample(logits, driver.GREEDY)
         return logits
 
@@ -101,10 +91,12 @@ def load(capacity: int) -> tuple[dict[str, Arm], list[int]]:
         if ids is not None and ids != prompt:
             raise ValueError("target tokenizers disagree on the prompt")
         ids = prompt
-        binding = model.target.prefill_binding
-        arms[f"{precision}/bf16"] = Arm(model.weights, model.cache, model.drafter, binding)
+        arms[f"{precision}/bf16"] = Arm(
+            model.weights, model.cache, model.drafter, model.prefill_slot
+        )
         cache = ref.Cache.empty(model.weights.config, capacity, device=model.device, kv="nvfp4")
-        arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter, binding)
+        slot = model.target.prefill_binding.capture(cache, model.drafter.cache)
+        arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter, slot)
     return arms, ids
 
 
@@ -169,6 +161,8 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(ref, "attention", "qk_norm_rope_gate")
         mark(ref, "quantize_nvfp4_kv", "kv_write")
         mark(ref, "_write", "kv_write")
+        mark(prefill_kv, "kv", "kv_write")
+        mark(prefill, "_embed", "embedding")
         mark(ref.Cache, "dequantized", "kv_read")
         mark(prefill, "fa4", lambda q, k, v, left, **kw: "full" if left < 0 else "sliding")
         mark(
@@ -185,9 +179,35 @@ def profile_chunk(arm: Arm, ids: list[int], start: int) -> dict[str, float]:
     """Sum device milliseconds by the innermost phase enclosing each CPU launch."""
     with torch.cuda.device(arm.weights.embed.device), phases(arm.weights):
         # Bind after installing markers: the production binding holds bound methods.
-        annotated = replace(arm, binding=prefill.bind(arm.weights, arm.draft.weights))
+        binding = prefill.bind(arm.weights, arm.draft.weights)
+        commit = prefill.context(arm.draft.weights, arm.draft.cache)
         with torch.profiler.profile() as prof:
-            annotated.feed(ids, start)
+            # Replay has no per-kernel host launches to annotate. Run exactly
+            # the recorded body uncaptured for this diagnostic, never for timing.
+            if arm.slot.graph is not None:
+                binding.begin(start, len(ids))
+                binding.ids[: len(ids)].copy_(torch.tensor(ids, dtype=torch.int32, device="cpu"))
+                logits = prefill.chunk(
+                    arm.weights,
+                    arm.cache,
+                    binding.ids,
+                    binding.chunk,
+                    arm.draft.taps,
+                    commit,
+                    binding.bound,
+                )
+            else:
+                logits = prefill.prompt(
+                    arm.weights,
+                    arm.cache,
+                    ids,
+                    start,
+                    chunk_size=chat.CHUNK,
+                    taps=arm.draft.taps,
+                    commit=commit,
+                    binding=binding,
+                )
+            driver.sample(logits, driver.GREEDY)
     events = prof.profiler.kineto_results.events()
     device = torch.autograd.DeviceType
     cpu = (e for e in events if e.device_type() == device.CPU)

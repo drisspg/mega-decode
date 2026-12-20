@@ -10,6 +10,7 @@ import sys
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +23,7 @@ from mega_decode.glimmer.batch import DecodeBatch
 from mega_decode.glimmer.dflash import DFlash, DFlash2Config
 from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel import device
 from mega_decode.megakernel.device import capture_graph, current_device
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import dequantize_nvfp4_kv
@@ -378,12 +380,10 @@ def test_solo_prefill_reuses_warm_inventory(
     inventory = binding.kernels()
     assert set(inventory) <= set(model.backend.kernels())
     primed = {fn: fn.cache_info() for fn, *_ in inventory}
+    assert model.prefill_slot.graph is not None
     driver.prepare(driver.Chat(model), GREEDY)
-    # The worker must take memory hits, not compile or load from disk.
-    for fn, before in primed.items():
-        after = fn.cache_info()
-        assert after.hits > before.hits
-        assert (after.misses, after.currsize) == (before.misses, before.currsize)
+    # Worker warm-up replays the graph: not even an in-process cache lookup.
+    assert all(fn.cache_info() == before for fn, before in primed.items())
     warm = loaded_kernels()
     triton_compiles.clear()
     for n in (1, 15, 16, 17, 169, 512, 1024, 1217, 2047, 2048, 2049):
@@ -391,7 +391,38 @@ def test_solo_prefill_reuses_warm_inventory(
     model.prefill([2] * 9, 2049)
     assert not triton_compiles
     assert loaded_kernels() == warm
-    assert all(fn.cache_info().misses == before.misses for fn, before in primed.items())
+    assert all(fn.cache_info() == before for fn, before in primed.items())
+
+
+@pytest.mark.usefixtures("release_cuda_memory")
+@torch.no_grad()
+def test_speculative_solo_and_batch_share_prefill_scratch(models, tmp_path, monkeypatch):
+    options = chat_options(models, FORMATS["nvfp4"], tmp_path, monkeypatch)
+    main = get_ident()
+    captured = set()
+
+    def on_load(*args):
+        assert get_ident() == main
+        graph, output = capture_graph(*args)
+        captured.add(graph)
+        return graph, output
+
+    monkeypatch.setattr(device, "capture_graph", on_load)
+    model = chat.load_chat_model(tmp_path, options, device=models.device)
+    batch = DecodeBatch(model.weights, 2, model.max_len, draft=model.drafter)
+    slots = [model.prefill_slot, *batch.prefill_slots]
+    assert all(slot.binding is slots[0].binding for slot in slots)
+    graphs = {slot.graph for slot in slots}
+    assert len(graphs) == 3 and graphs <= captured
+    captured.clear()
+    ids = [21, 34, 55]
+    solo = model.prefill(ids, 0)
+    other = batch.prefill(0, ids[::-1])
+    assert not torch.equal(solo, other)
+    assert torch.equal(batch.prefill(1, ids), solo)
+    assert torch.equal(model.prefill(ids[::-1], 0), other)
+    assert torch.equal(batch.prefill(1, [89], 3), model.prefill(ids + [89], 0))
+    assert not captured
 
 
 def assert_greedy(weights: ref.Weights, kv: str, prompt: list[int], tokens: list[int]) -> None:

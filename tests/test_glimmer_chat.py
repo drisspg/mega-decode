@@ -59,7 +59,7 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
 
     class Drafter:
         taps = (0, 2)
-        weights = None
+        weights = cache = None
 
         def __init__(self, checkpoint, weights, max_len, tokens):
             self.num_drafts = tokens - 1
@@ -350,8 +350,8 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
         placed["cache"] = device
         return SimpleNamespace(k=SimpleNamespace(device=device))
 
-    def prepare(weights, cache, *, overlap):
-        assert weights.embed.device == cache.k.device
+    def capture(cache, draft_cache, *, chunk_size, overlap):
+        assert placed["weights"] == cache.k.device
         placed["attention"] = cache.k.device
 
     def snapshot_download(repo, *, revision, **_):
@@ -365,12 +365,14 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(ref, "load_weights", load_weights)
     monkeypatch.setattr(ref.Cache, "empty", empty)
-    monkeypatch.setattr(prefill, "bind", lambda *_: SimpleNamespace(prepare=prepare))
+    monkeypatch.setattr(prefill, "for_serving", lambda *_: SimpleNamespace(capture=capture))
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(
         dflash,
         "DFlash",
-        lambda *_: SimpleNamespace(taps=(0,), num_drafts=15, weights=None, kernels=list),
+        lambda *_: SimpleNamespace(
+            taps=(0,), num_drafts=15, weights=None, cache=None, kernels=list
+        ),
     )
     monkeypatch.setattr(
         runner,

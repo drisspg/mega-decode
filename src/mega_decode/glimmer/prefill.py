@@ -7,17 +7,21 @@ binds FA4 attention. Reference forwards and decode keep their own kernels.
 import importlib.metadata
 import os
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache, partial
+from threading import Lock
 from typing import Protocol
+from weakref import WeakValueDictionary
 
 import torch
 from attn_gym.warpdrive.cache import get_cache_path
 
+from mega_decode.megakernel import device as cuda_device
 from mega_decode.megakernel.chat import compile_kernels, console
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.kv_cache import NVFP4Planes, planes
 
 from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_rows, ref
 from .dims import H
@@ -127,16 +131,22 @@ class Binding:
         inv: torch.Tensor | None = None,
         *,
         encoder: prefill_gemm.Activations | None = None,
+        weights: ref.Weights | None = None,
+        draft: dflash.DFlash2Weights | None = None,
     ):
+        self.weights, self.draft = weights, draft
+        self.taps = draft.config.target_layer_ids if draft is not None and draft.layers else ()
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
         projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
         self.projections = projections if projections and projections.args else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         # On Spark, preserve the eager reduction tree for short prompt tails.
-        self.min_live = 16 if hardware(device).gb10 else 0
+        self.min_live = 16 if inv is not None and hardware(device).gb10 else 0
         self.encoder = encoder
         self.ops = KERNELS
-        self.fixed: ref.Kernels | None = None
+        self.bound: ref.Kernels | None = None
+        self.fallback = "device or model does not support capture"
+        self.submitting = Lock()
         self.embedding: prefill_rows.Embedding | None = None
         self.draft_angles: prefill_rows.Angles | None = None
         if self.rows is not None:
@@ -164,51 +174,62 @@ class Binding:
             attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
             self.ops = replace(self.ops, attention=attention)
 
-    def bind_outputs(
-        self,
-        weights: ref.Weights,
-        draft: dflash.DFlash2Weights | None,
-        roles: list[tuple[str, modelopt.Projection]],
-    ) -> None:
+    @property
+    def capturable(self) -> bool:
+        return self.bound is not None
+
+    def bind_outputs(self, roles: list[tuple[str, modelopt.Projection]]) -> str | None:
         """Assign destinations once, at the lifetimes in ref._forward.
 
         The residual and normalized input survive a projection. Attention
         and the MLP do not overlap; the assistant starts after both finish.
         """
+        weights, draft = self.weights, self.draft
         p, rows = self.projections, self.rows
-        if rows is None or p is None:
-            return
+        if self.ops.attention is None:
+            return "FA4 unavailable"
+        if rows is None or weights is None:
+            return "unsupported target shape"
+        if p is None:
+            return "no device-count projections"
         if draft is not None:
             if not draft.layers:
-                return
+                return "no assistant layers"
             c = draft.config
             if (c.hidden_size, c.num_key_value_heads, c.head_dim) != (
                 H,
                 prefill_kv.DRAFT_HEADS,
                 D,
             ):
-                return
+                return "unsupported assistant shape"
         table = weights.embed
         if isinstance(table, modelopt.NVFP4):
             if table.weight.data_ptr() % 8 or table.weight.shape[1] != H // 2:
-                return
+                return "unsupported NVFP4 embedding shape or alignment"
         elif not (
             table.dtype == torch.bfloat16
             and table.is_contiguous()
             and table.shape[1] == H
             and table.data_ptr() % 16 == 0
         ):
-            return
+            return "unsupported embedding format, shape or alignment"
         storage = table.weight if isinstance(table, modelopt.NVFP4) else table
         if storage.numel() >= 2**31:
-            return
-        taps = draft.config.target_layer_ids if draft is not None else ()
+            return "embedding exceeds 32-bit indexing"
+        head = weights.lm_head
+        if isinstance(head, modelopt.NVFP4):
+            if head.input_scale is not None:
+                return "NVFP4 head with input scale"
+        elif not isinstance(head, torch.Tensor) or head.ndim != 2 or head.dtype != torch.bfloat16:
+            return "unsupported vocabulary head"
         # A reused layer can share destinations, but tying two different
         # roles to one matrix would make the second overwrite the first.
         uses = {}
         for role, weight in roles:
-            if weight not in p.args or uses.setdefault(weight, role) != role:
-                return
+            if weight not in p.args:
+                return f"reference projection for {role}"
+            if uses.setdefault(weight, role) != role:
+                return f"shared projection with conflicting role {role}"
         self.embedding = prefill_rows.Embedding.get_or_build(
             isinstance(table, modelopt.NVFP4), **STRICT_CHECKS
         )
@@ -218,7 +239,7 @@ class Binding:
         self.chunk = ref.Chunk(rows.positions, self.cu_q, self.cu_k, self.cu_k)
         empty = weights.norm.new_empty
         self.x, self.y, self.proj = (empty(CAPACITY, H) for _ in range(3))
-        self.features = empty(CAPACITY, len(taps), H)
+        self.features = empty(CAPACITY, len(self.taps), H)
         gate, up = (empty(CAPACITY, MLP) for _ in range(2))
         sizes = [CAPACITY * width for width in (Q, K, K, Q, Q, K, Q)]
         tiles = gate.flatten()[: sum(sizes)].split(sizes)
@@ -242,7 +263,7 @@ class Binding:
             )
         buffers = p.buffers({weight: dest[role] for weight, role in uses.items()})
         ops = self.ops
-        self.fixed = replace(
+        self.bound = replace(
             ops,
             embed=partial(_embed, rows=rows, op=self.embedding, out=self.proj),
             rms_norm=partial(ops.rms_norm, out=self.x),
@@ -262,13 +283,15 @@ class Binding:
         if draft is not None:
             self.draft_angles = prefill_rows.Angles(draft.inv_freq)
             self.ops = replace(self.ops, context_norm=rows.context_norm)
-            self.fixed = replace(
-                self.fixed,
+            self.bound = replace(
+                self.bound,
                 context_norm=partial(self.ops.context_norm, out=self.y),
                 draft_kv=partial(
                     _draft_kv, meta=self.meta, arch=rows.arch, angles=self.draft_angles
                 ),
             )
+
+        return None
 
     def kernels(self) -> list[tuple]:
         calls = self.projections.kernels() if self.projections is not None else []
@@ -277,22 +300,85 @@ class Binding:
             calls.extend(
                 prefill_rows.kernels(self.rows.arch, embedding=self.embedding, draft=draft)
             )
-            if self.fixed is not None:
+            if self.capturable:
                 calls.extend(prefill_kv.kernels(self.rows.arch, draft=draft))
             if self.encoder is not None:
                 calls.append((prefill_gemm.compile_activations, self.encoder, self.rows.arch))
         return calls
 
-    def prepare(self, weights: ref.Weights, cache: ref.Cache, *, overlap: bool) -> None:
-        """Finish compilation and disk loads before a warm-up worker can launch."""
+    @torch.no_grad()
+    def capture(
+        self,
+        cache: ref.Cache,
+        draft_cache: ref.Cache | None,
+        *,
+        chunk_size: int = CAPACITY,
+        overlap: bool = False,
+    ) -> "Slot":
+        """Prepare a slot on the loading thread, before a worker can launch it."""
+        if self.weights is None:
+            raise ValueError("Glimmer prefill capture requires bound weights")
+        if not 0 < chunk_size <= CAPACITY:
+            raise ValueError(f"Glimmer prefill capacity is {CAPACITY} rows")
+        if (self.draft is None) != (draft_cache is None):
+            raise ValueError("expected a matching Glimmer draft cache")
+        _check_cache(cache, self.weights.config, self.weights.embed.device)
+        if draft_cache is not None:
+            _check_cache(draft_cache, self.draft.config, self.weights.embed.device)
+            if draft_cache.max_len < cache.max_len or draft_cache.kv_format == NVFP4:
+                raise ValueError("expected a BF16 draft cache covering the target capacity")
         if overlap:
             calls = self.kernels()
             compile_kernels(calls)
             for fn, *args in calls:
                 fn(*args)  # Parallel compilation populates disk, not process memory.
-        if self.ops.attention is not None:
-            self.begin(0, 1)
-            prepare_attention(weights, cache, self.ops.attention)
+        graph, logits = None, None
+        reason = self.fallback
+        if self.capturable and cache.kv_format != NVFP4:
+            self.begin(0, 0)  # No page, including a shared prefix, needs to be writable.
+            commit = context(self.draft, draft_cache) if draft_cache is not None else None
+
+            step = partial(chunk, self.weights, cache, self.ids, self.chunk, self.taps, commit)
+            graph, logits = cuda_device.capture_graph(
+                self.meta.device, partial(step, self.bound), partial(self._record, step)
+            )
+        else:
+            if self.capturable:
+                reason = "NVFP4 cache"
+            if overlap and self.ops.attention is not None:
+                self.begin(0, 1)
+                prepare_attention(self.weights, cache, self.ops.attention)
+        if self.meta.is_cuda:
+            _report_route("captured" if graph is not None else f"uncaptured ({reason})")
+        return Slot(
+            self, cache, draft_cache, chunk_size, graph, logits, _storage(cache, draft_cache)
+        )
+
+    def _record(self, step: Callable[[ref.Kernels], torch.Tensor]) -> torch.Tensor:
+        # The one-row ATen tail, including any cuBLAS workspace, lives in
+        # the graph pool. Measure it separately from the bound operations.
+        def allocations() -> int:
+            return torch.cuda.memory_stats(self.meta.device)["allocation.all.allocated"]
+
+        tail = 0
+
+        def logits(weights: ref.Weights, x: torch.Tensor) -> torch.Tensor:
+            nonlocal tail
+            before = allocations()
+            result = self.bound.logits(weights, x)
+            tail = allocations() - before
+            return result
+
+        before = allocations()
+        result = step(replace(self.bound, logits=logits))
+        count = allocations() - before - tail
+        expected = len(self.weights.layers)  # One V tensor-map array per FA4 layer.
+        if count != expected:
+            raise RuntimeError(
+                f"Glimmer prefill capture made {count} CUDA allocations outside logits, "
+                f"expected {expected}"
+            )
+        return result
 
     def begin(self, start: int, live: int) -> ref.Kernels:
         """Publish [start, live] once. Projections read live, FA4 reads [0, live] and [0, end]."""
@@ -307,12 +393,99 @@ class Binding:
             torch.add(self.meta[:1], self.meta[1:], out=self.cu_k[1:])
         if self.rows is not None:
             self.rows.prepare_angles()
-        if self.fixed is not None:
+        if self.capturable:
             torch.sub(self.meta[1:], 1, out=self.last)
             self.last.clamp_min_(0)  # Priming has no live row; its logits are never read.
             if self.draft_angles is not None:
                 self.draft_angles.prepare(self.rows.positions)
         return self.ops
+
+
+def _check_cache(
+    cache: ref.Cache,
+    config: ref.MuseGlimmerTextConfig | dflash.DFlash2Config,
+    device: torch.device,
+) -> None:
+    if len(cache.where) != config.num_hidden_layers:
+        raise ValueError("wrong number of Glimmer cache layers")
+    for group in cache.groups:
+        store = group.k
+        if isinstance(store, NVFP4Planes):
+            plane, head_dim = store.codes, store.head_dim
+        else:
+            plane, head_dim = store, store.shape[-1]
+        if (
+            plane.ndim != 4
+            or plane.device != device
+            or group.rows != cache.max_len
+            or plane.shape[2] != config.num_key_value_heads
+            or head_dim != config.head_dim
+        ):
+            raise ValueError("expected a single Glimmer cache slot matching the model")
+
+
+def _storage(cache: ref.Cache, draft: ref.Cache | None) -> tuple:
+    # Page moves change the backing, never the virtual addresses in graph nodes.
+    return tuple(
+        (t.data_ptr(), t.shape, t.stride(), t.dtype)
+        for c in (cache, draft)
+        if c is not None
+        for group in c.groups
+        for t in (*planes(group.k), *planes(group.v))
+    )
+
+
+@dataclass(frozen=True)
+class Slot:
+    """One immutable cache pair and its graph. Slots serialize on the executor stream."""
+
+    binding: Binding
+    cache: ref.Cache
+    draft_cache: ref.Cache | None
+    chunk_size: int
+    graph: torch.cuda.CUDAGraph | None
+    logits: torch.Tensor | None
+    storage: tuple
+
+    @torch.no_grad()
+    def prefill(
+        self,
+        cache: ref.Cache,
+        ids: list[int],
+        start: int = 0,
+        *,
+        draft_cache: ref.Cache | None = None,
+    ) -> torch.Tensor:
+        """Append or overwrite a nonempty suffix, returning independently owned logits."""
+        if cache is not self.cache or self.storage != _storage(cache, draft_cache):
+            raise ValueError("stale or foreign Glimmer prefill cache")
+        b = self.binding
+        if self.graph is None:
+            return prompt(
+                b.weights,
+                self.cache,
+                ids,
+                start,
+                chunk_size=self.chunk_size,
+                taps=b.taps,
+                commit=context(b.draft, self.draft_cache)
+                if self.draft_cache is not None
+                else None,
+                binding=b if b.ops is not KERNELS else None,
+            )
+        _validate(cache, ids, start)
+        if not b.submitting.acquire(blocking=False):
+            raise RuntimeError("concurrent use of a Glimmer prefill binding")
+        try:
+            for offset in range(0, len(ids), self.chunk_size):
+                part = ids[offset : offset + self.chunk_size]
+                host = torch.tensor(part, dtype=torch.int32, device="cpu", pin_memory=True)
+                b.ids[: len(part)].copy_(host, non_blocking=True)
+                b.begin(start + offset, len(part))
+                self.graph.replay()
+            return self.logits.clone()
+        finally:
+            b.submitting.release()
 
 
 def warmup_chunks(binding: Binding | None, chunk: int) -> tuple[int, ...]:
@@ -332,6 +505,11 @@ def _report_rows(gpu: Hardware, fused: bool) -> None:
     else:
         path = f"eager (compute capability {major}.{minor})"
     console.print(f"[dim]Glimmer prefill rows: {path}[/]")
+
+
+@cache
+def _report_route(path: str) -> None:
+    console.print(f"[dim]Glimmer prefill: {path}[/]")
 
 
 @cache
@@ -373,10 +551,11 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
                 _report_projections("Spark NVFP4 with Warpdrive SwiGLU quantization")
         elif device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
             _report_projections("portable NVFP4 (no tcgen05)")
-        return Binding(device, [], varlen, inv, encoder=encoder) if fused else None
-    binding = Binding(device, matrices, varlen, inv)
-    if varlen is not None:
-        binding.bind_outputs(weights, draft, roles)
+        if not fused:
+            return None
+        return Binding(device, [], varlen, inv, encoder=encoder, weights=weights, draft=draft)
+    binding = Binding(device, matrices, varlen, inv, weights=weights, draft=draft)
+    binding.fallback = binding.bind_outputs(roles)
     if device.type == "cuda":
         bound = binding.projections.args if binding.projections is not None else {}
         paths = sorted({m.op.description for m in bound.values()})
@@ -384,6 +563,28 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         if count := sum(w not in bound for w in matrices):
             report.append(f"{count} matrices use the reference projection")
         _report_projections("; ".join(report))
+    return binding
+
+
+_bindings: WeakValueDictionary[tuple[int, int, int], Binding] = WeakValueDictionary()
+
+
+def for_serving(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding:
+    """Share scratch only between slots serialized by one executor on one stream.
+
+    The binding owns both weight objects, so their ids cannot be reused while
+    the entry is live. The stream orders device work; the submission lock
+    rejects interleaved input updates and launches on the host.
+    """
+    device = weights.embed.device
+    key = None
+    if device.type == "cuda":
+        key = id(weights), id(draft), torch.cuda.current_stream(device).cuda_stream
+        if (existing := _bindings.get(key)) is not None:
+            return existing
+    binding = bind(weights, draft) or Binding(device, [], None, weights=weights, draft=draft)
+    if key is not None and binding.capturable:
+        _bindings[key] = binding
     return binding
 
 
@@ -498,6 +699,11 @@ def chunk(
     return logits[0]
 
 
+def _validate(cache: ref.Cache, ids: list[int], start: int) -> None:
+    if not ids or start < 0 or start + len(ids) > cache.max_len:
+        raise ValueError("expected a nonempty Glimmer prompt suffix within the cache")
+
+
 @torch.no_grad()
 def prompt(
     weights: ref.Weights,
@@ -510,18 +716,13 @@ def prompt(
     commit: Commit | None,
     binding: Binding | None = None,
 ) -> torch.Tensor:
-    """Fill one history, committing every tapped row but returning only the final logits."""
-    if not ids or start < 0 or start + len(ids) > cache.max_len:
-        raise ValueError("expected a nonempty Glimmer prompt suffix within the cache")
+    """Uncaptured oracle and fallback for an incomplete device-count binding."""
+    _validate(cache, ids, start)
     if binding is not None and chunk_size > CAPACITY:
         raise ValueError(f"Glimmer prefill capacity is {CAPACITY} rows")
     tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
     for part in tokens.split(chunk_size):
         kernels = binding.begin(start, len(part)) if binding is not None else KERNELS
-        if binding is not None and binding.fixed is not None and cache.kv_format != NVFP4:
-            binding.ids[: len(part)].copy_(part)
-            logits = chunk(weights, cache, binding.ids, binding.chunk, taps, commit, binding.fixed)
-        else:
-            logits = chunk(weights, cache, part, start, taps, commit, kernels)
+        logits = chunk(weights, cache, part, start, taps, commit, kernels)
         start += len(part)
     return logits

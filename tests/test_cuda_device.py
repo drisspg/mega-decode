@@ -55,7 +55,7 @@ CUDA_DEVICE = {
         for name in (
             "synchronize", "get_device_capability", "get_device_properties", "get_device_name",
             "mem_get_info", "memory_allocated", "max_memory_allocated", "max_memory_reserved",
-            "reset_peak_memory_stats", "current_stream", "Stream", "device",
+            "reset_peak_memory_stats", "memory_stats", "current_stream", "Stream", "device",
         )
     },
     "torch.cuda.stream": ("stream", 0),
