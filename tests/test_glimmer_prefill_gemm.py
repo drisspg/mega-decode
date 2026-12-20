@@ -176,7 +176,7 @@ def check_live_prefix(projections, weight, x, full, record_compiles):
 def test_short_resumes_use_full_chunk_rounding(seed_torch):
     device = current_device()
     weight = _nvfp4_matrix(4096, 6656, device=device)
-    binding = prefill.Binding(device, [("q", weight)], None)
+    binding = prefill.Binding(device, [("q", weight)], hardware(device))
     x = torch.randn((chat.CHUNK, 6656), dtype=torch.bfloat16, device=device)
 
     def project(rows):

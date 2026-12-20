@@ -30,7 +30,7 @@ def test_row_dispatch_requires_validated_hardware_and_shape(capability):
 @on_gpu
 def test_row_dispatch_preserves_short_spark_reductions() -> None:
     device = torch.device("cuda")
-    binding = prefill.Binding(device, [], None, torch.ones(D // 2, device=device))
+    binding = prefill.Binding(device, [], hardware(device), torch.ones(D // 2, device=device))
     assert binding.rows is not None
     short = binding.begin(0, 15)
     assert (short is prefill.KERNELS) == hardware(device).gb10

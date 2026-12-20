@@ -2,9 +2,13 @@
 
 import sys
 from contextlib import nullcontext
+from dataclasses import replace
+from types import ModuleType
 
 import pytest
 import torch
+from rich.console import Console
+from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.nn.attention import current_flash_attention_impl
 
 from mega_decode.glimmer import chat, prefill, ref
@@ -18,18 +22,38 @@ from .test_glimmer_ref import assert_bf16_accuracy
 
 
 def test_fa4_unavailable(fake_gpu, monkeypatch, tmp_path, capsys):
+    def route() -> prefill.Route:
+        device = current_device()
+        assert prefill.flash_attention(device) is None
+        with FakeTensorMode():
+            return prefill.Binding(device, [], prefill.hardware(device)).route
+
     # Do not let this simulated installation change a later test's backend.
     monkeypatch.setattr(prefill, "_load_fa4", prefill._load_fa4.__wrapped__)
     for capability in ((9, 0), (10, 1), (12, 1)):
         fake_gpu(capability)
-        assert prefill.flash_attention(current_device()) is None
-        assert "FA4 not used: compute capability" in " ".join(capsys.readouterr().out.split())
+        assert "FA4 not used: compute capability" in route().attention
     fake_gpu((10, 3))
-    monkeypatch.setitem(sys.modules, "flash_attn.cute", None)
+    monkeypatch.setitem(sys.modules, "flash_attn.cute", ModuleType("flash_attn.cute [red]"))
     monkeypatch.setenv("FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED", "1")
-    assert prefill.flash_attention(current_device()) is None
-    assert "flash_attn.cute" in capsys.readouterr().out
+    missing = route()
+    assert missing.attention.startswith("PyTorch varlen; FA4 not used: ")
+    assert "flash_attn.cute [red]" in missing.attention
+    assert missing.fallback == "FA4 unavailable"
+
+    monkeypatch.setattr(prefill, "console", Console(width=160, color_system=None))
+    prefill._report.cache_clear()
+    report = replace(missing, projections="BF16")
+    report.report()
+    report.report()
+    prefill._report.cache_clear()
+    assert capsys.readouterr().out.splitlines() == [
+        f"Glimmer prefill attention: {missing.attention}",
+        "Glimmer prefill rows: eager (unsupported target shape)",
+        "Glimmer prefill projections: BF16",
+        "Glimmer prefill: uncaptured (FA4 unavailable)",
+    ]
 
 
 @torch.no_grad()
@@ -45,7 +69,7 @@ def test_fa4_bound_outputs_follow_device_lengths(requires_blackwell, monkeypatch
             prefill._load_fa4.__wrapped__(prefill.hardware(device))
 
     capacity = prefill.CAPACITY
-    binding = prefill.Binding(device, [], varlen)
+    binding = prefill.Binding(device, [], prefill.hardware(device))
     options = {"device": device, "dtype": torch.bfloat16}
     q = torch.randn(capacity, 32, 128, **options)
     k, v = torch.randn(2, 8192, 2, 128, **options)
@@ -192,7 +216,7 @@ def test_prefill_attention_replays_live_lengths_without_changing_sdpa(
     for plane in (k, v):
         plane[end::2] = torch.nan
         plane[end + 1 :: 2] = torch.inf
-    binding = prefill.Binding(device, [], varlen)
+    binding = prefill.Binding(device, [], prefill.hardware(device))
 
     def chunk(first: int, last: int, left: int) -> torch.Tensor:
         kernels = binding.begin(end - rows + first, last - first)

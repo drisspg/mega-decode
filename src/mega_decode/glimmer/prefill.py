@@ -119,6 +119,29 @@ def _last_logits(weights: ref.Weights, x: torch.Tensor, *, last: torch.Tensor) -
     return ref.logits(weights, x.index_select(0, last))
 
 
+@cache
+def _report(line: str, *, dim: bool = True) -> None:
+    console.print(f"[dim]{line}[/]" if dim else line, markup=dim)
+
+
+@dataclass(frozen=True)
+class Route:
+    attention: str | None
+    rows: str | None
+    projections: str | None
+    fallback: str | None
+
+    def report(self) -> None:
+        if self.attention:
+            _report(f"Glimmer prefill attention: {self.attention}", dim=self.attention == "FA4")
+        if self.rows:
+            _report(f"Glimmer prefill rows: {self.rows}")
+        if self.projections:
+            _report(f"Glimmer prefill projections: {self.projections}")
+        path = f"uncaptured ({self.fallback})" if self.fallback else "captured"
+        _report(f"Glimmer prefill: {path}")
+
+
 class Binding:
     """One stream's kernels and persistent device lengths shared by every layer."""
 
@@ -126,7 +149,7 @@ class Binding:
         self,
         device: torch.device,
         roles: list[tuple[str, modelopt.Projection]],
-        varlen: Varlen | None,
+        hw: Hardware | None,
         inv: torch.Tensor | None = None,
         *,
         encoder: prefill_gemm.Activations | None = None,
@@ -137,29 +160,54 @@ class Binding:
         self.weights, self.draft, self.kv = weights, draft, kv
         self.taps = draft.config.target_layer_ids if draft is not None and draft.layers else ()
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
+        varlen, attention = _load_fa4(hw) if hw and device.type == "cuda" else (None, None)
         matrices = [weight for _, weight in roles]
         projections = (
             prefill_projections.Projections(
                 matrices, self.meta[1:], weights.layers if weights else ()
             )
-            if matrices
+            if hw and hw.tcgen05 and matrices
             else None
         )
         self.projections = projections if projections is not None and projections.args else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         # On Spark, preserve the eager reduction tree for short prompt tails.
-        self.min_live = 16 if inv is not None and hardware(device).gb10 else 0
+        self.min_live = 16 if inv is not None and hw and hw.gb10 else 0
         self.encoder = encoder
         self.submitting = Lock()
         self.embedding: prefill_rows.Embedding | None = None
         self.draft_angles: prefill_rows.Angles | None = None
-        self.fallback = self._capture_blocker(roles, varlen)
+        self.route = Route(
+            attention,
+            _row_path(hw, self.rows is not None) if hw else None,
+            self._projection_path(hw, matrices) if hw else None,
+            self._capture_blocker(roles, varlen, hw),
+        )
         self.ops = self._operations(varlen)
-        self.bound = self._bound(roles) if self.fallback is None else None
+        self.bound = self._bound(roles) if self.route.fallback is None else None
 
     @property
     def capturable(self) -> bool:
         return self.bound is not None
+
+    def _projection_path(self, hw: Hardware, matrices: list[modelopt.Projection]) -> str | None:
+        if not hw.tcgen05:
+            if self.encoder is not None:
+                return "Spark NVFP4 with Warpdrive SwiGLU quantization"
+            if any(isinstance(w, modelopt.NVFP4) for w in matrices):
+                return "portable NVFP4 (no tcgen05)"
+            return None
+        p = self.projections
+        bound = p.args if p is not None else {}
+        paths = sorted({m.op.description for m in bound.values()})
+        report = [f"Warpdrive {', '.join(paths)}"] if paths else []
+        if p is not None and self.weights is not None:
+            layers = len(self.weights.layers)
+            report.append(f"attention fan-out {p.fanouts}/{layers} layers")
+            report.append(f"paired SwiGLU {p.pairs}/{layers} layers")
+        if count := sum(w not in bound for w in matrices):
+            report.append(f"{count} matrices use the reference projection")
+        return "; ".join(report)
 
     def _operations(self, varlen: Varlen | None) -> ref.Kernels:
         rows, p, encoder = self.rows, self.projections, self.encoder
@@ -180,7 +228,7 @@ class Binding:
             mlp = projections.mlp
 
         row_ops = rows if rows is not None else KERNELS
-        capture = self.fallback is None
+        capture = self.route.fallback is None
         return ref.Kernels(
             linear=projections.linear,
             attention_inputs=projections.attention_inputs,
@@ -200,11 +248,14 @@ class Binding:
         )
 
     def _capture_blocker(
-        self, roles: list[tuple[str, modelopt.Projection]], varlen: Varlen | None
+        self,
+        roles: list[tuple[str, modelopt.Projection]],
+        varlen: Varlen | None,
+        hw: Hardware | None,
     ) -> str | None:
         weights, draft = self.weights, self.draft
         p, rows = self.projections, self.rows
-        if not roles:
+        if hw is None or not hw.tcgen05:
             return "device or model does not support capture"
         if varlen is None:
             return "FA4 unavailable"
@@ -374,7 +425,7 @@ class Binding:
             self.begin(0, 1)
             prepare_attention(self.weights, cache, self.ops.attention)
         if self.meta.is_cuda:
-            _report_route("captured" if graph is not None else f"uncaptured ({self.fallback})")
+            self.route.report()
         return Slot(
             self, cache, draft_cache, chunk_size, graph, logits, _storage(cache, draft_cache)
         )
@@ -520,26 +571,13 @@ def warmup_chunks(binding: Binding, chunk: int) -> tuple[int, ...]:
     return (chunk,)
 
 
-@cache
-def _report_rows(gpu: Hardware, fused: bool) -> None:
-    major, minor = gpu.capability
+def _row_path(gpu: Hardware, fused: bool) -> str:
     if fused:
-        path = "Warpdrive (16+ rows)" if gpu.gb10 else "Warpdrive"
-    elif gpu.tcgen05 or gpu.gb10:
-        path = "eager (unsupported target shape)"
-    else:
-        path = f"eager (compute capability {major}.{minor})"
-    console.print(f"[dim]Glimmer prefill rows: {path}[/]")
-
-
-@cache
-def _report_route(path: str) -> None:
-    console.print(f"[dim]Glimmer prefill: {path}[/]")
-
-
-@cache
-def _report_projections(path: str) -> None:
-    console.print(f"[dim]Glimmer prefill projections: {path}[/]")
+        return "Warpdrive (16+ rows)" if gpu.gb10 else "Warpdrive"
+    if gpu.tcgen05 or gpu.gb10:
+        return "eager (unsupported target shape)"
+    major, minor = gpu.capability
+    return f"eager (compute capability {major}.{minor})"
 
 
 def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str = BF16) -> Binding:
@@ -548,10 +586,7 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str =
     if device.type not in {"cuda", "meta"} or not weights.layers:
         return Binding(device, [], None, weights=weights, draft=draft, kv=kv)
     hw = hardware(device)
-    varlen = flash_attention(device)
     fused = supports_rows(weights.config, hw)
-    if device.type == "cuda":
-        _report_rows(hw, fused)
     inv = ref.inverse_frequency(weights.config, device) if fused else None
     fields = ref._projections(weights.config).values()
     roles = [(field, getattr(layer, field)) for layer in weights.layers for field, _, _ in fields]
@@ -559,38 +594,19 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str =
         roles.append(("fc", draft.fc))
         for layer in draft.layers:
             roles.extend((("k_proj", layer.k_proj), ("v_proj", layer.v_proj)))
-    matrices = [weight for _, weight in roles]
-    if not hw.tcgen05:
-        encoder = None
-        if (
-            fused
-            and hw.gb10
-            and all(
-                isinstance(w, modelopt.NVFP4) and w.input_scale is not None
-                for layer in weights.layers
-                for w in (layer.gate_proj, layer.up_proj, layer.down_proj)
-            )
-        ):
-            encoder = prefill_gemm.Activations.get_or_build(swiglu=True, **STRICT_CHECKS)
-            if device.type == "cuda":
-                _report_projections("Spark NVFP4 with Warpdrive SwiGLU quantization")
-        elif device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
-            _report_projections("portable NVFP4 (no tcgen05)")
-        return Binding(
-            device, [], varlen, inv, encoder=encoder, weights=weights, draft=draft, kv=kv
+    encoder = None
+    if (
+        not hw.tcgen05
+        and fused
+        and hw.gb10
+        and all(
+            isinstance(w, modelopt.NVFP4) and w.input_scale is not None
+            for layer in weights.layers
+            for w in (layer.gate_proj, layer.up_proj, layer.down_proj)
         )
-    binding = Binding(device, roles, varlen, inv, weights=weights, draft=draft, kv=kv)
-    if device.type == "cuda":
-        bound = binding.projections.args if binding.projections is not None else {}
-        paths = sorted({m.op.description for m in bound.values()})
-        report = [f"Warpdrive {', '.join(paths)}"] if paths else []
-        if (p := binding.projections) is not None:
-            report.append(f"attention fan-out {p.fanouts}/{len(weights.layers)} layers")
-            report.append(f"paired SwiGLU {p.pairs}/{len(weights.layers)} layers")
-        if count := sum(w not in bound for w in matrices):
-            report.append(f"{count} matrices use the reference projection")
-        _report_projections("; ".join(report))
-    return binding
+    ):
+        encoder = prefill_gemm.Activations.get_or_build(swiglu=True, **STRICT_CHECKS)
+    return Binding(device, roles, hw, inv, encoder=encoder, weights=weights, draft=draft, kv=kv)
 
 
 _bindings: WeakValueDictionary[tuple[int, int, str, int], Binding] = WeakValueDictionary()
@@ -618,7 +634,7 @@ def for_serving(
 
 
 @cache
-def _load_fa4(gpu: Hardware) -> Varlen | None:
+def _load_fa4(gpu: Hardware) -> tuple[Varlen | None, str]:
     if not gpu.tcgen05:
         major, minor = gpu.capability
         reason = f"compute capability {major}.{minor}"
@@ -637,17 +653,13 @@ def _load_fa4(gpu: Hardware) -> Varlen | None:
                 raise RuntimeError(
                     f"Glimmer prefill requires flash-attn-4==4.0.0b44, got {version}"
                 )
-            console.print("[dim]Glimmer prefill attention: FA4[/]")
-            return interface._flash_attn_fwd
-    console.print(
-        f"Glimmer prefill attention: PyTorch varlen; FA4 not used: {reason}", markup=False
-    )
-    return None
+            return interface._flash_attn_fwd, "FA4"
+    return None, f"PyTorch varlen; FA4 not used: {reason}"
 
 
 def flash_attention(device: torch.device) -> Varlen | None:
     """Select FA4 without replacing PyTorch's process-wide SDPA and flash kernels."""
-    return _load_fa4(hardware(device)) if device.type == "cuda" else None
+    return _load_fa4(hardware(device))[0] if device.type == "cuda" else None
 
 
 def fa4(

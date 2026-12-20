@@ -464,9 +464,7 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native,
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
 def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypatch):
-    monkeypatch.setattr(prefill, "flash_attention", lambda _: None)
-    reports = []
-    monkeypatch.setattr(prefill, "_report_projections", reports.append)
+    monkeypatch.setattr(prefill, "_load_fa4", lambda _: (None, "unavailable"))
     config, layers, _ = glimmer_target_layer(packed=False)
     with torch.device(GPU0):
 
@@ -490,6 +488,8 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
     only_fallback = dataclasses.replace(layer, **unsupported)
     binding = prefill.bind(dataclasses.replace(weights, layers=(only_fallback,)), None)
     assert binding.rows is not None and binding.projections is None
+    if primary != (12, 1):
+        assert binding.route.projections == "8 matrices use the reference projection"
     mixed = dataclasses.replace(weights, layers=(dataclasses.replace(layer, q=q),))
     with on_gpu1():
         binding = prefill.bind(mixed, draft)
@@ -499,8 +499,7 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
             assert binding.projections is None
             assert compiler(binding.kernels()) == [(name, "sm_121a") for name in names]
         else:
-            assert "8 matrices use the reference projection" in reports[0]
-            assert "2 matrices use the reference projection" in reports[1]
+            assert "2 matrices use the reference projection" in binding.route.projections
             expected = ["Gemm", *(["Dense"] * 5), *names]
             assert compiler(binding.kernels()) == [(name, "sm_103a") for name in expected]
         assert misplaced(binding) == {}
@@ -525,7 +524,7 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
 def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
     gpus_apart, compiler, monkeypatch, quantized
 ):
-    monkeypatch.setattr(prefill, "flash_attention", lambda _: MagicMock())
+    monkeypatch.setattr(prefill, "_load_fa4", lambda _: (MagicMock(), "FA4"))
     config, layers, _ = glimmer_target_layer()
     assistant = dflash.DFlash2Config(num_hidden_layers=1, target_layer_ids=(0,))
     draft = dflash.dflash2_weights_from_state_dict(

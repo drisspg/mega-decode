@@ -92,14 +92,12 @@ def test_attention_fanout(target):
     assert "_fanout_" in launch
 
 
-def test_unbindable_attention_weight_only_splits_its_layer(seed_torch, monkeypatch):
+def test_unbindable_attention_weight_only_splits_its_layer(seed_torch):
     weights, _ = _models(False)
     first, other = weights.layers
     other = replace(other, v=other.v.T.contiguous().T)
-    logs = []
-    monkeypatch.setattr(prefill, "_report_projections", logs.append)
     binding = prefill.bind(replace(weights, layers=(first, other)), None)
-    assert "attention fan-out 1/2 layers" in logs[0]
+    assert "attention fan-out 1/2 layers" in binding.route.projections
     ops = binding.begin(0, 17)
     x = weights.norm.new_empty(17, weights.config.hidden_size).normal_()
     for layer in (first, other):
@@ -186,7 +184,7 @@ def test_paired_drain_matches_separate_products_and_row_gate(target):
 
 
 @pytest.mark.parametrize("signed", [False, True], ids=["unequal-input-scales", "signed-scale"])
-def test_incompatible_scale_splits_only_its_pair(seed_torch, monkeypatch, signed):
+def test_incompatible_scale_splits_only_its_pair(seed_torch, signed):
     weights, _ = _models(True)
     first, second = weights.layers
     up = second.up_proj
@@ -196,10 +194,8 @@ def test_incompatible_scale_splits_only_its_pair(seed_torch, monkeypatch, signed
     else:
         up = replace(up, input_scale=up.input_scale * 2)
     second = replace(second, up_proj=up)
-    logs = []
-    monkeypatch.setattr(prefill, "_report_projections", logs.append)
     binding = prefill.bind(replace(weights, layers=(first, second)), None)
-    assert binding.capturable and "paired SwiGLU 1/2 layers" in logs[0]
+    assert binding.capturable and "paired SwiGLU 1/2 layers" in binding.route.projections
     ops = binding.begin(0, 17)
     x = weights.norm.new_empty(prefill.CAPACITY, H).normal_()
     for layer in (first, second):
