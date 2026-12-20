@@ -7,10 +7,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mega_decode.glimmer import chat, modelopt, prefill, prefill_gemm, ref
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, ref
 from mega_decode.glimmer.dims import H
-from mega_decode.glimmer.prefill_rows import MLP, D, K, Q, Rows, compile_rows, kernels
+from mega_decode.glimmer.prefill_rows import MLP, D, Embedding, K, Q, Rows, compile_rows, kernels
+from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, capture_graph, hardware
+
+from .test_glimmer_layer import _nvfp4_matrix
 
 on_gpu = pytest.mark.usefixtures("requires_sm100_or_sm121")
 
@@ -73,13 +76,15 @@ def test_replay_changes_only_the_live_prefix(checked: bool) -> None:
     w, w2 = random(2, H)
     wd = Rows(meta, inv, checked=checked)
     if not checked:
-        for fn, *args in kernels(wd.arch):
+        for fn, *args in kernels(wd.arch, draft=True):
             fn(*args)
         before = compile_rows.cache_info()
 
     def step():
         wd.prepare_angles()
         return (
+            wd.rms_norm(x, 1e-5),
+            wd.context_norm(x, w, 1e-5),
             wd.centered_norm(x, w, 1e-5),
             wd.post_norm(r, x, w, 1e-8),
             *wd.post_pre(r, x, w, 1e-8, w2, 1e-5),
@@ -108,11 +113,15 @@ def test_replay_changes_only_the_live_prefix(checked: bool) -> None:
             t.view(torch.int16).fill_(0x5A5A)
         meta.copy_(torch.tensor([start, n], dtype=torch.int32))
         graph.replay()
-        # Only the centered reduction needs padding to select a fixed tree.
+        # Use the same inputs at a different live count for the uncentered
+        # norms; ATen can choose a different reduction tree below 16 rows.
         m = max(n, 16)
+        meta[1].fill_(capacity)
         post = r[:m] + ref.centered_norm(x[:m], w, 1e-8)
         rotary = ref._angles(torch.arange(start, start + n, device=meta.device), inv)
         expected = (
+            wd.rms_norm(x, 1e-5),
+            wd.context_norm(x, w, 1e-5),
             ref.centered_norm(x[:m], w, 1e-5),
             post,
             post,
@@ -170,6 +179,28 @@ def test_row_identity_survives_relocation_and_active_poison() -> None:
 
 
 @on_gpu
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "nvfp4"])
+def test_embedding_reads_only_live_ids(quantized, seed_torch):
+    device = torch.device("cuda")
+    vocab = 202_048
+    ids = torch.full((chat.CHUNK,), -1, device=device, dtype=torch.int32)
+    ids[:3] = torch.tensor([vocab - 1, 0, 65537], device=device)
+    meta = torch.tensor([17, 3], device=device, dtype=torch.int32)
+    rows = Rows(meta, torch.ones(D // 2, device=device))
+    if quantized:
+        table = _nvfp4_matrix(vocab, H, device=device)
+        expected = table.embedding(ids[:3].long())
+    else:
+        table = torch.randn(vocab, H, dtype=torch.bfloat16, device=device)
+        expected = F.embedding(ids[:3], table)
+    out = expected.new_full((chat.CHUNK, H), torch.nan)
+    op = Embedding.get_or_build(quantized, **STRICT_CHECKS)
+    prefill._embed(ids, table, rows=rows, op=op, out=out)
+    assert torch.equal(out[:3].view(torch.int16), expected.view(torch.int16))
+    assert out[3:].isnan().all()
+
+
+@on_gpu
 @pytest.mark.parametrize("live", [1, 3, 7, 15])
 def test_short_norm_rounding(live: int) -> None:
     """ATen varies its tree below 16. Check against FP64 on identical BF16 inputs."""
@@ -182,6 +213,16 @@ def test_short_norm_rounding(live: int) -> None:
         norm = wd.centered_norm(x, w, eps)
         eager = ref.centered_norm(x, w, eps)
         ideal = x.double() * (x.double().square().mean(-1, keepdim=True) + eps).rsqrt()
+        # Allow one BF16 rounding per conversion (two for the assistant).
+        for got, baseline, truth, rounds in (
+            (wd.rms_norm(x, eps), ref.rms_norm(x, eps), ideal, 1),
+            (wd.context_norm(x, w, eps), dflash._rms_norm(x, w, eps), ideal * w.double(), 2),
+        ):
+            assert got.isfinite().all()
+            slack = rounds * torch.finfo(torch.bfloat16).eps * truth.abs()
+            assert (
+                (got.double() - truth).abs() <= (baseline.double() - truth).abs() + slack
+            ).all()
         ideal *= 1 + w.double()
         assert norm.isfinite().all()
         # Different FP32 sums can straddle one BF16 midpoint, not a full bin.

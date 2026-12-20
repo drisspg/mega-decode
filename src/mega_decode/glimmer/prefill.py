@@ -19,7 +19,7 @@ from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
 
-from . import dflash, modelopt, prefill_gemm, prefill_rows, ref
+from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_rows, ref
 from .dims import H
 from .prefill_config import CAPACITY, WIDE_ROWS
 from .prefill_rows import MLP, NQ, D, K, Q
@@ -84,6 +84,38 @@ def _tap(features: torch.Tensor, layers: tuple[int, ...]) -> ref.Tap:
     return save, lambda x: features
 
 
+def _embed(
+    ids: torch.Tensor,
+    table: torch.Tensor | modelopt.NVFP4,
+    *,
+    rows: prefill_rows.Rows,
+    op: prefill_rows.Embedding,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    if isinstance(table, modelopt.NVFP4):
+        table = table.weight, table.weight_scale.view(torch.uint8), table.weight_scale_2.view(1)
+    prefill_rows.compile_rows(op, rows.arch)(rows.meta, table, ids, out)
+    return out
+
+
+def _draft_kv(
+    cache: ref.Cache,
+    positions: torch.Tensor | ref.Chunk,
+    inv: torch.Tensor,
+    eps: float,
+    *,
+    meta: torch.Tensor,
+    arch: str,
+    angles: prefill_rows.Angles,
+) -> ref.DraftAppend:
+    # begin() updated this table from the draft frequencies and device positions.
+    return partial(prefill_kv.draft_kv, cache, eps=eps, meta=meta, arch=arch, angles=angles)
+
+
+def _last_logits(weights: ref.Weights, x: torch.Tensor, *, last: torch.Tensor) -> torch.Tensor:
+    return ref.logits(weights, x.index_select(0, last))
+
+
 class Binding:
     """One stream's kernels and persistent device lengths shared by every layer."""
 
@@ -105,6 +137,8 @@ class Binding:
         self.encoder = encoder
         self.ops = KERNELS
         self.fixed: ref.Kernels | None = None
+        self.embedding: prefill_rows.Embedding | None = None
+        self.draft_angles: prefill_rows.Angles | None = None
         if self.rows is not None:
             self.ops = replace(
                 self.ops,
@@ -144,7 +178,29 @@ class Binding:
         p, rows = self.projections, self.rows
         if rows is None or p is None:
             return
-        if draft is not None and not draft.layers:
+        if draft is not None:
+            if not draft.layers:
+                return
+            c = draft.config
+            if (c.hidden_size, c.num_key_value_heads, c.head_dim) != (
+                H,
+                prefill_kv.DRAFT_HEADS,
+                D,
+            ):
+                return
+        table = weights.embed
+        if isinstance(table, modelopt.NVFP4):
+            if table.weight.data_ptr() % 8 or table.weight.shape[1] != H // 2:
+                return
+        elif not (
+            table.dtype == torch.bfloat16
+            and table.is_contiguous()
+            and table.shape[1] == H
+            and table.data_ptr() % 16 == 0
+        ):
+            return
+        storage = table.weight if isinstance(table, modelopt.NVFP4) else table
+        if storage.numel() >= 2**31:
             return
         taps = draft.config.target_layer_ids if draft is not None else ()
         # A reused layer can share destinations, but tying two different
@@ -153,6 +209,13 @@ class Binding:
         for role, weight in roles:
             if weight not in p.args or uses.setdefault(weight, role) != role:
                 return
+        self.embedding = prefill_rows.Embedding.get_or_build(
+            isinstance(table, modelopt.NVFP4), **STRICT_CHECKS
+        )
+        self.ops = replace(self.ops, rms_norm=rows.rms_norm)
+        self.ids = self.meta.new_zeros(CAPACITY)
+        self.last = self.meta.new_zeros(1)
+        self.chunk = ref.Chunk(rows.positions, self.cu_q, self.cu_k, self.cu_k)
         empty = weights.norm.new_empty
         self.x, self.y, self.proj = (empty(CAPACITY, H) for _ in range(3))
         self.features = empty(CAPACITY, len(taps), H)
@@ -181,6 +244,10 @@ class Binding:
         ops = self.ops
         self.fixed = replace(
             ops,
+            embed=partial(_embed, rows=rows, op=self.embedding, out=self.proj),
+            rms_norm=partial(ops.rms_norm, out=self.x),
+            kv=partial(prefill_kv.kv, meta=self.meta, arch=rows.arch),
+            logits=partial(_last_logits, last=self.last),
             linear=partial(ops.linear, buffers=buffers),
             gate_up=partial(ops.gate_up, buffers=buffers),
             centered_norm=partial(ops.centered_norm, out=self.y),
@@ -192,11 +259,26 @@ class Binding:
             attention=partial(ops.attention, out=attn.view(CAPACITY, NQ, D)),
             tap=partial(_tap, self.features),
         )
+        if draft is not None:
+            self.draft_angles = prefill_rows.Angles(draft.inv_freq)
+            self.ops = replace(self.ops, context_norm=rows.context_norm)
+            self.fixed = replace(
+                self.fixed,
+                context_norm=partial(self.ops.context_norm, out=self.y),
+                draft_kv=partial(
+                    _draft_kv, meta=self.meta, arch=rows.arch, angles=self.draft_angles
+                ),
+            )
 
     def kernels(self) -> list[tuple]:
         calls = self.projections.kernels() if self.projections is not None else []
         if self.rows is not None:
-            calls.extend(prefill_rows.kernels(self.rows.arch))
+            draft = self.draft_angles is not None
+            calls.extend(
+                prefill_rows.kernels(self.rows.arch, embedding=self.embedding, draft=draft)
+            )
+            if self.fixed is not None:
+                calls.extend(prefill_kv.kernels(self.rows.arch, draft=draft))
             if self.encoder is not None:
                 calls.append((prefill_gemm.compile_activations, self.encoder, self.rows.arch))
         return calls
@@ -225,7 +307,12 @@ class Binding:
             torch.add(self.meta[:1], self.meta[1:], out=self.cu_k[1:])
         if self.rows is not None:
             self.rows.prepare_angles()
-        return self.fixed if self.fixed is not None and live == CAPACITY else self.ops
+        if self.fixed is not None:
+            torch.sub(self.meta[1:], 1, out=self.last)
+            self.last.clamp_min_(0)  # Priming has no live row; its logits are never read.
+            if self.draft_angles is not None:
+                self.draft_angles.prepare(self.rows.positions)
+        return self.ops
 
 
 def warmup_chunks(binding: Binding | None, chunk: int) -> tuple[int, ...]:
@@ -431,6 +518,10 @@ def prompt(
     tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
     for part in tokens.split(chunk_size):
         kernels = binding.begin(start, len(part)) if binding is not None else KERNELS
-        logits = chunk(weights, cache, part, start, taps, commit, kernels)
+        if binding is not None and binding.fixed is not None and cache.kv_format != NVFP4:
+            binding.ids[: len(part)].copy_(part)
+            logits = chunk(weights, cache, binding.ids, binding.chunk, taps, commit, binding.fixed)
+        else:
+            logits = chunk(weights, cache, part, start, taps, commit, kernels)
         start += len(part)
     return logits

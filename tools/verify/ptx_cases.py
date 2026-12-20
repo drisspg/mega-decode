@@ -367,7 +367,16 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
     if find_spec("mega_decode.glimmer.prefill_rows") is not None:
         from mega_decode.glimmer import prefill_rows
 
-        yield from prefill_rows.kernels(arch)
+        if find_spec("mega_decode.glimmer.prefill_kv") is None:
+            yield from prefill_rows.kernels(arch)
+        else:
+            from mega_decode.glimmer import prefill_kv
+            from mega_decode.megakernel.constants import STRICT_CHECKS
+
+            for quantized in (False, True):
+                embedding = prefill_rows.Embedding.get_or_build(quantized, **STRICT_CHECKS)
+                yield from prefill_rows.kernels(arch, embedding=embedding, draft=True)
+            yield from prefill_kv.kernels(arch, draft=True)
 
     fields = glimmer_ref._projections(weights.config).values()
     quant = {

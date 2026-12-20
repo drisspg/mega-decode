@@ -55,9 +55,9 @@ class Arm:
         commit = prefill.context(self.draft.weights, self.draft.cache)
 
         def observe(
-            features: torch.Tensor, positions: torch.Tensor, *, kernels: ref.Kernels
+            features: torch.Tensor, positions: torch.Tensor | ref.Chunk, *, kernels: ref.Kernels
         ) -> None:
-            taps.append(features.clone())
+            taps.append(features[: len(ids)].clone())
             commit(features, positions, kernels=kernels)
 
         logits = prefill.prompt(

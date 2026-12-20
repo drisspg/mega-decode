@@ -517,6 +517,46 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
             fallback.assert_called_with(x, weight)
 
 
+@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+@pytest.mark.parametrize("quantized", [False, True])
+def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
+    gpus_apart, compiler, monkeypatch, quantized
+):
+    monkeypatch.setattr(prefill, "flash_attention", lambda _: MagicMock())
+    config, layers, _ = glimmer_target_layer()
+    assistant = dflash.DFlash2Config(num_hidden_layers=1, target_layer_ids=(0,))
+    draft = dflash.dflash2_weights_from_state_dict(
+        assistant, make_dflash2_state(assistant, device=GPU0)
+    )
+    with torch.device(GPU0):
+        table = torch.empty(128, config.hidden_size, dtype=torch.bfloat16)
+        if quantized:
+            table = modelopt.NVFP4(
+                torch.empty(128, 3328, dtype=torch.uint8),
+                torch.empty(128, 416, dtype=torch.float8_e4m3fn),
+                torch.ones(()),
+            )
+    weights = glimmer_ref.Weights(config, table, table, tuple(layers), layers[0].input_norm)
+    with on_gpu1():
+        binding = prefill.bind(weights, draft)
+        calls = compiler(binding.kernels())
+    assert binding.fixed is not None
+    assert set(gpus_apart) == {GPU0} and misplaced(binding) == {}
+    assert {arch for _, arch in calls} == {"sm_100a"}
+    assert [name for name, _ in calls if name != "Dense"] == [
+        "Centered",
+        "Centered",
+        "QK",
+        "Gate",
+        "Centered",
+        "Centered",
+        "Embedding",
+        "Append",
+        "Append",
+    ]
+
+
 def glimmer_target_layer(packed: bool = True):
     """The config, layer and cache of one 30B target layer on GPU 0, made of fake tensors, packed
     unless told otherwise."""

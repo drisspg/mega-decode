@@ -10,19 +10,21 @@ calls keep the same capacity grid but expose only the input's physical rows.
 
 import math
 from types import SimpleNamespace
+from typing import Literal
 
 import cutlass
 import torch
 from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
-from cutlass import BFloat16, Float32, Int32, cute
+from cutlass import BFloat16, Float32, Int32, Uint8, cute
 
 from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.prefill_config import CAPACITY
 from mega_decode.megakernel.act_quant import f32_op
 from mega_decode.megakernel.constants import HEAD_DIM, STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.kv_quant import nvfp4_kv_words16
 from mega_decode.megakernel.regmath import load_frag, sigmoid_gate_bf16
 
 NQ, NKV, D = 32, 2, HEAD_DIM
@@ -40,6 +42,49 @@ def _inv_rms(part, width: cutlass.Constexpr, eps):
     return cute.math.rsqrt(f32_op("mul.rn", total, Float32(1 / width)) + eps, fastmath=True)
 
 
+class Embedding(WarpSpecialized):
+    """One CTA per live token. Padding IDs need not be valid vocabulary indices."""
+
+    def __init__(self, quantized: bool):
+        self.quantized = quantized
+        self.smem_plan = SmemPlan()
+
+    def get_name(self) -> str:
+        return "glimmer_prefill_embed_nvfp4" if self.quantized else "glimmer_prefill_embed_bf16"
+
+    @role(warps=range(WARPS))
+    @cute.jit
+    def compute(self, p, *, me: Local):
+        meta, table, ids, out = p.tensors
+        row, _, _ = cute.arch.block_idx()
+        if row < meta[1]:
+            for group in cutlass.range(me.tid, H // 16, THREADS):
+                if cutlass.const_expr(self.quantized):
+                    codes, scales, scale = table
+                    token = ids[row]
+                    words = nvfp4_kv_words16(codes[token, None], scales[token, None], group * 16)
+                    values = cute.make_rmem_tensor(16, BFloat16)
+                    packed = cute.recast_tensor(values, Int32)
+                    for i in cutlass.range_constexpr(8):
+                        packed[i] = words[i]
+                    values.store((values.load().to(Float32) * scale[0]).to(BFloat16))
+                else:
+                    values = load_frag(table[ids[row], None], group * 16, 16)
+                cute.local_tile(out[row, None], (16,), (group,)).store(values.load())
+
+    @cute.kernel
+    def kernel(self, args):
+        self.begin_roles(layouts={})
+        self.run_roles(SimpleNamespace(tensors=args), entry_sync=False)
+
+    @cute.jit
+    def __call__(self, meta, table, ids, out, stream: cuda.CUstream):
+        self.kernel.set_name_prefix(self.get_name())
+        self.kernel((meta, table, ids, out)).launch(
+            **self.launch_config(grid=(CAPACITY, 1, 1)), stream=stream
+        )
+
+
 class Centered(WarpSpecialized):
     """One row per CTA. All 128 threads publish one partial then rendezvous.
 
@@ -48,8 +93,9 @@ class Centered(WarpSpecialized):
     All guards around syncs are uniform for the CTA.
     """
 
-    def __init__(self, pair: bool):
+    def __init__(self, pair: bool, mode: Literal["centered", "input", "context"] = "centered"):
         self.pair = pair
+        self.mode = mode
         self.sync = NamedBarrier(threads=THREADS)
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("Sums", Float32, align=16)
@@ -57,7 +103,7 @@ class Centered(WarpSpecialized):
             self.smem_plan.buffer("Residual", BFloat16, align=16)
 
     def get_name(self) -> str:
-        return "glimmer_prefill_row_pair" if self.pair else "glimmer_prefill_row_centered"
+        return "glimmer_prefill_row_pair" if self.pair else f"glimmer_prefill_row_{self.mode}"
 
     @cute.jit
     def scale(self, src, eps, me):
@@ -79,8 +125,14 @@ class Centered(WarpSpecialized):
             tile = me.tid + i * THREADS
             if tile < H // 8:
                 x = load_frag(src, tile * 8, 8).load().to(Float32)
-                weight = load_frag(w, tile * 8, 8).load().to(Float32)
-                y = (x * inv * (1.0 + weight)).to(BFloat16)
+                if cutlass.const_expr(self.mode == "centered"):
+                    weight = load_frag(w, tile * 8, 8).load().to(Float32)
+                    y = (x * inv * (1.0 + weight)).to(BFloat16)
+                else:
+                    y = (x * inv).to(BFloat16)
+                    if cutlass.const_expr(self.mode == "context"):
+                        # The assistant rounds normalized activations before the weight.
+                        y = y * load_frag(w, tile * 8, 8).load()
                 if cutlass.const_expr(residual is not None):  # noqa: SIM102 (static ABI guard)
                     if add != 0:
                         y = load_frag(residual, tile * 8, 8).load() + y
@@ -96,7 +148,14 @@ class Centered(WarpSpecialized):
         if row < meta[1]:
             stash = self.buffer("Residual") if cutlass.const_expr(self.pair) else None
             self.normalize(
-                x[row, None], w, out[row, None], eps, residual[row, None], add, stash, me
+                x[row, None],
+                w,
+                out[row, None],
+                eps,
+                residual[row, None] if cutlass.const_expr(self.mode == "centered") else None,
+                add,
+                stash,
+                me,
             )
             if cutlass.const_expr(self.pair):
                 self.sync.sync()
@@ -121,6 +180,35 @@ class Centered(WarpSpecialized):
         )
 
 
+@cute.jit
+def normalized_head(vals, eps):
+    squares = cute.make_rmem_tensor(4, Float32)
+    for j in cutlass.range_constexpr(4):
+        a = Float32(vals[j])
+        squares[j] = f32_op("mul.rn", a, a)
+    inv = _inv_rms(squares, D, eps)
+    return (vals.load().to(Float32) * inv).to(BFloat16)
+
+
+@cute.jit
+def rotate_half(norm, cos, sin, lane):
+    # Both halves of a rotate-half pair use the same angle.
+    c = load_frag(cos, (lane % 16) * 4, 4)
+    s = load_frag(sin, (lane % 16) * 4, 4)
+    frag = cute.make_rmem_tensor(4, BFloat16)
+    frag.store(norm)
+    for j in cutlass.range_constexpr(4):
+        local = Float32(frag[j])
+        other = cute.arch.shuffle_sync_bfly(local, offset=16)
+        # Keep both BF16 rounds: vector math can contract into an FMA, and
+        # the integer bf16_round shortcut maps some NaNs to signed zero.
+        partner = cutlass.select_(lane < 16, -other, other)
+        direct = BFloat16(f32_op("mul.rn", local, Float32(c[j])))
+        cross = BFloat16(f32_op("mul.rn", partner, Float32(s[j])))
+        frag[j] = BFloat16(Float32(direct) + Float32(cross))
+    return frag.load()
+
+
 class QK(WarpSpecialized):
     """One warp per 128-component Q/K head. Four consecutive values per lane."""
 
@@ -134,30 +222,11 @@ class QK(WarpSpecialized):
     def head(self, x, dst, idx, eps, scale, cos, sin, rotate, lane, query: cutlass.Constexpr):
         first = idx * D + lane * 4
         vals = load_frag(x, first, 4)
-        squares = cute.make_rmem_tensor(4, Float32)
-        for j in cutlass.range_constexpr(4):
-            a = Float32(vals[j])
-            squares[j] = f32_op("mul.rn", a, a)
-        inv = _inv_rms(squares, D, eps)
-        norm = (vals.load().to(Float32) * inv).to(BFloat16)
+        norm = normalized_head(vals, eps)
         if cutlass.const_expr(query):
             norm = (norm.to(Float32) * scale).to(BFloat16)
         if rotate != 0:
-            # Both halves of a rotate-half pair use the same angle.
-            c = load_frag(cos, (lane % 16) * 4, 4)
-            s = load_frag(sin, (lane % 16) * 4, 4)
-            frag = cute.make_rmem_tensor(4, BFloat16)
-            frag.store(norm)
-            for j in cutlass.range_constexpr(4):
-                local = Float32(frag[j])
-                other = cute.arch.shuffle_sync_bfly(local, offset=16)
-                # Keep both BF16 rounds: vector math can contract into an FMA, and
-                # the integer bf16_round shortcut maps some NaNs to signed zero.
-                partner = cutlass.select_(lane < 16, -other, other)
-                direct = BFloat16(f32_op("mul.rn", local, Float32(c[j])))
-                cross = BFloat16(f32_op("mul.rn", partner, Float32(s[j])))
-                frag[j] = BFloat16(Float32(direct) + Float32(cross))
-            norm = frag.load()
+            norm = rotate_half(norm, cos, sin, lane)
         cute.local_tile(dst, (4,), (first // 4,)).store(norm)
 
     @role(warps=range(WARPS))
@@ -270,11 +339,23 @@ def _bf(width: int | cute.SymInt) -> cute.Tensor:
 
 
 @jit_cache
-def compile_rows(op: Centered | QK | Gate, gpu_arch: str):
+def compile_rows(op: Centered | QK | Gate | Embedding, gpu_arch: str):
     """No token count, alignment class or replay state enters the cache key."""
     meta = make_fake_compact_tensor(Int32, (2,), assumed_align=4)
-    if isinstance(op, Centered):
-        w = make_fake_compact_tensor(BFloat16, (H,))
+    if isinstance(op, Embedding):
+        tensor = make_fake_compact_tensor
+        vocab = cute.sym_int()
+        if op.quantized:
+            table = (
+                tensor(Uint8, (vocab, H // 2), assumed_align=8),
+                tensor(Uint8, (vocab, H // 16), assumed_align=1),
+                tensor(Float32, (1,), assumed_align=4),
+            )
+        else:
+            table = tensor(BFloat16, (vocab, H))
+        args = table, tensor(Int32, (CAPACITY,)), tensor(BFloat16, (CAPACITY, H))
+    elif isinstance(op, Centered):
+        w = None if op.mode == "input" else make_fake_compact_tensor(BFloat16, (H,))
         second = (w, _bf(H), Float32(1)) if op.pair else None
         args = (_bf(H), w, _bf(H), _bf(H), Float32(1), Int32(1), second)
     elif isinstance(op, QK):
@@ -296,18 +377,42 @@ def compile_rows(op: Centered | QK | Gate, gpu_arch: str):
     return compile_tvm_ffi(op, meta, *args, gpu_arch=gpu_arch)
 
 
-def _ops(checked: bool) -> tuple[Centered, Centered, QK, Gate]:
+def _ops(checked: bool) -> tuple[Centered, Centered, QK, Gate, Centered, Centered]:
     opts = {**STRICT_CHECKS, "checked": checked}
     return (
         Centered.get_or_build(False, **opts),
         Centered.get_or_build(True, **opts),
         QK.get_or_build(**opts),
         Gate.get_or_build(**opts),
+        Centered.get_or_build(False, "input", **opts),
+        Centered.get_or_build(False, "context", **opts),
     )
 
 
-def kernels(arch: str) -> list[tuple]:
-    return [(compile_rows, op, arch) for op in _ops(checked=False)]
+def kernels(arch: str, *, embedding: Embedding | None = None, draft: bool = False) -> list[tuple]:
+    *ops, input_norm, context = _ops(checked=False)
+    if embedding is not None or draft:
+        ops.append(input_norm)
+    if draft:
+        ops.append(context)
+    if embedding is not None:
+        ops.append(embedding)
+    return [(compile_rows, op, arch) for op in ops]
+
+
+class Angles:
+    """Half a rotate-half table; the two halves use identical frequencies."""
+
+    def __init__(self, inv: torch.Tensor):
+        self.inv = inv
+        self.phase = inv.new_empty((CAPACITY, D // 2))
+        self.cos = self.phase.new_empty(self.phase.shape, dtype=torch.bfloat16)
+        self.sin = torch.empty_like(self.cos)
+
+    def prepare(self, positions: torch.Tensor) -> None:
+        torch.mul(positions[:, None], self.inv, out=self.phase)
+        torch.cos(self.phase, out=self.cos)
+        torch.sin(self.phase, out=self.sin)
 
 
 class Rows:
@@ -329,25 +434,20 @@ class Rows:
         assert inv.shape == (D // 2,) and inv.dtype == torch.float32 and inv.device == meta.device
         self.meta = meta
         self.device = meta.device
-        self.inv = inv
         self.offsets = torch.arange(CAPACITY, dtype=torch.float32, device=self.device)
         self.positions = torch.empty_like(self.offsets)
-        self.phase = inv.new_empty((CAPACITY, D // 2))
-        self.cos = self.phase.new_empty(self.phase.shape, dtype=torch.bfloat16)
-        self.sin = torch.empty_like(self.cos)
+        self.angles = Angles(inv)
         hw = hardware(self.device)
         self.arch = hw.gpu_arch
         # Bound the cost of checking empty tiles on short replays. On GB300,
         # 16 CTAs/SM saturated QK without the short-row cost of a full grid.
         self.workers = hw.sms * 16
-        self.single, self.pair, self.heads, self.gate = _ops(checked)
+        self.single, self.pair, self.heads, self.gate, self.input, self.context = _ops(checked)
 
     def prepare_angles(self) -> None:
         """Form the absolute BF16 table once per chunk, from the replay's start."""
         torch.add(self.offsets, self.meta[0], out=self.positions)
-        torch.mul(self.positions[:, None], self.inv, out=self.phase)
-        torch.cos(self.phase, out=self.cos)
-        torch.sin(self.phase, out=self.sin)
+        self.angles.prepare(self.positions)
 
     def _check(self, *tensors: torch.Tensor) -> None:
         for t in tensors:
@@ -369,6 +469,22 @@ class Rows:
         if out.shape != x.shape:
             raise ValueError(f"expected a row output matching {tuple(x.shape)}")
         return out, out
+
+    def rms_norm(
+        self, x: torch.Tensor, eps: float, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        self._check(x)
+        out, result = self._output(x, out)
+        compile_rows(self.input, self.arch)(self.meta, x, None, x, out, eps, 0, None)
+        return result
+
+    def context_norm(
+        self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, out: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        self._check(x, weight)
+        out, result = self._output(x, out)
+        compile_rows(self.context, self.arch)(self.meta, x, weight, x, out, eps, 0, None)
+        return result
 
     def centered_norm(
         self, x: torch.Tensor, weight: torch.Tensor, eps: float, *, out: torch.Tensor | None = None
@@ -431,8 +547,8 @@ class Rows:
             k,
             qo,
             ko,
-            self.cos,
-            self.sin,
+            self.angles.cos,
+            self.angles.sin,
             eps,
             q_scale,
             int(rotate),
