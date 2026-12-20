@@ -223,24 +223,89 @@ def w4a4_weights(checkpoint):  # noqa: F811
 def test_spark_scale_prefetch_replay(requires_gb10, w4a4_weights, width):
     """Moving W4 scale reads across the stage wait must not change any output bits."""
     config = w4a4_weights.config
-    cache = ref.Cache.empty(config, width, device="cuda")
+    cache = ref.Cache.empty(config, 2 * width, device="cuda")
     stack = layer.Layers(config, w4a4_weights.layers, cache, width, taps=(0, 1))
-    pos = torch.zeros(1, device="cuda", dtype=torch.long)
     x = torch.randn(width, config.hidden_size, device="cuda", dtype=torch.bfloat16)
-    stack(x.clone(), pos)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        taps = stack(x, pos)
+    check_scale_prefetch_replay(stack, cache, x)
 
-    # A deeper ring reads each scale after the wait, with the same MMA order.
-    stack.mixed_ops = tuple(op.with_settings(stages=3) for op in stack.mixed_ops)
+
+@torch.no_grad()
+def test_spark_packed_draft_replay(requires_gb10, monkeypatch):
+    """Five launches, each with a half-filled last W4 stage and three attention waves."""
+    torch.manual_seed(0)
+    config = DFlash2Config(vocab_size=256)
+    state = make_dflash2_state(config, device="cuda", quantized=True)
+    for key, t in state.items():
+        if key.endswith(".weight_scale"):
+            t.view(torch.uint8).random_(64, 127)  # 127 would be E4M3 NaN
+        elif key.endswith(".weight_scale_2"):
+            t.fill_(0.00004)
+        elif key.endswith(".kernel_projection.weight"):
+            # Both signs, all 32 exponent codes and all mantissa bits.
+            bits = t.view(torch.int16)
+            bits.random_(-32768, 32768).bitwise_and_(~0x7000).add_(95 << 7)
+    weights = dflash2_weights_from_state_dict(config, state, quantized=True)
+    cache = ref.Cache.empty(config, 64, device="cuda")
+    # Prefill and concurrent decode still use the original checkpoint tensors.
+    last = weights.layers[-1]
+    scales = last.down_proj.weight_scale.view(torch.uint8)
+    delta = last.mlp_conv.kernel_projection
+    original = scales.clone(), delta.clone()
+    stack = layer.DraftLayers(weights, cache)
+    assert torch.equal(scales, original[0]) and torch.equal(delta, original[1])
+    assert len(stack.layers) == 5 and stack.op.packed_draft and stack.ctas == 43
+
+    def fallback(plane, bad):
+        # One outlier in the last layer must disable packing across the stack.
+        saved = plane[-1, -1].clone()
+        plane[-1, -1] = bad
+        plain = layer.DraftLayers(weights, cache)
+        assert not any(op.packed_draft for op in plain.mixed_ops)
+        plane[-1, -1] = saved
+
+    fallback(scales, 63)
+    fallback(scales, 128)
+    fallback(delta, 0.0)
+    fallback(delta, 1.0)
+
+    def no_space(weight):
+        raise torch.OutOfMemoryError
+
+    # Fail after the first plane has been packed. The original stack must still run.
+    monkeypatch.setattr(layer.draft_packing, "_delta", no_space)
+    oracle = layer.DraftLayers(weights, cache)
+    assert not oracle.op.packed_draft
+    x = torch.randn(config.block_size, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    check_scale_prefetch_replay(stack, cache, x, oracle=oracle)
+
+
+def check_scale_prefetch_replay(stack, cache, x, *, oracle=None):
+    """Replay after a populated prefix, with the original scheduling as a bitwise oracle."""
+    pos = torch.zeros(1, device=x.device, dtype=torch.long)
+    if oracle is None:
+        stack(x.clone(), pos)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            taps = stack(x, pos)
+        oracle = stack
+    else:
+        original = x.clone()
+        graph, taps = capture_layer_graph(stack, x, pos)
+        x.copy_(original)  # The eager warmup wrote the prefix and updated x in place.
+
+    # A deeper ring reads scales after the wait and visits queries in token order.
+    oracle.mixed_ops = tuple(op.with_settings(stages=3) for op in oracle.mixed_ops)
+    width = len(x)
+    pos.fill_(width)
     residual = x.clone()
-    expected = stack(residual, pos)
-    keys, values = cache.k.clone(), cache.v.clone()
-    cache.k.fill_(torch.nan)
-    cache.v.fill_(torch.nan)
+    expected = oracle(residual, pos)
+    k, v = cache.k[:, width : 2 * width], cache.v[:, width : 2 * width]
+    keys, values = k.clone(), v.clone()
+    for buf in (k, v, *stack.scratch):
+        buf.fill_(torch.nan)
     graph.replay()
-    for got, want in ((x, residual), (taps, expected), (cache.k, keys), (cache.v, values)):
+    for got, want in ((x, residual), (taps, expected), (k, keys), (v, values)):
+        assert torch.isfinite(got).all()
         assert torch.equal(got.view(torch.int16), want.view(torch.int16))
 
 
@@ -373,6 +438,11 @@ def test_quantized_7_matrix_draft_layer(requires_sm100_or_sm121, seed_cpu, w4a4_
     )
     torch.testing.assert_close(act_out, ref_act, rtol=2e-2, atol=1e-4)
     torch.testing.assert_close(proj_out, projs.down_proj.linear(act_out), rtol=2e-2, atol=1e-4)
+
+    if not w4a4_mlp and hardware(x.device).gb10:
+        # Give 32 attention tasks three waves, like the 128 tasks on Spark's 43 CTAs.
+        stack.ctas = 11
+        check_scale_prefetch_replay(stack, cache, x)
 
 
 # Glimmer 1.5's input scales: neither reciprocal, the NVFP4 global scale, is a power of two.

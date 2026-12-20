@@ -15,7 +15,7 @@ from attn_gym.warpdrive.cache import make_fake_compact_tensor
 from cutlass import BFloat16, Float8E4M3FN, Float32, Int32, Uint8, cute
 from cutlass.cute.nvgpu.warp import MmaFP8Op
 
-from mega_decode.glimmer import modelopt
+from mega_decode.glimmer import draft_packing, modelopt
 from mega_decode.megakernel.act_quant import (
     E4M3_MAX,
     FP32_MAX,
@@ -121,13 +121,14 @@ def bind(matrices: tuple[modelopt.Projection, ...], shapes: tuple, device: torch
     return tuple(packing), (tuple(weights), tuple(scales))
 
 
-def signature(shapes: tuple, packing: tuple[int, ...]) -> tuple:
+def signature(shapes: tuple, packing: tuple[int, ...], *, packed_draft: bool = False) -> tuple:
     scalar = make_fake_compact_tensor(Float32, (1,), assumed_align=4)
     weights, scales = [], []
     for (n, k), factor in zip(shapes, packing, strict=True):
         weights.append(make_fake_compact_tensor(BFloat16, (n, k // weight_packing(factor))))
         if factor == 4:
-            scales.append((make_fake_compact_tensor(Uint8, (n, k // 16)), scalar))
+            shape = draft_packing.scale_shape(n, k) if packed_draft else (n, k // 16)
+            scales.append((make_fake_compact_tensor(Uint8, shape), scalar))
         elif factor == 5:
             scales.append((make_fake_compact_tensor(Uint8, (n, k // 16)), scalar, scalar))
         else:
@@ -337,10 +338,16 @@ def quant_tile(
             # On Spark's two-stage ring, overlap the independent scale loads with
             # the weight wait. Keep only this projection's eight bytes live.
             if cutlass.const_expr(prefetch_scales and is_w4(factor)):
-                scales = [
-                    [params[i][0][tile * ROWS + r, chunk * 16 + units[0] // 2] for r in (r0, r1)]
-                    for chunk in indices
-                ]
+                blocks = params[i][0]
+                if cutlass.const_expr(cute.rank(blocks) == 3):
+                    scales = draft_packing.load_scales(
+                        blocks, tile, k, r0, units[0], out.shape[1] // ROWS
+                    )
+                else:
+                    scales = [
+                        [blocks[tile * ROWS + r, chunk * 16 + units[0] // 2] for r in (r0, r1)]
+                        for chunk in indices
+                    ]
             with w.consume() as stage:
                 # Keep the swizzled BF16 address map until after the shared load.
                 boxes = stage.view("WS")

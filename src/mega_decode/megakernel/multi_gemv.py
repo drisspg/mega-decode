@@ -235,11 +235,15 @@ def dense_tile(
     sync,
     me,
     k_unroll: cutlass.Constexpr = 1,
+    *,
+    decode: cutlass.Constexpr = None,
 ):
     """Project a contiguous BF16 token block into 32 output columns, returning the advanced ring.
 
     All compute warps consume one WS stage per 256 input columns, or alternating gate/up
     stages for SwiGLU. Each of the ceil(tokens / 8) groups reuses the same weights.
+    A packed stage can supply decode(boxes, tile, me) for the two BF16 row
+    fragments per unit, in lane_units order, without changing the reduction.
     The caller schedules tiles and orders subsequent reads of out.
     """
     count = 2 if gate_up else 1
@@ -257,10 +261,15 @@ def dense_tile(
         for i in cutlass.range_constexpr(count):
             with w.consume() as stage:
                 boxes = stage.view("WS")
+                if cutlass.const_expr(decode is not None):
+                    words = decode(boxes, tile, me)
                 for j in cutlass.range_constexpr(len(units)):
-                    col = units[j] % 8 * 8
-                    a = load_words16(boxes[r0, None, quarter], col)
-                    b = load_words16(boxes[r1, None, quarter], col)
+                    if cutlass.const_expr(decode is not None):
+                        a, b = words[2 * j], words[2 * j + 1]
+                    else:
+                        col = units[j] % 8 * 8
+                        a = load_words16(boxes[r0, None, quarter], col)
+                        b = load_words16(boxes[r1, None, quarter], col)
                     for g in cutlass.range_constexpr(groups):
                         acc[i][g] = mma_unit(acc[i][g], a, b, xs[j][g])
     col = tile * ROWS + me.tid // MMA_N

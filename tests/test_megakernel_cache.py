@@ -116,12 +116,18 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
         after_target = namespaces()
         assert after_target[2] != previous[2]
         assert after_target[3] == previous[3]
+    # LayerKernel and the context projection both import layer_quant.
+    with (package / "glimmer/draft_packing.py").open("a") as helper:
+        helper.write("\n# New revision of the packed draft layout.\n")
+    after_packing = namespaces()
+    assert after_packing[:2] == after_target[:2]
+    assert after_packing[2] != after_target[2] and after_packing[3] != after_target[3]
     # The B200 draft and context share projection device helpers.
     with (package / "glimmer/draft_sm100.py").open("a") as draft:
         draft.write("\n# New revision of the 48-row tiles.\n")
     after_draft = namespaces()
-    assert after_draft[2] != after_target[2]
-    assert after_draft[3] != after_target[3]
+    assert after_draft[2] != after_packing[2]
+    assert after_draft[3] != after_packing[3]
     assert after_draft[:2] == after_attention[:2]
     # Qwen4's indexed visit, Glimmer layers and both DSpark rotations, not Inkling's target.
     with (package / "megakernel/rope.py").open("a") as helper:

@@ -30,7 +30,14 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, cute
 from cutlass.cutlass_dsl.tvm_ffi_provider import CUDADialectError
 from transformers import MuseGlimmerTextConfig
 
-from mega_decode.glimmer import draft_conv, layer_attention, layer_norm, layer_quant, ref
+from mega_decode.glimmer import (
+    draft_conv,
+    draft_packing,
+    layer_attention,
+    layer_norm,
+    layer_quant,
+    ref,
+)
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.layer_params import PortableParams
 from mega_decode.glimmer.layer_sync import grid_sync
@@ -82,6 +89,7 @@ class LayerKernel(WarpSpecialized):
         packing: tuple[int, ...] = (),
         independent: bool = False,
         kv: str = BF16,
+        packed_draft: bool = False,
     ):
         self.independent = independent
         self.kv = kv
@@ -97,6 +105,12 @@ class LayerKernel(WarpSpecialized):
             (h, m),
         )
         self.factors = packing or (1,) * len(self.shapes)
+        self.stream_draft = (
+            draft and not independent and stages == 2 and packing == (4,) * 7 and self.kv == BF16
+        )
+        self.packed_draft = packed_draft
+        if packed_draft:
+            assert self.stream_draft and groups == 2 and not (h % 512 or q % 512 or m % 512)
         # Targets split KV only on SM100 (drafts are excluded here). Let the loader donate
         # registers for the paired W4A4 accumulators: with only the last group clamped this
         # removed spills at 64 rows (GB300, 30B, 64 keys: 472 -> 427 us per layer).
@@ -132,6 +146,8 @@ class LayerKernel(WarpSpecialized):
             kind += "_batch"
         if self.mixed:
             kind += "_mixed_" + "".join(map(str, self.factors))
+        if self.packed_draft:
+            kind += "_packed"
         if self.kv != BF16:
             kind += f"_kv{self.kv}"
         return f"glimmer_layer_{kind}_h{self.h}_m{self.m}_g{self.groups}_s{self.w.n}"
@@ -163,7 +179,25 @@ class LayerKernel(WarpSpecialized):
                         unroll=1,
                     ):
                         for j in cutlass.range_constexpr(count):
-                            w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
+                            if cutlass.const_expr(
+                                self.stream_draft
+                                and not self.packed_draft
+                                and self.formats[i] == 4
+                            ):
+                                # One lane per row hints the middle of this stage's 64 scale
+                                # bytes while the previous stage is still in flight.
+                                scales = p.scales[i + j][0]
+                                row = tile * ROWS + cute.arch.lane_idx()
+                                col = cutlass.min(k * 64 + 32, scales.shape[1] - 1)
+                                cute.arch.prefetch(
+                                    (scales[row, None].iterator + col).llvm_ptr, cache_level="L2"
+                                )
+                            if cutlass.const_expr(self.packed_draft and self.formats[i] == 1):
+                                w = draft_packing.load_delta(
+                                    w, p.atoms[i], p.tiles[i], tile, k, rows // ROWS
+                                )
+                            else:
+                                w = load_boxes(w, p.atoms[i + j], p.tiles[i + j], tile, k, 1, "WS")
         return w
 
     @cute.jit
@@ -197,6 +231,9 @@ class LayerKernel(WarpSpecialized):
                         self.sync,
                         me,
                         self.k_unroll,
+                        decode=draft_packing.delta_words
+                        if cutlass.const_expr(self.packed_draft)
+                        else None,
                     )
                 else:
                     params = p.scales[index : index + (2 if gate_up else 1)]
@@ -227,7 +264,7 @@ class LayerKernel(WarpSpecialized):
             for t in cutlass.range(
                 cute.arch.block_idx()[0], p.x.shape[0], cute.arch.grid_dim()[0], unroll=1
             ):
-                draft_conv.apply(norm, proj, base, delta, t, me, False)
+                draft_conv.apply(norm, proj, base, delta, t, me, False, self.stream_draft)
         grid_sync(p.state, self.sync, me.tid)
         return w
 
@@ -303,6 +340,7 @@ class LayerKernel(WarpSpecialized):
                 self.draft,
                 db if cutlass.const_expr(self.split_kv) else None,
                 self.sync.sync if cutlass.const_expr(self.split_kv) else None,
+                head_major=self.stream_draft,
             )
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
@@ -313,7 +351,10 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("residual.norm"):
             for t in cutlass.range(first, tokens, stride, unroll=1):
                 if cutlass.const_expr(self.draft):
-                    draft_conv.apply(proj, x, after, delta, t, me, True)
+                    draft_conv.apply(proj, x, after, delta, t, me, True, self.stream_draft)
+                    if cutlass.const_expr(self.stream_draft):
+                        # Vector stores and the scalar FFN norm own different columns.
+                        self.sync.sync()
                 else:
                     layer_norm.residual(x, proj, after, self.post_eps, True, t, db, self.sync, me)
                 layer_norm.normalize(x, norm, ffn, self.eps, not self.draft, t, db, self.sync, me)
@@ -332,7 +373,7 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("residual.out"):
             for t in cutlass.range(first, tokens, stride, unroll=1):
                 if cutlass.const_expr(self.draft):
-                    draft_conv.apply(proj, x, final, delta, t, me, True)
+                    draft_conv.apply(proj, x, final, delta, t, me, True, self.stream_draft)
                 else:
                     layer_norm.residual(x, proj, final, self.post_eps, True, t, db, self.sync, me)
                 if p.tap >= 0:
@@ -584,12 +625,16 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     norm = 128 if op.draft else op.h
     norms = tuple(bf(n) for n in (op.h, op.h, norm, norm))
     mixed = op.mixed
+    packed_draft = isinstance(op, LayerKernel) and op.packed_draft
     if mixed:
-        weights = layer_quant.signature(op.shapes, op.factors)
+        weights = layer_quant.signature(op.shapes, op.factors, packed_draft=packed_draft)
     else:
         weights = tuple(bf(*shape) for shape in op.shapes)
     if op.draft:
-        weights = weights, (bf(draft_conv.width(op.h), op.h),) * 2
+        delta = draft_conv.width(op.h), op.h
+        if packed_draft:
+            delta = draft_packing.delta_shape(*delta)
+        weights = weights, (bf(*delta),) * 2
         norms += (bf(2, 2, op.h),) * 2
     if op.lookahead:
         matrices = weights[0] if mixed else weights
@@ -873,6 +918,21 @@ class Layers:
             )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
+        elif (
+            hw.gb10
+            and isinstance(self.op, LayerKernel)
+            and self.op.stream_draft
+            and (h, m, nq, nkv) == (6656, 19968, 32, 8)
+            and len(set(settings)) == 1
+        ):
+            # 43 CTAs balance 128 attention tasks across three waves and the
+            # 208 Down tiles across five. A full 48-CTA grid has the same wave counts.
+            self.ctas = min(hw.sms, 43)
+            packed = None if device.type == "meta" else draft_packing.try_pack(self.layers)
+            if packed is not None:
+                self.layers = packed
+                self.op = self.op.with_settings(packed_draft=True)
+                self.mixed_ops = (self.op,) * len(layers)
         # Size the scratch for the final kernels: a mixed stack replaces the portable one,
         # and each kernel takes a prefix of the widest kernel's scratch.
         ops = self.mixed_ops + self.split_ops or (self.op,)

@@ -178,6 +178,9 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     assert {(op.independent, op.groups, recipe(op)) for op in drafts} == {
         (slots > 0, 2 * max(slots, 1), name) for slots in range(5) for name in ("", "4444444")
     }
+    assert {op.packed_draft for op in drafts if not op.independent and recipe(op)} == (
+        {False} if sm100 else {False, True}
+    )
     assert any(isinstance(op, DraftKernel) for op in ops) == sm100
     assert {op.fixed_tokens for op in ops if isinstance(op, BatchDraftKernel)} == (
         {16, 32, 48, 64} if sm100 else set()

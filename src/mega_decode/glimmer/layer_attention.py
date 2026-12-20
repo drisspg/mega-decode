@@ -445,7 +445,7 @@ def _merge(
 def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
            nkv: cutlass.Constexpr, tokens, window, draft: cutlass.Constexpr, db,
            sync: cutlass.Constexpr, scale_out=None, pair: KVPair | None = None,
-           single_task=None):  # fmt: skip
+           single_task=None, head_major: cutlass.Constexpr = False):  # fmt: skip
     """Target counts the query in its window. Draft includes distance window on both sides."""
     # With split KV each CTA owns a task and all compute warps enter the
     # same barriers. Otherwise deal one task to each warp, CTA first.
@@ -464,7 +464,11 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
         # The mixed-length batch has already assigned this CTA one unsplit task.
         task, limit = single_task, single_task + 1
     for i in cutlass.range(task, limit, stride, unroll=1):
-        t, kvh = i // (nkv * tiles), (i // tiles) % nkv
+        if cutlass.const_expr(head_major):
+            # Nearby CTAs reuse one KV head without changing any query's window or reduction.
+            t, kvh = (i // tiles) % tokens, i // (tiles * tokens)
+        else:
+            t, kvh = i // (nkv * tiles), (i // tiles) % nkv
         head0 = kvh * group + (i % tiles) * 8
         stop = (kvh + 1) * group
         origin, offset, kc, vc = _history(keys, values, start, t, steps)
@@ -506,7 +510,7 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
                     prefetch_nvfp4_row(kc[0][ahead, None], kc[1][ahead, None], kvh * HEAD_DIM)
                 else:
                     prefetch_nvfp4_row(vc[0][ahead, None], vc[1][ahead, None], kvh * HEAD_DIM)
-            else:
+            elif cutlass.const_expr(not head_major):
                 col = kvh * HEAD_DIM + 64 * (me.lane % 2)
                 for cache in (kc, vc):
                     cute.arch.prefetch(

@@ -184,6 +184,10 @@ On DGX Spark (GB10, SM121), the NVFP4 pair ran with the portable target and draf
 
 In a local A/B harness (not included in the repository) against `d0fb764`, these changes reduced the median Spark step from 89.09 to 87.32 ms at 189 prompt tokens and from 96.40 to 94.72 ms at 8,192. This was one greedy sequence with BF16 KV, from draft through cache updates. Each graph replay reset the token and position to the same prefilled prefix. Timings are the median of 12 alternating rounds of five CUDA-event samples per graph, taking the median within each round. Both heads produced bit-identical logits at both prefixes.
 
+A separate local comparison against `bb29230` isolated the [Spark W4A16 drafter](../glimmer-internals.md#the-dflash-2-draft-layer). For one greedy sequence with BF16 KV, each replay started at position *n* after prefilling *n* tokens. CUPTI confirmed five kernels per layer-stack replay, with the embedding reset outside the timed interval. The five layers took 7.358 → 6.393 ms at 189 tokens and 7.720 → 6.733 ms at 8,192. Whole proposals including embedding, head and selector took 11.048 → 10.083 and 11.412 → 10.419 ms, respectively. Residuals, hidden states, logits, all 15 IDs and KV writes matched bit for bit.
+
+The local harness used PyTorch 2.16.0+cu132, Triton 3.9.0 and CuTeDSL 4.8.1 with a 16,384-token context. Capture the layer stack and full proposal separately, warm each graph five times, then alternate baseline-first and candidate-first rounds. The idle numbers are medians of 10 rounds, each taking the median of five CUDA-event samples per graph. Dividing the original 1,313,095,680 bytes of NVFP4 weights and block scales by the five-layer time gives 84.4% and 80.2% of a measured 243.25 GB/s streaming rate. This is an effective rate, not a DRAM counter. At 8,192 tokens, 9 of 10 rounds met 6.75 ms. With the embedding reset inside the timed interval, a separate comparison measured 6.728 ms idle and 6.986 ms during an offline CPU build.
+
 SM100 (B200, GB200) was checked only by compiling and assembling the PTX offline for `sm_100a`.
 
 ## Step Benchmark

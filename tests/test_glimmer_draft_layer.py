@@ -51,7 +51,8 @@ def test_draft_keeps_the_oracle_off_the_kernels_hardware(monkeypatch):
 
 
 class ConvProbe(WarpSpecialized):
-    def __init__(self):
+    def __init__(self, vectorized: bool):
+        self.vectorized = vectorized
         self.smem_plan = SmemPlan()
 
     @role(warps=range(COMPUTE_WARPS), raw=True)
@@ -59,8 +60,8 @@ class ConvProbe(WarpSpecialized):
     def compute(self, p, me: Local):
         src, prepared, residual, base, delta = p.tensors
         t = cute.arch.block_idx()[0]
-        draft_conv.apply(src, prepared, base, delta, t, me, False)
-        draft_conv.apply(src, residual, base, delta, t, me, True)
+        draft_conv.apply(src, prepared, base, delta, t, me, False, self.vectorized)
+        draft_conv.apply(src, residual, base, delta, t, me, True, self.vectorized)
 
     @cute.kernel
     def kernel(self, tensors):
@@ -75,11 +76,12 @@ class ConvProbe(WarpSpecialized):
         )
 
 
-def test_grouped_conv_and_residual_are_bitwise(requires_sm100_or_sm121, seed_torch):
+def test_grouped_conv_and_residual_are_bitwise(requires_sm100_or_sm121):
+    torch.manual_seed(0)
     tokens, h = 32, 6656
     shapes = ((tokens, h),) * 3 + ((2, 2, h), (tokens, h // 4))
     run = compile_tvm_ffi(
-        ConvProbe(),
+        ConvProbe(vectorized=requires_sm100_or_sm121.gb10),
         tuple(make_fake_compact_tensor(BFloat16, shape) for shape in shapes),
         name="glimmer_conv_probe",
         gpu_arch=requires_sm100_or_sm121.gpu_arch,

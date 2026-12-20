@@ -429,7 +429,11 @@ def glimmer_drafts(assistant) -> Iterator[tuple]:
     for model in (assistant, glimmer_assistant(quantized=True)):
         for slots in (None, 1, 2, 3, 4):
             cache = glimmer_ref.Cache.empty(model.config, 64, device=META, sequences=slots)
-            yield from layer.DraftLayers(model, cache).kernels()
+            for fn, op, arch in layer.DraftLayers(model, cache).kernels():
+                yield fn, op, arch
+                # Meta tensors cannot test the checkpoint's exponent range.
+                if getattr(op, "stream_draft", False):
+                    yield fn, op.with_settings(packed_draft=True), arch
 
 
 def glimmer_batch(weights, assistant):
