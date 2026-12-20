@@ -1,6 +1,8 @@
 """Glimmer prefill projections on datacenter Blackwell.
 
 One CTA multiplies W[128,K] by X[rows,K].T, for at most 256 live rows.
+Independent outputs occupy adjacent feature ranges of one grid. Each
+range keeps its own weights, tensor scale and compact destination.
 Warp 4 streams weight panels. Warp 5 loads activations, clipping TMA at
 the device row count. Warps 0-3 each drain 32 features of the FP32
 accumulator, applying any tensor scales before the only BF16 rounding.
@@ -14,6 +16,7 @@ them into tensor memory. Warp 6 issues four block-scaled K64 products per
 panel directly from the packed operands in shared memory.
 """
 
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -157,6 +160,23 @@ def issue_panel(a, b, acc, rows, accumulate, source: Bf16Operand, *, loc=None, i
     )
 
 
+@cute.jit
+def _destination(tensors, index, align: cutlass.Constexpr):
+    """Select a compact output or scalar postscale for one CTA's feature range."""
+    ptr = tensors[0].iterator.toint()
+    width = Int32(tensors[0].shape[-1])
+    for i in cutlass.range_constexpr(1, len(tensors)):
+        ptr = cutlass.select_(index == i, tensors[i].iterator.toint(), ptr)
+        width = cutlass.select_(index == i, Int32(tensors[i].shape[-1]), width)
+    layout = tensors[0].layout
+    if cutlass.const_expr(cute.rank(tensors[0]) == 2):
+        layout = cute.make_layout((tensors[0].shape[0], width), stride=(width, 1))
+    return cute.make_tensor(
+        cute.make_ptr(tensors[0].element_type, ptr, cute.AddressSpace.gmem, assumed_align=align),
+        layout,
+    )
+
+
 class Store:
     """Drain FP32 in groups of eight tokens, scale and round each product once."""
 
@@ -200,9 +220,10 @@ class Pipeline(WarpSpecialized):
     declares all its buffers, channels and regions first, then B, then Acc.
     Each B stage stores 128 bytes per row, whatever the operand precision.
 
-    A source defines its description, fake_weights(n), weight_tma for the
-    operand tuple, weight_views, weight_storage, load_panel and any extra
-    producer roles.
+    A source defines its description and source key, fake_weights(n),
+    weight_tma for the operand tuple, weight_views, weight_storage,
+    load_panel and any extra producer roles. Set supports_fanout=False for
+    native FP4.
     Multi-plane inputs also need fake_inputs and input_tma. BF16 products
     supply operand and a_address to token_mma; native products override
     mma for the scale dependency. All hand one FP32 ring to the epilogue.
@@ -216,10 +237,13 @@ class Pipeline(WarpSpecialized):
     x_dtype = BFloat16
     x_planes = 1
     has_scale = False
+    supports_fanout = True
 
     def __init__(self, widths: tuple[int, ...], k: int):
-        if len(widths) != 1 or not valid_tiles(widths[0], k):
-            raise ValueError("expected one whole Glimmer projection")
+        if not widths or not all(valid_tiles(n, k) for n in widths):
+            raise ValueError("expected whole Glimmer projection tiles")
+        if len(widths) > 1 and not self.supports_fanout:
+            raise ValueError("this Glimmer weight source does not support fan-out")
         self.widths, self.k = widths, k
         self.n = n = sum(widths)
         self.epilogue = Store()
@@ -240,12 +264,16 @@ class Pipeline(WarpSpecialized):
         self.acc = Ring(stages, Umma, Warps, release_fence="tmem_load")
         self.tmem_plan.region("Acc", self.rows, stages)
 
+    def get_name(self) -> str:
+        suffix = "_fanout_" + "_".join(map(str, self.widths)) if len(self.widths) > 1 else ""
+        return f"glimmer_prefill_{self.source}_{self.n}_{self.k}{suffix}"
+
     @role(warps=5, regs=56)
     @cute.jit
     def load_x(self, p, *, b: Producer):
         # Only the first strip can need a private descriptor (live < rows).
-        # In that strip one warp per feature tile owns its slot for this launch.
-        (desc,) = segment_descriptors((p.x[0],), p.start + p.rows, p.tile)
+        # Use the global key: local tile zero repeats in every output range.
+        (desc,) = segment_descriptors((p.x[0],), p.start + p.rows, p.key)
         b = b.views(B=p.box)
         for _ in cutlass.range_constexpr(self.epilogue.arity):
             for k in cutlass.range(self.k // self.panel_k, unroll=1):
@@ -255,10 +283,13 @@ class Pipeline(WarpSpecialized):
 
     @cute.jit
     def load_panels(self, p, producer):
-        for i in cutlass.range_constexpr(self.epilogue.arity):
-            for k in cutlass.range(self.k // self.weight_k, unroll=1):
-                with producer.produce() as h:
-                    self.load_panel(h, p.weights[i], p.tile, k)
+        for i in cutlass.range_constexpr(len(self.widths)):
+            if cutlass.const_expr(len(self.widths) == 1) or p.index == i:
+                for j in cutlass.range_constexpr(self.epilogue.arity):
+                    weight = p.weights[i * self.epilogue.arity + j]
+                    for k in cutlass.range(self.k // self.weight_k, unroll=1):
+                        with producer.produce() as h:
+                            self.load_panel(h, weight, p.tile, k)
         return producer
 
     @cute.jit
@@ -303,15 +334,28 @@ class Pipeline(WarpSpecialized):
     @cute.kernel
     def kernel(self, mma, weights, x, b_layout, scales, live, out):
         x_idx, y_idx, _ = cute.arch.block_idx()
-        tile, strip = self.order(x_idx, y_idx)
+        key, strip = self.order(x_idx, y_idx)
         start, rows = live_strip(live, out[0], strip, self.rows)
         if rows > 0:
+            index, tile = Int32(0), key
+            dest, factors = out[0], scales
+            if cutlass.const_expr(len(self.widths) > 1):
+                for i in cutlass.range_constexpr(1, len(self.widths)):
+                    left = sum(self.widths[:i]) // M
+                    tile = cutlass.select_(key >= left, key - left, tile)
+                    index = cutlass.select_(key >= left, Int32(i), index)
+                dest = _destination(out, index, 16)
+                if cutlass.const_expr(scales is not None):
+                    factors = (_destination(scales, index, 4),)
+            # Only global sources differ; all ranges reuse the same CTA storage.
             layouts = self.weight_layouts(mma, weights[0])
             layouts["B"] = b_layout
             self.begin_roles(layouts=layouts)
             b = self.buffer("B")
             self.run_roles(
                 SimpleNamespace(
+                    key=key,
+                    index=index,
                     tile=tile,
                     start=start,
                     rows=rows,
@@ -319,8 +363,8 @@ class Pipeline(WarpSpecialized):
                     x=x,
                     box=_storage_box(b, self.rows, self.b.n),
                     fragment=StageView(mma.make_fragment_B(b), axis=3),
-                    scales=scales,
-                    out=out[0],
+                    scales=factors,
+                    out=dest,
                 )
             )
 
@@ -375,6 +419,7 @@ class Gemm(Nvfp4):
     """Expand each NVFP4 tile into four BF16 panels in a round-robin TMEM ring."""
 
     description = "NVFP4 (BF16 products)"
+    source = "nvfp4"
     operand = Bf16Operand.TMEM
 
     def weight_storage(self) -> None:
@@ -390,9 +435,6 @@ class Gemm(Nvfp4):
             8, Warps, Umma, producer_sharing=Sharing.ROUND_ROBIN, commit_fence="tmem_store"
         )
         self.tmem_plan.region("Decoded", K // 2, self.a.n)
-
-    def get_name(self) -> str:
-        return f"glimmer_prefill_nvfp4_{self.n}_{self.k}"
 
     @role(warps=4, regs=56)
     @cute.jit
@@ -481,6 +523,8 @@ class NativeGemm(Nvfp4):
     """W4A4 with one K256 panel of codes and scales per ring step."""
 
     description = "native FP4 (unsigned-scale W4A4)"
+    source = "w4a4"
+    supports_fanout = False
     panel_k = 256
     x_dtype = Float4E2M1FN
     x_planes = 2
@@ -494,9 +538,6 @@ class NativeGemm(Nvfp4):
         self.raw = Ring(4, Tma((M + self.rows) * 16), Warps, buffer={"SA": sa, "SB": sb})
         self.prepared = Ring(4, Warps, Umma, commit_fence="tmem_store")
         self.tmem_plan.region("SA", 16, self.prepared.n).region("SB", 32, self.prepared.n)
-
-    def get_name(self) -> str:
-        return f"glimmer_prefill_w4a4_{self.n}_{self.k}"
 
     def fake_inputs(self, rows):
         return (
@@ -518,7 +559,7 @@ class NativeGemm(Nvfp4):
     @role(warps=7, regs=56)
     @cute.jit
     def load_scales(self, p, *, raw: Producer):
-        (desc,) = segment_descriptors((p.x[1],), p.start + p.rows, p.tile)
+        (desc,) = segment_descriptors((p.x[1],), p.start + p.rows, p.key)
         for i in cutlass.range_constexpr(self.epilogue.arity):
             sa, st = p.weights[i].scales
             for k in cutlass.range(self.k // self.panel_k, unroll=1):
@@ -626,6 +667,7 @@ class Dense(Pipeline):
 
     def __init__(self, widths: tuple[int, ...], k: int, packed: bool):
         self.packed = packed
+        self.source = "bf16_packed" if packed else "bf16_plain"
         self.operand = Bf16Operand.SMEM_MN if packed else Bf16Operand.SMEM_K
         super().__init__(widths, k)
 
@@ -633,10 +675,6 @@ class Dense(Pipeline):
         aw, _ = self.stages[self.rows]
         a = self.smem_plan.buffer("A", BFloat16, align=1024)
         self.a = Ring(aw, Tma(M * K * 2), Umma, buffer={"A": a})
-
-    def get_name(self) -> str:
-        fmt = "packed" if self.packed else "plain"
-        return f"glimmer_prefill_bf16_{fmt}_{self.n}_{self.k}"
 
     @role(warps=4, regs=56)
     @cute.jit
@@ -869,6 +907,7 @@ class Group:
 
     op: Pipeline
     operands: tuple[tuple[torch.Tensor, ...], ...]
+    outputs: tuple[modelopt.Projection, ...]
     act: torch.Tensor | None = None
     encoder: Activations | None = None
 
@@ -883,7 +922,7 @@ def plan(
     if isinstance(weight, torch.Tensor):
         op = Dense.get_or_build((n,), k, weight.ndim == 4, **STRICT_CHECKS)
         # This view carries storage only. Dense restores the packed strides for TMA.
-        return Group(op, ((weight.view(n, k),),))
+        return Group(op, ((weight.view(n, k),),), (weight,))
     native = weight in native_scales
     kernel = NativeGemm if native else Gemm
     op = kernel.get_or_build((n,), k, **STRICT_CHECKS)
@@ -899,7 +938,7 @@ def plan(
         weight.weight_scale.view(torch.uint8),
         scale.view(1),
     )
-    return Group(op, (operands,), act, encoder)
+    return Group(op, (operands,), (weight,), act, encoder)
 
 
 Operand = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
@@ -928,7 +967,12 @@ class Projections:
     Ineligible weights are dropped at binding and use the reference projection.
     """
 
-    def __init__(self, weights: Iterable[modelopt.Projection], live: torch.Tensor):
+    def __init__(
+        self,
+        weights: Iterable[modelopt.Projection],
+        live: torch.Tensor,
+        layers: Iterable[ref.Layer] = (),
+    ):
         if live.dtype != torch.int32 or live.shape != (1,):
             raise ValueError("expected one int32 live count")
         self.live = live
@@ -936,16 +980,45 @@ class Projections:
         if not hw.tcgen05:
             raise ValueError("Glimmer prefill GEMM requires SM100 or SM103")
         self.arch = hw.gpu_arch
-        eligible = {w: shape for w in weights if (shape := eligible_shape(w, live.device))}
+        singles = Counter(weights)
+        eligible = {w: shape for w in singles if (shape := eligible_shape(w, live.device))}
         self.native_scales = _native_scales(
             [w for w in eligible if isinstance(w, modelopt.NVFP4) and w.input_scale is not None]
         )
         self.args = {w: plan(w, shape, self.native_scales) for w, shape in eligible.items()}
-        slots = max((m.op.slots for m in self.args.values()), default=0)
+        self.groups: dict[tuple[modelopt.Projection, ...], Group] = {}
+        self.fanouts = 0
+        for layer in layers:
+            inputs = layer.q, layer.k, layer.v, layer.gate
+            if self._bind_group(inputs):
+                singles.subtract(inputs)
+                self.fanouts += 1
+        # A tied weight can still be needed separately elsewhere in the schedule.
+        self.launches = [m.op for w, m in self.args.items() if singles[w]]
+        self.launches.extend(g.op for g in self.groups.values())
+        slots = max((op.slots for op in self.launches), default=0)
         self.slots = new_tma_slots(slots, live.device)
 
+    def _bind_group(self, weights: tuple[modelopt.Projection, ...]) -> bool:
+        """Only like sources with the same input preparation can share a launch."""
+        if any(w not in self.args for w in weights):
+            return False
+        matrices = [self.args[w] for w in weights]
+        first = matrices[0].op
+        if any(m.op.source != first.source or m.op.k != first.k for m in matrices):
+            return False
+        if not first.supports_fanout or any(m.encoder is not None for m in matrices):
+            return False
+        widths = tuple(m.op.n for m in matrices)
+        if isinstance(first, Dense):
+            op = Dense.get_or_build(widths, first.k, first.packed, **STRICT_CHECKS)
+        else:
+            op = Gemm.get_or_build(widths, first.k, **STRICT_CHECKS)
+        self.groups[weights] = Group(op, tuple(m.operands[0] for m in matrices), weights)
+        return True
+
     def kernels(self) -> list[tuple]:
-        calls = [(compile_gemm, m.op, self.arch) for m in self.args.values()]
+        calls = [(compile_gemm, op, self.arch) for op in self.launches]
         calls.extend(
             (compile_activations, m.encoder, self.arch)
             for m in self.args.values()
@@ -1020,13 +1093,15 @@ class Projections:
         return Prepared(quantized)
 
     def _project(
-        self, x: Prepared, group: Group, out: tuple[torch.Tensor, ...] | None
+        self, x: Prepared, group: Group, buffers: Buffers | None
     ) -> tuple[torch.Tensor, ...]:
         data = x.data[0] if isinstance(x.data, tuple) else x.data
-        if out is None:
+        if buffers is None:
             out = tuple(data.new_empty((len(data), n)) for n in group.op.widths)
-        elif len(data) != CAPACITY or any(data.data_ptr() == t.data_ptr() for t in out):
-            raise ValueError("expected distinct capacity-shaped projection input and output")
+        else:
+            out = tuple(buffers.outputs[w] for w in group.outputs)
+            if len(data) != CAPACITY or any(data.data_ptr() == t.data_ptr() for t in out):
+                raise ValueError("expected distinct capacity-shaped projection input and output")
         compile_gemm(group.op, self.arch)(x.data, group.operands, self.live, self.slots, out)
         return out
 
@@ -1036,8 +1111,15 @@ class Projections:
         matrix = self.args.get(weight)
         if matrix is None:
             return ref.linear(x, weight)
-        out = (buffers.outputs[weight],) if buffers is not None else None
-        return self._project(self.encode(x, matrix, buffers), matrix, out)[0]
+        return self._project(self.encode(x, matrix, buffers), matrix, buffers)[0]
+
+    def attention_inputs(
+        self, x: torch.Tensor, layer: ref.Layer, *, buffers: Buffers | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        weights = layer.q, layer.k, layer.v, layer.gate
+        if group := self.groups.get(weights):
+            return self._project(self.encode(x, group, buffers), group, buffers)
+        return tuple(self.linear(x, w, buffers=buffers) for w in weights)
 
     def mlp(
         self,
@@ -1058,8 +1140,7 @@ class Projections:
         if scale is None or scale != self.native_scales.get(up):
             return self.linear(x, gate, buffers=buffers), self.linear(x, up, buffers=buffers)
         encoded = self.encode(x, self.args[gate], buffers)
-        a = (buffers.outputs[gate],) if buffers is not None else None
-        b = (buffers.outputs[up],) if buffers is not None else None
-        return self._project(encoded, self.args[gate], a)[0], self._project(
-            encoded, self.args[up], b
-        )[0]
+        return (
+            self._project(encoded, self.args[gate], buffers)[0],
+            self._project(encoded, self.args[up], buffers)[0],
+        )

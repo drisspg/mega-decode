@@ -545,7 +545,7 @@ def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
     assert set(gpus_apart) == {GPU0} and misplaced(binding) == {}
     assert {arch for _, arch in calls} == {"sm_100a"}
     assert [name for name, _ in calls] == [
-        *(["Dense"] * 7),  # Five packed target shapes and two row-major draft shapes.
+        *(["Dense"] * 6),  # Four packed target groups and two row-major draft shapes.
         "Centered",
         "Centered",
         "QK",

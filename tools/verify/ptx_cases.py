@@ -408,10 +408,18 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
         if projections is None:
             continue
         yield from projections.kernels()
+        # Older --revision snapshots have only singles in the main inventory.
+        if getattr(projections, "groups", None):
+            # Mixed layers bind single-width groups even at the same shapes.
+            with patch.object(
+                prefill_gemm, "_native_scales", return_value=projections.native_scales
+            ):
+                singles = prefill_gemm.Projections(list(projections.args), projections.live)
+            yield from singles.kernels()
         if getattr(projections, "native_scales", None):
             # Signed scales still require BF16 products at these sizes.
             with patch.object(prefill_gemm, "_native_scales", return_value={}):
-                fallback = prefill_gemm.Projections(projections.args, projections.live)
+                fallback = prefill_gemm.Projections(list(projections.args), projections.live)
             yield from fallback.kernels()
 
 

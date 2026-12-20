@@ -138,7 +138,11 @@ class Binding:
         self.weights, self.draft, self.kv = weights, draft, kv
         self.taps = draft.config.target_layer_ids if draft is not None and draft.layers else ()
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
-        projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
+        projections = (
+            prefill_gemm.Projections(matrices, self.meta[1:], weights.layers if weights else ())
+            if matrices
+            else None
+        )
         self.projections = projections if projections and projections.args else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         # On Spark, preserve the eager reduction tree for short prompt tails.
@@ -164,7 +168,7 @@ class Binding:
             self.ops = replace(
                 self.ops,
                 linear=p.linear,
-                attention_inputs=partial(ref.attention_inputs, linear=p.linear),
+                attention_inputs=p.attention_inputs,
                 mlp=partial(p.mlp, swiglu=self.rows.swiglu if self.rows else ref.swiglu),
             )
         if encoder is not None:
@@ -269,15 +273,14 @@ class Binding:
             )
         buffers = p.buffers({weight: dest[role] for weight, role in uses.items()})
         ops = self.ops
-        linear = partial(ops.linear, buffers=buffers)
         self.bound = replace(
             ops,
             embed=partial(_embed, rows=rows, op=self.embedding, out=self.proj),
             rms_norm=partial(ops.rms_norm, out=self.x),
             kv=partial(prefill_kv.kv, meta=self.meta, arch=rows.arch),
             logits=partial(_last_logits, last=self.last),
-            linear=linear,
-            attention_inputs=partial(ops.attention_inputs, linear=linear),
+            linear=partial(ops.linear, buffers=buffers),
+            attention_inputs=partial(ops.attention_inputs, buffers=buffers),
             mlp=partial(ops.mlp, swiglu=partial(rows.swiglu, out=up), buffers=buffers),
             centered_norm=partial(ops.centered_norm, out=self.y),
             post_norm=partial(ops.post_norm, out=self.x),
@@ -573,6 +576,8 @@ def bind(
         bound = binding.projections.args if binding.projections is not None else {}
         paths = sorted({m.op.description for m in bound.values()})
         report = [f"Warpdrive {', '.join(paths)}"] if paths else []
+        if p := binding.projections:
+            report.append(f"attention fan-out {p.fanouts}/{len(weights.layers)} layers")
         if count := sum(w not in bound for w in matrices):
             report.append(f"{count} matrices use the reference projection")
         _report_projections("; ".join(report))

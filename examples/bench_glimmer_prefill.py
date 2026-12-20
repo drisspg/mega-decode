@@ -142,8 +142,10 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(
             prefill_gemm.Projections,
             "_project",
-            lambda _, x, group, out: projections.get(
-                group.operands[0][0].data_ptr(), "dflash_context"
+            lambda _, x, group, buffers: (
+                "self_attn.inputs"
+                if len(group.op.widths) > 1
+                else projections.get(group.operands[0][0].data_ptr(), "dflash_context")
             ),
         )
         mark(prefill, "spark_gate_up", "mlp.gate_up")
