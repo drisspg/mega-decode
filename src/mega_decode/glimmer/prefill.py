@@ -125,7 +125,7 @@ class Binding:
     def __init__(
         self,
         device: torch.device,
-        matrices: list[modelopt.Projection],
+        roles: list[tuple[str, modelopt.Projection]],
         varlen: Varlen | None,
         inv: torch.Tensor | None = None,
         *,
@@ -137,6 +137,7 @@ class Binding:
         self.weights, self.draft, self.kv = weights, draft, kv
         self.taps = draft.config.target_layer_ids if draft is not None and draft.layers else ()
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
+        matrices = [weight for _, weight in roles]
         projections = (
             prefill_projections.Projections(
                 matrices, self.meta[1:], weights.layers if weights else ()
@@ -144,60 +145,68 @@ class Binding:
             if matrices
             else None
         )
-        self.projections = projections if projections and projections.args else None
+        self.projections = projections if projections is not None and projections.args else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         # On Spark, preserve the eager reduction tree for short prompt tails.
         self.min_live = 16 if inv is not None and hardware(device).gb10 else 0
         self.encoder = encoder
-        self.ops = KERNELS
-        self.bound: ref.Kernels | None = None
-        self.fallback = "device or model does not support capture"
         self.submitting = Lock()
         self.embedding: prefill_rows.Embedding | None = None
         self.draft_angles: prefill_rows.Angles | None = None
-        if self.rows is not None:
-            self.ops = replace(
-                self.ops.compose_projections(self.rows.swiglu),
-                centered_norm=self.rows.centered_norm,
-                post_norm=self.rows.post_norm,
-                post_pre=self.rows.post_pre,
-                qk=self.rows.qk,
-                attention_gate=self.rows.attention_gate,
-            )
-        if self.projections is not None:
-            p = self.projections
-            self.ops = replace(
-                self.ops,
-                linear=p.linear,
-                attention_inputs=p.attention_inputs,
-                mlp=partial(p.mlp, swiglu=self.rows.swiglu if self.rows else ref.swiglu),
-            )
-        if encoder is not None:
-            rows = self.rows
-            assert rows is not None and self.projections is None
-            self.ops = replace(
-                self.ops,
-                mlp=lambda x, layer: spark_swiglu_down(
-                    rows, encoder, *spark_gate_up(x, layer), layer.down_proj
-                ),
-            )
-        if varlen is not None:
-            attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
-            self.ops = replace(self.ops, attention=attention)
+        self.fallback = self._capture_blocker(roles, varlen)
+        self.ops = self._operations(varlen)
+        self.bound = self._bound(roles) if self.fallback is None else None
 
     @property
     def capturable(self) -> bool:
         return self.bound is not None
 
-    def bind_outputs(self, roles: list[tuple[str, modelopt.Projection]]) -> str | None:
-        """Assign destinations once, at the lifetimes in ref._forward.
+    def _operations(self, varlen: Varlen | None) -> ref.Kernels:
+        rows, p, encoder = self.rows, self.projections, self.encoder
+        if rows is None and p is None and varlen is None:
+            return KERNELS
+        projections = p
+        if projections is None:
+            projections = KERNELS.compose_projections(rows.swiglu) if rows is not None else KERNELS
+        if encoder is not None:
+            assert rows is not None and p is None
 
-        The residual and normalized input survive a projection. Attention
-        and the MLP do not overlap; the assistant starts after both finish.
-        """
+            def mlp(x: torch.Tensor, layer: ref.Layer) -> torch.Tensor:
+                return spark_swiglu_down(rows, encoder, *spark_gate_up(x, layer), layer.down_proj)
+
+        elif p is not None:
+            mlp = partial(p.mlp, swiglu=rows.swiglu if rows is not None else ref.swiglu)
+        else:
+            mlp = projections.mlp
+
+        row_ops = rows if rows is not None else KERNELS
+        capture = self.fallback is None
+        return ref.Kernels(
+            linear=projections.linear,
+            attention_inputs=projections.attention_inputs,
+            mlp=mlp,
+            attention=partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
+            if varlen is not None
+            else None,
+            centered_norm=row_ops.centered_norm,
+            post_norm=row_ops.post_norm,
+            post_pre=row_ops.post_pre,
+            qk=row_ops.qk,
+            attention_gate=row_ops.attention_gate,
+            rms_norm=rows.rms_norm if capture else KERNELS.rms_norm,
+            context_norm=rows.context_norm
+            if capture and self.draft is not None
+            else KERNELS.context_norm,
+        )
+
+    def _capture_blocker(
+        self, roles: list[tuple[str, modelopt.Projection]], varlen: Varlen | None
+    ) -> str | None:
         weights, draft = self.weights, self.draft
         p, rows = self.projections, self.rows
-        if self.ops.attention is None:
+        if not roles:
+            return "device or model does not support capture"
+        if varlen is None:
             return "FA4 unavailable"
         if rows is None or weights is None:
             return "unsupported target shape"
@@ -207,11 +216,8 @@ class Binding:
             if not draft.layers:
                 return "no assistant layers"
             c = draft.config
-            if (c.hidden_size, c.num_key_value_heads, c.head_dim) != (
-                H,
-                DRAFT_HEADS,
-                D,
-            ):
+            shape = c.hidden_size, c.num_key_value_heads, c.head_dim
+            if shape != (H, DRAFT_HEADS, D):
                 return "unsupported assistant shape"
         table = weights.embed
         if isinstance(table, modelopt.NVFP4):
@@ -241,10 +247,18 @@ class Binding:
                 return f"reference projection for {role}"
             if uses.setdefault(weight, role) != role:
                 return f"shared projection with conflicting role {role}"
+        return None
+
+    def _bound(self, roles: list[tuple[str, modelopt.Projection]]) -> ref.Kernels:
+        """Assign destinations once, at the lifetimes in ref._forward.
+
+        The residual and normalized input survive a projection. Attention
+        and the MLP do not overlap; the assistant starts after both finish.
+        """
+        weights, draft, rows = self.weights, self.draft, self.rows
         self.embedding = prefill_rows.Embedding.get_or_build(
-            isinstance(table, modelopt.NVFP4), **STRICT_CHECKS
+            isinstance(weights.embed, modelopt.NVFP4), **STRICT_CHECKS
         )
-        self.ops = replace(self.ops, rms_norm=rows.rms_norm)
         self.ids = self.meta.new_zeros(CAPACITY)
         self.last = self.meta.new_zeros(1)
         self.chunk = ref.Chunk(rows.positions, self.cu_q, self.cu_k, self.cu_k)
@@ -269,14 +283,16 @@ class Binding:
         }
         if draft is not None:
             width = draft.config.head_dim * draft.config.num_key_value_heads
+            self.draft_angles = prefill_rows.Angles(draft.inv_freq)
             dest.update(
                 fc=self.proj,
                 k_proj=gate.view(-1)[: CAPACITY * width].view(CAPACITY, width),
                 v_proj=up.view(-1)[: CAPACITY * width].view(CAPACITY, width),
             )
-        buffers = p.buffers({weight: dest[role] for weight, role in uses.items()})
+        # The capture check rejected conflicting roles, so repeated weights share a destination.
+        buffers = self.projections.buffers({weight: dest[role] for role, weight in roles})
         ops = self.ops
-        self.bound = replace(
+        return replace(
             ops,
             embed=partial(_embed, rows=rows, op=self.embedding, out=self.proj),
             rms_norm=partial(ops.rms_norm, out=self.x),
@@ -292,19 +308,13 @@ class Binding:
             attention_gate=partial(ops.attention_gate, dst=q),
             attention=partial(ops.attention, out=attn.view(CAPACITY, NQ, D)),
             tap=partial(_tap, self.features),
+            context_norm=partial(ops.context_norm, out=self.y)
+            if draft is not None
+            else ops.context_norm,
+            draft_kv=partial(_draft_kv, meta=self.meta, arch=rows.arch, angles=self.draft_angles)
+            if draft is not None
+            else ops.draft_kv,
         )
-        if draft is not None:
-            self.draft_angles = prefill_rows.Angles(draft.inv_freq)
-            self.ops = replace(self.ops, context_norm=rows.context_norm)
-            self.bound = replace(
-                self.bound,
-                context_norm=partial(self.ops.context_norm, out=self.y),
-                draft_kv=partial(
-                    _draft_kv, meta=self.meta, arch=rows.arch, angles=self.draft_angles
-                ),
-            )
-
-        return None
 
     def kernels(self) -> list[tuple]:
         calls = self.projections.kernels() if self.projections is not None else []
@@ -503,9 +513,9 @@ class Slot:
             b.submitting.release()
 
 
-def warmup_chunks(binding: Binding | None, chunk: int) -> tuple[int, ...]:
+def warmup_chunks(binding: Binding, chunk: int) -> tuple[int, ...]:
     # Spark W4A4: a wide chunk and a short suffix both miss the 17–1023 row MLP tile.
-    if binding is not None and binding.encoder is not None and chunk >= WIDE_ROWS:
+    if binding.encoder is not None and chunk >= WIDE_ROWS:
         return 17, chunk
     return (chunk,)
 
@@ -532,13 +542,11 @@ def _report_projections(path: str) -> None:
     console.print(f"[dim]Glimmer prefill projections: {path}[/]")
 
 
-def bind(
-    weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str = BF16
-) -> Binding | None:
+def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str = BF16) -> Binding:
     """Choose the target and DFlash context kernels once per prefill stream."""
     device = weights.embed.device
     if device.type not in {"cuda", "meta"} or not weights.layers:
-        return None
+        return Binding(device, [], None, weights=weights, draft=draft, kv=kv)
     hw = hardware(device)
     varlen = flash_attention(device)
     fused = supports_rows(weights.config, hw)
@@ -568,18 +576,15 @@ def bind(
                 _report_projections("Spark NVFP4 with Warpdrive SwiGLU quantization")
         elif device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
             _report_projections("portable NVFP4 (no tcgen05)")
-        if not fused:
-            return None
         return Binding(
             device, [], varlen, inv, encoder=encoder, weights=weights, draft=draft, kv=kv
         )
-    binding = Binding(device, matrices, varlen, inv, weights=weights, draft=draft, kv=kv)
-    binding.fallback = binding.bind_outputs(roles)
+    binding = Binding(device, roles, varlen, inv, weights=weights, draft=draft, kv=kv)
     if device.type == "cuda":
         bound = binding.projections.args if binding.projections is not None else {}
         paths = sorted({m.op.description for m in bound.values()})
         report = [f"Warpdrive {', '.join(paths)}"] if paths else []
-        if p := binding.projections:
+        if (p := binding.projections) is not None:
             report.append(f"attention fan-out {p.fanouts}/{len(weights.layers)} layers")
             report.append(f"paired SwiGLU {p.pairs}/{len(weights.layers)} layers")
         if count := sum(w not in bound for w in matrices):
@@ -606,9 +611,7 @@ def for_serving(
         key = id(weights), id(draft), kv, torch.cuda.current_stream(device).cuda_stream
         if (existing := _bindings.get(key)) is not None:
             return existing
-    binding = bind(weights, draft, kv=kv) or Binding(
-        device, [], None, weights=weights, draft=draft, kv=kv
-    )
+    binding = bind(weights, draft, kv=kv)
     if key is not None and binding.capturable:
         _bindings[key] = binding
     return binding
