@@ -62,6 +62,7 @@ from cutlass.cutlass_dsl import dsl_user_op
 
 from mega_decode.glimmer import nvfp4_quant
 from mega_decode.glimmer.prefill_config import CAPACITY
+from mega_decode.glimmer.prefill_launch import LiveRows
 from mega_decode.megakernel.act_quant import store_block_values
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
@@ -845,7 +846,7 @@ def compile_gemm(op: Pipeline, gpu_arch: str):
     )
 
 
-class Activations(WarpSpecialized):
+class Activations(LiveRows):
     """Quantize each live block once, not once per output-feature tile."""
 
     def __init__(self, native: bool = False, *, swiglu: bool = False):
@@ -865,25 +866,26 @@ class Activations(WarpSpecialized):
     @role(warps=range(4))
     @cute.jit
     def quantize(self, p, *, me: Local):
+        inputs, input_scale, live, output = p.tensors
         start = cute.arch.block_idx()[0] * 128 + me.tid
         # A replay can change live without changing the captured activation shape.
         if cutlass.const_expr(self.swiglu):
-            src, up = p.x
+            src, up = inputs
         else:
-            src, up = p.x, None
-        count = cutlass.min(p.live[0], src.shape[0]) * (src.shape[1] // 16)
-        scale = nvfp4_quant._nvfp4_global_scale(p.scale)
+            src, up = inputs, None
+        count = cutlass.min(live[0], src.shape[0]) * (src.shape[1] // 16)
+        scale = nvfp4_quant._nvfp4_global_scale(input_scale)
         flat = cute.make_layout(cute.size(src))
         x = cute.make_tensor(src.iterator, flat)
         if cutlass.const_expr(self.native):
-            storage, scales = p.out
+            storage, scales = output
             out = cute.make_tensor(
                 cute.recast_ptr(storage.iterator, dtype=Uint8),
                 cute.make_layout(cute.size(storage) * 2),
             )
             blocks = cute.make_tensor(scales.iterator, cute.make_layout(cute.size(scales)))
         else:
-            out = cute.make_tensor(p.out.iterator, flat)
+            out = cute.make_tensor(output.iterator, flat)
             blocks = None
         for block in cutlass.range(start, count, 128 * self.ctas, unroll=1):
             # ModelOpt's scaled < 0 sign test treats an input -0 as +0.
@@ -914,17 +916,9 @@ class Activations(WarpSpecialized):
                 store_block_values(out, block * 2, lo)
                 store_block_values(out, block * 2 + 1, hi)
 
-    @cute.kernel
-    def kernel(self, x, scale, live, out):
-        self.begin_roles()
-        self.run_roles(SimpleNamespace(x=x, scale=scale, live=live, out=out), entry_sync=False)
-
     @cute.jit
     def __call__(self, x, scale, live, out, stream: cuda.CUstream):
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel(x, scale, live, out).launch(
-            **self.launch_config(grid=(self.ctas, 1, 1)), stream=stream
-        )
+        self.launch_rows((x, scale, live, out), (self.ctas, 1, 1), stream)
 
 
 @jit_cache

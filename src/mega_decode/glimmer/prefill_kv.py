@@ -8,16 +8,16 @@ block from the read-only prefix or its freshly encoded registers into a
 shared BF16 attention workspace.
 """
 
-from types import SimpleNamespace
 from typing import Literal
 
 import cutlass
 import torch
-from attn_gym.warpdrive import Local, SmemPlan, WarpSpecialized, role
+from attn_gym.warpdrive import Local, SmemPlan, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Uint8, cute
 
+from mega_decode.glimmer.prefill_launch import LiveRows
 from mega_decode.megakernel import kv_quant
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.formats import NVFP4
@@ -51,7 +51,7 @@ def _packed(src, planes, dst, row, start, ch):
     )
 
 
-class Append(WarpSpecialized):
+class Append(LiveRows):
     def __init__(self, name: Literal["target", "draft", "packed"]):
         self.name = name
         self.smem_plan = SmemPlan()
@@ -91,17 +91,9 @@ class Append(WarpSpecialized):
                     tile = cute.local_tile(dst[start + first, None], (8,), (me.lane,))
                     tile.store(load_frag(src[first, None], me.lane * 8, 8).load())
 
-    @cute.kernel
-    def kernel(self, args):
-        self.begin_roles(layouts={})
-        self.run_roles(SimpleNamespace(tensors=args), entry_sync=False)
-
     @cute.jit
     def __call__(self, meta, args, stream: cuda.CUstream):
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel((meta, args)).launch(
-            **self.launch_config(grid=(CAPACITY // WARPS, 1, 1)), stream=stream
-        )
+        self.launch_rows((meta, args), (CAPACITY // WARPS, 1, 1), stream)
 
 
 @jit_cache

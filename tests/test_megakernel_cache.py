@@ -160,3 +160,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
         current = namespaces()
         assert current[2] != previous[2] and current[-1] != previous[-1]
         previous = current
+    with (package / "glimmer/prefill_launch.py").open("a") as helper:
+        helper.write("\n# New revision of the prefill launch.\n")
+    after_launch = namespaces()
+    assert after_launch[:-1] == previous[:-1] and after_launch[-1] != previous[-1]

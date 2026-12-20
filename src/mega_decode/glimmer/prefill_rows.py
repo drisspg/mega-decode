@@ -9,18 +9,18 @@ calls keep the same capacity grid but expose only the input's physical rows.
 """
 
 import math
-from types import SimpleNamespace
 from typing import Literal
 
 import cutlass
 import torch
-from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, WarpSpecialized, role
+from attn_gym.warpdrive import Local, NamedBarrier, SmemPlan, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Uint8, cute
 
 from mega_decode.glimmer.dims import MLP, NKV, NQ, D, H, K, Q
 from mega_decode.glimmer.prefill_config import CAPACITY
+from mega_decode.glimmer.prefill_launch import LiveRows
 from mega_decode.megakernel.act_quant import f32_op
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
@@ -40,7 +40,7 @@ def _inv_rms(part, width: cutlass.Constexpr, eps):
     return cute.math.rsqrt(f32_op("mul.rn", total, Float32(1 / width)) + eps, fastmath=True)
 
 
-class Embedding(WarpSpecialized):
+class Embedding(LiveRows):
     """One CTA per live token. Padding IDs need not be valid vocabulary indices."""
 
     def __init__(self, quantized: bool):
@@ -70,20 +70,12 @@ class Embedding(WarpSpecialized):
                     values = load_frag(table[ids[row], None], group * 16, 16)
                 cute.local_tile(out[row, None], (16,), (group,)).store(values.load())
 
-    @cute.kernel
-    def kernel(self, args):
-        self.begin_roles(layouts={})
-        self.run_roles(SimpleNamespace(tensors=args), entry_sync=False)
-
     @cute.jit
     def __call__(self, meta, table, ids, out, stream: cuda.CUstream):
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel((meta, table, ids, out)).launch(
-            **self.launch_config(grid=(CAPACITY, 1, 1)), stream=stream
-        )
+        self.launch_rows((meta, table, ids, out), (CAPACITY, 1, 1), stream)
 
 
-class Centered(WarpSpecialized):
+class Centered(LiveRows):
     """One row per CTA. All 128 threads publish one partial then rendezvous.
 
     The paired form publishes the BF16 residual into separate shared storage;
@@ -160,21 +152,18 @@ class Centered(WarpSpecialized):
                 next_w, next_out, next_eps = second
                 self.normalize(stash, next_w, next_out[row, None], next_eps, None, 0, None, me)
 
-    @cute.kernel
-    def kernel(self, args):
+    def layouts(self):
         layouts = {"Sums": cute.make_layout(THREADS)}
         if cutlass.const_expr(self.pair):
             layouts["Residual"] = cute.make_layout(H)
-        self.begin_roles(layouts=layouts)
-        self.run_roles(SimpleNamespace(tensors=args), entry_sync=False)
+        return layouts
 
     @cute.jit
     def __call__(
         self, meta, x, w, residual, out, eps: Float32, add: Int32, second, stream: cuda.CUstream
     ):
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel((meta, x, w, residual, out, eps, add, second)).launch(
-            **self.launch_config(grid=(out.shape[0], 1, 1)), stream=stream
+        self.launch_rows(
+            (meta, x, w, residual, out, eps, add, second), (out.shape[0], 1, 1), stream
         )
 
 
@@ -207,7 +196,7 @@ def rotate_half(norm, cos, sin, lane):
     return frag.load()
 
 
-class QK(WarpSpecialized):
+class QK(LiveRows):
     """One warp per 128-component Q/K head. Four consecutive values per lane."""
 
     def __init__(self):
@@ -262,11 +251,6 @@ class QK(WarpSpecialized):
                         False,
                     )
 
-    @cute.kernel
-    def kernel(self, args):
-        self.begin_roles(layouts={})
-        self.run_roles(SimpleNamespace(tensors=args), entry_sync=False)
-
     @cute.jit
     def __call__(
         self,
@@ -283,13 +267,12 @@ class QK(WarpSpecialized):
         workers: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel((meta, q, k, qo, ko, cos, sin, eps, scale, rotate)).launch(
-            **self.launch_config(grid=(HEAD_GROUPS, workers, 1)), stream=stream
+        self.launch_rows(
+            (meta, q, k, qo, ko, cos, sin, eps, scale, rotate), (HEAD_GROUPS, workers, 1), stream
         )
 
 
-class Gate(WarpSpecialized):
+class Gate(LiveRows):
     """Each CTA walks live rows for one column tile. Round each gate before multiplying."""
 
     def __init__(self):
@@ -318,17 +301,12 @@ class Gate(WarpSpecialized):
                 activation = (x / (1.0 + cute.math.exp(-x))).to(BFloat16)
                 dst.store(activation * v.load())
 
-    @cute.kernel
-    def kernel(self, args):
-        self.begin_roles(layouts={})
-        self.run_roles(SimpleNamespace(tensors=args), entry_sync=False)
-
     @cute.jit
     def __call__(self, meta, gate, other, out, silu: Int32, workers: Int32, stream: cuda.CUstream):
-        self.kernel.set_name_prefix(self.get_name())
-        self.kernel((meta, gate, other, out, silu)).launch(
-            **self.launch_config(grid=(cute.ceil_div(out.shape[1], THREADS * 8), workers, 1)),
-            stream=stream,
+        self.launch_rows(
+            (meta, gate, other, out, silu),
+            (cute.ceil_div(out.shape[1], THREADS * 8), workers, 1),
+            stream,
         )
 
 
