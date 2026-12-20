@@ -95,7 +95,8 @@ def load(capacity: int) -> tuple[dict[str, Arm], list[int]]:
             model.weights, model.cache, model.drafter, model.prefill_slot
         )
         cache = ref.Cache.empty(model.weights.config, capacity, device=model.device, kv="nvfp4")
-        slot = model.target.prefill_binding.capture(cache, model.drafter.cache)
+        binding = prefill.for_serving(model.weights, model.drafter.weights, kv="nvfp4")
+        slot = binding.capture(cache, model.drafter.cache)
         arms[f"{precision}/nvfp4"] = Arm(model.weights, cache, model.drafter, slot)
     return arms, ids
 
@@ -179,7 +180,7 @@ def profile_chunk(arm: Arm, ids: list[int], start: int) -> dict[str, float]:
     """Sum device milliseconds by the innermost phase enclosing each CPU launch."""
     with torch.cuda.device(arm.weights.embed.device), phases(arm.weights):
         # Bind after installing markers: the production binding holds bound methods.
-        binding = prefill.bind(arm.weights, arm.draft.weights)
+        binding = prefill.bind(arm.weights, arm.draft.weights, kv=arm.cache.kv_format)
         commit = prefill.context(arm.draft.weights, arm.draft.cache)
         with torch.profiler.profile() as prof:
             # Replay has no per-kernel host launches to annotate. Run exactly

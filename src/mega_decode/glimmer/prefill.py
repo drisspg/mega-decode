@@ -20,7 +20,7 @@ from mega_decode.megakernel import device as cuda_device
 from mega_decode.megakernel.chat import compile_kernels, console
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, hardware
-from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import NVFP4Planes, planes
 
 from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_rows, ref
@@ -133,8 +133,9 @@ class Binding:
         encoder: prefill_gemm.Activations | None = None,
         weights: ref.Weights | None = None,
         draft: dflash.DFlash2Weights | None = None,
+        kv: str = BF16,
     ):
-        self.weights, self.draft = weights, draft
+        self.weights, self.draft, self.kv = weights, draft, kv
         self.taps = draft.config.target_layer_ids if draft is not None and draft.layers else ()
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
         projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
@@ -301,7 +302,9 @@ class Binding:
                 prefill_rows.kernels(self.rows.arch, embedding=self.embedding, draft=draft)
             )
             if self.capturable:
-                calls.extend(prefill_kv.kernels(self.rows.arch, draft=draft))
+                calls.extend(
+                    prefill_kv.kernels(self.rows.arch, draft=draft, packed=self.kv == NVFP4)
+                )
             if self.encoder is not None:
                 calls.append((prefill_gemm.compile_activations, self.encoder, self.rows.arch))
         return calls
@@ -333,8 +336,11 @@ class Binding:
             for fn, *args in calls:
                 fn(*args)  # Parallel compilation populates disk, not process memory.
         graph, logits = None, None
-        reason = self.fallback
-        if self.capturable and cache.kv_format != NVFP4:
+        if self.capturable:
+            if cache.kv_format != self.kv:
+                raise ValueError(f"expected a {self.kv} Glimmer prefill cache")
+            if self.kv == NVFP4:
+                cache.workspace()  # One layer's BF16 prefix, reused by every slot.
             self.begin(0, 0)  # No page, including a shared prefix, needs to be writable.
             commit = context(self.draft, draft_cache) if draft_cache is not None else None
 
@@ -342,14 +348,11 @@ class Binding:
             graph, logits = cuda_device.capture_graph(
                 self.meta.device, partial(step, self.bound), partial(self._record, step)
             )
-        else:
-            if self.capturable:
-                reason = "NVFP4 cache"
-            if overlap and self.ops.attention is not None:
-                self.begin(0, 1)
-                prepare_attention(self.weights, cache, self.ops.attention)
+        elif overlap and self.ops.attention is not None:
+            self.begin(0, 1)
+            prepare_attention(self.weights, cache, self.ops.attention)
         if self.meta.is_cuda:
-            _report_route("captured" if graph is not None else f"uncaptured ({reason})")
+            _report_route("captured" if graph is not None else f"uncaptured ({self.fallback})")
         return Slot(
             self, cache, draft_cache, chunk_size, graph, logits, _storage(cache, draft_cache)
         )
@@ -517,7 +520,9 @@ def _report_projections(path: str) -> None:
     console.print(f"[dim]Glimmer prefill projections: {path}[/]")
 
 
-def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding | None:
+def bind(
+    weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str = BF16
+) -> Binding | None:
     """Choose the target and DFlash context kernels once per prefill stream."""
     device = weights.embed.device
     if device.type not in {"cuda", "meta"} or not weights.layers:
@@ -553,8 +558,10 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
             _report_projections("portable NVFP4 (no tcgen05)")
         if not fused:
             return None
-        return Binding(device, [], varlen, inv, encoder=encoder, weights=weights, draft=draft)
-    binding = Binding(device, matrices, varlen, inv, weights=weights, draft=draft)
+        return Binding(
+            device, [], varlen, inv, encoder=encoder, weights=weights, draft=draft, kv=kv
+        )
+    binding = Binding(device, matrices, varlen, inv, weights=weights, draft=draft, kv=kv)
     binding.fallback = binding.bind_outputs(roles)
     if device.type == "cuda":
         bound = binding.projections.args if binding.projections is not None else {}
@@ -566,10 +573,12 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
     return binding
 
 
-_bindings: WeakValueDictionary[tuple[int, int, int], Binding] = WeakValueDictionary()
+_bindings: WeakValueDictionary[tuple[int, int, str, int], Binding] = WeakValueDictionary()
 
 
-def for_serving(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding:
+def for_serving(
+    weights: ref.Weights, draft: dflash.DFlash2Weights | None, *, kv: str = BF16
+) -> Binding:
     """Share scratch only between slots serialized by one executor on one stream.
 
     The binding owns both weight objects, so their ids cannot be reused while
@@ -579,10 +588,12 @@ def for_serving(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Bi
     device = weights.embed.device
     key = None
     if device.type == "cuda":
-        key = id(weights), id(draft), torch.cuda.current_stream(device).cuda_stream
+        key = id(weights), id(draft), kv, torch.cuda.current_stream(device).cuda_stream
         if (existing := _bindings.get(key)) is not None:
             return existing
-    binding = bind(weights, draft) or Binding(device, [], None, weights=weights, draft=draft)
+    binding = bind(weights, draft, kv=kv) or Binding(
+        device, [], None, weights=weights, draft=draft, kv=kv
+    )
     if key is not None and binding.capturable:
         _bindings[key] = binding
     return binding

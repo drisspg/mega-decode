@@ -376,7 +376,10 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
             for quantized in (False, True):
                 embedding = prefill_rows.Embedding.get_or_build(quantized, **STRICT_CHECKS)
                 yield from prefill_rows.kernels(arch, embedding=embedding, draft=True)
-            yield from prefill_kv.kernels(arch, draft=True)
+            packed = (
+                {"packed": True} if "packed" in signature(prefill_kv.kernels).parameters else {}
+            )
+            yield from prefill_kv.kernels(arch, draft=True, **packed)
 
     fields = glimmer_ref._projections(weights.config).values()
     quant = {

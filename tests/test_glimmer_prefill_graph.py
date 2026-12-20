@@ -84,14 +84,15 @@ def _planes(*caches):
 
 
 @pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "nvfp4"])
+@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @torch.no_grad()
-def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantized):
+def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantized, kv):
     weights, draft = _models(quantized)
     gpu = weights.embed.device
-    binding = prefill.bind(weights, draft)
+    binding = prefill.bind(weights, draft, kv=kv)
     start = weights.config.sliding_window + 33
     capacity = start + prefill.CAPACITY + 7
-    target = ref.Cache.empty(weights.config, capacity, device=gpu)
+    target = ref.Cache.empty(weights.config, capacity, device=gpu, kv=kv)
     assistant = ref.Cache.empty(draft.config, capacity, device=gpu)
     views = _planes(target, assistant)
     for t in views:
@@ -143,19 +144,21 @@ def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantize
         assert torch.equal(got, before)
 
 
+@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @torch.no_grad()
-def test_slot_survives_move_and_shared_prefix_restore(seed_torch):
+def test_slot_survives_move_and_shared_prefix_restore(seed_torch, kv):
     weights, draft = _models(True)
     gpu = weights.embed.device
-    start, capacity = 4096 + 17, 8192
+    # Include complete pages of NVFP4 codes as well as a partial private page.
+    start, capacity = 16384 + 17, 32768
     ids = [i % 256 for i in range(start + 32)]
-    binding = prefill.bind(weights, draft)
-    target = ref.Cache.empty(weights.config, capacity, device=gpu)
+    binding = prefill.bind(weights, draft, kv=kv)
+    target = ref.Cache.empty(weights.config, capacity, device=gpu, kv=kv)
     assistant = ref.Cache.empty(draft.config, capacity, device=gpu)
     control = binding.capture(target, assistant)
     control.prefill(target, ids[:start], draft_cache=assistant)
     with dynamic_kv(gpu) as pool:
-        caches = ref.Cache.empty(weights.config, capacity, sequences=2, device=gpu)
+        caches = ref.Cache.empty(weights.config, capacity, sequences=2, device=gpu, kv=kv)
         drafts = ref.Cache.empty(draft.config, capacity, sequences=2, device=gpu)
         mark_append_only(caches.session_views(capacity))
         slots = [binding.capture(caches.slot(i), drafts.slot(i)) for i in (0, 1)]

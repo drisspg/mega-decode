@@ -539,12 +539,13 @@ def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
             )
     weights = glimmer_ref.Weights(config, table, table, tuple(layers), layers[0].input_norm)
     with on_gpu1():
-        binding = prefill.bind(weights, draft)
+        binding = prefill.bind(weights, draft, kv="nvfp4" if quantized else "bf16")
         calls = compiler(binding.kernels())
     assert binding.capturable
     assert set(gpus_apart) == {GPU0} and misplaced(binding) == {}
     assert {arch for _, arch in calls} == {"sm_100a"}
-    assert [name for name, _ in calls if name != "Dense"] == [
+    assert [name for name, _ in calls] == [
+        *(["Dense"] * 7),  # Five packed target shapes and two row-major draft shapes.
         "Centered",
         "Centered",
         "QK",
@@ -554,7 +555,7 @@ def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
         "Embedding",
         "Append",
         "Append",
-    ]
+    ] + (["Append"] if quantized else [])
 
 
 def glimmer_target_layer(packed: bool = True):

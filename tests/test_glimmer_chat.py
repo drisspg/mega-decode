@@ -365,7 +365,7 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
     monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(ref, "load_weights", load_weights)
     monkeypatch.setattr(ref.Cache, "empty", empty)
-    monkeypatch.setattr(prefill, "for_serving", lambda *_: SimpleNamespace(capture=capture))
+    monkeypatch.setattr(prefill, "for_serving", lambda *_, kv: SimpleNamespace(capture=capture))
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(
         dflash,

@@ -231,7 +231,7 @@ class GlimmerChatModel:
                 self.cache,
                 options.verify_tokens,
                 self.drafter.taps,
-                prefill_binding=prefill.for_serving(self.weights, self.drafter.weights),
+                prefill_binding=prefill.for_serving(self.weights, self.drafter.weights, kv=kv),
             )
             self.backend = driver.SpecBackend(
                 target,
@@ -242,7 +242,9 @@ class GlimmerChatModel:
             )
         else:
             self.backend = self.target = Target(
-                self.weights, self.cache, prefill_binding=prefill.for_serving(self.weights, None)
+                self.weights,
+                self.cache,
+                prefill_binding=prefill.for_serving(self.weights, None, kv=kv),
             )
 
         self.prefill_slot = self.target.prefill_binding.capture(

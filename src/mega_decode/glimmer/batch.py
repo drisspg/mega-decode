@@ -102,7 +102,9 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         if wider is not None:
             self.prefill_binding = wider.prefill_binding
         else:
-            self.prefill_binding = prefill.for_serving(weights, draft.weights if draft else None)
+            self.prefill_binding = prefill.for_serving(
+                weights, draft.weights if draft else None, kv=kv
+            )
         if self.prefill_binding.weights is not weights or self.prefill_binding.draft is not (
             draft.weights if draft else None
         ):

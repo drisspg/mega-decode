@@ -3,6 +3,9 @@
 A capacity-sized index_copy_ could write past the live rows into read-only
 or unbacked pages. Each warp instead copies one target K/V row or one
 assistant head, writing only the absolute interval [start, start + live).
+For NVFP4, lanes 0..15 own K and 16..31 own V. Each decodes one 16-value
+block from the read-only prefix or its freshly encoded registers into a
+shared BF16 attention workspace.
 """
 
 from types import SimpleNamespace
@@ -13,9 +16,12 @@ import torch
 from attn_gym.warpdrive import Local, SmemPlan, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compact_tensor
 from cuda.bindings import driver as cuda
-from cutlass import BFloat16, Float32, Int32, cute
+from cutlass import BFloat16, Float32, Int32, Uint8, cute
 
+from mega_decode.megakernel import kv_quant
 from mega_decode.megakernel.constants import STRICT_CHECKS
+from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.kv_cache import NVFP4Planes
 from mega_decode.megakernel.regmath import load_frag
 
 from . import ref
@@ -25,8 +31,29 @@ from .prefill_rows import WARPS, Angles, D, K, normalized_head, rotate_half
 DRAFT_HEADS = 8
 
 
+@cute.jit
+def _packed(src, planes, dst, row, start, ch):
+    codes, scales = planes
+    words, byte = [Int32(0), Int32(0)], Int32(0)
+    if row < start:
+        stored = kv_quant.code_words(codes[row, None], ch, 2)
+        words = [stored[0], stored[1]]
+        byte = kv_quant.scale_of(scales[row, None], ch)
+    else:
+        frag = load_frag(src[row - start, None], ch, 16)
+        words, byte = kv_quant.nvfp4_kv_block([Float32(frag[i]) for i in range(16)])
+        kv_quant.store_nvfp4_block(codes[row, None], scales[row, None], ch, words, byte)
+    decoded = kv_quant.nvfp4_kv_values(words, byte)
+    values = cute.make_rmem_tensor(8, Int32)
+    for j in cutlass.range_constexpr(8):
+        values[j] = decoded[j]
+    cute.local_tile(dst[row, None], (16,), (ch // 16,)).store(
+        cute.recast_tensor(values, BFloat16).load()
+    )
+
+
 class Append(WarpSpecialized):
-    def __init__(self, name: Literal["target", "draft"]):
+    def __init__(self, name: Literal["target", "draft", "packed"]):
         self.name = name
         self.smem_plan = SmemPlan()
 
@@ -40,7 +67,14 @@ class Append(WarpSpecialized):
         start, live = meta[0], meta[1]
         block, _, _ = cute.arch.block_idx()
         first = block * WARPS + me.warp
-        if cutlass.const_expr(self.name == "draft"):
+        if cutlass.const_expr(self.name == "packed"):
+            k, v, keys, values, out_k, out_v = args
+            for row in cutlass.range(first, start + live, CAPACITY, unroll=1):
+                if me.lane < 16:
+                    _packed(k, keys, out_k, row, start, me.lane * 16)
+                else:
+                    _packed(v, values, out_v, row, start, (me.lane - 16) * 16)
+        elif cutlass.const_expr(self.name == "draft"):
             k, v, keys, values, weight, eps, cos, sin = args
             for index in cutlass.range(first, live * DRAFT_HEADS, CAPACITY, unroll=1):
                 row = index // DRAFT_HEADS
@@ -82,13 +116,23 @@ def compile_append(op: Append, gpu_arch: str):
         args = src, src, dst, dst, tensor(BFloat16, (D,)), Float32(1), angles, angles
     else:
         src = tensor(BFloat16, (CAPACITY, K))
-        dst = tensor(BFloat16, (cute.sym_int(), K))
-        args = src, src, dst, dst
+        length = cute.sym_int()
+        dst = tensor(BFloat16, (length, K))
+        if op.name == "packed":
+            planes = (
+                tensor(Uint8, (length, K // 2)),
+                tensor(Uint8, (length, K // 16), assumed_align=8),
+            )
+            args = src, src, planes, planes, dst, dst
+        else:
+            args = src, src, dst, dst
     return compile_tvm_ffi(op, meta, args, gpu_arch=gpu_arch)
 
 
-def kernels(arch: str, *, draft: bool) -> list[tuple]:
+def kernels(arch: str, *, draft: bool, packed: bool) -> list[tuple]:
     names = ["target", "draft"] if draft else ["target"]
+    if packed:
+        names.append("packed")
     return [(compile_append, Append.get_or_build(name, **STRICT_CHECKS), arch) for name in names]
 
 
@@ -104,6 +148,17 @@ def _check(device: torch.device, *planes: torch.Tensor) -> None:
             raise ValueError("expected contiguous, 16-byte aligned BF16 Glimmer prefill planes")
 
 
+def _planes(store: NVFP4Planes) -> tuple[torch.Tensor, torch.Tensor]:
+    if not (
+        store.codes.is_contiguous()
+        and store.scales.is_contiguous()
+        and store.codes.data_ptr() % 16 == 0
+        and store.scales.data_ptr() % 8 == 0
+    ):
+        raise ValueError("expected aligned contiguous NVFP4 Glimmer prefill planes")
+    return store.codes.flatten(1), store.scales.view(torch.uint8).flatten(1)
+
+
 def kv(
     cache: ref.Cache,
     layer: int,
@@ -114,10 +169,17 @@ def kv(
     meta: torch.Tensor,
     arch: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    _, keys, values = cache.layer(layer)
+    fmt, keys, values = cache.layer(layer)
+    if fmt == NVFP4:
+        planes = _planes(keys), _planes(values)
+        keys, values = cache.workspace()
+        name = "packed"
+    else:
+        planes = ()
+        name = "target"
     _check(meta.device, k, v, keys, values)
-    args = tuple(t.flatten(1) for t in (k, v, keys, values))
-    compile_append(Append.get_or_build("target", **STRICT_CHECKS), arch)(meta, args)
+    args = k.flatten(1), v.flatten(1), *planes, keys.flatten(1), values.flatten(1)
+    compile_append(Append.get_or_build(name, **STRICT_CHECKS), arch)(meta, args)
     return keys, values
 
 
