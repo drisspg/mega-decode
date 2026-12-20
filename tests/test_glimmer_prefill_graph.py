@@ -3,7 +3,6 @@
 import weakref
 from dataclasses import replace
 from threading import get_ident
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,7 +10,6 @@ import torch
 from mega_decode.glimmer import (
     batch,
     chat,
-    dflash,
     prefill,
     prefill_gemm,
     prefill_kv,
@@ -22,51 +20,14 @@ from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import device
 from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only
 
+from .glimmer_prefill_support import exact, glimmer_models
 from .test_glimmer_chat import checkpoint  # noqa: F401
-from .test_glimmer_layer import _nvfp4_matrix
 
 pytestmark = pytest.mark.usefixtures("requires_blackwell")
 
 
-def _models(quantized: bool):
-    gpu = device.current_device()
-    config = ref.MuseGlimmerTextConfig(
-        num_hidden_layers=2,
-        layer_types=["sliding_attention", "full_attention"],
-        layer_rope_theta=[500000.0, 0.0],
-        rope_parameters={"rope_type": "default", "rope_theta": 500000.0},
-    )
-    h = config.hidden_size
-
-    def matrix(n, k, mlp=False):
-        if quantized:
-            return _nvfp4_matrix(n, k, device=gpu, input_scale=0.017 if mlp else None)
-        return torch.randn(n, k, dtype=torch.bfloat16, device=gpu).mul_(k**-0.5)
-
-    matrices = {
-        field: matrix(n, k, name.startswith("mlp."))
-        for name, (field, n, k) in ref._projections(config).items()
-    }
-    norm = torch.randn(h, dtype=torch.bfloat16, device=gpu)
-    layer = ref.Layer(norm, norm, norm, norm, **matrices)
-    table = matrix(256, h)
-    weights = ref.Weights(config, table, table, (layer, layer), norm)
-    # The assistant may request the same residual more than once.
-    c = dflash.DFlash2Config(num_hidden_layers=1, target_layer_ids=(0, 0))
-    draft = SimpleNamespace(
-        config=c,
-        fc=matrix(h, len(c.target_layer_ids) * h),
-        hidden_norm=norm,
-        inv_freq=ref.inverse_frequency(c, gpu),
-        layers=(
-            SimpleNamespace(k_proj=matrix(1024, h), v_proj=matrix(1024, h), k_norm=norm[:128]),
-        ),
-    )
-    return weights, draft
-
-
 def test_slot_releases_capture_workspace(seed_torch):
-    weights, draft = _models(False)
+    weights, draft = glimmer_models(False)
     gpu = weights.embed.device
     binding = prefill.for_serving(weights, draft)
     assert prefill.for_serving(weights, draft) is binding
@@ -87,7 +48,7 @@ def _planes(*caches):
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @torch.no_grad()
 def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantized, kv):
-    weights, draft = _models(quantized)
+    weights, draft = glimmer_models(quantized)
     gpu = weights.embed.device
     binding = prefill.bind(weights, draft, kv=kv)
     start = weights.config.sliding_window + 33
@@ -136,7 +97,7 @@ def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantize
             got = slot.prefill(target, suffix, start, draft_cache=assistant)
             assert not observed
             assert torch.equal(got.view(torch.int32), expected.view(torch.int32))
-            assert torch.equal(binding.features[:live].view(torch.int16), taps.view(torch.int16))
+            exact(binding.features[:live], taps)
             for plane, want in zip(views, saved, strict=True):
                 assert torch.equal(plane, want)
         before = got.clone()
@@ -147,7 +108,7 @@ def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantize
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @torch.no_grad()
 def test_slot_survives_move_and_shared_prefix_restore(seed_torch, kv):
-    weights, draft = _models(True)
+    weights, draft = glimmer_models(True)
     gpu = weights.embed.device
     # Include complete pages of NVFP4 codes as well as a partial private page.
     start, capacity = 16384 + 17, 32768
@@ -202,7 +163,7 @@ def test_slot_survives_move_and_shared_prefix_restore(seed_torch, kv):
 
 @torch.no_grad()
 def test_slot_rejects_stale_or_foreign_storage_and_extra_allocations(seed_torch):
-    weights, _ = _models(False)
+    weights, _ = glimmer_models(False)
     binding = prefill.bind(weights, None)
     gpu = weights.embed.device
     cache = ref.Cache.empty(weights.config, 17, device=gpu)
@@ -254,7 +215,7 @@ def test_load_thread_captures_solo_and_batch_once(
     record_compiles,
     triton_compiles,
 ):
-    weights, _ = _models(True)
+    weights, _ = glimmer_models(True)
     gpu = weights.embed.device
     monkeypatch.setattr(ref, "load_weights", lambda *args, **kwargs: weights)
     main = get_ident()

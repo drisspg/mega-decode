@@ -105,14 +105,13 @@ def test_admission_interval_does_not_reduce_prefill_capacity(tiny_model, monkeyp
     weights = ref.weights_from_state_dict(tiny_model.config.text_config, tiny_model.state_dict())
     binding = prefill.for_serving(weights, None)
     binding.encoder = Mock() if spark_nvfp4 else None
-    binding.capture = Mock()
     monkeypatch.setattr(prefill, "for_serving", lambda *args, **kwargs: binding)
     monkeypatch.setattr("mega_decode.glimmer.batch.Layers", Mock())
     monkeypatch.setattr(DecodeBatch, "kernels", lambda self: [])
     monkeypatch.setattr(DecodeBatch, "capture", lambda *args: None)
     batch = DecodeBatch(weights, 2, 32)
     assert batch.prefill_chunk == (512 if spark_nvfp4 else None)
-    assert [c.kwargs["chunk_size"] for c in binding.capture.call_args_list] == [chat.CHUNK] * 2
+    assert [slot.chunk_size for slot in batch.prefill_slots] == [chat.CHUNK] * 2
 
 
 def test_prompt_suffix_validated_before_any_chunk_and_all_taps_committed(tiny_model):  # noqa: F811

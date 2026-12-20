@@ -6,7 +6,7 @@ import torch
 from mega_decode.glimmer import dflash, prefill, prefill_kv, prefill_rows, ref
 from mega_decode.megakernel.device import capture_graph, current_device, hardware
 
-from .test_glimmer_prefill_rows import exact
+from .glimmer_prefill_support import exact, replay_live
 
 
 @pytest.mark.usefixtures("requires_sm100_or_sm121")
@@ -36,17 +36,14 @@ def test_append_updates_only_live_rows(seed_torch):
         for src in (k, v, dk, dv):
             src[:live].normal_()
             src[live:].fill_(torch.nan)
-        for plane in (target.k, target.v, draft.k, draft.v):
-            plane.view(torch.int16).fill_(0x5A5A)
         meta.copy_(torch.tensor([start, live], dtype=torch.int32))
         angles.prepare(positions.float() + start)
-        graph.replay()
+        planes = (target.k[0], target.v[0], draft.k[0], draft.v[0])
+        replay_live(graph, planes, live, start=start, sentinel=0x5A5A)
         rotary = dflash._rotary_angles(positions[:live] + start, angles.inv)
         rotated = ref.rotate(dflash._rms_norm(dk[:live], w, 1e-5), *rotary)
-        for plane, expected in ((target.k, k), (target.v, v), (draft.k, rotated), (draft.v, dv)):
-            exact(plane[0, start : start + live], expected[:live])
-            assert (plane[0, :start].view(torch.int16) == 0x5A5A).all()
-            assert (plane[0, start + live :].view(torch.int16) == 0x5A5A).all()
+        for plane, expected in zip(planes, (k, v, rotated, dv), strict=True):
+            exact(plane[start : start + live], expected[:live])
 
     misaligned = torch.empty(k.numel() + 1, **options)[1:].view_as(k)
     with pytest.raises(ValueError, match="16-byte aligned"):

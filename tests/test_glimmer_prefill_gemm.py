@@ -19,6 +19,7 @@ from mega_decode.glimmer import (
 from mega_decode.megakernel import kv_cache
 from mega_decode.megakernel.device import Hardware, capture_graph, current_device, hardware
 
+from .glimmer_prefill_support import exact, replay_live
 from .test_glimmer_layer import _graph_names, _nvfp4_matrix
 from .test_glimmer_modelopt import assert_projection_accuracy
 
@@ -84,7 +85,7 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act, native):
         precise = (operand.double() @ weight.block_values().double().T) * scale
         assert_projection_accuracy(full[:17], precise)
         # The large tile uses the same ascending K order, unlike the short tile.
-        assert torch.equal(full.view(torch.int16), weight.linear(x).view(torch.int16))
+        exact(full, weight.linear(x))
     check_live_prefix(projections, weight, x, full, record_compiles)
 
 
@@ -133,13 +134,12 @@ def test_bf16_live_prefix(seed_torch, record_compiles, n, k, storage):
     assert_projection_accuracy(full[:17], x[:17].double() @ plain.double().T)
     if storage == "packed":
         unpacked = prefill_projections.Projections([plain], live).linear(x, plain)
-        assert torch.equal(full.view(torch.int16), unpacked.view(torch.int16))
+        exact(full, unpacked)
     check_live_prefix(projections, weight, x, full, record_compiles)
 
 
 def check_live_prefix(projections, weight, x, full, record_compiles):
     device, capacity, live = x.device, len(x), projections.live
-    reference = full.view(torch.int16)
     calls = set(projections.kernels())
     observed = record_compiles(prefill_gemm)
 
@@ -150,15 +150,12 @@ def check_live_prefix(projections, weight, x, full, record_compiles):
     for count in (1, 15, 16, 17, 1024):
         live.fill_(count)
         short = projections.linear(x[:count], weight)
-        assert torch.equal(short.view(torch.int16), reference[:count])
+        exact(short, full[:count])
     assert calls == observed
     for count in (capacity, 0, 1, 15, 16, 17, 64, 255, 256, 257, 1024, 1025, 1217, 2047):
         live.fill_(count)
-        out.fill_(torch.nan)
-        for _ in range(10):
-            graph.replay()
-        assert torch.equal(out[:count].view(torch.int16), reference[:count])
-        assert out[count:].isnan().all()
+        replay_live(graph, (out,), count, repeats=10)
+        exact(out[:count], full[:count])
 
     # Move the same row between strips. Neither a live neighbour nor an unfilled
     # row may affect its result, including after the TMA descriptors were reused.
@@ -169,7 +166,7 @@ def check_live_prefix(projections, weight, x, full, record_compiles):
         live.fill_(count)
         x[count - 1].copy_(row)
         graph.replay()
-        assert torch.equal(out[count - 1].view(torch.int16), reference[0])
+        exact(out[count - 1], full[0])
         x[count - 1].fill_(-torch.inf)
 
 
@@ -187,7 +184,7 @@ def test_short_resumes_use_full_chunk_rounding(seed_torch):
     precise = (x[:17].double() @ weight.block_values().double().T) * weight.weight_scale_2.double()
     for rows in (1, 15, 16, 17):
         short = project(rows)
-        assert torch.equal(short.view(torch.int16), full[:rows].view(torch.int16))
+        exact(short, full[:rows])
         assert_projection_accuracy(short, precise[:rows])
 
 
@@ -235,7 +232,7 @@ def test_gate_and_up_share_one_encoding_only_for_equal_scales(seed_torch, record
     assert sum("glimmer_prefill_w4a4_encode" in name for name in _graph_names(graph)) == 2
     gate, up = (bound.linear(x, w) for w in (layer.gate_proj, layer.up_proj))
     expected = bound.linear(binding.rows.swiglu(gate, up), layer.down_proj)
-    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+    exact(out, expected)
 
     other = replace(layer.up_proj, input_scale=layer.up_proj.input_scale * 2)
     custom = replace(layer, up_proj=other)
@@ -246,7 +243,7 @@ def test_gate_and_up_share_one_encoding_only_for_equal_scales(seed_torch, record
     for group in (separate, bound):
         actual = group.mlp(x, custom, swiglu=binding.rows.swiglu)
         expected = ref.mlp(x, custom, linear=group.linear, swiglu=binding.rows.swiglu)
-        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        exact(actual, expected)
 
 
 def test_signed_weight_scale_needs_bf16_products(seed_torch):
@@ -280,7 +277,7 @@ def test_quantize_only_live_blocks(seed_torch, input_scale):
     out = torch.full_like(x, torch.nan)
     op = prefill_gemm.Activations.get_or_build()
     prefill_gemm.compile_activations(op, hardware(device).gpu_arch)(x, scale.view(1), live, out)
-    assert torch.equal(out[:16].view(torch.int16), expected[:16].view(torch.int16))
+    exact(out[:16], expected[:16])
     assert out[16].isnan().all()
 
     # The stock quantizer exposes block values only. Derive the two byte
@@ -302,4 +299,4 @@ def test_quantize_only_live_blocks(seed_torch, input_scale):
     assert (raw[16] == 0xFF).all() and (blocks[16] == 0xFF).all()
     planes = kv_cache.NVFP4Planes(raw[:16], blocks[:16].view(torch.float8_e4m3fn))
     qdq = kv_cache.dequantize_nvfp4_kv(planes)
-    assert torch.equal(qdq.view(torch.int16), expected[:16].view(torch.int16))
+    exact(qdq, expected[:16])

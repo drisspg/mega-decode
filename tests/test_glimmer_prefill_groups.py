@@ -15,14 +15,14 @@ from mega_decode.glimmer.dims import MLP, H
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import current_device, hardware
 
+from .glimmer_prefill_support import exact, glimmer_models, replay_live
 from .test_glimmer_layer import _graph_names
-from .test_glimmer_prefill_graph import _models
 from .test_megakernel_code_prefetch import _embedded_cubin
 
 
 @pytest.fixture(params=["plain", "packed", "nvfp4"])
 def target(request, seed_torch):
-    weights, _ = _models(request.param == "nvfp4")
+    weights, _ = glimmer_models(request.param == "nvfp4")
     layer = weights.layers[0]
     fields = ref._projections(weights.config).values()
     if request.param == "packed":
@@ -46,13 +46,9 @@ def check_replay(binding, x, run, expected, planes=1):
     capacity = len(x)
     for live in (capacity, 0, 1, 15, 16, 17, 64, 169, 255, 256, 257, 512, 1024, 2047):
         binding.begin(capacity - live, live)
-        for out in outputs:
-            out.fill_(torch.nan)
-        for _ in range(3):
-            graph.replay()
+        replay_live(graph, outputs, live, repeats=3)
         for out, want in zip(outputs, expected, strict=True):
-            assert torch.equal(out[:live].view(torch.int16), want[:live].view(torch.int16))
-            assert out[live:].isnan().all()
+            exact(out[:live], want[:live])
 
     row = x[0].clone()
     x.fill_(torch.nan)
@@ -61,7 +57,7 @@ def check_replay(binding, x, run, expected, planes=1):
         binding.begin(3072, live)
         graph.replay()
         for out, want in zip(outputs, expected, strict=True):
-            assert torch.equal(out[live - 1].view(torch.int16), want[0].view(torch.int16))
+            exact(out[live - 1], want[0])
         x[live - 1].fill_(torch.nan)
 
     # Each CTA in strip zero writes a clipped descriptor per input plane,
@@ -93,7 +89,7 @@ def test_attention_fanout(target):
 
 
 def test_unbindable_attention_weight_only_splits_its_layer(seed_torch):
-    weights, _ = _models(False)
+    weights, _ = glimmer_models(False)
     first, other = weights.layers
     other = replace(other, v=other.v.T.contiguous().T)
     binding = prefill.bind(replace(weights, layers=(first, other)), None)
@@ -104,7 +100,7 @@ def test_unbindable_attention_weight_only_splits_its_layer(seed_torch):
         actual = ops.attention_inputs(x, layer)
         expected = ref.attention_inputs(x, layer, linear=ops.linear)
         for got, want in zip(actual, expected, strict=True):
-            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+            exact(got, want)
 
 
 def test_unsupported_groups_are_rejected_before_compile():
@@ -141,7 +137,7 @@ def test_silu_on_every_bf16_input(requires_blackwell):
     padded = x.new_zeros((4, MLP))
     padded.flatten()[:65536].copy_(x)
     gate = rows.swiglu(padded, torch.ones_like(padded)).flatten()[:65536]
-    assert torch.equal(actual.view(torch.int16), gate.view(torch.int16))
+    exact(actual, gate)
     assert torch.equal(actual.isnan(), x.isnan() | x.isneginf())
     assert torch.equal(actual.isposinf(), x.isposinf())
     assert torch.equal(actual[x == 0].signbit(), x[x == 0].signbit())
@@ -185,7 +181,7 @@ def test_paired_drain_matches_separate_products_and_row_gate(target):
 
 @pytest.mark.parametrize("signed", [False, True], ids=["unequal-input-scales", "signed-scale"])
 def test_incompatible_scale_splits_only_its_pair(seed_torch, signed):
-    weights, _ = _models(True)
+    weights, _ = glimmer_models(True)
     first, second = weights.layers
     up = second.up_proj
     if signed:
@@ -201,7 +197,7 @@ def test_incompatible_scale_splits_only_its_pair(seed_torch, signed):
     for layer in (first, second):
         expected = ref.mlp(x, layer, linear=ops.linear, swiglu=binding.rows.swiglu)
         actual = binding.bound.mlp(x, layer)
-        assert torch.equal(actual[:17].view(torch.int16), expected[:17].view(torch.int16))
+        exact(actual[:17], expected[:17])
 
 
 @pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])

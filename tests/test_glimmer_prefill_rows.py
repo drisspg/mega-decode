@@ -13,6 +13,7 @@ from mega_decode.glimmer.prefill_rows import Embedding, Rows, compile_rows, kern
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, capture_graph, hardware
 
+from .glimmer_prefill_support import exact, replay_live
 from .test_glimmer_layer import _nvfp4_matrix
 
 on_gpu = pytest.mark.usefixtures("requires_sm100_or_sm121")
@@ -44,11 +45,6 @@ def test_prefill_hashes_are_split_invariant(weights: str, kv: str) -> None:
     cases = json.loads(fixture.read_text())["hashes"][f"{weights}/{kv}"]
     assert cases["1+2048"] == cases["2048+1"]
     assert cases["1024+1024"] == cases["2048"]
-
-
-def exact(a: torch.Tensor, b: torch.Tensor) -> None:
-    assert a.shape == b.shape and a.dtype == b.dtype == torch.bfloat16
-    assert torch.equal(a.view(torch.int16), b.view(torch.int16))
 
 
 def random(n: int, w: int) -> torch.Tensor:
@@ -109,10 +105,8 @@ def test_replay_changes_only_the_live_prefix(checked: bool) -> None:
                 t[1].fill_(torch.finfo(t.dtype).tiny / 2)
                 t[2].fill_(2.0**55)
                 t[3].fill_(-(2.0**100))
-        for t in outputs:
-            t.view(torch.int16).fill_(0x5A5A)
         meta.copy_(torch.tensor([start, n], dtype=torch.int32))
-        graph.replay()
+        replay_live(graph, outputs, n, sentinel=0x5A5A)
         # Use the same inputs at a different live count for the uncentered
         # norms; ATen can choose a different reduction tree below 16 rows.
         m = max(n, 16)
@@ -133,7 +127,6 @@ def test_replay_changes_only_the_live_prefix(checked: bool) -> None:
         )
         for got, want in zip(outputs, expected, strict=True):
             exact(got[:n], want[:n])
-            assert (got[n:].view(torch.int16) == 0x5A5A).all(), n
     assert compile_rows.cache_info().misses == after_capture.misses
 
 
@@ -196,7 +189,7 @@ def test_embedding_reads_only_live_ids(quantized, seed_torch):
     out = expected.new_full((chat.CHUNK, H), torch.nan)
     op = Embedding.get_or_build(quantized, **STRICT_CHECKS)
     prefill._embed(ids, table, rows=rows, op=op, out=out)
-    assert torch.equal(out[:3].view(torch.int16), expected.view(torch.int16))
+    exact(out[:3], expected)
     assert out[3:].isnan().all()
 
 

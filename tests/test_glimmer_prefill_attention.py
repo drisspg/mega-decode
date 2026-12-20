@@ -16,6 +16,7 @@ from mega_decode.megakernel.chat import ChatOptions
 from mega_decode.megakernel.device import capture_graph, current_device
 from mega_decode.megakernel.dynamic import dynamic_kv
 
+from .glimmer_prefill_support import exact, replay_live
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_layer import _graph_names
 from .test_glimmer_ref import assert_bf16_accuracy
@@ -97,9 +98,7 @@ def test_fa4_bound_outputs_follow_device_lengths(requires_blackwell, monkeypatch
         for plane in (k, v):
             plane[: start + live].normal_()
             plane[start + live :].fill_(torch.nan)
-        for out in outputs.values():
-            out.fill_(torch.nan)
-        graph.replay()
+        replay_live(graph, outputs.values(), live)
         for left, out in outputs.items():
             expected, _ = flash_attn_varlen_func(
                 q[:live],
@@ -113,8 +112,7 @@ def test_fa4_bound_outputs_follow_device_lengths(requires_blackwell, monkeypatch
                 num_splits=1,
                 disable_scheduler_metadata=True,
             )
-            assert torch.equal(out[:live].view(torch.int16), expected.view(torch.int16))
-            assert out[live:].isnan().all()
+            exact(out[:live], expected)
 
 
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
@@ -253,11 +251,9 @@ def test_prefill_attention_replays_live_lengths_without_changing_sdpa(
         for split in splits:
             prefix = chunk(0, split, left)
             suffix = chunk(split, rows, left)
-            assert torch.equal(
-                torch.cat((prefix, suffix)).view(torch.int16), full.view(torch.int16)
-            )
+            exact(torch.cat((prefix, suffix)), full)
             binding.begin(end - rows, split)
             graph.replay()
-            assert torch.equal(out[:split].view(torch.int16), prefix.view(torch.int16))
+            exact(out[:split], prefix)
         assert set(_flash_attn_fwd.compile_cache.cache) == warmed
     assert current_flash_attention_impl() == previous
