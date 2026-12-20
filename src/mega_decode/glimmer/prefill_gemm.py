@@ -7,6 +7,10 @@ Warp 4 streams weight panels. Warp 5 loads activations, clipping TMA at
 the device row count. Warps 0-3 each drain 32 features of the FP32
 accumulator, applying any tensor scales before the only BF16 rounding.
 
+For SwiGLU, visit gate then up in the same CTA. Four drain warpgroups
+hold 64 token columns each in registers. The producer roles below shift
+by 12 warps; the input is prepared once but its panels are loaded twice.
+
 Dense: warp 4 reads K64 panels of packed or row-major BF16 into shared memory.
 Gemm: warp 4 reads K256 panels of NVFP4 codes and scales. Four warpgroups
 each expand a K64 quarter into BF16 tensor memory. In both cases warp 6
@@ -177,11 +181,31 @@ def _destination(tensors, index, align: cutlass.Constexpr):
     )
 
 
+@cute.jit
+def silu_bf16(x):
+    """Round SiLU to BF16 before the BF16 multiply, as in prefill_rows.Gate.
+
+    Equality with Gate depends on the device's ex2.approx and rcp.approx.
+    All BF16 inputs matched on GB300. Peak error vs FP64 was 0.789 ULP
+    outside the FP32 exp overflow tail. At 16 inputs from -96.5 to -89
+    both return -0, more than one ULP off but below 2e-37 absolute error.
+    """
+    x = Float32(x)
+    # Keep the reciprocal normal even for exp(88.5). Undo the scale
+    # before multiplying by x to avoid overflowing large positive inputs.
+    e = cute.math.exp(-x, fastmath=True)
+    return BFloat16(x * (0.25 * cute.arch.rcp_approx(0.25 + 0.25 * e)))
+
+
 class Store:
     """Drain FP32 in groups of eight tokens, scale and round each product once."""
 
     arity = 1
-    finish = RoleConfig(range(4), 72)
+    warps = 4
+    fragments = 1
+    suffix = ""
+    fixed_rows = None
+    finish = RoleConfig(range(warps), 72)
 
     @cute.jit
     def drain(self, part, src, shape: cutlass.Constexpr, col, scale):
@@ -193,7 +217,12 @@ class Store:
         return raw
 
     @cute.jit
-    def write(self, p, raw, col, tid):
+    def finish_fragment(self, p, raw, col, tid, held, product: cutlass.Constexpr):
+        if cutlass.const_expr(product + 1 < self.arity):
+            held.store(raw.load().reshape((8,)))
+            return
+        if cutlass.const_expr(self.arity > 1):
+            self.combine(raw, held)
         for i in cutlass.range_constexpr(8):
             if col + i < p.rows:
                 p.out[p.start + col + i, p.tile * M + tid] = raw[i]
@@ -203,14 +232,51 @@ class Store:
         layout = cute.make_layout((M, 8), stride=(1 << 16, 1))
         src = cute.make_tensor(tmem.ptr("Acc"), layout)
         load = tcgen05.Ld32x32bOp(tcgen05.Repetition.x8)
-        part = tcgen05.make_tmem_copy(cute.make_copy_atom(load, Float32), src).get_slice(me.tid)
+        tid = me.tid % M if cutlass.const_expr(self.warps > 4) else me.tid
+        part = tcgen05.make_tmem_copy(cute.make_copy_atom(load, Float32), src).get_slice(tid)
         shape = part.partition_D(cute.make_identity_tensor(src.shape)).shape
-        scale = p.scales[0][0] if cutlass.const_expr(p.scales is not None) else Float32(1.0)
-        with acc.consume() as stage:
-            for col in cutlass.range(0, p.rows, 8, unroll=4):
-                raw = self.drain(part, src, shape, stage.index * rows + col, scale)
-                self.write(p, raw, col, me.tid)
+        # Stream one fragment at a time, or cover the whole strip in one
+        # sweep if fragments have to survive the accumulator release.
+        width = 8 * self.fragments * (self.warps // 4)
+        end = rows if cutlass.const_expr(width == rows) else p.rows
+        first = (me.warp // 4) * (8 * self.fragments) if cutlass.const_expr(self.warps > 4) else 0
+        held = cute.make_rmem_tensor((8, self.fragments), BFloat16)
+        held.fill(0.0)
+        for product in cutlass.range_constexpr(self.arity):
+            scale = (
+                p.scales[product][0] if cutlass.const_expr(p.scales is not None) else Float32(1.0)
+            )
+            with acc.consume() as stage:
+                for base in cutlass.range(0, end, width, unroll=4):
+                    for j in cutlass.range_constexpr(self.fragments):
+                        col = base + first + j * 8
+                        if cutlass.const_expr(self.fragments == 1) or col < p.rows:
+                            raw = self.drain(part, src, shape, stage.index * rows + col, scale)
+                            self.finish_fragment(p, raw, col, tid, held[None, j], product)
+            if cutlass.const_expr(product + 1 < self.arity):
+                self.transform(held)
         return acc
+
+
+class SwiGLU(Store):
+    """Keep the gate in registers and activate it after releasing its TMEM stage."""
+
+    arity = 2
+    warps = 16
+    fragments = 8
+    suffix = "_swiglu"
+    fixed_rows = 8 * fragments * (warps // 4)
+    finish = RoleConfig(range(warps), 88)
+
+    @cute.jit
+    def transform(self, held):
+        for j in cutlass.range_constexpr(self.fragments):
+            for i in cutlass.range_constexpr(8):
+                held[i, j] = silu_bf16(held[i, j])
+
+    @cute.jit
+    def combine(self, raw, gate):
+        raw.store(raw.load() * gate.load().reshape(raw.shape))
 
 
 class Pipeline(WarpSpecialized):
@@ -222,8 +288,9 @@ class Pipeline(WarpSpecialized):
 
     A source defines its description and source key, fake_weights(n),
     weight_tma for the operand tuple, weight_views, weight_storage,
-    load_panel and any extra producer roles. Set supports_fanout=False for
-    native FP4.
+    load_panel and any extra producer roles. Use epilogues and
+    supports_fanout to exclude unsupported combinations at bind time
+    (W4A16 pairs and native FP4 fan-out).
     Multi-plane inputs also need fake_inputs and input_tma. BF16 products
     supply operand and a_address to token_mma; native products override
     mma for the scale dependency. All hand one FP32 ring to the epilogue.
@@ -238,19 +305,31 @@ class Pipeline(WarpSpecialized):
     x_planes = 1
     has_scale = False
     supports_fanout = True
+    epilogues = (Store, SwiGLU)
 
-    def __init__(self, widths: tuple[int, ...], k: int):
+    def __init__(self, widths: tuple[int, ...], k: int, epilogue: type[Store] = Store):
         if not widths or not all(valid_tiles(n, k) for n in widths):
             raise ValueError("expected whole Glimmer projection tiles")
-        if len(widths) > 1 and not self.supports_fanout:
-            raise ValueError("this Glimmer weight source does not support fan-out")
+        if epilogue not in self.epilogues:
+            raise ValueError(f"{self.source} does not support {epilogue.__name__}")
+        if len(widths) > 1 and (not self.supports_fanout or epilogue.arity != 1):
+            raise ValueError("this Glimmer projection does not support fan-out")
         self.widths, self.k = widths, k
         self.n = n = sum(widths)
-        self.epilogue = Store()
-        self.roles = {"finish": self.epilogue.finish}
+        self.epilogue = epilogue()
+        self.roles = {"finish": epilogue.finish}
+        if epilogue.warps > Store.warps:
+            # For the wide paired drain, group strips of the same feature
+            # tile together so neighboring CTAs reuse both weight panels.
+            self.strip_first = True
+            self.roles.update(self.producer_roles(epilogue.warps))
         # K and V have only two (target) or eight (assistant) feature tiles.
         # Shorter strips spread them across more SMs without extra waves.
-        self.rows = self.fixed_rows or (64 if n == 256 else 128 if n == 1024 else 256)
+        self.rows = (
+            self.fixed_rows
+            or epilogue.fixed_rows
+            or (64 if n == 256 else 128 if n == 1024 else 256)
+        )
         self.tile = (M, self.rows, self.panel_k)
         self.slots = tma_slot_rows(self.x_planes, self.rows, n // M)
         self.smem_plan = SmemPlan()
@@ -264,8 +343,18 @@ class Pipeline(WarpSpecialized):
         self.acc = Ring(stages, Umma, Warps, release_fence="tmem_load")
         self.tmem_plan.region("Acc", self.rows, stages)
 
+    def producer_roles(self, start: int) -> dict[str, RoleConfig]:
+        """Move the default producer warpgroup behind a wider drain."""
+        return {
+            "load_weights": RoleConfig(start, 56),
+            "load_x": RoleConfig(start + 1, 56),
+            "mma": RoleConfig(start + 2, 56),
+        }
+
     def get_name(self) -> str:
-        suffix = "_fanout_" + "_".join(map(str, self.widths)) if len(self.widths) > 1 else ""
+        suffix = self.epilogue.suffix
+        if len(self.widths) > 1:
+            suffix = "_fanout_" + "_".join(map(str, self.widths))
         return f"glimmer_prefill_{self.source}_{self.n}_{self.k}{suffix}"
 
     @role(warps=5, regs=56)
@@ -420,6 +509,8 @@ class Gemm(Nvfp4):
 
     description = "NVFP4 (BF16 products)"
     source = "nvfp4"
+    # Decode starts at warps 8-11, inside the 16 warps of a paired drain.
+    epilogues = (Store,)
     operand = Bf16Operand.TMEM
 
     def weight_storage(self) -> None:
@@ -529,6 +620,13 @@ class NativeGemm(Nvfp4):
     x_dtype = Float4E2M1FN
     x_planes = 2
     fixed_rows = 256
+
+    def producer_roles(self, start: int) -> dict[str, RoleConfig]:
+        return {
+            **super().producer_roles(start),
+            "load_scales": RoleConfig(start + 3, 56),
+            "transpose_scales": RoleConfig(range(start + 4, start + 8), 72),
+        }
 
     def weight_storage(self) -> None:
         a = self.smem_plan.buffer("A", Float4E2M1FN, align=1024)
@@ -665,11 +763,13 @@ class Dense(Pipeline):
     def x_stages(self) -> int:
         return self.stages[self.rows][1]
 
-    def __init__(self, widths: tuple[int, ...], k: int, packed: bool):
+    def __init__(
+        self, widths: tuple[int, ...], k: int, packed: bool, epilogue: type[Store] = Store
+    ):
         self.packed = packed
         self.source = "bf16_packed" if packed else "bf16_plain"
         self.operand = Bf16Operand.SMEM_MN if packed else Bf16Operand.SMEM_K
-        super().__init__(widths, k)
+        super().__init__(widths, k, epilogue)
 
     def weight_storage(self) -> None:
         aw, _ = self.stages[self.rows]
@@ -987,19 +1087,23 @@ class Projections:
         )
         self.args = {w: plan(w, shape, self.native_scales) for w, shape in eligible.items()}
         self.groups: dict[tuple[modelopt.Projection, ...], Group] = {}
-        self.fanouts = 0
+        self.fanouts = self.pairs = 0
         for layer in layers:
             inputs = layer.q, layer.k, layer.v, layer.gate
-            if self._bind_group(inputs):
+            if self._bind_group(inputs, Store):
                 singles.subtract(inputs)
                 self.fanouts += 1
+            pair = layer.gate_proj, layer.up_proj
+            if self._bind_group(pair, SwiGLU):
+                singles.subtract(pair)
+                self.pairs += 1
         # A tied weight can still be needed separately elsewhere in the schedule.
         self.launches = [m.op for w, m in self.args.items() if singles[w]]
         self.launches.extend(g.op for g in self.groups.values())
         slots = max((op.slots for op in self.launches), default=0)
         self.slots = new_tma_slots(slots, live.device)
 
-    def _bind_group(self, weights: tuple[modelopt.Projection, ...]) -> bool:
+    def _bind_group(self, weights: tuple[modelopt.Projection, ...], epilogue: type[Store]) -> bool:
         """Only like sources with the same input preparation can share a launch."""
         if any(w not in self.args for w in weights):
             return False
@@ -1007,14 +1111,28 @@ class Projections:
         first = matrices[0].op
         if any(m.op.source != first.source or m.op.k != first.k for m in matrices):
             return False
-        if not first.supports_fanout or any(m.encoder is not None for m in matrices):
+        if epilogue not in first.epilogues or (epilogue is Store and not first.supports_fanout):
             return False
-        widths = tuple(m.op.n for m in matrices)
+        if epilogue.arity > 1 and any(m.op.n != first.n for m in matrices):
+            return False
+        if any(m.encoder is not None for m in matrices):
+            scale = self.native_scales.get(weights[0])
+            if scale is None or any(self.native_scales.get(w) != scale for w in weights):
+                return False
+        # A combined output borrows the first product's plane (gate for SwiGLU).
+        outputs = weights[:: epilogue.arity]
+        widths = tuple(self.args[w].op.n for w in outputs)
         if isinstance(first, Dense):
-            op = Dense.get_or_build(widths, first.k, first.packed, **STRICT_CHECKS)
+            op = Dense.get_or_build(widths, first.k, first.packed, epilogue, **STRICT_CHECKS)
         else:
-            op = Gemm.get_or_build(widths, first.k, **STRICT_CHECKS)
-        self.groups[weights] = Group(op, tuple(m.operands[0] for m in matrices), weights)
+            op = type(first).get_or_build(widths, first.k, epilogue, **STRICT_CHECKS)
+        self.groups[weights] = Group(
+            op,
+            tuple(m.operands[0] for m in matrices),
+            outputs,
+            matrices[0].act,
+            matrices[0].encoder,
+        )
         return True
 
     def kernels(self) -> list[tuple]:
@@ -1092,8 +1210,8 @@ class Projections:
         compile_activations(matrix.encoder, self.arch)(x, matrix.act, self.live, quantized)
         return Prepared(quantized)
 
-    def _project(
-        self, x: Prepared, group: Group, buffers: Buffers | None
+    def project(
+        self, x: Prepared, group: Group, buffers: Buffers | None = None
     ) -> tuple[torch.Tensor, ...]:
         data = x.data[0] if isinstance(x.data, tuple) else x.data
         if buffers is None:
@@ -1111,14 +1229,14 @@ class Projections:
         matrix = self.args.get(weight)
         if matrix is None:
             return ref.linear(x, weight)
-        return self._project(self.encode(x, matrix, buffers), matrix, buffers)[0]
+        return self.project(self.encode(x, matrix, buffers), matrix, buffers)[0]
 
     def attention_inputs(
         self, x: torch.Tensor, layer: ref.Layer, *, buffers: Buffers | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         weights = layer.q, layer.k, layer.v, layer.gate
         if group := self.groups.get(weights):
-            return self._project(self.encode(x, group, buffers), group, buffers)
+            return self.project(self.encode(x, group, buffers), group, buffers)
         return tuple(self.linear(x, w, buffers=buffers) for w in weights)
 
     def mlp(
@@ -1129,18 +1247,10 @@ class Projections:
         swiglu: ref.Activation,
         buffers: Buffers | None = None,
     ) -> torch.Tensor:
-        gate, up = self.gate_up(x, layer, buffers=buffers)
-        return self.linear(swiglu(gate, up), layer.down_proj, buffers=buffers)
-
-    def gate_up(
-        self, x: torch.Tensor, layer: ref.Layer, *, buffers: Buffers | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        gate, up = layer.gate_proj, layer.up_proj
-        scale = self.native_scales.get(gate)
-        if scale is None or scale != self.native_scales.get(up):
-            return self.linear(x, gate, buffers=buffers), self.linear(x, up, buffers=buffers)
-        encoded = self.encode(x, self.args[gate], buffers)
-        return (
-            self._project(encoded, self.args[gate], buffers)[0],
-            self._project(encoded, self.args[up], buffers)[0],
-        )
+        weights = layer.gate_proj, layer.up_proj
+        if group := self.groups.get(weights):
+            (hidden,) = self.project(self.encode(x, group, buffers), group, buffers)
+        else:
+            gate, up = (self.linear(x, w, buffers=buffers) for w in weights)
+            hidden = swiglu(gate, up)
+        return self.linear(hidden, layer.down_proj, buffers=buffers)

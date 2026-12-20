@@ -250,6 +250,8 @@ class Binding:
         empty = weights.norm.new_empty
         self.x, self.y, self.proj = (empty(CAPACITY, H) for _ in range(3))
         self.features = empty(CAPACITY, len(self.taps), H)
+        # The paired drain writes its hidden result to gate. The separate
+        # products use both planes, then overwrite up with the same result.
         gate, up = (empty(CAPACITY, MLP) for _ in range(2))
         sizes = [CAPACITY * width for width in (Q, K, K, Q, Q, K, Q)]
         tiles = gate.flatten()[: sum(sizes)].split(sizes)
@@ -578,6 +580,7 @@ def bind(
         report = [f"Warpdrive {', '.join(paths)}"] if paths else []
         if p := binding.projections:
             report.append(f"attention fan-out {p.fanouts}/{len(weights.layers)} layers")
+            report.append(f"paired SwiGLU {p.pairs}/{len(weights.layers)} layers")
         if count := sum(w not in bound for w in matrices):
             report.append(f"{count} matrices use the reference projection")
         _report_projections("; ".join(report))

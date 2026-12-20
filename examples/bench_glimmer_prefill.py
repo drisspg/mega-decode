@@ -139,15 +139,14 @@ def phases(weights: ref.Weights) -> Iterator[None]:
 
             stack.enter_context(patch.object(module, name, wrapped))
 
-        mark(
-            prefill_gemm.Projections,
-            "_project",
-            lambda _, x, group, buffers: (
-                "self_attn.inputs"
-                if len(group.op.widths) > 1
-                else projections.get(group.operands[0][0].data_ptr(), "dflash_context")
-            ),
-        )
+        def group_phase(_, x, group: prefill_gemm.Group, buffers) -> str:
+            if len(group.op.widths) > 1:
+                return "self_attn.inputs"
+            if isinstance(group.op.epilogue, prefill_gemm.SwiGLU):
+                return "mlp.gate_up_swiglu"
+            return projections.get(address(group.outputs[0]), "dflash_context")
+
+        mark(prefill_gemm.Projections, "project", group_phase)
         mark(prefill, "spark_gate_up", "mlp.gate_up")
         mark(prefill, "spark_swiglu_down", "mlp.swiglu_down")
         mark(ref, "_forward", "rows_and_taps")

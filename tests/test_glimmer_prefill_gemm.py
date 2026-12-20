@@ -236,9 +236,9 @@ def test_gate_and_up_share_one_encoding_only_for_equal_scales(seed_torch, record
     # Both a different bound scale and an unbound up projection need their
     # own input rounding, not an accidental reuse of gate's packed codes.
     for group in (separate, bound):
-        gate, up = group.gate_up(x, custom)
-        assert torch.equal(gate, group.linear(x, layer.gate_proj))
-        assert torch.equal(up, group.linear(x, other))
+        actual = group.mlp(x, custom, swiglu=binding.rows.swiglu)
+        expected = ref.mlp(x, custom, linear=group.linear, swiglu=binding.rows.swiglu)
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 def test_signed_weight_scale_needs_bf16_products(seed_torch):
