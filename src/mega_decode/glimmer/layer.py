@@ -211,7 +211,7 @@ class LayerKernel(WarpSpecialized):
                         self.buffer("DB"),
                         self.sync,
                         me,
-                        prefetch_scales=self.w.n == 2 and self.groups == 2 and not self.draft,
+                        prefetch_scales=self.w.n == 2 and self.groups == 2,
                     )
         return w
 

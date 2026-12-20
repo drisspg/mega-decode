@@ -227,25 +227,39 @@ def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     assert runtime.inkling_slots(cache, budget, 4 * block + 1) is None
 
 
-def test_auto_packed_glimmer_oom_keeps_solo_without_retrying_draftless(
-    monkeypatch, fake_gpu, cache, capsys
-):
+@pytest.mark.parametrize("packed", [False, True])
+def test_auto_glimmer_draft_oom(monkeypatch, fake_gpu, cache, capsys, packed):
     fake_gpu((10, 3))
     backend = SimpleNamespace(drafter=SimpleNamespace(cache=cache))
     model = SimpleNamespace(
         stops=set(),
         tokenizer=None,
         cache=cache,
-        weights=SimpleNamespace(packed=True),
+        weights=SimpleNamespace(packed=packed),
         backend=backend,
     )
     chat = SimpleNamespace(model=model)
-    factory = Mock(side_effect=torch.OutOfMemoryError)
+
+    def capture(weights, width, length, *, draft, **kwargs):
+        if draft is not None:
+            raise torch.OutOfMemoryError
+        return width
+
+    factory = Mock(side_effect=capture)
     scheduler = Mock()
     monkeypatch.setattr(driver, "load_chat", Mock(return_value=chat))
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
     runtime.profile("glimmer").batch_server()
+    if not packed:
+        assert [(c.args[1], c.kwargs["draft"]) for c in factory.call_args_list] == [
+            (4, backend.drafter),
+            (4, None),
+            (3, None),
+            (2, None),
+        ]
+        assert scheduler.call_args.args[0] == 2
+        return
     assert factory.called and all(
         c.kwargs["draft"] is backend.drafter for c in factory.call_args_list
     )

@@ -697,19 +697,24 @@ def test_glimmer_nvfp4_reaches_every_command(launch, command):
     assert options.backend == "megakernel-spec" and options.verify_tokens == 16
 
 
-@pytest.mark.parametrize(
-    "model, served",
-    [
-        ("qwen4", "Qwen/Qwen4-35B-A3B-FP8"),
-        ("inkling", ref.MODEL),
-        ("glimmer", "meta-models/Muse-Glimmer-1.5-30B"),
-        ("glimmer-nvfp4", "meta-models/Muse-Glimmer-1.5-30B-NVFP4"),
-    ],
-)
-def test_real_serves_each_model_it_offers(launch, model, served):
-    """Each `tools.verify real --model` choice starts the CLI's server on its checkpoint."""
+REAL_CHECKPOINTS = {
+    "qwen4": "Qwen/Qwen4-35B-A3B-FP8",
+    "inkling": ref.MODEL,
+    "glimmer": "meta-models/Muse-Glimmer-1.5-30B",
+    "glimmer-nvfp4": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "glimmer-nvfp4-kv": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+}
+
+
+@pytest.mark.parametrize("model", REAL_CHECKPOINTS)
+def test_real_serves_each_model_it_offers(launch, model):
+    """Each verifier preset starts the intended checkpoint and cache format."""
     args = [*real.MODELS[model], "--temperature", "0", "serve", "--port", "0"]
-    assert launch(args)[1] == served
+    _, checkpoint, options = launch(args)
+    assert REAL_CHECKPOINTS.keys() == set(get_args(real.RealModel)) == real.MODELS.keys()
+    assert checkpoint == REAL_CHECKPOINTS[model]
+    if model.startswith("glimmer"):
+        assert options.kv_cache == ("nvfp4" if model == "glimmer-nvfp4-kv" else "auto")
 
 
 @pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])

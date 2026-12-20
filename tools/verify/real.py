@@ -80,7 +80,8 @@ CELSIUS_ANSWER = re.compile(
 )
 LISTENING = re.compile(rb"Listening on http://127\.0\.0\.1:(\d+)/")
 # Each --model choice's mega-decode startup options.
-MODELS = {
+RealModel = Literal["qwen4", "inkling", "glimmer", "glimmer-nvfp4", "glimmer-nvfp4-kv"]
+MODELS: dict[RealModel, list[str]] = {
     "qwen4": ["--model", "qwen4"],
     "inkling": ["--model", "inkling"],
     # At high effort and temperature 0, Glimmer 1.5 copies FIRST's 600 integers into its
@@ -531,7 +532,7 @@ def recording(root: Path, model: str, command: list[str]) -> Iterator[tuple[Path
 
 def real(
     model: Annotated[
-        Literal["qwen4", "inkling", "glimmer", "glimmer-nvfp4", "glimmer-nvfp4-kv"],
+        RealModel,
         typer.Option(
             help="Muse Glimmer 1.5: glimmer for BF16, glimmer-nvfp4 for Meta NVFP4, "
             "glimmer-nvfp4-kv for that with an NVFP4 KV cache."
