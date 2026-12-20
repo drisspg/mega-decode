@@ -206,12 +206,18 @@ def test_only_prefill_dispatches_bound_kernels(
         d = weights.config.head_dim
         return q.view(len(q), -1, d), k.view(len(k), -1, d)
 
-    ops = {
-        name: Mock(wraps=getattr(ref, name))
-        for name in ("centered_norm", "post_norm", "post_pre", "swiglu", "attention_gate")
-    }
-    ops["qk"] = Mock(wraps=qk)
-    monkeypatch.setattr(prefill, "KERNELS", ref.Kernels(linear=linear, **ops))
+    kernels = ref.Kernels(linear=linear, qk=qk).compose_projections()
+    names = (
+        "centered_norm",
+        "post_norm",
+        "post_pre",
+        "attention_gate",
+        "attention_inputs",
+        "mlp",
+        "qk",
+    )
+    ops = {name: Mock(wraps=getattr(kernels, name)) for name in names}
+    monkeypatch.setattr(prefill, "KERNELS", replace(kernels, **ops))
     solo.prefill_slot = prefill.for_serving(weights, draft.weights).capture(cache, draft.cache)
     _bind_cpu_slots(batch)
     layer, context = weights.layers[0], draft.weights.layers[0]

@@ -152,24 +152,29 @@ class Binding:
         self.draft_angles: prefill_rows.Angles | None = None
         if self.rows is not None:
             self.ops = replace(
-                self.ops,
+                self.ops.compose_projections(self.rows.swiglu),
                 centered_norm=self.rows.centered_norm,
                 post_norm=self.rows.post_norm,
                 post_pre=self.rows.post_pre,
                 qk=self.rows.qk,
-                swiglu=self.rows.swiglu,
                 attention_gate=self.rows.attention_gate,
             )
         if self.projections is not None:
-            self.ops = replace(
-                self.ops, linear=self.projections.linear, gate_up=self.projections.gate_up
-            )
-        if encoder is not None:
-            assert self.rows is not None and self.projections is None
+            p = self.projections
             self.ops = replace(
                 self.ops,
-                gate_up=spark_gate_up,
-                swiglu_down=partial(spark_swiglu_down, self.rows, encoder),
+                linear=p.linear,
+                attention_inputs=partial(ref.attention_inputs, linear=p.linear),
+                mlp=partial(p.mlp, swiglu=self.rows.swiglu if self.rows else ref.swiglu),
+            )
+        if encoder is not None:
+            rows = self.rows
+            assert rows is not None and self.projections is None
+            self.ops = replace(
+                self.ops,
+                mlp=lambda x, layer: spark_swiglu_down(
+                    rows, encoder, *spark_gate_up(x, layer), layer.down_proj
+                ),
             )
         if varlen is not None:
             attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
@@ -264,19 +269,20 @@ class Binding:
             )
         buffers = p.buffers({weight: dest[role] for weight, role in uses.items()})
         ops = self.ops
+        linear = partial(ops.linear, buffers=buffers)
         self.bound = replace(
             ops,
             embed=partial(_embed, rows=rows, op=self.embedding, out=self.proj),
             rms_norm=partial(ops.rms_norm, out=self.x),
             kv=partial(prefill_kv.kv, meta=self.meta, arch=rows.arch),
             logits=partial(_last_logits, last=self.last),
-            linear=partial(ops.linear, buffers=buffers),
-            gate_up=partial(ops.gate_up, buffers=buffers),
+            linear=linear,
+            attention_inputs=partial(ops.attention_inputs, linear=linear),
+            mlp=partial(ops.mlp, swiglu=partial(rows.swiglu, out=up), buffers=buffers),
             centered_norm=partial(ops.centered_norm, out=self.y),
             post_norm=partial(ops.post_norm, out=self.x),
             post_pre=partial(ops.post_pre, outputs=(self.x, self.y)),
             qk=partial(ops.qk, outputs=(qn, kn)),
-            swiglu=partial(ops.swiglu, out=up),
             attention_gate=partial(ops.attention_gate, dst=q),
             attention=partial(ops.attention, out=attn.view(CAPACITY, NQ, D)),
             tap=partial(_tap, self.features),

@@ -8,8 +8,10 @@ Both paths write the same position-indexed cache layout as block decode.
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
+from typing import Self
 
 import torch
 import torch.nn.functional as F
@@ -546,6 +548,8 @@ def attention_gate(out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     return out * gate.sigmoid()
 
 
+Linear = Callable[[Tensor, modelopt.Projection], Tensor]
+Activation = Callable[[Tensor, Tensor], Tensor]
 Attention = Callable[[Tensor, Tensor, Tensor, int], Tensor]
 Tap = tuple[Callable[[int, Tensor], None], Callable[[Tensor], Tensor]]
 DraftAppend = Callable[[int, Tensor, Tensor, Tensor], None]
@@ -585,6 +589,19 @@ def draft_kv(cache: Cache, positions: Tensor | Chunk, inv: Tensor, eps: float) -
     return append
 
 
+def attention_inputs(
+    x: Tensor, layer: Layer, *, linear: Linear = linear
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    return linear(x, layer.q), linear(x, layer.k), linear(x, layer.v), linear(x, layer.gate)
+
+
+def mlp(
+    x: Tensor, layer: Layer, *, linear: Linear = linear, swiglu: Activation = swiglu
+) -> Tensor:
+    gate, up = linear(x, layer.gate_proj), linear(x, layer.up_proj)
+    return linear(swiglu(gate, up), layer.down_proj)
+
+
 @dataclass(frozen=True)
 class Kernels:
     """Target rows and attention, plus projections shared with the DFlash context encoder.
@@ -600,7 +617,11 @@ class Kernels:
     logits: Callable[[Weights, Tensor], Tensor] = lambda weights, x: logits(weights, x[-1:])
     context_norm: Callable[[Tensor, Tensor, float], Tensor] = context_norm
     draft_kv: Callable[[Cache, Tensor | Chunk, Tensor, float], DraftAppend] = draft_kv
-    linear: Callable[[Tensor, modelopt.Projection], Tensor] = linear
+    linear: Linear = linear
+    attention_inputs: Callable[[Tensor, Layer], tuple[Tensor, Tensor, Tensor, Tensor]] = (
+        attention_inputs
+    )
+    mlp: Callable[[Tensor, Layer], Tensor] = mlp
     attention: Attention | None = None
     centered_norm: Callable[[Tensor, Tensor, float], Tensor] = centered_norm
     post_norm: Callable[[Tensor, Tensor, Tensor, float], Tensor] = post_norm
@@ -608,10 +629,15 @@ class Kernels:
         post_pre
     )
     qk: Callable[[Tensor, Tensor, float, float, bool], tuple[Tensor, Tensor]] | None = None
-    gate_up: Callable[[Tensor, Layer], tuple[Tensor, Tensor]] | None = None
-    swiglu: Callable[[Tensor, Tensor], Tensor] = swiglu
-    swiglu_down: Callable[[Tensor, Tensor, modelopt.Projection], Tensor] | None = None
     attention_gate: Callable[[Tensor, Tensor], Tensor] = attention_gate
+
+    def compose_projections(self, swiglu: Activation = swiglu) -> Self:
+        """Use this binding's linear for each projection in the two reference compositions."""
+        return replace(
+            self,
+            attention_inputs=partial(attention_inputs, linear=self.linear),
+            mlp=partial(mlp, linear=self.linear, swiglu=swiglu),
+        )
 
 
 REFERENCE = Kernels()
@@ -745,7 +771,6 @@ def _forward(
     eager: bool = False,
     kernels: Kernels = REFERENCE,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    linear = kernels.linear
     config = weights.config
     if rotary is None and kernels.qk is None:
         assert isinstance(start, int)  # The verifier supplies angles, bound Q/K owns its table.
@@ -760,30 +785,20 @@ def _forward(
             i,
             cache,
             start,
-            linear(y, layer.q),
-            linear(y, layer.k),
-            linear(y, layer.v),
-            linear(y, layer.gate),
+            *kernels.attention_inputs(y, layer),
             rotary=rotary,
             eager=eager,
             kernels=kernels,
         )
         x, y = kernels.post_pre(
             x,
-            linear(out, layer.o),
+            kernels.linear(out, layer.o),
             layer.post_attn_norm,
             config.post_norm_eps,
             layer.pre_ffn_norm,
             config.rms_norm_eps,
         )
-        if kernels.gate_up is None:
-            gate, up = linear(y, layer.gate_proj), linear(y, layer.up_proj)
-        else:
-            gate, up = kernels.gate_up(y, layer)
-        if kernels.swiglu_down is None:
-            y = linear(kernels.swiglu(gate, up), layer.down_proj)
-        else:
-            y = kernels.swiglu_down(gate, up, layer.down_proj)
+        y = kernels.mlp(y, layer)
         if i + 1 < len(weights.layers):
             x, y = kernels.post_pre(
                 x,

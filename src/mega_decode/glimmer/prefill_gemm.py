@@ -867,6 +867,13 @@ Operand = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 
 @dataclass(frozen=True)
+class Prepared:
+    """Ready for MMA, not for linear: even a BF16 operand may already be quantized."""
+
+    data: Operand
+
+
+@dataclass(frozen=True)
 class Buffers:
     """One chunk's projection destinations and serially reused activation storage."""
 
@@ -936,7 +943,7 @@ class Projections:
             )
         return Buffers(outputs, encoded)
 
-    def encode(self, x: torch.Tensor, matrix: _Matrix, buffers: Buffers | None = None) -> Operand:
+    def encode(self, x: torch.Tensor, matrix: _Matrix, buffers: Buffers | None = None) -> Prepared:
         """Validate and prepare BF16 inputs or the (packed codes, scales) TMA views."""
         op = matrix.op
         if (
@@ -952,7 +959,7 @@ class Projections:
         if not x.is_contiguous() or x.data_ptr() % 16:
             raise ValueError("expected contiguous 16-byte aligned BF16 activations")
         if matrix.encoder is None:
-            return x
+            return Prepared(x)
         if buffers is not None:
             scratch = buffers.encoded[matrix.encoder]
             if isinstance(scratch, tuple):
@@ -971,15 +978,15 @@ class Projections:
         else:
             quantized = torch.empty_like(x)
         compile_activations(matrix.encoder, self.arch)(x, matrix.act, self.live, quantized)
-        return quantized
+        return Prepared(quantized)
 
-    def _project(self, x: Operand, matrix: _Matrix, out: torch.Tensor | None) -> torch.Tensor:
-        data = x[0] if isinstance(x, tuple) else x
+    def _project(self, x: Prepared, matrix: _Matrix, out: torch.Tensor | None) -> torch.Tensor:
+        data = x.data[0] if isinstance(x.data, tuple) else x.data
         if out is None:
             out = data.new_empty((len(data), matrix.op.n))
         elif len(data) != CAPACITY or data.data_ptr() == out.data_ptr():
             raise ValueError("expected distinct capacity-shaped projection input and output")
-        compile_gemm(matrix.op, self.arch)(x, *matrix.operands, self.live, self.slots, out)
+        compile_gemm(matrix.op, self.arch)(x.data, *matrix.operands, self.live, self.slots, out)
         return out
 
     def linear(
@@ -990,6 +997,17 @@ class Projections:
             return ref.linear(x, weight)
         out = buffers.outputs[weight] if buffers is not None else None
         return self._project(self.encode(x, matrix, buffers), matrix, out)
+
+    def mlp(
+        self,
+        x: torch.Tensor,
+        layer: ref.Layer,
+        *,
+        swiglu: ref.Activation,
+        buffers: Buffers | None = None,
+    ) -> torch.Tensor:
+        gate, up = self.gate_up(x, layer, buffers=buffers)
+        return self.linear(swiglu(gate, up), layer.down_proj, buffers=buffers)
 
     def gate_up(
         self, x: torch.Tensor, layer: ref.Layer, *, buffers: Buffers | None = None

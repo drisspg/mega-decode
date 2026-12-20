@@ -217,20 +217,16 @@ def test_gate_and_up_share_one_encoding_only_for_equal_scales(seed_torch, record
     assert kernels.linear(x, embed).isfinite().all()
     assert calls == observed
 
-    def mlp():
-        gate, up = kernels.gate_up(x, layer)
-        return kernels.linear(kernels.swiglu(gate, up), layer.down_proj)
-
-    mlp()
+    kernels.mlp(x, layer)
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(graph):
-        out = mlp()
+        out = kernels.mlp(x, layer)
     graph.instantiate()
     graph.replay()
     # One shared input and one after SwiGLU, including for a one-row suffix.
     assert sum("glimmer_prefill_w4a4_encode" in name for name in _graph_names(graph)) == 2
     gate, up = (bound.linear(x, w) for w in (layer.gate_proj, layer.up_proj))
-    expected = bound.linear(kernels.swiglu(gate, up), layer.down_proj)
+    expected = bound.linear(binding.rows.swiglu(gate, up), layer.down_proj)
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
     other = replace(layer.up_proj, input_scale=layer.up_proj.input_scale * 2)

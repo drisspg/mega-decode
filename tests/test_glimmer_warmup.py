@@ -182,7 +182,7 @@ def spark_weights(requires_gb10) -> ref.Weights:
 
 def test_spark_mlp_releases_workspace(spark_weights):
     binding = prefill.bind(spark_weights, None)
-    assert binding.ops.swiglu_down is not None
+    assert binding.encoder is not None
     workspace = weakref.ref(binding.meta)
     del binding
     assert workspace() is None  # No cyclic GC required to release the stream's buffers.

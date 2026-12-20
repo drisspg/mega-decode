@@ -154,8 +154,9 @@ def phases(weights: ref.Weights) -> Iterator[None]:
         mark(prefill_gemm.Projections, "encode", "activation_encode")
         mark(modelopt, "embedding", "embedding")
         mark(ref, "centered_norm", "centered_norm")
-        ops = ref.Kernels(linear=projection, centered_norm=ref.centered_norm)
+        ops = ref.Kernels(linear=projection, centered_norm=ref.centered_norm).compose_projections()
         stack.enter_context(patch.object(prefill, "KERNELS", ops))
+        mark(prefill_rows.Rows, "swiglu", "mlp.swiglu")
         mark(prefill_rows.Rows, "prepare_angles", "qk_norm_rope_gate")
         for name in ("centered_norm", "post_norm", "post_pre"):
             mark(prefill_rows.Rows, name, "centered_norm")
