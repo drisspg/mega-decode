@@ -7,20 +7,30 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mega_decode.glimmer import chat, prefill, ref
+from mega_decode.glimmer import chat, modelopt, prefill, prefill_gemm, ref
 from mega_decode.glimmer.prefill_rows import MLP, D, H, K, Q, Rows, compile_rows, kernels
-from mega_decode.megakernel.device import Hardware, capture_graph
+from mega_decode.megakernel.device import Hardware, capture_graph, hardware
 
 on_gpu = pytest.mark.usefixtures("requires_sm100_or_sm121")
 
 
-@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 1)])
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 1), (12, 0)])
 def test_row_dispatch_requires_validated_hardware_and_shape(capability):
     hw = Hardware(capability, 132, 232448)
     config = ref.MuseGlimmerTextConfig()
-    assert prefill.supports_rows(config, hw) == (capability != (12, 1))
+    assert prefill.supports_rows(config, hw) == (capability != (12, 0))
     config.num_key_value_heads = 8  # The assistant has the same query shape.
     assert not prefill.supports_rows(config, hw)
+
+
+@on_gpu
+def test_row_dispatch_preserves_short_spark_reductions() -> None:
+    device = torch.device("cuda")
+    binding = prefill.Binding(device, [], None, torch.ones(D // 2, device=device))
+    assert binding.rows is not None
+    short = binding.begin(0, 15)
+    assert (short is prefill.KERNELS) == hardware(device).gb10
+    assert binding.begin(15, 16).centered_norm == binding.rows.centered_norm
 
 
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
@@ -186,6 +196,24 @@ def test_short_norm_rounding(live: int) -> None:
         slack += torch.finfo(torch.bfloat16).eps * expected.abs()
         baseline = (r + eager).double()
         assert ((post.double() - expected).abs() <= (baseline - expected).abs() + slack).all()
+
+
+def test_spark_swiglu_quantization_preserves_rounding_and_padding(requires_gb10):
+    torch.manual_seed(44)
+    gate, up = random(18, MLP), random(18, MLP)
+    gate[0, :16] = -0.0
+    up[1].mul_(2**-24)
+    up[2].mul_(2**16)
+    scale = torch.tensor(0.009, device=gate.device)
+    live = torch.tensor([17], device=gate.device, dtype=torch.int32)
+    out = torch.full_like(gate, torch.nan)
+    op = prefill_gemm.Activations.get_or_build(swiglu=True)
+    prefill_gemm.compile_activations(op, hardware(gate.device).gpu_arch)(
+        (gate, up), scale.view(1), live, out
+    )
+    expected = modelopt.quantize_nvfp4_activations(F.silu(gate) * up, scale)
+    exact(out[:17], expected[:17])
+    assert out[17].isnan().all()
 
 
 @on_gpu

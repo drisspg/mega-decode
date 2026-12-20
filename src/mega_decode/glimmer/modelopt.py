@@ -12,6 +12,8 @@ import triton.language as tl
 
 from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv
 
+from .prefill_config import WIDE_ROWS
+
 VOCAB, H = 202_048, 6656
 
 
@@ -274,13 +276,15 @@ class NVFP4:
         rows = self.block_values(flat_ids).float() * self.weight_scale_2
         return rows.to(torch.bfloat16).reshape(out_shape)
 
-    def linear(self, x: torch.Tensor) -> torch.Tensor:
-        m, k = x.shape
-        n, pairs = self.weight.shape
-        if k != pairs * 2 or x.dtype != torch.bfloat16:
-            raise ValueError(f"NVFP4 requires BF16 [M, {pairs * 2}] activations")
+    def _validate_input(self, x: torch.Tensor) -> None:
+        width = self.weight.shape[1] * 2
+        if x.ndim != 2 or x.shape[1] != width or x.dtype != torch.bfloat16:
+            raise ValueError(f"NVFP4 requires BF16 [M, {width}] activations")
         if x.device != self.weight.device:
             raise ValueError("NVFP4 activations and weights must share a device")
+
+    def linear(self, x: torch.Tensor, *, wide: bool = False) -> torch.Tensor:
+        self._validate_input(x)
         if self.input_scale is not None:
             x = quantize_nvfp4_activations(x, self.input_scale)
         if not x.is_cuda:  # for the oracles: the kernel's operands and scaling, in FP32
@@ -288,9 +292,19 @@ class NVFP4:
             if self.input_scale is not None:
                 scale = scale * self.input_scale
             return (F.linear(x.float(), self.block_values().float()) * scale).to(torch.bfloat16)
+        return self.project(x, wide=wide)
+
+    def project(self, x: torch.Tensor, *, wide: bool = False) -> torch.Tensor:
+        """Project CUDA block values with tensor scaling after the FP32 dot."""
+        self._validate_input(x)
+        m, k = x.shape
+        n = self.weight.shape[0]
         y = x.new_empty((m, n))
         bm = 16 if m <= 16 else 64
-        if m <= 16 and (n, k) == (VOCAB, H):
+        if wide and m >= WIDE_ROWS:
+            # Spark MLP: reuse decoded weights across twice as many rows.
+            bm, bn, bk, warps, stages = 128, 64, 64, 4, 3
+        elif m <= 16 and (n, k) == (VOCAB, H):
             # The vocabulary already fills the grid at N64. Reuse X across more
             # words and halve K to keep more CTAs resident.
             bn, bk, warps, stages = 64, 256, 4, 3

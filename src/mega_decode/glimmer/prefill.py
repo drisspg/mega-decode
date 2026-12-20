@@ -14,6 +14,7 @@ import torch
 from attn_gym.warpdrive.cache import get_cache_path
 
 from mega_decode.megakernel.chat import compile_kernels, console
+from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
 
@@ -31,9 +32,8 @@ class Commit(Protocol):
 
 
 def supports_rows(config: ref.MuseGlimmerTextConfig, hw: Hardware) -> bool:
-    """The tcgen05 predicate selects validated hardware, not an instruction we need."""
     return (
-        hw.tcgen05
+        (hw.tcgen05 or hw.gb10)
         and config.hidden_size == prefill_rows.H
         and config.intermediate_size == prefill_rows.MLP
         and config.head_dim == prefill_rows.D
@@ -55,6 +55,9 @@ class Binding:
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
         self.projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
+        # On Spark, preserve the eager reduction tree for short prompt tails.
+        self.min_live = 16 if hardware(device).gb10 else 0
+        self.encoder: prefill_gemm.Activations | None = None
         self.ops = KERNELS
         if self.rows is not None:
             self.ops = replace(
@@ -74,10 +77,35 @@ class Binding:
             attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
             self.ops = replace(self.ops, attention=attention)
 
+    def spark_mlp(self) -> None:
+        self.encoder = prefill_gemm.Activations.get_or_build(swiglu=True, **STRICT_CHECKS)
+        self.ops = replace(self.ops, gate_up=self.gate_up, swiglu_down=self.swiglu_down)
+
+    def gate_up(self, x: torch.Tensor, layer: ref.Layer) -> tuple[torch.Tensor, torch.Tensor]:
+        gate, up = layer.gate_proj, layer.up_proj
+        assert isinstance(gate, modelopt.NVFP4) and isinstance(up, modelopt.NVFP4)
+        return gate.linear(x, wide=True), up.linear(x, wide=True)
+
+    def swiglu_down(
+        self, gate: torch.Tensor, up: torch.Tensor, weight: modelopt.Projection
+    ) -> torch.Tensor:
+        assert self.rows is not None and self.encoder is not None
+        assert isinstance(weight, modelopt.NVFP4) and weight.input_scale is not None
+        self.rows._check(gate, up)
+        assert gate.shape == up.shape and gate.ndim == 2 and gate.shape[1] == prefill_rows.MLP
+        assert weight.device == gate.device
+        out = torch.empty_like(gate)
+        prefill_gemm.compile_activations(self.encoder, self.rows.arch)(
+            (gate, up), weight.input_scale.view(1), self.meta[1:], out
+        )
+        return weight.project(out, wide=True)
+
     def kernels(self) -> list[tuple]:
         calls = self.projections.kernels() if self.projections is not None else []
         if self.rows is not None:
             calls.extend(prefill_rows.kernels(self.rows.arch))
+            if self.encoder is not None:
+                calls.append((prefill_gemm.compile_activations, self.encoder, self.rows.arch))
         return calls
 
     def prepare(self, weights: ref.Weights, cache: ref.Cache, *, overlap: bool) -> None:
@@ -93,6 +121,8 @@ class Binding:
 
     def begin(self, start: int, live: int) -> ref.Kernels:
         """Publish [start, live] once. Projections read live, FA4 reads [0, live] and [0, end]."""
+        if live < self.min_live:
+            return KERNELS
         self.meta.copy_(
             torch.tensor([start, live], dtype=torch.int32, device="cpu", pin_memory=True),
             non_blocking=True,
@@ -108,8 +138,12 @@ class Binding:
 @cache
 def _report_rows(gpu: Hardware, fused: bool) -> None:
     major, minor = gpu.capability
-    reason = "unsupported target shape" if gpu.tcgen05 else f"compute capability {major}.{minor}"
-    path = "Warpdrive" if fused else f"eager ({reason})"
+    if fused:
+        path = "Warpdrive (16+ rows)" if gpu.gb10 else "Warpdrive"
+    elif gpu.tcgen05 or gpu.gb10:
+        path = "eager (unsupported target shape)"
+    else:
+        path = f"eager (compute capability {major}.{minor})"
     console.print(f"[dim]Glimmer prefill rows: {path}[/]")
 
 
@@ -125,7 +159,6 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         return None
     hw = hardware(device)
     varlen = flash_attention(device)
-    # Build rows offline on GB10 too, but don't enable them there at runtime.
     fused = device.type == "meta" or supports_rows(weights.config, hw)
     if device.type == "cuda":
         _report_rows(hw, fused)
@@ -137,9 +170,22 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         for layer in draft.layers:
             matrices.extend((layer.k_proj, layer.v_proj))
     if not hw.tcgen05:
-        if device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
+        binding = Binding(device, [], varlen, inv) if fused else None
+        if (
+            binding is not None
+            and hw.gb10
+            and all(
+                isinstance(w, modelopt.NVFP4) and w.input_scale is not None
+                for layer in weights.layers
+                for w in (layer.gate_proj, layer.up_proj, layer.down_proj)
+            )
+        ):
+            binding.spark_mlp()
+            if device.type == "cuda":
+                _report_projections("Spark NVFP4 with Warpdrive SwiGLU quantization")
+        elif device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
             _report_projections("portable NVFP4 (no tcgen05)")
-        return Binding(device, [], varlen, inv) if fused else None
+        return binding
     supported = [w for w in matrices if prefill_gemm.supports(w, device)]
     binding = Binding(device, supported, varlen, inv)
     if device.type == "cuda" and binding.projections is not None:

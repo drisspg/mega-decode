@@ -451,23 +451,22 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
     layer = dataclasses.replace(layers[0], k=fp8, v=short)
     weights = glimmer_ref.Weights(config, x, x, (layer,), x[0])
     binding = prefill.bind(weights, draft)
-    if primary == (12, 1):
-        assert binding is None
-    else:
-        assert binding.rows is not None and binding.projections is None
+    assert binding.rows is not None and binding.projections is None
     mixed = dataclasses.replace(weights, layers=(dataclasses.replace(layer, q=q),))
     with on_gpu1():
         binding = prefill.bind(mixed, draft)
-        if primary == (12, 1):
-            assert binding is None
-            return
         assert binding is not None
-        assert compiler(binding.kernels()) == [
-            (name, "sm_103a") for name in ("Gemm", "Centered", "Centered", "QK", "Gate")
-        ]
+        names = ["Centered", "Centered", "QK", "Gate"]
+        if primary == (12, 1):
+            assert binding.projections is None
+            assert compiler(binding.kernels()) == [(name, "sm_121a") for name in names]
+        else:
+            assert compiler(binding.kernels()) == [(name, "sm_103a") for name in ["Gemm", *names]]
         assert misplaced(binding) == {}
         # FakeTensorMode cannot pin the host descriptor, so call the bound rows directly.
         assert binding.rows.centered_norm(x, x[0], config.rms_norm_eps).device == GPU0
+        if primary == (12, 1):
+            return
         projections = binding.projections
         fallback = MagicMock(return_value=x)
         monkeypatch.setattr(glimmer_ref, "linear", fallback)

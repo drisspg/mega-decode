@@ -10,7 +10,7 @@ import pytest
 import torch
 from cuda.bindings import driver as cu
 
-from mega_decode.glimmer import chat, dflash, modelopt, prefill, serve
+from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, ref, serve
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.dynamic import dynamic_kv
@@ -19,6 +19,7 @@ from mega_decode.megakernel.paging import checked
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_layer import _nvfp4_matrix
+from .test_glimmer_target_batch import config
 
 
 def test_fa4_loads_before_the_prefill_worker(checkpoint, monkeypatch, requires_blackwell):  # noqa: F811
@@ -160,3 +161,48 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
         monkeypatch.setattr(prefill, "prompt", check_writable)
         model.warm_prefill()
     assert max(fed) == chat.CHUNK + 16
+
+
+def test_spark_mlp_warms_every_tile(
+    checkpoint,  # noqa: F811
+    requires_gb10,
+    triton_compiles,
+    record_compiles,
+    monkeypatch,
+):
+    monkeypatch.setattr(chat, "CHUNK", 2048)
+    device = current_device()
+    options = driver.ChatOptions("megakernel", max_len=2064)
+    model = chat.load_chat_model(checkpoint, options, device=device)
+    cfg = config("sliding_attention")
+    scales = {"gate_proj": 0.017, "up_proj": 0.023, "down_proj": 0.05}
+    matrices = {
+        field: _nvfp4_matrix(n, k, device=device, input_scale=scales.get(field))
+        for field, n, k in ref._projections(cfg).values()
+    }
+    norm = torch.ones(cfg.hidden_size, device=device, dtype=torch.bfloat16)
+    layer = ref.Layer(norm, norm, norm, norm, **matrices)
+    embed = torch.randn((128, cfg.hidden_size), dtype=torch.bfloat16, device=device)
+    model.weights = ref.Weights(cfg, embed, embed, (layer,), norm)
+    model.cache = ref.Cache.empty(cfg, model.max_len, device=device)
+    binding = prefill.bind(model.weights, None)
+    assert binding.encoder is not None
+    model.target.prefill_binding = binding
+    encoder = (prefill_gemm.compile_activations, binding.encoder, binding.rows.arch)
+    launches = record_compiles(prefill_gemm)
+    modelopt._w4a16.device_caches.clear()
+    model.warm_prefill()
+    triton_compiles.clear()
+    reference = ref.Cache.empty(cfg, model.max_len, device=device)
+    for rows in (17, 15, 16, 1023, 1024, 2063):
+        ids = [i % 128 for i in range(rows)]
+        launches.clear()
+        actual = model.prefill(ids, 0)
+        assert (encoder in launches) == (rows >= 16)
+        assert not triton_compiles, (rows, triton_compiles)
+        expected = prefill.prompt(
+            model.weights, reference, ids, 0, chunk_size=chat.CHUNK, taps=(), commit=None
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for a, b in ((model.cache.k, reference.k), (model.cache.v, reference.v)):
+            torch.testing.assert_close(a[:, :rows], b[:, :rows], rtol=0, atol=0)

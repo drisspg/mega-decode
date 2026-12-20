@@ -494,13 +494,16 @@ def compile_gemm(op: Gemm | NativeGemm, gpu_arch: str):
 class Activations(WarpSpecialized):
     """Quantize each live block once, not once per output-feature tile."""
 
-    def __init__(self, native: bool = False):
+    def __init__(self, native: bool = False, *, swiglu: bool = False):
         self.native = native
+        self.swiglu = swiglu
         # At full capacity the native grid gives each thread 3-4 gate/up
         # blocks or 9-10 down blocks. Keep the original QDQ launch intact.
-        self.ctas = 2048 if native else 512
+        self.ctas = 2048 if native or swiglu else 512
 
     def get_name(self) -> str:
+        if self.swiglu:
+            return "glimmer_prefill_swiglu_qdq"
         return (
             "glimmer_prefill_w4a4_encode" if self.native else "glimmer_prefill_nvfp4_activations"
         )
@@ -510,10 +513,14 @@ class Activations(WarpSpecialized):
     def quantize(self, p, *, me: Local):
         start = cute.arch.block_idx()[0] * 128 + me.tid
         # A replay can change live without changing the captured activation shape.
-        count = cutlass.min(p.live[0], p.x.shape[0]) * (p.x.shape[1] // 16)
+        if cutlass.const_expr(self.swiglu):
+            src, up = p.x
+        else:
+            src, up = p.x, None
+        count = cutlass.min(p.live[0], src.shape[0]) * (src.shape[1] // 16)
         scale = layer_quant._nvfp4_global_scale(p.scale)
-        flat = cute.make_layout(cute.size(p.x))
-        x = cute.make_tensor(p.x.iterator, flat)
+        flat = cute.make_layout(cute.size(src))
+        x = cute.make_tensor(src.iterator, flat)
         if cutlass.const_expr(self.native):
             storage, scales = p.out
             out = cute.make_tensor(
@@ -527,6 +534,12 @@ class Activations(WarpSpecialized):
         for block in cutlass.range(start, count, 128 * self.ctas, unroll=1):
             # ModelOpt's scaled < 0 sign test treats an input -0 as +0.
             values = load_frag(x, block * 16, 16)
+            if cutlass.const_expr(self.swiglu):
+                # Match Gate: round SiLU and then the product before finding the block max.
+                other = load_frag(cute.make_tensor(up.iterator, flat), block * 16, 16)
+                g = values.load().to(Float32)
+                activation = (g / (1.0 + cute.math.exp(-g))).to(BFloat16)
+                values.store(activation * other.load())
             values.store(values.load() + BFloat16(0.0))
             words = cute.recast_tensor(values, Int32)
             encoded = layer_quant.quantize_nvfp4_block(
@@ -570,9 +583,10 @@ def compile_activations(op: Activations, gpu_arch: str):
         )
     else:
         out = make_fake_compact_tensor(BFloat16, shape)
+    x = make_fake_compact_tensor(BFloat16, shape)
     return compile_tvm_ffi(
         op,
-        make_fake_compact_tensor(BFloat16, shape),
+        (x, x) if op.swiglu else x,
         make_fake_compact_tensor(Float32, (1,), assumed_align=4),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
         out,

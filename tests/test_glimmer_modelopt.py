@@ -604,6 +604,20 @@ def test_short_blocks_and_prefill_across_scale_tiles(requires_sm100_or_sm121, se
 
 
 @torch.no_grad()
+def test_spark_prefill_tiles(requires_gb10):
+    rng = torch.Generator(device="cuda").manual_seed(15)
+    for k in (6656, 19968):
+        weight = modelopt.NVFP4(
+            torch.randint(256, (128, k // 2), dtype=torch.uint8, device="cuda", generator=rng),
+            torch.rand(128, k // 16, device="cuda", generator=rng).to(torch.float8_e4m3fn),
+            torch.tensor(0.013, device="cuda"),
+            torch.tensor(0.07, device="cuda"),
+        )
+        x = torch.randn(1025, k, dtype=torch.bfloat16, device="cuda", generator=rng)
+        torch.testing.assert_close(weight.linear(x, wide=True), weight.linear(x), rtol=0, atol=0)
+
+
+@torch.no_grad()
 def test_w4a4_linear_and_nvfp4_embedding_cuda(requires_sm100_or_sm121):
     rng = torch.Generator(device="cuda").manual_seed(7)
     w4a4 = modelopt.NVFP4(

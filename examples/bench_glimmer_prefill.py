@@ -145,6 +145,8 @@ def phases(weights: ref.Weights) -> Iterator[None]:
             "_project",
             lambda _, x, matrix: projections.get(id(matrix.weight), "dflash_context"),
         )
+        mark(prefill.Binding, "gate_up", "mlp.gate_up")
+        mark(prefill.Binding, "swiglu_down", "mlp.swiglu_down")
         mark(ref, "_forward", "rows_and_taps")
         mark(ref, "unpack_projection", "unpack")
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")
@@ -199,7 +201,8 @@ def profile_chunk(arm: Arm, ids: list[int], start: int) -> dict[str, float]:
         if event.device_type() == device.CUDA and not event.is_user_annotation():
             label = launches.get(event.correlation_id(), "other")
             sums[label] += event.duration_ns() / 1e6
-    if not {"full", "sliding", "dflash_context", "mlp.down_proj"} <= sums.keys():
+    down = "mlp.swiglu_down" if "mlp.swiglu_down" in sums else "mlp.down_proj"
+    if not {"full", "sliding", "dflash_context", down} <= sums.keys():
         raise RuntimeError(f"incomplete prefill attribution: {sums}")
     return dict(sums)
 
