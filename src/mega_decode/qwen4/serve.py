@@ -246,6 +246,8 @@ def session_views(
 
 
 class Qwen4Server(serve.Server):
+    turn_end = "<|im_end|>"
+
     def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
         backend = self.chat.model.backend
         return session_views(backend.cache, backend.prefill_context, length)
@@ -258,11 +260,11 @@ class Qwen4Server(serve.Server):
         return EFFORTS.get(effort, effort)
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
-        return self.tokenizer.apply_chat_template(
+        return serve.template_ids(
+            self.tokenizer,
             messages,
+            self.prefix,
             tools=body.get("tools") or None,
-            tokenize=True,
-            return_dict=False,
             add_generation_prompt=generation_prompt,
             reasoning_effort=self.effort(body),
         )

@@ -247,7 +247,7 @@ def tokenizer():
 
 def server(tokenizer, thinking: bool = False) -> Qwen4Server:
     model = SimpleNamespace(
-        tokenizer=tokenizer, thinking=thinking, stops=ref.stop_tokens(tokenizer)
+        tokenizer=tokenizer, thinking=thinking, stops=ref.stop_tokens(tokenizer), max_len=4096
     )
     return Qwen4Server(SimpleNamespace(model=model))
 
@@ -374,6 +374,7 @@ def test_prompt_without_tools_lists_none(tokenizer):
 @pytest.mark.parametrize("effort", ["high", "off"])
 def test_tool_loop_turn_keeps_generated_tokens_and_round_trips(tokenizer, effort):
     qwen4 = server(tokenizer)
+    assert qwen4.prefix is not None
     body = {"messages": MESSAGES, "tools": TOOLS, "reasoning_effort": effort}
     ids = qwen4.prompt_ids(body)
     # As the model writes a reply: not as the template renders it back (trimmed).
@@ -421,7 +422,15 @@ def test_tool_loop_turn_keeps_generated_tokens_and_round_trips(tokenizer, effort
     assert decode(tokenizer, suffix) == results
 
     # The template writes the reply back in the form the parser reads.
-    rendered = qwen4.render(body, template_messages(body["messages"]), generation_prompt=True)
+    normalized = template_messages(body["messages"])
+    rendered = qwen4.render(body, normalized, generation_prompt=True)
+    assert rendered == tokenizer.apply_chat_template(
+        normalized,
+        tools=TOOLS,
+        reasoning_effort=effort,
+        add_generation_prompt=True,
+        return_dict=False,
+    )
     assert rendered != prompt and rendered[: len(ids)] == ids
     written = rendered[len(ids) : -len(suffix)]
     parser = qwen4.parser(body)  # each request reads its reply afresh

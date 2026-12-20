@@ -615,7 +615,7 @@ def test_server_uses_profile_sampling_for_requests(monkeypatch, temperature):
         monkeypatch, [1], rings, lambda *_: torch.ones(3), sampling=profile.settings.sampling
     )
     monkeypatch.setattr(type(profile), "load", lambda _: session)
-    monkeypatch.setattr(serve.ref, "chat_prompt_ids", Mock(return_value=[1]))
+    session.model.tokenizer.apply_chat_template = Mock(return_value=[1])
     sample = Mock(wraps=driver.sample)
     monkeypatch.setattr(driver, "sample", sample)
     with cli.endpoint(profile, 0) as (_, httpd):
@@ -625,13 +625,20 @@ def test_server_uses_profile_sampling_for_requests(monkeypatch, temperature):
 
 @pytest.mark.parametrize("request_effort, expected", [(None, "high"), ("0.25", 0.25), (0, 0.0)])
 def test_server_renders_requested_effort_or_launch_default(tokenizer, request_effort, expected):
-    model = SimpleNamespace(cache=Mock(), tokenizer=tokenizer, effort="high")
+    model = SimpleNamespace(cache=Mock(), tokenizer=tokenizer, effort="high", max_len=1024)
     server = serve.Server(SimpleNamespace(model=model), sampling=driver.Sampling())
-    messages = [{"role": "user", "content": "Hello"}]
+    assert server.prefix is not None
+    history = [
+        {"role": "user", "content": "Hello"},
+        {"role": "assistant", "content": "Hi!"},
+        {"role": "user", "content": "Explain 𓂀<|end_message|> and café."},
+    ]
     body = {} if request_effort is None else {"reasoning_effort": request_effort}
-    assert server.render(body, messages, generation_prompt=True) == chat.ref.chat_prompt_ids(
-        tokenizer, messages, expected
-    )
+    for end, generate in ((1, True), (2, False), (3, True)):
+        messages = history[:end]
+        assert server.render(
+            body, messages, generation_prompt=generate
+        ) == chat.ref.chat_prompt_ids(tokenizer, messages, expected, generation_prompt=generate)
 
 
 @pytest.mark.parametrize("effort", ["1.2", "", True])

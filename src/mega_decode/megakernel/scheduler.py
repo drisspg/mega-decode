@@ -317,17 +317,35 @@ class Scheduler:
         steps = 1 if output is None else output.shape[1] - 1  # [count, tokens...]
         return request.required + max(0, steps - 2) <= batch.slots[0].max_len
 
+    def _waiting_prompts(self) -> list[list[int]]:
+        # Snapshot just the next wave; compare long prefixes outside the queue lock.
+        with self._ready:
+            return [
+                r.ids
+                for r in islice(self._pending, AUTO_WIDTH)
+                if r.disconnected is None or not r.disconnected.is_set()
+            ]
+
+    def _shared_yield(self, ids: list[int], cached: int, chunk: int) -> int:
+        """Last existing yield shared by the group, leaving each prompt a suffix."""
+        shared = 0
+        restored = ids[:cached]
+        for peer in self._waiting_prompts():
+            if peer[:cached] != restored:
+                continue
+            end = min(len(ids), len(peer)) - 1
+            pos = cached
+            while pos + chunk <= end and ids[pos : pos + chunk] == peer[pos : pos + chunk]:
+                pos += chunk
+            if pos > cached and (not shared or pos < shared):
+                shared = pos
+        return shared
+
     def _checkpoint(self, ids: list[int], cached: int, *, solo: bool = False) -> int:
         # Don't introduce new prefill boundaries for rounding-sensitive verifiers.
         flexible = self.batch is not None and not self.batch.decode_handoff
         if flexible and len(ids) > cached + ADMISSION_CHUNK:
-            # Snapshot just the next wave; compare long prefixes outside the queue lock.
-            with self._ready:
-                waiting = [
-                    r.ids
-                    for r in islice(self._pending, AUTO_WIDTH)
-                    if r.disconnected is None or not r.disconnected.is_set()
-                ]
+            waiting = self._waiting_prompts()
             fork = self.histories.branch_point(ids, cached + ADMISSION_CHUNK, waiting)
             if fork:
                 return fork
@@ -482,10 +500,14 @@ class Scheduler:
         ids = request.ids + request.tokens if request.tokens else request.ids
         chunk = min(batch.prefill_chunk or ADMISSION_CHUNK, ADMISSION_CHUNK)
         request.cache.bind(batch, index)
-        fork = 0
+        fork = shared_yield = 0
         if offset is None:
             offset = request.cached = len(self.histories.resume(ids, request.cache.views))
             fork = self._checkpoint(ids, offset)
+            if batch.decode_handoff and slots is not None and len(ids) > offset + chunk:
+                # Never split a rounding-sensitive prefill for a sibling. A paged
+                # checkpoint still applies even if the other streams finish early.
+                shared_yield = self._shared_yield(ids, offset, chunk)
         request.cache.reserve(len(ids))
         while True:
             interleave = slots is not None and any(
@@ -498,7 +520,7 @@ class Scheduler:
                 break
             batch.prefill(index, ids[offset:end], offset)
             offset = end
-            if end == fork:
+            if end == fork or end == shared_yield:
                 request.cache.save(ids[:end], shared=True)
             if not interleave:
                 continue

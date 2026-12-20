@@ -7,6 +7,7 @@ the actual generated tokens when the client echoes back the message those deltas
 
 import asyncio
 import json
+import re
 import sys
 import traceback
 from abc import ABC, abstractmethod
@@ -23,6 +24,7 @@ from fastapi.responses import StreamingResponse
 from jinja2 import TemplateError
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Send
+from tokenizers import Tokenizer, models, pre_tokenizers, processors
 
 from .chat import Chat, Reply, extends
 from .paging import PageTable, current_pool
@@ -61,6 +63,85 @@ def template_messages(messages: list[dict]) -> list[dict]:
             ]
         rendered.append(message)
     return rendered
+
+
+def can_split_turns(tokenizer, boundary: str) -> bool:
+    """The served byte BPEs isolate added tags before splitting ordinary text into words."""
+    from transformers import TokenizersBackend
+
+    if type(tokenizer) is not TokenizersBackend or tokenizer.split_special_tokens:
+        return False
+    backend = tokenizer.backend_tokenizer
+    pre = backend.pre_tokenizer
+    if (
+        backend.normalizer is not None
+        or backend.padding
+        or backend.truncation
+        or backend.encode_special_tokens
+        or not isinstance(backend.model, models.BPE)
+        or backend.model.dropout
+        or not isinstance(pre, pre_tokenizers.Sequence)
+        or not isinstance(
+            backend.post_processor, (processors.ByteLevel, processors.TemplateProcessing)
+        )
+    ):
+        return False
+    match tuple(pre):
+        case (pre_tokenizers.Split(), pre_tokenizers.ByteLevel(add_prefix_space=False)):
+            pass
+        case _:
+            return False
+    # No other added token may overlap a boundary, even in quoted or malformed markup.
+    added = tokenizer.added_tokens_decoder
+    token = backend.token_to_id(boundary)
+    return (
+        token in added
+        and added[token].special
+        and backend.encode(boundary, add_special_tokens=False).ids == [token]
+        and all(
+            not (tag.normalized or tag.single_word or tag.lstrip or tag.rstrip)
+            and re.fullmatch(r"<[^<>]+>", tag.content)
+            for tag in added.values()
+        )
+    )
+
+
+class TokenPrefix:
+    """One rendered prefix per server, independent of generated-token echo restoration."""
+
+    def __init__(self, backend: Tokenizer, boundary: str, max_len: int):
+        self.backend, self.boundary, self.max_len = backend, boundary, max_len
+        self.previous: tuple[str, list[int]] = ("", [])
+
+    def encode(self, text: str) -> list[int]:
+        # Concurrent renders can displace one another, but always read a matching text/IDs pair.
+        prefix, ids = self.previous
+        if not text.startswith(prefix):
+            prefix, ids = "", []
+        offset = len(prefix)
+        last = text.rfind(self.boundary, offset)
+        if last != -1:
+            end = last + len(self.boundary)
+            ids = ids + self.tokens(text[offset:end])
+            offset = end
+            if len(ids) <= self.max_len:
+                self.previous = text[:end], ids
+        return ids + self.tokens(text[offset:])
+
+    def tokens(self, text: str) -> list[int]:
+        if not text:
+            return []
+        # No offsets, attention masks or token types are needed for decode.
+        return self.backend.encode_batch_fast([text], add_special_tokens=False)[0].ids
+
+
+def template_ids(
+    tokenizer, messages: list[dict], prefix: TokenPrefix | None, **kwargs
+) -> list[int]:
+    if prefix is None:
+        return tokenizer.apply_chat_template(messages, tokenize=True, return_dict=False, **kwargs)
+    # Even appending a message can rewrite earlier turns. Match the rendered text, not messages.
+    return prefix.encode(tokenizer.apply_chat_template(messages, tokenize=False, **kwargs))
 
 
 def call_ids(messages: list[dict]) -> tuple[str, ...]:
@@ -146,8 +227,15 @@ class Server(ABC):
     """One serial executor. The active conversation owns the live cache and last complete
     reply; parked conversations retain only the state needed to resume."""
 
+    turn_end = ""  # optional added token isolating adjacent messages
+
     def __init__(self, chat: Chat, sampling: Sampling = GREEDY):
         self.chat, self.tokenizer = chat, chat.model.tokenizer
+        self.prefix = (
+            TokenPrefix(self.tokenizer.backend_tokenizer, self.turn_end, chat.model.max_len)
+            if self.turn_end and can_split_turns(self.tokenizer, self.turn_end)
+            else None
+        )
         self.sampling = sampling
         self.echo: EchoedReply | None = None
         self.pool = current_pool.get()

@@ -120,6 +120,8 @@ def session_views(
 
 
 class Server(serve.Server):
+    turn_end = "<|end_message|>"
+
     def __init__(self, chat: Chat, sampling: Sampling):
         super().__init__(chat, sampling)
         self.rings = convolution_rings(chat.model.cache)
@@ -147,12 +149,13 @@ class Server(serve.Server):
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort")
-        return ref.chat_prompt_ids(
+        return serve.template_ids(
             self.tokenizer,
             messages,
-            self.chat.model.effort if effort is None else parse_effort(effort),
-            body.get("tools") or None,
-            generation_prompt=generation_prompt,
+            self.prefix,
+            reasoning_effort=self.chat.model.effort if effort is None else parse_effort(effort),
+            tools=body.get("tools") or None,
+            add_generation_prompt=generation_prompt,
         )
 
     def parser(self, body: dict) -> ReplyParser:

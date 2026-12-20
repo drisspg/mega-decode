@@ -46,7 +46,12 @@ def functions(tools: list[dict] | None) -> list[dict]:
 
 
 def render(
-    tokenizer, messages: list[dict], effort: str, tools: list[dict] | None, generation_prompt: bool
+    tokenizer,
+    messages: list[dict],
+    effort: str,
+    tools: list[dict] | None,
+    generation_prompt: bool,
+    prefix: serve.TokenPrefix | None = None,
 ) -> list[int]:
     if effort in ("off", "none", "minimal"):
         effort = "low"  # Glimmer has no non-reasoning mode.
@@ -58,14 +63,14 @@ def render(
         content = message.get("content")
         if isinstance(content, list) and any(part["type"] != "text" for part in content):
             raise ValueError("Glimmer supports text messages only")
-    return tokenizer.apply_chat_template(
+    return serve.template_ids(
+        tokenizer,
         messages,
+        prefix,
         tools=functions(tools) or None,
         reasoning_effort=effort,
         current_date=CURRENT_DATE,
         add_generation_prompt=generation_prompt,
-        tokenize=True,
-        return_dict=False,
     )
 
 
@@ -225,6 +230,8 @@ def session_views(
 
 
 class GlimmerServer(serve.Server):
+    turn_end = "<|eot|>"
+
     def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
         model = self.chat.model
         draft = model.drafter.cache if model.drafter is not None else None
@@ -232,7 +239,9 @@ class GlimmerServer(serve.Server):
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort") or self.chat.model.effort
-        return render(self.tokenizer, messages, effort, body.get("tools"), generation_prompt)
+        return render(
+            self.tokenizer, messages, effort, body.get("tools"), generation_prompt, self.prefix
+        )
 
     def parser(self, body: dict) -> ReplyParser:
         return ReplyParser(self.tokenizer, body.get("tools"))

@@ -75,7 +75,6 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
                 "for the portable row-major kernel."
             )
         self.weights = weights
-        self.prefill_chunk = chat.CHUNK
         if wider is None:
             cache = ref.Cache.empty(config, max_len, device=device, sequences=width, kv=kv)
             mark_append_only(serve.session_views(cache, None, max_len))
@@ -109,6 +108,9 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
             draft.weights if draft else None
         ):
             raise ValueError("shared Glimmer prefill requires the same target and draft weights")
+        # Yield more often on the Spark NVFP4 prefill path without shrinking graph capacity.
+        if self.prefill_binding.encoder is not None:
+            self.prefill_chunk = 512
         self.vocab = self.greedy = None
         if (
             self.layers is not None
@@ -128,7 +130,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
                 self.prefill_binding.capture(
                     slot,
                     self.drafter.cache.slot(i) if self.drafter is not None else None,
-                    chunk_size=self.prefill_chunk,
+                    chunk_size=chat.CHUNK,
                 )
                 for i, slot in enumerate(self.slots)
             ]

@@ -1,11 +1,13 @@
 """Glimmer ATEM streaming and CPU loopback with the pinned chat template."""
 
+import copy
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from huggingface_hub import try_to_load_from_cache
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors
 from transformers import AutoTokenizer, TokenizersBackend
 
 from mega_decode.glimmer import chat, serve
@@ -44,9 +46,12 @@ def tiny():
     """A byte at a time, including when the checkpoint isn't cached."""
     byte = pre_tokenizers.ByteLevel(add_prefix_space=False)
     tokenizer = Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(byte.alphabet()))}, []))
-    tokenizer.pre_tokenizer = byte
+    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split("\n", "isolated"), byte]
+    )
+    tokenizer.post_processor = processors.ByteLevel()
     tokenizer.decoder = decoders.ByteLevel()
-    tokenizer.add_special_tokens(["<|start|>", "<|message|>", "<|eom|>"])
+    tokenizer.add_special_tokens(["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"])
     return TokenizersBackend(tokenizer_object=tokenizer)
 
 
@@ -139,6 +144,27 @@ def endpoint(tokenizer, reply: str) -> serve.GlimmerServer:
     scripted.model.stops = {tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|eot|>")}
     scripted.model.effort = "high"
     return serve.GlimmerServer(scripted)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_prompt_extension_can_change_the_last_token(tiny, overlap, monkeypatch):
+    tokenizer = copy.deepcopy(tiny)
+    tokenizer.chat_template = "{{ messages[0].content }}"
+    if overlap:
+        tokenizer.add_tokens(["<|eot|>\n"], special_tokens=True)
+    server = endpoint(tokenizer, "")
+    assert (server.prefix is None) == overlap
+    if server.prefix:
+        tokens = Mock(wraps=server.prefix.tokens)
+        monkeypatch.setattr(server.prefix, "tokens", tokens)
+    for text in ("a<|eot|>", "a<|eot|>\n𓂀", "b<|eot|>\n𓂀"):
+        if server.prefix:
+            tokens.reset_mock()
+        ids = server.prompt_ids({"messages": [{"role": "user", "content": text}]})
+        assert ids == tokenizer.encode(text, add_special_tokens=False)
+        ids.clear()  # The caller owns the returned IDs, even for an exact prefix.
+        if server.prefix and text == "a<|eot|>\n𓂀":
+            tokens.assert_called_once_with("\n𓂀")
 
 
 def test_server_prompts_with_and_streams_calls_to_the_requests_tools(tiny, monkeypatch):
@@ -263,8 +289,11 @@ def assert_atem_round_trip(tokenizer, args: dict, properties: dict) -> None:
         {"role": "assistant", "content": "Applying edit.", "tool_calls": [call]},
         {"role": "tool", "tool_call_id": "call1", "content": "done"},
     ]
-    before = serve.prompt_ids(tokenizer, MESSAGES, "high", tools)
-    after = serve.prompt_ids(tokenizer, messages, "high", tools)
+    server = endpoint(tokenizer, "")
+    assert server.prefix is not None
+    before = server.prompt_ids({"messages": MESSAGES, "tools": tools})
+    after = server.prompt_ids({"messages": messages, "tools": tools})
+    assert after == serve.prompt_ids(tokenizer, messages, "high", tools)
     end = after.index(tokenizer.convert_tokens_to_ids("<|eot|>"), len(before))
     parser = serve.ReplyParser(tokenizer, tools)
     parser.deltas(after[len(before) : end])

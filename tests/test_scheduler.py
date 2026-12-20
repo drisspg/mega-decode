@@ -274,6 +274,39 @@ def test_queued_siblings_reuse_the_branch_on_first_admission(monkeypatch):
         assert parent.result(timeout=5).tokens == list(range(1, 13))
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_decode_handoff_shares_only_an_existing_admission_boundary(monkeypatch, duplicate):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    batch = StatefulBatch()
+    batch.decode_handoff = True
+    batch.prefill_chunk = 2
+    ready = Event()
+    common = [3] * 11
+    last = 4 if duplicate else 5
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        parent = scheduler.submit([1], 12, lambda *_: None, on_prefill=lambda: ready.wait(5))
+        siblings = [scheduler.submit(common + [i], 2, lambda *_: None) for i in (4, last)]
+        ready.set()
+        replies = [call.result(timeout=5) for call in siblings]
+        assert parent.result(timeout=5).tokens == list(range(1, 13))
+    assert [r.prompt_tokens for r in replies] == [12, 2]
+    assert [r.tokens for r in replies] == [[4, 5], [last, last + 1]]
+    assert [len(ids) for _, ids in batch.prefills] == [1] + [2] * 7
+
+
+def test_idle_handoff_does_not_split_a_restored_prompt_for_a_queued_peer(monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
+    monkeypatch.setattr("mega_decode.megakernel.scheduler.CHECKPOINT", 8)
+    batch = StatefulBatch()
+    batch.decode_handoff = True
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        scheduler.histories.park([3] * 4, [torch.full((4,), 3)], shared=True)
+        with scheduler._ready:
+            calls = [scheduler.submit([3] * 10, 1, lambda *_: None) for _ in range(2)]
+        assert [call.result(timeout=5).prompt_tokens for call in calls] == [6, 6]
+    assert [len(ids) for _, ids in batch.prefills] == [6, 6]
+
+
 def test_queued_group_shares_the_earlier_fork(monkeypatch):
     monkeypatch.setattr("mega_decode.megakernel.scheduler.ADMISSION_CHUNK", 4)
     batch = StatefulBatch()
