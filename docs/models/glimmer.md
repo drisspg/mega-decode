@@ -296,13 +296,13 @@ On SM100 and SM103, both pinned checkpoints replay **one CUDA graph per cache sl
 - ATen copies whole residual planes for the taps; the draft consumes only live rows. ATen also gathers and normalizes the last live residual, applies the BF16 head or calls the Triton NVFP4 head, and softcaps the logits. Each slot returns a clone, so a later replay cannot change an earlier result. A zero-live priming launch changes no target or draft cache row; no request can submit an empty chunk.
 - Each graph holds its slot's virtual cache addresses. Page moves and shared read-only prefixes keep those addresses. The scheduler must back the writable suffix before replay. Narrower batches use the widest batch's slots. Solo and batch share intermediate storage when the target and assistant weights, KV format and executor stream match. This also works without an assistant. A binding rejects concurrent host submissions; different streams get separate bindings.
 
-At 131,072 positions, the binding and one slot's logical buffers total about **390 MB with BF16 weights / 418 MB with NVFP4**, excluding graph-pool temporaries, model weights and histories. NVFP4 KV still needs a 134 MB BF16 materialization per cache allocation, shared across its slots. On a 152-SM GB300, the solo CUDA allocator's live bytes after load rose by 384 / 407 MB vs the eager driver; peak allocated bytes during load **fell** by 116 / 133 MB. These are single fresh-process comparisons with BF16 KV, not total device memory. The control was the pre-rebase BF16 projection change on `8857f71`, with datacenter kernels identical to `85e5536`. Automatic batch sizing uses free memory after solo load, and history budgets use free memory after capture.
+At 131,072 positions, the binding and one slot's logical buffers total about **390 MB with BF16 weights / 418 MB with NVFP4**, excluding graph-pool temporaries, model weights and histories. NVFP4 KV still needs a 134 MB BF16 materialization per cache allocation, shared across its slots. On a 152-SM GB300, the solo CUDA allocator's live bytes after load rose by 384 / 407 MB vs the eager driver; peak allocated bytes during load **fell** by 116 / 133 MB. These are single fresh-process comparisons with BF16 KV, not total device memory. Automatic batch sizing uses free memory after solo load, and history budgets use free memory after capture.
 
 ### Prefill attention
 
 [Target prefill](../../src/mega_decode/glimmer/prefill.py) uses FlashAttention-4 (FA4) on SM100 and SM103. Glimmer chat still requires [supported decode hardware](#hardware-coverage). On other GPUs, including GB10, or if importing FA4 raises `ImportError` or `OSError`, prefill keeps PyTorch's `varlen_attn`. Startup reports the choice and, for fallback, the GPU capability or import error. Other failures, including a compile or launch failure while preparing FA4, stop startup. The [reference forward](../../src/mega_decode/glimmer/ref.py), DFlash and decode do not switch.
 
-The pinned FA4 4.0.0b44 public varlen call cannot write to a supplied output, so prefill calls its `_flash_attn_fwd(out=...)` directly and checks the version at bind time. Each call allocates one array of 128-byte V tensor maps in the graph pool. The kernel rewrites each CTA's map on device from the sequence end, so a shorter replay excludes stale V rows. Capture counts the one-row ATen tail separately and checks that the remaining allocations match the FA4 maps. Activating FA4 in PyTorch replaces ATen kernels process-wide, including calls from Qwen4, DFlash SDPA and other threads. With `seqused_k`, PyTorch also prefers cuDNN for full causal attention. In an isolated GB300 test with 2,048 queries and keys (the `5fd0681` attention call with FA4 installed), the activated PyTorch call took 162 µs of host time versus 78 µs direct, repeated 52 times per chunk. These are median enqueue times over nine rotating rounds of five calls on fixed inputs, with no other GPU process observed.
+The pinned FA4 4.0.0b44 public varlen call cannot write to a supplied output, so prefill calls its `_flash_attn_fwd(out=...)` directly and checks the version at bind time. Each call allocates one array of 128-byte V tensor maps in the graph pool. The kernel rewrites each CTA's map on device from the sequence end, so a shorter replay excludes stale V rows. Capture counts the one-row ATen tail separately and checks that the remaining allocations match the FA4 maps. Activating FA4 in PyTorch replaces ATen kernels process-wide, including calls from Qwen4, DFlash SDPA and other threads. With `seqused_k`, PyTorch also prefers cuDNN for full causal attention. In an isolated GB300 test with 2,048 queries and keys with FA4 installed, the activated PyTorch call took 162 µs of host time versus 78 µs direct, repeated 52 times per chunk. These are median enqueue times over nine rotating rounds of five calls on fixed inputs, with no other GPU process observed.
 
 All layers share device offsets `[0, rows]` and `[0, end]`. FA4 sees full-capacity K/V and visits only live tiles, including for the 2,048-token sliding window. Keeping the key origin fixed and using one KV split made the same inputs bitwise invariant to chunk boundaries in tests. Clipping the sliding prefix changed rounding and saved at most about 1 µs of graph time on the 982-row tail. **Attention alone does not guarantee whole-model split invariance.** Graph priming loads or compiles both FA4 kernels, full and sliding: head dimension 128, 32:2 GQA and BF16 even for an NVFP4 cache. A fixed query bound and disabled scheduler metadata avoid specializing on short suffixes (under 16 rows). See [installation and caching](../development.md#glimmer-prefill-dependency).
 
@@ -310,7 +310,7 @@ All layers share device offsets `[0, rows]` and `[0, end]`. FA4 sees full-capaci
 
 On a 152-SM GB300, the same 982 real query rows after a 30,720-token prefix gave FA4 vs stock relative L2 of 0.00110–0.00113 on full layers and 0.00080–0.00082 on sliding layers, max absolute difference 0.0625. Stock was slightly closer to FP64 on all 52 layers of both checkpoints: on full layers relative L2 was 0.00166 vs 0.00170 with BF16 weights and 0.00170 vs 0.00174 with NVFP4 weights.
 
-The table compares each change with stock: final-logit relative L2 / max absolute difference / first divergent greedy token (one-based; — means all 256 matched). The control changes only stock chunking, feeding the first 15 tokens separately. BF16 KV, high reasoning effort, width-16 DFlash. The first token was unchanged throughout.
+The table isolates FA4 and chunking against stock attention: final-logit relative L2 / max absolute difference / first divergent greedy token (one-based; — means all 256 matched). The control changes only stock chunking, feeding the first 15 tokens separately. BF16 KV, high reasoning effort, width-16 DFlash. The first token was unchanged throughout.
 
 | Weights / prompt tokens | FA4 | Stock split after 15 |
 | --- | --- | --- |
@@ -342,20 +342,9 @@ In addition to the embedding and uncentered norms, four binaries make 209 row la
 
 For those fixture chunks, evaluating each operation on the same inputs against FP64, mean absolute error on the 398 changed norm elements went from 0.001442046 to 0.001442057. On the 97 changed post-add elements it went from 0.003448 to 0.003178. The reference here evaluates the norm and residual sum in FP64 without the intermediate BF16 round.
 
-Fusing rows changed **96 of 416 hashes** in the [fixture](../../examples/glimmer_prefill_gb300.json) relative to `5511523`: all hashes for `1+2048`, `2048+1` and `2048+15` in all four arms. The other 40 cases were identical. Maximum absolute change in the final logits / relative L2 difference, by split:
-
-| Weights / KV | 1+2048 | 2048+1 | 2048+15 |
-|---|---:|---:|---:|
-| BF16 / BF16 | 1.69 / 1.58% | 0.31 / 0.50% | 0.75 / 1.75% |
-| BF16 / NVFP4 | 6.76 / 18.83% | 0.97 / 1.55% | 1.12 / 3.19% |
-| NVFP4 / BF16 | 7.93 / 16.05% | 6.66 / 15.81% | 3.19 / 10.22% |
-| NVFP4 / NVFP4 | 0.66 / 1.54% | 5.51 / 9.81% | 8.15 / 15.39% |
-
-No first greedy ID changed at a fixed split. With BF16 weights and NVFP4 KV **both** versions picked 486 for `1+2048` and 1574 for `2048+1` (top-two gaps 2.4375 and 0.59375 before, 4.5 and 0.6875 after). With NVFP4 weights and KV the lead of 335 over 1574 narrowed from 0.25 and 0.5 to 0.0625 on both splits.
-
 ### Prefill replay and benchmark
 
-Solo chat and batch slots select target attention and shared target/DFlash context projections in [`glimmer/prefill.py`](../../src/mega_decode/glimmer/prefill.py). On SM100 and SM103 both checkpoints use one [Warpdrive GEMM pipeline](../../src/mega_decode/glimmer/prefill_gemm.py) with different weight sources:
+Solo chat and batch slots use the same [prefill binding](../../src/mega_decode/glimmer/prefill.py) for target attention and [target/DFlash context projections](../../src/mega_decode/glimmer/prefill_projections.py). On SM100 and SM103 both checkpoints use one [Warpdrive GEMM pipeline](../../src/mega_decode/glimmer/prefill_gemm.py) with different weight sources:
 
 - **BF16 target and DFlash context:** TMA reads the decoder's packed target panels directly as an MN-major operand, or row-major weights as a K-major operand for unpacked targets and the assistant. Both feed the same ascending K16 products from shared memory.
 - **W4A16 attention and DFlash context:** expand the codes and block scales to BF16 in tensor memory, then accumulate in ascending K16 order.
@@ -363,7 +352,7 @@ Solo chat and batch slots select target attention and shared target/DFlash conte
 
 **Projection groups.** One launch distributes output feature tiles over a grid with a common input. The four attention inputs (Q, K, V and the attention gate) occupy consecutive ranges in this grid, saving three launches per layer, 156 per chunk. Each CTA reads its range's weight and writes the corresponding compact buffer; the weights are not concatenated. A short first strip uses the global tile number for its private activation descriptor, since local tile numbers repeat across ranges. The four destinations borrow the MLP workspace until attention finishes.
 
-The MLP uses the same pipeline with a **paired drain**. Each CTA computes gate, then up. It replays the activation panels, not the activation encoder. Four groups of warps each hold 64 rounded gate values per thread and apply SiLU after releasing the accumulator. BF16 sources have room for two 256-column accumulator stages. Native W4A4 uses 192 columns for scales, so it waits for the first drain before reusing its single stage. The epilogue multiplies the rounded SiLU and rounded up in BF16 and stores only the result in the gate buffer. The existing down encoder and projection consume that buffer. This removes two launches per layer, another 104 per chunk, and the writes and reads of the two intermediate planes. On a GB300 a profiled 2,048-token captured prefill including upload, draft commit, logits and a greedy seed went from 832 to 572 kernels for BF16 and 936 to 676 for NVFP4, excluding copies and memsets.
+The MLP uses the same pipeline with a **paired drain**. Each CTA computes gate, then up. It replays the activation panels, not the activation encoder. Four groups of warps each hold 64 rounded gate values per thread and apply SiLU after releasing the accumulator. BF16 sources have room for two 256-column accumulator stages. Native W4A4 uses 192 columns for scales, so it waits for the first drain before reusing its single stage. The epilogue multiplies the rounded SiLU and rounded up in BF16 and stores only the result in the gate buffer. The existing down encoder and projection consume that buffer. This removes two launches per layer, another 104 per chunk, and the writes and reads of the two intermediate planes. On a GB300 a profiled 2,048-token captured prefill including upload, draft commit, logits and a greedy seed launched 572 kernels for BF16 and 676 for NVFP4, excluding copies and memsets.
 
 At load, a missing, mixed or incompatible source leaves that group separate. Unequal gate/up input scales or signed weight scales prevent pairing. Each supported matrix still uses the same pipeline as a one-width group. The startup log reports how many layers use each grouping. The grouped K/V products use wider token strips: bitwise agreement with the narrower individual products is checked on GB300, not assumed across architectures.
 
@@ -373,15 +362,15 @@ All sources accumulate in FP32, apply any NVFP4 tensor scales after the dot prod
 
 GB10 keeps `F.linear` for BF16 weights and BF16 products for NVFP4. For a W4A4 MLP it fuses SwiGLU and activation quantization in Warpdrive at 16 or more rows, preserving both BF16 roundings. At 1,024 or more rows, its Triton MLP projections reuse each decoded weight tile across 128 rows instead of 64.
 
-**BF16 rounding.** A projection row now has the same bits in packed and row-major storage, independent of the live count, position and neighbouring rows. In contrast, cuBLAS can pick a different reduction order for a shorter input. Matching its 2,048-row result on the measured inputs was empirical, not a requirement. The [projection tests](../../tests/test_glimmer_prefill_gemm.py) bound error against FP64 across all feature tiles and check exact replay, storage equivalence and isolation from poisoned rows. For seven real shapes at 18 lengths on GB300, both paths had the same maximum absolute error (6.51) and maximum error normalized by the product of the two row norms (0.00149). The largest increase in mean absolute error was 0.0222%.
+**BF16 rounding.** A projection row has the same bits in packed and row-major storage, independent of the live count, position and neighbouring rows. In contrast, cuBLAS can pick a different reduction order for a shorter input. Matching its 2,048-row result on the measured inputs was empirical, not a requirement. The [projection tests](../../tests/test_glimmer_prefill_gemm.py) bound error against FP64 across all feature tiles and check exact replay, storage equivalence and isolation from poisoned rows. For seven real shapes at 18 lengths on GB300, both paths had the same maximum absolute error (6.51) and maximum error normalized by the product of the two row norms (0.00149). The largest increase in mean absolute error was 0.0222%.
 
-At 169 rows on DFlash FC, cuBLAS split the dot product along K. Its FP32 partial sums were more accurate before rounding: mean absolute error 1.03e−4 vs 3.30e−4 for the 2,048-row nonsplit kernel. Disabling split-K at 169 reproduced the full-chunk result in every element. Warpdrive now uses that order at all lengths. After the BF16 round only 12,928 of 1,124,864 values (1.15%) differed, 11,650 closer with split-K and 1,278 closer without. One cancellation near zero moved from −0.000205 to +0.000133 (FP64 −0.000357).
+At 169 rows on DFlash FC, cuBLAS split the dot product along K. Its FP32 partial sums were more accurate before rounding: mean absolute error 1.03e−4 vs 3.30e−4 for the 2,048-row nonsplit kernel. Disabling split-K at 169 reproduced the full-chunk result in every element. Warpdrive uses that order at all lengths. After the BF16 round only 12,928 of 1,124,864 values (1.15%) differed, 11,650 closer with split-K and 1,278 closer without. One cancellation near zero moved from −0.000205 to +0.000133 (FP64 −0.000357).
 
-**NVFP4 rounding.** The activation codes and scales follow the [NVFP4 rounding contract](#nvfp4-rounding-contract) bit for bit. For a given input row the result is independent of its position, neighbours and the number of live rows. The accumulation order changes. The following counts compare GEMMs on identical BF16 inputs from the pre-FA4 prefill, not separate model runs. On a 152-SM GB300, feeding the same real 2,048-row inputs to the old and native GEMMs at each of 52 layers changed 42 of 4,961,861,632 outputs (2 gate, 0 up, 40 down), each by one BF16 ULP and each closer to FP64. Resuming after 2,048 tokens with 1, 15 and 16 new rows changed 0, 3 and 3 outputs respectively, again by one ULP and toward FP64.
+**NVFP4 rounding.** The [activation encoder](../../src/mega_decode/glimmer/nvfp4_quant.py) follows the [NVFP4 rounding contract](#nvfp4-rounding-contract) bit for bit. For a given input row the result is independent of its position, neighbours and the number of live rows. The native FP4 accumulation order differs from BF16 products. On a 152-SM GB300, comparing the two on identical real 2,048-row inputs at each of 52 layers gave 42 differences in 4,961,861,632 outputs (2 gate, 0 up, 40 down), each by one BF16 ULP and each closer to FP64 with native products. Resuming after 2,048 tokens with 1, 15 and 16 new rows gave 0, 3 and 3 differences respectively, again by one ULP and toward FP64. These inputs were collected with stock attention.
 
-**Downstream effects are not bitwise small.** Quantization and attention propagate an early difference. On the 2,048-token repeated benchmark prompt with BF16 KV, relative L2 changes vs the previous prefill were 0.125 in final logits (maximum absolute difference 9.91), 0.306 in K and 0.434 in V. Splitting the previous prefill after 15 tokens instead gave 0.097 (10.92), 0.302 and 0.432 respectively. On 24 prompts with 256 greedy output tokens, every first token matched. The median common prefix vs the previous prefill was 53 tokens with BF16 KV and 48 with NVFP4 KV (split control: 55 and 48.5). Committed tokens per verification step, pooled across prompts and including the bonus, were 3.461 → 3.525 and 3.449 → 3.440 respectively (split: 3.416 and 3.430). This measures acceptance, not answer quality. These comparisons used the pre-FA4 attention path on `68b05f9`.
+**Downstream effects are not bitwise small.** Quantization and attention propagate an early difference. With FA4 and the fused rows, changing just the MLP from BF16 products to native FP4 on the repeated 2,048-token prompt gave relative logit L2 changes of 0.124 (max abs 11.92) with BF16 KV and 0.106 (9.89) with NVFP4 KV. The accumulation bounds are empirical; no native FP4 run was made on exact SM100, 148-SM B200, GB200 or GB10.
 
-For cancelling dot products, a tiny absolute error can span many BF16 values. The [seeded random stress](../../tests/test_glimmer_prefill_gemm.py) changed 60 of 54,525,952 outputs, by up to 36 BF16 steps. The 36-step change reduced absolute error from 2.72e-7 to 3.30e-9. One output moved away from FP64 (0.499998 to 0.500002 ULP). With `D = 2^-24 × sum(abs(x_i × w_i))` including the tensor scales, the test allows at most `D` beyond the nearest BF16 rounding error and at most `0.1 D` more error than the previous kernel, per output on these inputs.
+For cancelling dot products, a tiny absolute error can span many BF16 values. The [seeded random stress](../../tests/test_glimmer_prefill_gemm.py) changed 60 of 54,525,952 outputs, by up to 36 BF16 steps. The 36-step change reduced absolute error from 2.72e-7 to 3.30e-9. One output moved away from FP64 (0.499998 to 0.500002 ULP). With `D = 2^-24 × sum(abs(x_i × w_i))` including the tensor scales, the test allows at most `D` beyond the nearest BF16 rounding error and at most `0.1 D` more error than BF16 products, per output on these inputs.
 
 Run from the repo root on one reserved 152-SM GB300, with the pinned targets and assistants in the Hugging Face cache:
 
@@ -390,20 +379,11 @@ gpu-run auto -- uv run --locked python -m examples.replay_glimmer_prefill
 gpu-run auto -- uv run --locked python -m examples.bench_glimmer_prefill prefill.json
 ```
 
-The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Its `src_tree` identifies the recorded source (`git rev-parse HEAD:src`), not the commit that happened to run the recorder. Replay compares the outputs, not the source ID. Replay requires the captured route for each of thirteen prompt splits separately. For both weight formats and both KV formats, `1+2048` and `2048+1` hash identically on every plane, as do `1024+1024` and `2048`. A [CPU test](../../tests/test_glimmer_prefill_rows.py) checks these equalities in the fixture. The FA4 switch changed all 416 hashes across the 52 cases, not necessarily every element. Replay requires FA4, checks the recorded revisions and library versions (including FA4 and CuTeDSL) and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
-
-Replacing cuBLAS projections with the BF16 weight sources on `8857f71` changed **80 of 416 hashes**: all hashes for `17`, `1217`, `1+2048`, `2048+1` and `2048+15` in the two BF16-weight arms. The other 42 cases, including both NVFP4-weight arms, were unchanged. The only greedy seed that changed was `1+2048` with BF16 weights and NVFP4 KV, from 486 to 1574, already the seed for `2048+1`.
-
-Maximum absolute change in final logits / relative L2 vs the previous BF16-weight prefill, **not** error against FP64:
-
-| KV | 17 | 1217 | 1+2048 | 2048+1 | 2048+15 |
-|---|---:|---:|---:|---:|---:|
-| BF16 | 0.25 / 0.56% | 2.20 / 3.49% | 1.53 / 1.68% | 0.84 / 0.91% | 0.48 / 1.21% |
-| NVFP4 | 0.44 / 0.96% | 2.97 / 6.16% | 7.44 / 9.86% | 3.58 / 6.58% | 1.14 / 1.85% |
+The [GB300 fixture](../../examples/glimmer_prefill_gb300.json) records SHA-256 hashes of the final FP32 logits, all tapped residuals, and every live target and draft K/V plane. Its `src_tree` identifies the recorded source (`git rev-parse HEAD:src`), not the commit that happened to run the recorder. Replay compares the outputs, not the source ID. Replay requires the captured route for each of thirteen prompt splits separately. For both weight formats and both KV formats, `1+2048` and `2048+1` hash identically on every plane, as do `1024+1024` and `2048`. A [CPU test](../../tests/test_glimmer_prefill_rows.py) checks these equalities in the fixture. Replay requires FA4, checks the recorded revisions and library versions (including FA4 and CuTeDSL) and uses the stored token IDs. Only pass `--record` to replace the fixture intentionally.
 
 **End-to-end FP64 target.** With BF16 weights and BF16 KV on `8857f71`, relative L2 over all last-token logits vs the FP64 model went from 0.00397 to 0.00743 on a 169-token high-effort prompt. At 2,048 tokens both paths were bitwise identical (0.00957), and both prompts retained FP64's top choice. For eight other prompts truncated to 169 and 512 tokens, plus 1- and 15-token resumes after 2,048 on two of them, Warpdrive was closer in 8 of 20 cases and farther in 12. The after/before error ratio had median 1.05, geometric mean 1.08, range 0.56–2.00. The mean log ratio was 0.079 (naive standard error 0.073 treating the cells as independent, though prompts repeat). This difference is not distinguishable from rounding noise at this sample size; it does not establish equal accuracy.
 
-The first ID returned by CUDA `topk(5)` disagreed with FP64 once after the change and never before. On the `glimmer` document at 512 tokens, top-five overlap fell from four to three. FP64 preferred ID 28 over 37 by 0.00974, compared with maximum absolute errors of 0.148 before and 0.231 after. **Both** BF16 paths tied those logits at 17.0 (zero margin); `topk` returned 28 then 37. Both `argmax` and the `GREEDY` sampler returned 28 on both paths and agreed with FP64 in all 20 cases plus the 2,048-token case.
+On the `glimmer` document at 512 tokens, FP64 preferred ID 28 over 37 by 0.00974. Both BF16 paths tied those logits at 17.0 (zero margin); CUDA `topk(5)` returned 28 first with cuBLAS and 37 with Warpdrive. Both `argmax` and the `GREEDY` sampler returned 28 on both paths and agreed with FP64 in all 20 cases plus the 2,048-token case.
 
 The benchmark repeats or truncates the first `tools.verify real` prompt at low reasoning effort. Both commands exercise both weight formats with both target cache formats. BF16 weights with NVFP4 KV are a cost control only, **not** a supported serving combination.
 
@@ -429,62 +409,6 @@ The benchmark keeps both checkpoints resident. Use `--length 512 --length 1024 -
 
 † **Not established:** at 32,768 with BF16 weights, paired savings with NVFP4 KV ranged from −390.74 to +363.02 ms. BF16 KV won all eight pairs in this run, but a previous run with the same device kernels ranged from −3.05 to +42.19 ms. All eight pairs were faster in every other cell in this run. The NVFP4 KV comparisons include the fused cache append, not just reduced host dispatch.
 
-**Fused rows vs `4a20733`.** Synchronized wall ms, lower is better. Median of eight warmed pairs per cell, alternating order on one 152-SM GB300 (`sm_103a`), with a 32,768-token cache. The [benchmark](#prefill-replay-and-benchmark) timed the same prompt, weights and caches for each pair. The first three rows resume after 2,048 cached tokens on a second GB300. No other GPU process was seen before or after any sample. The row kernels were faster in 157 of 160 fresh-prompt pairs.
-
-| Tokens | BF16 / BF16 KV | BF16 / NVFP4 KV | NVFP4 / BF16 KV | NVFP4 / NVFP4 KV |
-|---:|---:|---:|---:|---:|
-| +1 | 96.5 → 65.1 | 122.6 → 90.7 | 71.1 → 35.5 | 95.9 → 61.4 |
-| +15 | 99.4 → 66.5 | 127.1 → 93.3 | 74.0 → 37.3 | 101.3 → 63.8 |
-| +16 | 95.8 → 64.2 | 122.5 → 90.9 | 71.7 → 36.1 | 96.4 → 61.0 |
-| 169 | 97.4 → 66.7 | 124.8 → 99.9 | 74.9 → 38.1 | 100.0 → 70.0 |
-| 512 | 100.5 → 67.9 | 129.6 → 95.3 | 76.0 → 38.5 | 101.6 → 67.3 |
-| 1,024 | 97.2 → 67.8 | 127.0 → 93.3 | 74.4 → 46.7 | 101.3 → 64.0 |
-| 2,048 | 119.2 → 86.5 | 134.5 → 99.8 | 113.4 → 79.7 | 117.5 → 84.4 |
-| 32,768 | 1,962.7 → 1,521.7 | 2,471.2 → 1,915.4 | 1,852.0 → 1,377.0 | 2,136.2 → 1,601.6 |
-
-On a 152-SM GB300 (`sm_103a`), switching the `5fd0681` prefill to FA4 reduced BF16 prefill with BF16 KV from 127 to 120 ms at 2,048 tokens, 2,342 to 1,989 ms at 32,768 and 12,926 to 8,756 ms at 131,072. At 32,768 tokens Meta NVFP4 went from 4,859 to 4,472 ms with BF16 KV and 5,007 to 4,613 ms with NVFP4 KV. These are [benchmark](#prefill-replay-and-benchmark) medians over seven alternating warmed PyTorch/FA4 pairs per arm and length, using a 131,072-token cache, with no other GPU process observed at sample boundaries. These measurements predate the Warpdrive NVFP4 projections (`68b05f9`), which reduced NVFP4 totals. Run the [prefill benchmark](#prefill-replay-and-benchmark) for current numbers.
-
-**Native MLP after FA4 and the fused row kernels.** GB300, SM103, 152 SMs, Meta NVFP4 checkpoint and matching assistant. Measured with the Glimmer sources from `87a9bf0` before the FastAPI rebase and the final storage-only reorder. Each entry gives the median synchronized wall time of `GlimmerChatModel.prefill` through the greedy seed, BF16-product MLP → native MLP. Eight alternating pairs on one GPU per comparison after warming both arms. Use the benchmark prompt, repeated or truncated, and a 131,072-token cache. The first three rows resume after 2,048 cached tokens, rebuilt outside the timer; the rest start empty. Only 32,768 with NVFP4 KV had no other process at timing boundaries. Compare arms within each pair, not absolute numbers across runs.
-
-| Tokens | BF16 KV (ms) | NVFP4 KV (ms) |
-|---:|---:|---:|
-| 1 | 40.53 → 39.95 | 73.85 → 73.41 |
-| 15 | 41.20 → 39.94 | 73.52 → 72.30 |
-| 16 | 40.87 → 40.18 | 72.43 → 71.88 |
-| 169 | 47.68 → 46.87 | 71.25 → 70.65 |
-| 512 | 47.46 → 47.62 | 80.00 → 85.02 |
-| 1,024 | 48.41 → 47.64 | 77.92 → 73.40 |
-| 2,048 | 81.31 → 49.10 | 89.59 → 75.08 |
-| 32,768 | 1,417.07 → 860.97 | 1,731.06 → 1,742.06 |
-
-At 2,048 the median paired reduction with BF16 KV was 32.96 ms (8 of 8 faster, range 22.40 to 71.34 ms). With NVFP4 KV it was 13.99 ms (7 of 8, −22.34 to 87.29 ms). The 512-token NVFP4 KV arm regressed. At 32,768, BF16 KV saved 553.27 ms paired (8 of 8), but NVFP4 KV showed no measurable benefit (4 of 8). The latter was host-limited: only 0.1 ms remained after submission on both arms. A pre-FA4 trace counted 1,742 extra device activities per 2,048-token chunk for NVFP4 KV: 1,118 on writes and 624 on reads.
-
-With the Glimmer sources from `87a9bf0`, changing just the MLP on the repeated 2,048-token prompt gave relative logit L2 changes of 0.124 (max abs 11.92) with BF16 KV and 0.106 (9.89) with NVFP4 KV. The full-state and greedy acceptance results above were measured before FA4. The accumulation bounds are empirical; no native FP4 run was made on exact SM100, 148-SM B200, GB200 or GB10.
-
-The following timings are historical.
-
-**Native MLP before FA4 and the fused row kernels.** GB300, SM103, 152 SMs, Meta NVFP4 checkpoint and matching assistant, this change on `68b05f9`. Median synchronized wall ms for `GlimmerChatModel.prefill` plus the greedy seed (upload, all chunks, draft cache writes and final logits included). One warm-up per arm and length, then six alternating rounds (four at 32,768), same GPU per comparison, no other GPU process at timing boundaries. The prompt repeats or truncates the benchmark prompt; cache capacity 131,072. The gains appeared where the device was limiting throughput. At short lengths the host was still submitting the chunk until nearly the last kernel finished.
-
-| Tokens | BF16 KV: BF16 products → native MLP (ms) | NVFP4 KV: BF16 products → native MLP (ms) |
-|---:|---:|---:|
-| 169 | 84.72 → 85.22 | 109.23 → 109.11 |
-| 512 | 84.33 → 85.10 | 110.23 → 111.02 |
-| 1,024 | 83.10 → 82.77 | 106.31 → 106.34 |
-| 2,048 | 120.64 → 89.00 | 124.39 → 107.86 |
-| 32,768 | 2,247.64 → 1,740.19 | 2,394.10 → 2,044.61 |
-
-GB300, real pinned checkpoints and assistants, BF16 KV cache, 131,072-token cache, 2,048-token chunks: one prompt repeated or truncated to each length and prefilled from an empty cache. Median synchronized wall time of three sweeps after a warm-up at that length, including the token upload, every assistant context commit, the last logits and a greedy first token; excluding startup, tokenization and decode. Measured at `afd747a`, before the warm-up change in `4fbd0fe` made the NVFP4 projection kernels' row count a runtime value. An interleaved comparison of that change (ten rounds) put NVFP4 at 89 ms for 512 tokens, 284 ms for 2,048 and 1,157 ms for 8,192, with BF16 unchanged.
-
-| Prompt tokens | NVFP4 (ms) | NVFP4 (tokens/s) | BF16 (ms) | BF16 (tokens/s) |
-| --- | --- | --- | --- | --- |
-| 512 | 90 | 5,661 | 93 | 5,497 |
-| 2,048 | 291 | 7,039 | 126 | 16,316 |
-| 8,192 | 1,186 | 6,906 | 523 | 15,651 |
-| 32,768 | 4,981 | 6,578 | 2,323 | 14,105 |
-| 131,072 | 23,578 | 5,559 | 12,927 | 10,139 |
-
-In that version, NVFP4 prefill expanded the 4-bit weights to BF16 inside every Triton K loop: the MLP projections took 183 ms of the 291 ms at 2,048 tokens.
-
 ### Warm-up timings
 
 **Captured vs eager after the BF16 projection change on `8857f71`.** Measured before rebasing onto `85e5536`, with identical datacenter prefill kernels. Process entry through `Listening` on a GB300 (`sm_103a`, 152 SMs), seconds, lower is better. Pinned targets and assistants, greedy, 131,072 positions and BF16 KV. Alternating order, one cold start per version and checkpoint with separate empty compiler and driver caches, then the median of five populated starts in fresh processes. Model files were already local. One other compute process held memory on the same GPU throughout. Single cold pairs do not establish the startup cost precisely.
@@ -494,9 +418,7 @@ In that version, NVFP4 prefill expanded the 4-bit weights to BF16 inside every T
 | BF16 | 58.94 → 63.13 | 9.90 → 9.96 |
 | NVFP4 | 53.62 → 69.73 | 8.65 → 8.68 |
 
-With the [fused rows](#prefill-rows) on `4a20733`, process start through the server's `Listening` message took **52.68 s vs 50.59 s** before the change with BF16 weights and **46.97 s vs 56.33 s** with NVFP4. With populated caches the corresponding starts took **10.47 s vs 10.38 s** and **8.38 s vs 9.38 s**. These are single pairs on a GB300 (`sm_103a`, 152 SMs), alternating order, greedy speculative decoding, low reasoning effort and BF16 KV. Cold runs used separate empty Warpdrive, FA4, Triton and driver caches; populated runs reused them in fresh processes. No other GPU process was observed for BF16; one shared the GPU throughout the NVFP4 comparison. These are whole-process times, unlike the historical warm-up breakdown below.
-
-GB300, real pinned checkpoints, 16-token verification, greedy, `--reasoning-effort low`, BF16 KV cache, recorded HTTP requests replayed against a new server process, in seconds. Warm-up is the server's prefill and decode warm-up, excluding checkpoint loading and Warpdrive compilation. The request columns are the prompt processing time the server reports for the first request and for the resumed turn that follows it. Measured on the warm-up change before it merged in `4fbd0fe`, by replaying the requests of a `tools.verify real` conversation; each row with a cold driver cache is a single run with an empty `CUDA_CACHE_PATH` and `TRITON_CACHE_DIR`.
+**First-request breakdown (eager prefill).** GB300, real pinned checkpoints, 16-token verification, greedy, `--reasoning-effort low`, BF16 KV cache, recorded HTTP requests replayed against a new server process, in seconds. Warm-up is the server's prefill and decode warm-up, excluding checkpoint loading and Warpdrive compilation. The request columns are the prompt processing time the server reports for the first request and for the resumed turn that follows it. Requests came from a `tools.verify real` conversation; each row with a cold driver cache is a single run with an empty `CUDA_CACHE_PATH` and `TRITON_CACHE_DIR`.
 
 | Checkpoint, disk caches | Warm-up | First request, 1,974 prompt tokens | Resumed turn, 15 new tokens |
 | --- | --- | --- | --- |
@@ -506,5 +428,3 @@ GB300, real pinned checkpoints, 16-token verification, greedy, `--reasoning-effo
 | BF16, both cold | 39.78 | 0.13 | 0.10 |
 | BF16, Triton cold, driver warm | 5.36 | 0.14 | 0.10 |
 | BF16, both warm | 3.19 | 0.14 | 0.11 |
-
-Before this warm-up covered those shapes, the same NVFP4 requests compiled seven Triton kernels each and took 4.23 s and 3.34 s with a cold Triton cache.
