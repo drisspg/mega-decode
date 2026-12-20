@@ -19,7 +19,7 @@ from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import NVFP4
 
 from . import dflash, modelopt, prefill_gemm, prefill_rows, ref
-from .prefill_config import CAPACITY
+from .prefill_config import CAPACITY, WIDE_ROWS
 
 KERNELS = ref.Kernels()
 Varlen = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
@@ -42,6 +42,30 @@ def supports_rows(config: ref.MuseGlimmerTextConfig, hw: Hardware) -> bool:
     )
 
 
+def spark_gate_up(x: torch.Tensor, layer: ref.Layer) -> tuple[torch.Tensor, torch.Tensor]:
+    gate, up = layer.gate_proj, layer.up_proj
+    assert isinstance(gate, modelopt.NVFP4) and isinstance(up, modelopt.NVFP4)
+    return gate.linear(x, wide=True), up.linear(x, wide=True)
+
+
+def spark_swiglu_down(
+    rows: prefill_rows.Rows,
+    encoder: prefill_gemm.Activations,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    weight: modelopt.Projection,
+) -> torch.Tensor:
+    assert isinstance(weight, modelopt.NVFP4) and weight.input_scale is not None
+    rows._check(gate, up)
+    assert gate.shape == up.shape and gate.ndim == 2 and gate.shape[1] == prefill_rows.MLP
+    assert weight.device == gate.device
+    out = torch.empty_like(gate)
+    prefill_gemm.compile_activations(encoder, rows.arch)(
+        (gate, up), weight.input_scale.view(1), rows.meta[1:], out
+    )
+    return weight.project(out, wide=True)
+
+
 class Binding:
     """One stream's kernels and persistent device lengths shared by every layer."""
 
@@ -51,13 +75,15 @@ class Binding:
         matrices: list[modelopt.NVFP4],
         varlen: Varlen | None,
         inv: torch.Tensor | None = None,
+        *,
+        encoder: prefill_gemm.Activations | None = None,
     ):
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
         self.projections = prefill_gemm.Projections(matrices, self.meta[1:]) if matrices else None
         self.rows = prefill_rows.Rows(self.meta, inv) if inv is not None else None
         # On Spark, preserve the eager reduction tree for short prompt tails.
         self.min_live = 16 if hardware(device).gb10 else 0
-        self.encoder: prefill_gemm.Activations | None = None
+        self.encoder = encoder
         self.ops = KERNELS
         if self.rows is not None:
             self.ops = replace(
@@ -73,32 +99,16 @@ class Binding:
             self.ops = replace(
                 self.ops, linear=self.projections.linear, gate_up=self.projections.gate_up
             )
+        if encoder is not None:
+            assert self.rows is not None and self.projections is None
+            self.ops = replace(
+                self.ops,
+                gate_up=spark_gate_up,
+                swiglu_down=partial(spark_swiglu_down, self.rows, encoder),
+            )
         if varlen is not None:
             attention = partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
             self.ops = replace(self.ops, attention=attention)
-
-    def spark_mlp(self) -> None:
-        self.encoder = prefill_gemm.Activations.get_or_build(swiglu=True, **STRICT_CHECKS)
-        self.ops = replace(self.ops, gate_up=self.gate_up, swiglu_down=self.swiglu_down)
-
-    def gate_up(self, x: torch.Tensor, layer: ref.Layer) -> tuple[torch.Tensor, torch.Tensor]:
-        gate, up = layer.gate_proj, layer.up_proj
-        assert isinstance(gate, modelopt.NVFP4) and isinstance(up, modelopt.NVFP4)
-        return gate.linear(x, wide=True), up.linear(x, wide=True)
-
-    def swiglu_down(
-        self, gate: torch.Tensor, up: torch.Tensor, weight: modelopt.Projection
-    ) -> torch.Tensor:
-        assert self.rows is not None and self.encoder is not None
-        assert isinstance(weight, modelopt.NVFP4) and weight.input_scale is not None
-        self.rows._check(gate, up)
-        assert gate.shape == up.shape and gate.ndim == 2 and gate.shape[1] == prefill_rows.MLP
-        assert weight.device == gate.device
-        out = torch.empty_like(gate)
-        prefill_gemm.compile_activations(self.encoder, self.rows.arch)(
-            (gate, up), weight.input_scale.view(1), self.meta[1:], out
-        )
-        return weight.project(out, wide=True)
 
     def kernels(self) -> list[tuple]:
         calls = self.projections.kernels() if self.projections is not None else []
@@ -133,6 +143,13 @@ class Binding:
         if self.rows is not None:
             self.rows.prepare_angles()
         return self.ops
+
+
+def warmup_chunks(binding: Binding | None, chunk: int) -> tuple[int, ...]:
+    # Spark W4A4: a wide chunk and a short suffix both miss the 17–1023 row MLP tile.
+    if binding is not None and binding.encoder is not None and chunk >= WIDE_ROWS:
+        return 17, chunk
+    return (chunk,)
 
 
 @cache
@@ -170,9 +187,9 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
         for layer in draft.layers:
             matrices.extend((layer.k_proj, layer.v_proj))
     if not hw.tcgen05:
-        binding = Binding(device, [], varlen, inv) if fused else None
+        encoder = None
         if (
-            binding is not None
+            fused
             and hw.gb10
             and all(
                 isinstance(w, modelopt.NVFP4) and w.input_scale is not None
@@ -180,12 +197,12 @@ def bind(weights: ref.Weights, draft: dflash.DFlash2Weights | None) -> Binding |
                 for w in (layer.gate_proj, layer.up_proj, layer.down_proj)
             )
         ):
-            binding.spark_mlp()
+            encoder = prefill_gemm.Activations.get_or_build(swiglu=True, **STRICT_CHECKS)
             if device.type == "cuda":
                 _report_projections("Spark NVFP4 with Warpdrive SwiGLU quantization")
         elif device.type == "cuda" and any(isinstance(w, modelopt.NVFP4) for w in matrices):
             _report_projections("portable NVFP4 (no tcgen05)")
-        return binding
+        return Binding(device, [], varlen, inv, encoder=encoder) if fused else None
     supported = [w for w in matrices if prefill_gemm.supports(w, device)]
     binding = Binding(device, supported, varlen, inv)
     if device.type == "cuda" and binding.projections is not None:

@@ -14,7 +14,7 @@ from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
 from mega_decode.megakernel.paging import current_pool
 
 from . import serve
-from .prefill_config import CAPACITY, WIDE_ROWS
+from .prefill_config import CAPACITY
 
 if TYPE_CHECKING:
     from . import ref
@@ -283,6 +283,8 @@ class GlimmerChatModel:
         )
 
     def warm_prefill(self) -> torch.Tensor:
+        from . import prefill
+
         chunk = min(self.prefill_chunk, self.max_len)
         # Resume past the sliding window when possible. Short suffixes also select
         # small-index BF16 embedding and, without Warpdrive projections, the small
@@ -293,11 +295,8 @@ class GlimmerChatModel:
         if isinstance(pool, DynamicPool):
             # Dynamic pages back only each slot's first 64 positions until it grows.
             pool.ensure_all(start + short + 1)
-        binding = self.target.prefill_binding
-        if chunk >= WIDE_ROWS and binding is not None and binding.encoder is not None:
-            # Spark W4A4: the full chunk skips the middle (17–1023 row) MLP tile.
-            self.prefill([0] * 17, 0)
-        self.prefill([0] * chunk, 0)
+        for rows in prefill.warmup_chunks(self.target.prefill_binding, chunk):
+            self.prefill([0] * rows, 0)
         self.prefill([0] * short, start)
         return self.prefill([0], start + short)
 

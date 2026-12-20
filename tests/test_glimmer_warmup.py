@@ -2,6 +2,7 @@
 through a dynamic page it has not reserved."""
 
 import sys
+import weakref
 from dataclasses import replace
 from functools import cache
 from threading import get_ident
@@ -19,7 +20,7 @@ from mega_decode.megakernel.paging import checked
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_layer import _nvfp4_matrix
-from .test_glimmer_target_batch import config
+from .test_glimmer_target_batch import config, w4_layer
 
 
 def test_fa4_loads_before_the_prefill_worker(checkpoint, monkeypatch, requires_blackwell):  # noqa: F811
@@ -163,46 +164,65 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
     assert max(fed) == chat.CHUNK + 16
 
 
+@pytest.fixture
+def spark_weights(requires_gb10) -> ref.Weights:
+    torch.manual_seed(44)
+    device = current_device()
+    cfg = config("sliding_attention")
+    norm = torch.ones(cfg.hidden_size, device=device, dtype=torch.bfloat16)
+    layer = w4_layer(cfg, norm)
+    # A shared encoding would be wrong with distinct gate and up scales.
+    layer.gate_proj.input_scale.fill_(0.017)
+    layer.up_proj.input_scale.fill_(0.023)
+    layer.down_proj.input_scale.fill_(0.05)
+    embed = torch.randn((cfg.vocab_size, cfg.hidden_size), dtype=torch.bfloat16, device=device)
+    return ref.Weights(cfg, embed, embed, (layer,), norm)
+
+
+def test_spark_mlp_releases_workspace(spark_weights):
+    binding = prefill.bind(spark_weights, None)
+    assert binding.ops.swiglu_down is not None
+    workspace = weakref.ref(binding.meta)
+    del binding
+    assert workspace() is None  # No cyclic GC required to release the stream's buffers.
+
+
 def test_spark_mlp_warms_every_tile(
     checkpoint,  # noqa: F811
-    requires_gb10,
+    spark_weights,
     triton_compiles,
     record_compiles,
     monkeypatch,
 ):
     monkeypatch.setattr(chat, "CHUNK", 2048)
-    device = current_device()
+    device = spark_weights.embed.device
     options = driver.ChatOptions("megakernel", max_len=2064)
     model = chat.load_chat_model(checkpoint, options, device=device)
-    cfg = config("sliding_attention")
-    scales = {"gate_proj": 0.017, "up_proj": 0.023, "down_proj": 0.05}
-    matrices = {
-        field: _nvfp4_matrix(n, k, device=device, input_scale=scales.get(field))
-        for field, n, k in ref._projections(cfg).values()
-    }
-    norm = torch.ones(cfg.hidden_size, device=device, dtype=torch.bfloat16)
-    layer = ref.Layer(norm, norm, norm, norm, **matrices)
-    embed = torch.randn((128, cfg.hidden_size), dtype=torch.bfloat16, device=device)
-    model.weights = ref.Weights(cfg, embed, embed, (layer,), norm)
-    model.cache = ref.Cache.empty(cfg, model.max_len, device=device)
-    binding = prefill.bind(model.weights, None)
-    assert binding.encoder is not None
+    model.weights = spark_weights
+    model.cache = ref.Cache.empty(spark_weights.config, model.max_len, device=device)
+    binding = prefill.bind(spark_weights, None)
     model.target.prefill_binding = binding
-    encoder = (prefill_gemm.compile_activations, binding.encoder, binding.rows.arch)
-    launches = record_compiles(prefill_gemm)
+    inventory = set(binding.kernels())
+    assert any(fn is prefill_gemm.compile_activations for fn, *_ in inventory)
+    launches = record_compiles(*(sys.modules[fn.__module__] for fn, *_ in inventory))
     modelopt._w4a16.device_caches.clear()
     model.warm_prefill()
+    assert launches == inventory
+    misses = {fn: fn.cache_info().misses for fn, *_ in inventory}
     triton_compiles.clear()
-    reference = ref.Cache.empty(cfg, model.max_len, device=device)
+    reference = ref.Cache.empty(spark_weights.config, model.max_len, device=device)
     for rows in (17, 15, 16, 1023, 1024, 2063):
-        ids = [i % 128 for i in range(rows)]
+        ids = [i % spark_weights.config.vocab_size for i in range(rows)]
         launches.clear()
         actual = model.prefill(ids, 0)
-        assert (encoder in launches) == (rows >= 16)
+        assert launches == (inventory if rows >= 16 else set())
         assert not triton_compiles, (rows, triton_compiles)
+        assert all(fn.cache_info().misses == count for fn, count in misses.items())
         expected = prefill.prompt(
             model.weights, reference, ids, 0, chunk_size=chat.CHUNK, taps=(), commit=None
         )
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
         for a, b in ((model.cache.k, reference.k), (model.cache.v, reference.v)):
-            torch.testing.assert_close(a[:, :rows], b[:, :rows], rtol=0, atol=0)
+            assert torch.isfinite(a[:, :rows]).all()
+            assert torch.equal(a[:, :rows].view(torch.int16), b[:, :rows].view(torch.int16))

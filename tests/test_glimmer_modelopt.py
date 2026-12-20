@@ -633,7 +633,9 @@ def test_spark_prefill_tiles(requires_gb10):
             torch.tensor(0.07, device="cuda"),
         )
         x = torch.randn(1025, k, dtype=torch.bfloat16, device="cuda", generator=rng)
-        torch.testing.assert_close(weight.linear(x, wide=True), weight.linear(x), rtol=0, atol=0)
+        actual = weight.linear(x, wide=True)
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual.view(torch.int16), weight.linear(x).view(torch.int16))
 
 
 @torch.no_grad()

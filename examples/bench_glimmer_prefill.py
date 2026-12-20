@@ -145,8 +145,8 @@ def phases(weights: ref.Weights) -> Iterator[None]:
             "_project",
             lambda _, x, matrix: projections.get(id(matrix.weight), "dflash_context"),
         )
-        mark(prefill.Binding, "gate_up", "mlp.gate_up")
-        mark(prefill.Binding, "swiglu_down", "mlp.swiglu_down")
+        mark(prefill, "spark_gate_up", "mlp.gate_up")
+        mark(prefill, "spark_swiglu_down", "mlp.swiglu_down")
         mark(ref, "_forward", "rows_and_taps")
         mark(ref, "unpack_projection", "unpack")
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")
