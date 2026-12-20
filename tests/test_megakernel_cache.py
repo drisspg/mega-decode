@@ -64,12 +64,13 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
                     "from mega_decode.inkling.prefill_act_quant_kernel import compile_act_quant; "
                     "from mega_decode.glimmer.layer import compile_layer; "
                     "from mega_decode.glimmer.mlp import compile_projection; "
+                    "from mega_decode.glimmer.prefill_gemm import compile_gemm; "
                     "print(compile_visit.cache_namespace(), compile_visit_kernel.cache_namespace(), "
                     "compile_layer.cache_namespace(), compile_projection.cache_namespace(), "
                     "compile_draft_ctx_kernel.cache_namespace(), "
                     "compile_draft_backbone_kernel.cache_namespace(), "
                     "compile_draft_head_kernel.cache_namespace(), "
-                    "compile_act_quant.cache_namespace())"
+                    "compile_act_quant.cache_namespace(), compile_gemm.cache_namespace())"
                 ),
             ],
             cwd=tmp_path,
@@ -85,7 +86,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     # Inkling and Glimmer both patch instruction prefetch tables in native objects.
     with (package / "megakernel/_prefetch_cubin.py").open("a") as patcher:
         patcher.write("\n# New revision of the native export format.\n")
-    qwen, inkling, glimmer, projection, *drafts, _ = namespaces()
+    qwen, inkling, glimmer, projection, *drafts, _, _ = namespaces()
     assert qwen == before[0] and inkling != before[1]
     assert glimmer != before[2] and projection == before[3]
     # Inkling's visit and all three DSpark launches read the same register budgets.
@@ -116,6 +117,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
         after_target = namespaces()
         assert after_target[2] != previous[2]
         assert after_target[3] == previous[3]
+        assert after_target[-1] == previous[-1]
     # LayerKernel and the context projection both import layer_quant.
     with (package / "glimmer/draft_packing.py").open("a") as helper:
         helper.write("\n# New revision of the packed draft layout.\n")
@@ -133,7 +135,7 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     with (package / "megakernel/rope.py").open("a") as helper:
         helper.write("\n# New revision of the rotary rounding rules.\n")
     after_rope = namespaces()
-    qwen, inkling, glimmer, _, ctx, backbone, head, _ = after_rope
+    qwen, inkling, glimmer, _, ctx, backbone, head, _, _ = after_rope
     assert qwen != after_draft[0] and inkling == after_draft[1]
     assert glimmer != after_draft[2]
     assert ctx != after_draft[4] and backbone != after_draft[5] and head == after_draft[6]
@@ -150,3 +152,11 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
     after_shared = namespaces()
     changed = {i for i, key in enumerate(after_shared) if key != after_decode[i]}
     assert changed == {1, 2, 3, 5}
+    # Both prefill and decode trace the same MMA constructor and activation rounding.
+    previous = after_shared
+    for source in ("megakernel/tc_mma.py", "glimmer/nvfp4_quant.py"):
+        with (package / source).open("a") as helper:
+            helper.write("\n# New revision of the shared device helper.\n")
+        current = namespaces()
+        assert current[2] != previous[2] and current[-1] != previous[-1]
+        previous = current

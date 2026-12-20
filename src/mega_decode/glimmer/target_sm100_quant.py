@@ -42,13 +42,13 @@ from mega_decode.glimmer.target_sm100 import (
     M,
     Params,
     TargetKernel,
-    token_mma,
 )
 from mega_decode.megakernel.constants import EVICT_FIRST
 from mega_decode.megakernel.formats import BF16
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
+from mega_decode.megakernel.tc_mma import token_mma
 
 CODES = (M, 2 * K // 4)  # Four packed weights per BF16 storage element.
 SCALES = (M, 2 * K // 16)

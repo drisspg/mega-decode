@@ -7,7 +7,15 @@ import pytest
 import torch
 from transformers import MuseGlimmerTextConfig
 
-from mega_decode.glimmer import chat, modelopt, packing, prefill, prefill_gemm, ref
+from mega_decode.glimmer import (
+    chat,
+    modelopt,
+    packing,
+    prefill,
+    prefill_gemm,
+    prefill_projections,
+    ref,
+)
 from mega_decode.megakernel import kv_cache
 from mega_decode.megakernel.device import Hardware, capture_graph, current_device, hardware
 
@@ -61,7 +69,7 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act, native):
     if act is not None and not native:
         # A signed block scale forces BF16 products even on a W4A4 matrix.
         weight.weight_scale[0, 0] = -1.0
-    projections = prefill_gemm.Projections([weight], live)
+    projections = prefill_projections.Projections([weight], live)
     x = torch.randn((capacity, k), dtype=torch.bfloat16, device=device)
     full = projections.linear(x, weight)
     if native:
@@ -82,7 +90,7 @@ def test_live_prefix(seed_torch, record_compiles, n, k, act, native):
 
 def test_bf16_binding_requires_whole_aligned_tiles(monkeypatch):
     # Real CPU storage makes pointer alignment observable, unlike FakeTensor.
-    monkeypatch.setattr(prefill_gemm, "hardware", lambda _: Hardware((10, 3), 152, 232448))
+    monkeypatch.setattr(prefill_projections, "hardware", lambda _: Hardware((10, 3), 152, 232448))
     plain = torch.empty(256, 6656, dtype=torch.bfloat16)
     packed = packing.pack_projection(plain)
     invalid = [
@@ -96,7 +104,7 @@ def test_bf16_binding_requires_whole_aligned_tiles(monkeypatch):
         packed.view(26, 4, 128, 128),
     ]
     live = torch.zeros(1, dtype=torch.int32)
-    bound = prefill_gemm.Projections([plain, packed, *invalid], live)
+    bound = prefill_projections.Projections([plain, packed, *invalid], live)
     assert set(bound.args) == {plain, packed}
 
 
@@ -119,12 +127,12 @@ def test_bf16_live_prefix(seed_torch, record_compiles, n, k, storage):
     plain = torch.randn((n, k), device=device, dtype=torch.bfloat16)
     weight = packing.pack_projection(plain) if storage == "packed" else plain
     live = torch.full((1,), capacity, dtype=torch.int32, device=device)
-    projections = prefill_gemm.Projections([weight], live)
+    projections = prefill_projections.Projections([weight], live)
     x = torch.randn((capacity, k), dtype=torch.bfloat16, device=device)
     full = projections.linear(x, weight)
     assert_projection_accuracy(full[:17], x[:17].double() @ plain.double().T)
     if storage == "packed":
-        unpacked = prefill_gemm.Projections([plain], live).linear(x, plain)
+        unpacked = prefill_projections.Projections([plain], live).linear(x, plain)
         assert torch.equal(full.view(torch.int16), unpacked.view(torch.int16))
     check_live_prefix(projections, weight, x, full, record_compiles)
 
@@ -246,7 +254,7 @@ def test_signed_weight_scale_needs_bf16_products(seed_torch):
     weight = _nvfp4_matrix(128, 256, device=device, input_scale=0.01)
     weight.weight_scale[0, 0] = -1.0
     live = torch.tensor([17], dtype=torch.int32, device=device)
-    group = prefill_gemm.Projections([weight], live)
+    group = prefill_projections.Projections([weight], live)
     x = torch.randn((17, 256), dtype=torch.bfloat16, device=device)
     assert torch.equal(group.linear(x, weight), weight.linear(x))
 

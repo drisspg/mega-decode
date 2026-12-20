@@ -65,6 +65,7 @@ from mega_decode.megakernel.device import B200_SMS
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_quant import prefetch_nvfp4_row
 from mega_decode.megakernel.regmath import swiglu
+from mega_decode.megakernel.tc_mma import token_mma
 
 M, T, K = 64, 16, 128
 I, Q, KV = 19968, 4096, 256
@@ -222,20 +223,6 @@ class Params:
     has_next: Int32
     scales: tuple
     packed: tuple
-
-
-def token_mma(rows: int, tokens: int, source, major=OperandMajorMode.K) -> cute.TiledMma:
-    return cute.make_tiled_mma(
-        tcgen05.MmaF16BF16Op(
-            BFloat16,
-            Float32,
-            (rows, tokens, 16),
-            tcgen05.CtaGroup.ONE,
-            source,
-            major,
-            OperandMajorMode.K,
-        )
-    )
 
 
 def fp8_operand(buffer):

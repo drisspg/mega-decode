@@ -38,7 +38,7 @@ from attn_gym.warpdrive.cache import compile_tvm_ffi, jit_cache, make_fake_compa
 from attn_gym.warpdrive.primitives.tma_tiles import tma_partition_tiles
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, cute
-from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
+from cutlass.cute.nvgpu import cpasync, tcgen05
 
 from mega_decode.glimmer import heads, ref
 from mega_decode.glimmer.dims import H
@@ -48,6 +48,7 @@ from mega_decode.megakernel.device import B200_SMS, hardware
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
 from mega_decode.megakernel.regmath import as_bits, load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
+from mega_decode.megakernel.tc_mma import token_mma
 
 M, T, K = 128, 16, 128
 TOP_K = 16
@@ -380,17 +381,7 @@ class HeadKernel(WarpSpecialized):
         out: cute.Tensor | tuple,
         stream: cuda.CUstream,
     ):
-        mma = cute.make_tiled_mma(
-            tcgen05.MmaF16BF16Op(
-                BFloat16,
-                Float32,
-                (M, self.rows, 16),
-                tcgen05.CtaGroup.ONE,
-                tcgen05.OperandSource.TMEM,
-                OperandMajorMode.K,
-                OperandMajorMode.K,
-            )
-        )
+        mma = token_mma(M, self.rows, tcgen05.OperandSource.TMEM)
         b_layout = sm100.make_smem_layout_b(mma, self.tile, BFloat16, self.b.n)
         op = cpasync.CopyBulkTensorTileG2SOp(tcgen05.CtaGroup.ONE)
         b_atom, bx = cute.nvgpu.make_tiled_tma_atom_B(

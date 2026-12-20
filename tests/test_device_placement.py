@@ -28,7 +28,7 @@ from mega_decode.glimmer import (
     modelopt,
     packing,
     prefill,
-    prefill_gemm,
+    prefill_projections,
 )
 from mega_decode.glimmer import dims as glimmer_dims
 from mega_decode.glimmer import layer as glimmer_layer
@@ -441,11 +441,13 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native,
         x = torch.empty(17, 512, dtype=torch.bfloat16)
         live = torch.zeros(1, dtype=torch.int32)
     # Fake tensors have no scale data. The device tests exercise this check.
-    monkeypatch.setattr(prefill_gemm, "_native_scales", lambda ws: {weight: 1.0} if native else {})
+    monkeypatch.setattr(
+        prefill_projections, "_native_scales", lambda ws: {weight: 1.0} if native else {}
+    )
     with on_gpu1():
         plain = torch.empty(256, 512, dtype=torch.bfloat16, device=GPU0)
         packed = packing.pack_projection(plain)
-        projections = prefill_gemm.Projections([weight, plain, packed], live)
+        projections = prefill_projections.Projections([weight, plain, packed], live)
         assert compiler(projections.kernels()) == [
             ("NativeGemm" if native else "Gemm", "sm_100a"),
             ("Dense", "sm_100a"),

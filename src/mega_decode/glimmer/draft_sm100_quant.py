@@ -68,7 +68,6 @@ from mega_decode.glimmer.target_sm100 import (
     M,
     Params,
     T,
-    token_mma,
 )
 from mega_decode.glimmer.target_sm100_quant import (
     CODES,
@@ -81,6 +80,7 @@ from mega_decode.glimmer.target_sm100_quant import (
 from mega_decode.megakernel.constants import COMPUTE_WARPS, EVICT_FIRST
 from mega_decode.megakernel.regmath import swiglu
 from mega_decode.megakernel.ring import tma_atom
+from mega_decode.megakernel.tc_mma import token_mma
 
 PACKED = (QUERY, KEY, VALUE, OUTPUT, GATE, UP, DOWN)  # The layer ABI's seven matrices.
 DIRECT = (CONV_ATTENTION, CONV_MLP)

@@ -23,7 +23,7 @@ from mega_decode.megakernel.device import Hardware, hardware
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import NVFP4Planes, planes
 
-from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_rows, ref
+from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_projections, prefill_rows, ref
 from .dims import DRAFT_HEADS, MLP, NKV, NQ, D, H, K, Q
 from .prefill_config import CAPACITY, WIDE_ROWS
 
@@ -138,7 +138,9 @@ class Binding:
         self.taps = draft.config.target_layer_ids if draft is not None and draft.layers else ()
         self.meta, self.cu_q, self.cu_k = torch.zeros((3, 2), dtype=torch.int32, device=device)
         projections = (
-            prefill_gemm.Projections(matrices, self.meta[1:], weights.layers if weights else ())
+            prefill_projections.Projections(
+                matrices, self.meta[1:], weights.layers if weights else ()
+            )
             if matrices
             else None
         )

@@ -32,6 +32,7 @@ from mega_decode.glimmer import (
     prefill,
     prefill_gemm,
     prefill_kv,
+    prefill_projections,
     prefill_rows,
     ref,
 )
@@ -139,20 +140,20 @@ def phases(weights: ref.Weights) -> Iterator[None]:
 
             stack.enter_context(patch.object(module, name, wrapped))
 
-        def group_phase(_, x, group: prefill_gemm.Group, buffers) -> str:
+        def group_phase(_, x, group: prefill_projections.Group, buffers) -> str:
             if len(group.op.widths) > 1:
                 return "self_attn.inputs"
             if isinstance(group.op.epilogue, prefill_gemm.SwiGLU):
                 return "mlp.gate_up_swiglu"
             return projections.get(address(group.outputs[0]), "dflash_context")
 
-        mark(prefill_gemm.Projections, "project", group_phase)
+        mark(prefill_projections.Projections, "project", group_phase)
         mark(prefill, "spark_gate_up", "mlp.gate_up")
         mark(prefill, "spark_swiglu_down", "mlp.swiglu_down")
         mark(ref, "_forward", "rows_and_taps")
         mark(ref, "unpack_projection", "unpack")
         mark(modelopt, "quantize_nvfp4_activations", "activation_qdq")
-        mark(prefill_gemm.Projections, "encode", "activation_encode")
+        mark(prefill_projections.Projections, "encode", "activation_encode")
         mark(modelopt, "embedding", "embedding")
         mark(ref, "centered_norm", "centered_norm")
         ops = ref.Kernels(linear=projection, centered_norm=ref.centered_norm).compose_projections()

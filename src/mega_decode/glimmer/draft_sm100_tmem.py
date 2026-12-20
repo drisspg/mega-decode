@@ -63,9 +63,9 @@ from mega_decode.glimmer.target_sm100 import (
     Operands,
     Params,
     TargetKernel,
-    token_mma,
 )
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST
+from mega_decode.megakernel.tc_mma import token_mma
 
 # Retain the target helpers' Gate=5 and Down=7. The attention delta projection
 # replaces the target's attention gate; the second delta follows Down.

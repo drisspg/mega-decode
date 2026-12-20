@@ -69,6 +69,14 @@ def test_glimmer_prefill_rows_compile_without_model_or_loader():
     )
 
 
+def test_glimmer_prefill_gemm_compiles_from_kernel_modules_only():
+    package = PACKAGE / "glimmer"
+    closure = module_closure(package / "prefill_gemm.py", (("mega_decode", PACKAGE),))
+    host = {"chat", "ref", "modelopt", "prefill", "prefill_projections"}
+    decode = {"layer_quant", "target_sm100"}
+    assert not {package / f"{name}.py" for name in host | decode}.intersection(closure)
+
+
 def test_qwen4_kernels_compile_from_kernel_modules_only():
     """The compile keys of the Qwen4 launches hash no Qwen4 host module: editing the runners,
     chat, speculative steps, prefill, MTP, benches or server recompiles nothing. The kernels that

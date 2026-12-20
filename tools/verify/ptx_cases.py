@@ -360,7 +360,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
 
 
 def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
-    from mega_decode.glimmer import prefill, prefill_gemm
+    from mega_decode.glimmer import prefill, prefill_gemm, prefill_projections
     from tests.test_glimmer_layer import _nvfp4_matrix
 
     # Probe rows independently of the runtime hardware and shape checks.
@@ -398,7 +398,7 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
         # The synthetic planes have nonnegative scales and equal gate/up input
         # scales. Don't read their meta storage; older snapshots lack this check.
         with patch.object(
-            prefill_gemm, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
+            prefill_projections, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
         ):
             binding = prefill.bind(target, draft)
         if encoder := getattr(binding, "encoder", None):
@@ -412,14 +412,16 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
         if getattr(projections, "groups", None):
             # Mixed layers bind single-width groups even at the same shapes.
             with patch.object(
-                prefill_gemm, "_native_scales", return_value=projections.native_scales
+                prefill_projections, "_native_scales", return_value=projections.native_scales
             ):
-                singles = prefill_gemm.Projections(list(projections.args), projections.live)
+                singles = prefill_projections.Projections(list(projections.args), projections.live)
             yield from singles.kernels()
         if getattr(projections, "native_scales", None):
             # Signed scales still require BF16 products at these sizes.
-            with patch.object(prefill_gemm, "_native_scales", return_value={}):
-                fallback = prefill_gemm.Projections(list(projections.args), projections.live)
+            with patch.object(prefill_projections, "_native_scales", return_value={}):
+                fallback = prefill_projections.Projections(
+                    list(projections.args), projections.live
+                )
             yield from fallback.kernels()
 
 
