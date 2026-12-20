@@ -7,7 +7,6 @@ runs: the compilers get CuTe fake tensors or bound Triton signatures.
 
 from collections.abc import Iterator
 from dataclasses import fields, is_dataclass, replace
-from importlib.util import find_spec
 from inspect import signature
 from itertools import product
 from pathlib import Path
@@ -297,9 +296,7 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                             embed, norm, c.rms_norm_eps, draft=draft
                         ).kernels()
                 calls = runner.Target(weights, cache).kernels()
-                # Older --revision trees have no Warpdrive prefill projections.
-                if find_spec("mega_decode.glimmer.prefill_gemm") is not None:
-                    yield from glimmer_prefill(weights, assistant, arch)
+                yield from glimmer_prefill(weights, assistant, arch)
                 yield from glimmer_batch(weights, assistant)
                 yield from glimmer_drafts(assistant)
                 if not layer.b200_block(c, glimmer_chat.BLOCK, META):
@@ -360,26 +357,18 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
 
 
 def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
-    from mega_decode.glimmer import prefill, prefill_gemm, prefill_projections
+    from mega_decode.glimmer import prefill, prefill_gemm, prefill_kv, prefill_rows
+    from mega_decode.megakernel.constants import STRICT_CHECKS
     from tests.test_glimmer_layer import _nvfp4_matrix
 
     # Probe rows independently of the runtime hardware and shape checks.
-    if find_spec("mega_decode.glimmer.prefill_rows") is not None:
-        from mega_decode.glimmer import prefill_rows
+    for quantized in (False, True):
+        embedding = prefill_rows.Embedding.get_or_build(quantized, **STRICT_CHECKS)
+        yield from prefill_rows.kernels(arch, embedding=embedding, draft=True)
+    yield from prefill_kv.kernels(arch, draft=True, packed=True)
 
-        if find_spec("mega_decode.glimmer.prefill_kv") is None:
-            yield from prefill_rows.kernels(arch)
-        else:
-            from mega_decode.glimmer import prefill_kv
-            from mega_decode.megakernel.constants import STRICT_CHECKS
-
-            for quantized in (False, True):
-                embedding = prefill_rows.Embedding.get_or_build(quantized, **STRICT_CHECKS)
-                yield from prefill_rows.kernels(arch, embedding=embedding, draft=True)
-            packed = (
-                {"packed": True} if "packed" in signature(prefill_kv.kernels).parameters else {}
-            )
-            yield from prefill_kv.kernels(arch, draft=True, **packed)
+    # Compare across the split of host projection binding from the GEMM kernels.
+    host = getattr(prefill, "prefill_projections", prefill_gemm)
 
     fields = glimmer_ref._projections(weights.config).values()
     quant = {
@@ -396,32 +385,24 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
     ):
         target = replace(weights, layers=(replace(weights.layers[0], **matrices),))
         # The synthetic planes have nonnegative scales and equal gate/up input
-        # scales. Don't read their meta storage; older snapshots lack this check.
-        with patch.object(
-            prefill_projections, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01), create=True
-        ):
+        # scales. Don't read their meta storage.
+        with patch.object(host, "_native_scales", lambda ws: dict.fromkeys(ws, 0.01)):
             binding = prefill.bind(target, draft)
-        if encoder := getattr(binding, "encoder", None):
-            yield prefill_gemm.compile_activations, encoder, arch
-        # Older revisions returned the projections directly.
-        projections = getattr(binding, "projections", binding)
+        if binding.encoder is not None:
+            yield prefill_gemm.compile_activations, binding.encoder, arch
+        projections = binding.projections
         if projections is None:
             continue
         yield from projections.kernels()
-        # Older --revision snapshots have only singles in the main inventory.
-        if getattr(projections, "groups", None):
+        if projections.groups:
             # Mixed layers bind single-width groups even at the same shapes.
-            with patch.object(
-                prefill_projections, "_native_scales", return_value=projections.native_scales
-            ):
-                singles = prefill_projections.Projections(list(projections.args), projections.live)
+            with patch.object(host, "_native_scales", return_value=projections.native_scales):
+                singles = host.Projections(list(projections.args), projections.live)
             yield from singles.kernels()
-        if getattr(projections, "native_scales", None):
+        if projections.native_scales:
             # Signed scales still require BF16 products at these sizes.
-            with patch.object(prefill_projections, "_native_scales", return_value={}):
-                fallback = prefill_projections.Projections(
-                    list(projections.args), projections.live
-                )
+            with patch.object(host, "_native_scales", return_value={}):
+                fallback = host.Projections(list(projections.args), projections.live)
             yield from fallback.kernels()
 
 
