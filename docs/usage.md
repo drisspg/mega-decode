@@ -6,7 +6,7 @@
 
 Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU** (such as B200 or GB200). The fused kernels use hardware features specific to these GPUs, and even the reference backends require CUDA.
 
-- All three families also accept **SM103** (GB300) and use the SM100 schedules with an `sm_103a` compile target. Glimmer 1.5 was developed and verified on GB300, not on SM100 or GB10 ([hardware coverage](models/glimmer.md#hardware-coverage)). For Inkling and Qwen4, the GPU tests exercise this dispatch on GB300.
+- All three families also accept **SM103** (GB300) and use the SM100 schedules with an `sm_103a` compile target. Glimmer 1.5 ran on GB300 and, with NVFP4, on GB10. SM100 coverage is offline only ([hardware coverage](models/glimmer.md#hardware-coverage)). For Inkling and Qwen4, the GPU tests exercise this dispatch on GB300.
 - All three models support text and tool calls, not images or video.
 - A model loads on the GPU current at launch, so pick one with `CUDA_VISIBLE_DEVICES`. On mixed hosts, check [Qwen4's GDN prefill target](models/qwen4.md#options--behavior).
 - Weights, KV cache, and workspace must fit in GPU memory together. Use `--max-len` to save memory when you don't need the full default context.

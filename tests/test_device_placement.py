@@ -331,6 +331,31 @@ def test_eager_glimmer_heads_and_unpacking_launch_on_their_operands_gpu(launches
     assert {tensor.device for tensor in outputs} == {GPU0}
 
 
+@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
+def test_glimmer_vocab_uses_the_weights_gpu(primary, gpus_apart, monkeypatch):
+    calls = []
+
+    def record(*args, grid, **kwargs):
+        calls.append((torch.cuda.current_device(), grid))
+
+    monkeypatch.setattr(modelopt._w4a16, "run", record)
+    n, k = modelopt.VOCAB, modelopt.H
+    with torch.device(GPU0):
+        head = modelopt.NVFP4(
+            torch.empty(n, k // 2, dtype=torch.uint8),
+            torch.empty(n, k // 16, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+        )
+        x = torch.empty(16, k, dtype=torch.bfloat16)
+    with on_gpu1():
+        for rows in (1, 15, 16):
+            assert head.linear(x[:rows]).device == GPU0
+    assert set(gpus_apart) == {GPU0}
+    tile = 16 if primary == (12, 1) else 64
+    assert calls == [(0, (1, n // tile))] * 3
+
+
 @pytest.fixture
 def compiler(monkeypatch):
     """``compiler(calls)`` runs the cold bodies of the decoder's compile calls

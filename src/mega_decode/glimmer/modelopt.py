@@ -10,6 +10,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv
 
 from .prefill_config import WIDE_ROWS
@@ -304,13 +305,12 @@ class NVFP4:
         if wide and m >= WIDE_ROWS:
             # Spark MLP: reuse decoded weights across twice as many rows.
             bm, bn, bk, warps, stages = 128, 64, 64, 4, 3
-        elif m <= 16 and (n, k) == (VOCAB, H):
-            # The vocabulary already fills the grid at N64. Reuse X across more
-            # words and halve K to keep more CTAs resident.
+        elif m <= 16 and (n, k) == (VOCAB, H) and not hardware(x.device).gb10:
+            # Datacenter Blackwell: reuse X across more words and halve K for occupancy.
             bn, bk, warps, stages = 64, 256, 4, 3
         elif m <= 16 and k % 512 == 0:
-            # For smaller grids expose more parallelism and read a full 32-byte
-            # sector of scales per weight row.
+            # Read a full 32-byte sector of scales per weight row. On Spark this
+            # also wins for the 15-row draft and 16-row target vocabulary heads.
             bn, bk, warps, stages = 16, 512, 2, 4
         else:
             bn, bk, warps, stages = 64, 128, 4, 3

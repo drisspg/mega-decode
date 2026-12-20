@@ -309,6 +309,8 @@ def quant_tile(
     db,
     sync,
     me,
+    *,
+    prefetch_scales: cutlass.Constexpr = False,
 ):
     # MXFP8 selects the row permutation for byte-wide weights, not its scale recipe.
     wp = weight_packing(factor)
@@ -332,6 +334,13 @@ def quant_tile(
         # TMA zero-fills the last partial stage. Clamp its activation and scale reads.
         indices = [cutlass.min(k * wp + j, chunks - 1) for j in range(wp)]
         for i in cutlass.range_constexpr(len(params)):
+            # On Spark's two-stage ring, overlap the independent scale loads with
+            # the weight wait. Keep only this projection's eight bytes live.
+            if cutlass.const_expr(prefetch_scales and is_w4(factor)):
+                scales = [
+                    [params[i][0][tile * ROWS + r, chunk * 16 + units[0] // 2] for r in (r0, r1)]
+                    for chunk in indices
+                ]
             with w.consume() as stage:
                 # Keep the swizzled BF16 address map until after the shared load.
                 boxes = stage.view("WS")
@@ -349,7 +358,10 @@ def quant_tile(
                         a = [[], []]
                         for ri in cutlass.range_constexpr(2):
                             r = (r0, r1)[ri]
-                            byte = params[i][0][tile * ROWS + r, chunk * 16 + units[0] // 2]
+                            if cutlass.const_expr(prefetch_scales):
+                                byte = scales[j][ri]
+                            else:
+                                byte = params[i][0][tile * ROWS + r, chunk * 16 + units[0] // 2]
                             scale = e4m3_scale(byte)
                             raw = cute.recast_tensor(
                                 load_frag(boxes[r, None, j], units[0] * 2, 4), Int32

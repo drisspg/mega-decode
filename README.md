@@ -18,7 +18,7 @@ Cache defaults apply to built-in Hub checkpoints; Pi defaults to 131,072 tokens 
 
 **Requirements:** Linux (x86-64 or Arm64) · **SM100** (B200 / GB200) or **DGX Spark** (GB10, SM121) · CUDA 13.2-compatible driver · Python 3.12–3.13 · Git, a C compiler, and [uv](https://docs.astral.sh/uv/). All three models support text and tool calls (no image or video) on one GPU (`CUDA_VISIBLE_DEVICES`).
 
-SM103 (GB300) selects the same schedules as SM100 and compiles for `sm_103a`. Glimmer 1.5 was developed and verified on GB300; its SM100 and GB10 kernels have only been compiled offline ([hardware coverage](docs/models/glimmer.md#hardware-coverage)).
+SM103 (GB300) selects the same schedules as SM100 and compiles for `sm_103a`. Glimmer 1.5 was verified on GB300 and, with NVFP4, on GB10. Its SM100 kernels have only been compiled offline ([hardware coverage](docs/models/glimmer.md#hardware-coverage)).
 
 ## Quick Start
 

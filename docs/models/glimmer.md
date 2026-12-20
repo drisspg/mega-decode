@@ -180,10 +180,11 @@ This is the project's own contract, not a copy of one ModelOpt build, whose kern
 
 Glimmer 1.5 support was developed and run on GB300 (SM103, compiled for `sm_103a`). Those GPUs report 152 SMs, so every B200-class path above ran on real hardware there: the packed and mixed targets with and without split keys, the 136-CTA grids, the one- to four-slot batched targets and NVFP4 vocabulary head, the fused heads and selector, the fixed-grid drafter layers, the commit kernels, the NVFP4 prefill GEMM and the NVFP4 KV cache. The row-major layer kernel ran there too, for other widths and for batches, with its SM100 settings (six ring stages, split KV). The portable drafter kernel ran on GB300 only where a test or benchmark forced it.
 
-Not run on real hardware:
+On DGX Spark (GB10, SM121), the NVFP4 pair ran with the portable target and drafter, dense vocabulary logits, selector and commit kernels. For 16-token verification the target loads NVFP4 scales before waiting for each weight stage. Both vocabulary projections use 16 words per tile and a K step of 512.
 
-- **SM100 (B200, GB200):** the same schedules compiled for `sm_100a`. Checked only by compiling and assembling the PTX offline.
-- **GB10 (DGX Spark, SM121):** the portable target with its two-stage rings, the portable drafter, the commit kernels and the selector. Checked only by compiling and assembling the PTX offline; no timing here describes a GB10.
+In a local A/B harness (not included in the repository) against `d0fb764`, these changes reduced the median Spark step from 89.09 to 87.32 ms at 189 prompt tokens and from 96.40 to 94.72 ms at 8,192. This was one greedy sequence with BF16 KV, from draft through cache updates. Each graph replay reset the token and position to the same prefilled prefix. Timings are the median of 12 alternating rounds of five CUDA-event samples per graph, taking the median within each round. Both heads produced bit-identical logits at both prefixes.
+
+SM100 (B200, GB200) was checked only by compiling and assembling the PTX offline for `sm_100a`.
 
 ## Step Benchmark
 
@@ -195,11 +196,9 @@ The [benchmark](../../src/mega_decode/glimmer/bench.py) loads the BF16 checkpoin
 
 It also prints a "useful BF16 TB/s" figure: matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the step time. This is not a DRAM counter, a per-token rate, or a performance guarantee. No result of this benchmark is recorded for Glimmer 1.5.
 
-Every number below is from a GB300 (SM103, compiled for `sm_103a`, 152 SMs). The harnesses are not in the repository, so each caption gives the method. What does not exist:
-
-- **Other hardware:** no B200, GB200 or GB10 has run this code ([hardware coverage](#hardware-coverage)).
+The following measurements are from a GB300 (SM103, compiled for `sm_103a`, 152 SMs). For Spark timings see [hardware coverage](#hardware-coverage). The GB300 harnesses are not in the repository, so each caption gives the method. Limitations:
 - **Graphing whole prefill chunks:** the row and projection kernels and FA4 take device lengths. The PyTorch loop still needs fixed input storage, live masks for embedding, quantization, KV writes and DFlash context commits, and device selection of the last live row for logits. An empty replay must leave both histories untouched.
-- **Tokens per second:** every server run of the final code was either a short `tools.verify real` conversation or shared its GPU with other jobs, so no rate is quoted.
+- **Tokens per second:** each GB300 server run was either a short `tools.verify real` conversation or shared its GPU with other jobs, so no rate is quoted.
 
 ### Whole step
 

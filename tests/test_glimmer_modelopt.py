@@ -604,6 +604,25 @@ def test_short_blocks_and_prefill_across_scale_tiles(requires_sm100_or_sm121, se
 
 
 @torch.no_grad()
+def test_spark_vocab_tiles(requires_gb10, monkeypatch):
+    """The Spark and datacenter tiles must give identical logits on the same GPU."""
+    n, k = modelopt.VOCAB, modelopt.H
+    rng = torch.Generator(device="cuda").manual_seed(841)
+    head = modelopt.NVFP4(
+        torch.randint(256, (n, k // 2), dtype=torch.uint8, device="cuda", generator=rng),
+        torch.rand(n, k // 16, device="cuda", generator=rng).to(torch.float8_e4m3fn),
+        torch.tensor(0.013, device="cuda"),
+    )
+    x = torch.randn(16, k, dtype=torch.bfloat16, device="cuda", generator=rng)
+    for rows in (1, 15, 16):
+        actual = head.linear(x[:rows])
+        with monkeypatch.context() as patch:
+            patch.setattr(modelopt, "hardware", lambda device: SimpleNamespace(gb10=False))
+            expected = head.linear(x[:rows])
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.no_grad()
 def test_spark_prefill_tiles(requires_gb10):
     rng = torch.Generator(device="cuda").manual_seed(15)
     for k in (6656, 19968):

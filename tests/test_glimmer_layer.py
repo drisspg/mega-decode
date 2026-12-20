@@ -180,10 +180,8 @@ def _before_down(config, layers, x, pos, sequences=None):
     return stack.scratch[-2 if stack.op.draft else -1]
 
 
-@pytest.mark.parametrize("width", [7, 16])
-@torch.no_grad()
-def test_w4a4_portable_layer_parity(checkpoint, width):  # noqa: F811
-    """Portable LayerKernel with Glimmer 1.5 (4,4,4,4,4,5,5,5) matches ReferenceTarget."""
+@pytest.fixture
+def w4a4_weights(checkpoint):  # noqa: F811
     torch.manual_seed(17)
     config = ref.MuseGlimmerTextConfig.from_pretrained(checkpoint)
     config.num_hidden_layers = 2
@@ -217,7 +215,41 @@ def test_w4a4_portable_layer_parity(checkpoint, width):  # noqa: F811
                 ),
             )
         )
-    weights = replace(weights, layers=tuple(w4a4_layers))
+    return replace(weights, layers=tuple(w4a4_layers))
+
+
+@pytest.mark.parametrize("width", [9, 16])
+@torch.no_grad()
+def test_spark_scale_prefetch_replay(requires_gb10, w4a4_weights, width):
+    """Moving W4 scale reads across the stage wait must not change any output bits."""
+    config = w4a4_weights.config
+    cache = ref.Cache.empty(config, width, device="cuda")
+    stack = layer.Layers(config, w4a4_weights.layers, cache, width, taps=(0, 1))
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    x = torch.randn(width, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+    stack(x.clone(), pos)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        taps = stack(x, pos)
+
+    # A deeper ring reads each scale after the wait, with the same MMA order.
+    stack.mixed_ops = tuple(op.with_settings(stages=3) for op in stack.mixed_ops)
+    residual = x.clone()
+    expected = stack(residual, pos)
+    keys, values = cache.k.clone(), cache.v.clone()
+    cache.k.fill_(torch.nan)
+    cache.v.fill_(torch.nan)
+    graph.replay()
+    for got, want in ((x, residual), (taps, expected), (cache.k, keys), (cache.v, values)):
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+
+
+@pytest.mark.parametrize("width", [7, 16])
+@torch.no_grad()
+def test_w4a4_portable_layer_parity(w4a4_weights, width):
+    """Portable LayerKernel with Glimmer 1.5 (4,4,4,4,4,5,5,5) matches ReferenceTarget."""
+    weights = w4a4_weights
+    config = weights.config
     cache, oracle_cache = (ref.Cache.empty(config, 64, device="cuda") for _ in range(2))
     target = runner.Target(weights, cache, width, (0, 1))
     oracle = ref.ReferenceTarget(weights, oracle_cache, width, target.taps)
