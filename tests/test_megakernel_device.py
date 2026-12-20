@@ -1,11 +1,18 @@
-"""CUDA selection and compile budgets without a GPU."""
+"""CUDA selection and compile budgets without a GPU, and graph capture on one."""
 
+import gc
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from mega_decode.megakernel.device import available_hardware, current_device, hardware, indexed
+from mega_decode.megakernel.device import (
+    available_hardware,
+    capture_graph,
+    current_device,
+    hardware,
+    indexed,
+)
 
 
 def test_current_device_is_the_selected_gpu_with_its_index(monkeypatch):
@@ -77,3 +84,32 @@ def test_without_a_gpu_the_device_reports_its_absence(monkeypatch):
     assert device == torch.device("cuda") and available_hardware(device) is None
     with pytest.raises(ValueError, match="^no CUDA GPU is available$"):
         indexed(device)
+
+
+def test_capture_survives_an_older_graph_becoming_garbage(requires_cuda):
+    """A cycle holding an older graph becomes garbage inside the captured step. Freeing that
+    graph while the stream captures would invalidate the capture."""
+    device = current_device()
+    x = torch.zeros(4, device=device)
+
+    def step():
+        x.add_(1)
+
+    older = [capture_graph(device, step, step)[0]]
+    assert gc.isenabled()
+
+    def churn():
+        x.add_(1)
+        while older:
+            cycle = [older.pop()]
+            cycle.append(cycle)
+        del cycle
+        _ = [[] for _ in range(100_000)]  # many times the collector's youngest threshold
+        x.add_(1)
+
+    graph, _ = capture_graph(device, step, churn)
+    assert gc.isenabled()
+    gc.collect()  # free the older graph here, not inside a later test's capture
+    x.zero_()
+    graph.replay()
+    assert x.tolist() == [2.0] * 4

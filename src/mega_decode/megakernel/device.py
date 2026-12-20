@@ -2,6 +2,7 @@
 operands ask for the current device. Keep CuTeDSL out of the oracle and CPU tools: only
 accessing a kernel's compile target needs the compiler."""
 
+import gc
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -179,7 +180,11 @@ def capture_graph[T](
     that stream; returns the graph and the captured call's result. ``device`` stays current
     throughout, for the kernels that launch on the current device. Entering ``torch.cuda.graph``
     synchronizes ``device`` and empties the device and pinned-host caches, returning the
-    loaders' staging and warm-up memory once per capture (on GB10, unified memory)."""
+    loaders' staging and warm-up memory once per capture (on GB10, unified memory).
+
+    CUDA invalidates a capture when another graph is destroyed meanwhile. The cyclic collector
+    could do that at any allocation, so it stays off until the capture ends. Neither ``step``
+    nor another thread may release a graph then."""
     with torch.cuda.device(device):
         stream = torch.cuda.Stream(device)
         current = torch.cuda.current_stream(device)
@@ -188,6 +193,12 @@ def capture_graph[T](
             warm_up()
         current.wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            result = step()
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            with torch.cuda.graph(graph, stream=stream):
+                result = step()
+        finally:
+            if collecting:
+                gc.enable()
     return graph, result
