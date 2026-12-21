@@ -702,10 +702,17 @@ def short_conv(ring, x: torch.Tensor, weight: torch.Tensor, positions, kernel: i
     """HF's ``Inkling2LoopShortConvolution``: fp32 depthwise causal convolution (``weight``
     (channels, kernel), the last tap on the current token) plus the input, over
     ``sqrt(kernel + 1)``, rounded to bf16. Runs as HF's ``F.conv1d`` (its summation order)."""
-    channels = x.shape[1]
     history = conv_history(ring, x, positions, kernel)  # (tokens, kernel, channels)
     # The distinct inputs in position order: kernel - 1 earlier tokens, then the new ones.
     sequence = torch.cat([history[0, 1:].flip(0), history[:, 0]]).float().T[None]
+    return short_conv_output(sequence, x, weight, kernel)
+
+
+def short_conv_output(
+    sequence: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, kernel: int
+) -> torch.Tensor:
+    """Convolve the fp32 sequence including left context, then add the input residual."""
+    channels = x.shape[1]
     out = F.conv1d(sequence, weight[:, None, :], groups=channels)[0].T  # (tokens, channels)
     return ((out + x.float()) / math.sqrt(kernel + 1)).to(torch.bfloat16)
 

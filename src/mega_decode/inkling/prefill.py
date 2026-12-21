@@ -8,6 +8,7 @@ precompiled alongside decode.
 
 import math
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -134,6 +135,29 @@ ROUTED = ref.Kernels(experts=quant.experts_out, attend=flex_attend)
 PARALLEL = ref.Kernels(experts=grouped_experts, attend=flex_attend)
 
 
+def chunk_kernels(start: int, positions: torch.Tensor, kernel: int) -> ref.Kernels:
+    """Share the ring indices across the chunk's short convolutions."""
+    read = torch.arange(start - kernel + 1, start, device=positions.device) % ref.CONV_RING
+    write = positions[-ref.CONV_RING :] % ref.CONV_RING
+
+    def short_conv(
+        ring: torch.Tensor,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        positions: torch.Tensor,
+        kernel: int,
+    ) -> torch.Tensor:
+        # conv1d takes the sequence in position order, not per-token windows.
+        past = ring[read]
+        if start < kernel - 1:
+            past[: kernel - 1 - start].zero_()
+        ring[write] = x[-ref.CONV_RING :]
+        sequence = torch.cat([past, x]).float().T[None]
+        return ref.short_conv_output(sequence, x, weight, kernel)
+
+    return replace(PARALLEL, short_conv=short_conv)
+
+
 def prefill_chunk(backend: "MegakernelSpec", ids: torch.Tensor, start: int) -> None:
     """Populate the target and drafter caches without doing a vocabulary projection."""
     device = ids.device
@@ -146,7 +170,8 @@ def prefill_chunk(backend: "MegakernelSpec", ids: torch.Tensor, start: int) -> N
             features.append(h)
 
     with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
-        ref.hidden_states(backend.weights, ids, positions, backend.cache, start, PARALLEL, observe)
+        kernels = chunk_kernels(start, positions, backend.weights.config.conv_kernel)
+        ref.hidden_states(backend.weights, ids, positions, backend.cache, start, kernels, observe)
         backend.drafter.commit_rows(torch.stack(features, dim=1), start)
 
 

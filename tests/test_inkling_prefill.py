@@ -73,6 +73,27 @@ def test_verify_prefill_commits_real_rows_and_returns_the_last_logits(prompt):
     assert backend.drafter.last.item() == last
 
 
+def test_chunk_short_convolution():
+    """Mask stale history, then read and overwrite the ring across a wrap."""
+    kernel = ref.InklingConfig().conv_kernel
+    ring = torch.full((ref.CONV_RING, 8), float("nan"), dtype=torch.bfloat16)
+    reference = ring.clone()
+    gen = torch.Generator().manual_seed(7)
+    weight = torch.randn(8, kernel, generator=gen)
+    start = 0
+    for count in (1, ref.CONV_RING, 3, ref.CONV_RING + 1):
+        positions = torch.arange(start, start + count)
+        x = torch.randn(count, 8, generator=gen, dtype=torch.bfloat16)
+        kernels = prefill.chunk_kernels(start, positions, kernel)
+        actual = kernels.short_conv(ring, x, weight, positions, kernel)
+        expected = ref.short_conv(reference, x, weight, positions, kernel)
+        assert actual.isfinite().all() and torch.equal(
+            actual.view(torch.int16), expected.view(torch.int16)
+        )
+        assert torch.equal(ring.view(torch.int16), reference.view(torch.int16))
+        start += count
+
+
 @pytest.mark.parametrize(
     "k, new, remaining",
     [(4, 511, 511), (4, 512, 4), (4, 513, 1), (4, 4123, 3), (2, 515, 1), (8, 519, 7)],
@@ -105,7 +126,7 @@ def test_incremental_prefill_keeps_the_retry_block(monkeypatch, k, new, remainin
 
     monkeypatch.setattr(ref, "hidden_states", forward)
     backend = SimpleNamespace(
-        weights=SimpleNamespace(embed=torch.empty(0)),
+        weights=SimpleNamespace(embed=torch.empty(0), config=ref.InklingConfig()),
         cache=cache,
         drafter=SimpleNamespace(config=SimpleNamespace(target_visits=visits), commit_rows=commit),
         tokens_per_step=k,
