@@ -150,7 +150,7 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
             access = checked(cu.cuMemGetAccess(pool.prop.location, t[position].data_ptr()))
             return access == cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
 
-        def check_writable(slot, cache, ids, start, *, draft_cache):
+        def check_writable(slot, cache, ids, start, *, draft_cache, reserve=None):
             end = start + len(ids)
             for view in views:
                 for layer in view:
@@ -158,7 +158,7 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
                     positions = {*range(start, end, step), end - 1}
                     assert all(writable(layer, p) for p in positions), (tuple(layer.shape), start)
             fed.append(end)
-            return feed(slot, cache, ids, start, draft_cache=draft_cache)
+            return feed(slot, cache, ids, start, draft_cache=draft_cache, reserve=reserve)
 
         monkeypatch.setattr(prefill.Slot, "prefill", check_writable)
         model.warm_prefill()

@@ -19,6 +19,7 @@ from mega_decode.glimmer import (
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import device
 from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only
+from mega_decode.megakernel.kv_cache import planes
 
 from .glimmer_prefill_support import exact, glimmer_models
 from .test_glimmer_chat import checkpoint  # noqa: F401
@@ -105,6 +106,15 @@ def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantize
         assert torch.equal(got, before)
 
 
+def assert_history(got: ref.Cache, want: ref.Cache, config, start: int, end: int) -> None:
+    """Compare the rows a query at ``start`` can read. Dynamic pages release older sliding rows."""
+    for i, kind in enumerate(config.layer_types):
+        first = max(0, start - config.sliding_window) if kind == "sliding_attention" else 0
+        for a, b in zip(got.layer(i)[1:], want.layer(i)[1:], strict=True):
+            for x, y in zip(planes(a), planes(b), strict=True):
+                assert torch.equal(x[first:end].view(torch.uint8), y[first:end].view(torch.uint8))
+
+
 @pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
 @torch.no_grad()
 def test_slot_survives_move_and_shared_prefix_restore(seed_torch, kv):
@@ -152,8 +162,8 @@ def test_slot_survives_move_and_shared_prefix_restore(seed_torch, kv):
             expected = control.prefill(target, suffix, start, draft_cache=assistant)
             assert torch.equal(actual, expected)
             n = start + len(suffix)
-            for got, want in zip(views(slot, n), views(control, n), strict=True):
-                assert torch.equal(got.view(torch.uint8), want.view(torch.uint8))
+            assert_history(slot.cache, target, weights.config, start, n)
+            assert_history(slot.draft_cache, assistant, draft.config, start, n)
         pool.reset(views(a, 64))
         assert torch.equal(
             a.prefill(a.cache, [7], draft_cache=a.draft_cache),
