@@ -205,10 +205,12 @@ def chat(
 
 @contextmanager
 def endpoint(
-    selected: Profile, port: int, sessions: int | None = 1, paged: bool = False
+    selected: Profile, port: int, sessions: int | None = 1, paged: bool | None = None
 ) -> Iterator[tuple[socket.socket, uvicorn.Server]]:
     batch = selected.batch_size is not None
     auto = not batch and sessions is None and selected.settings.backend == "megakernel-spec"
+    if paged is None:
+        paged = auto
     if batch and sessions not in (None, 1):
         raise typer.BadParameter("--batch-size cannot use multiple --sessions")
     if paged and sessions == 1 and not batch:
@@ -465,7 +467,13 @@ def pi(
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
     sessions: Sessions = None,
-    paged: PagedKV = False,
+    paged: Annotated[
+        bool | None,
+        typer.Option(
+            "--paged-kv/--no-paged-kv",
+            help="Page KV caches (default: on for automatic batching only).",
+        ),
+    ] = None,
     batch_size: BatchSize = None,
 ):
     """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""

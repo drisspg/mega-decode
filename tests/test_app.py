@@ -295,7 +295,7 @@ def test_local_profiles(tmp_path, files, backend):
         (["--model", "qwen4"], ["--no-tools"], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
         (
             ["--model", "qwen4"],
-            ["--no-thinking", "--no-tools"],
+            ["--no-thinking", "--no-tools", "--no-paged-kv"],
             "qwen4/qwen4-35b-a3b",
             "off",
             "off",
@@ -334,7 +334,8 @@ def test_pi_serves_only_its_own_endpoint(
 
     @contextmanager
     def endpoint(selected, port, sessions, paged):
-        assert sessions is None and not paged
+        assert sessions is None
+        assert paged is (False if "--no-paged-kv" in options else None)
         assert port == 0 and selected.settings.max_len == context
         assert selected.settings.sampling == (
             driver.Sampling(0.65, 4, 0.75)
@@ -616,6 +617,7 @@ def launch(tmp_path, monkeypatch, sm100_host):
 
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-launch-pi"))
     monkeypatch.setattr(driver, "load_chat", load)
+    monkeypatch.setattr(cli, "dynamic_kv", nullcontext)
     monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
 
     def invoke(args):

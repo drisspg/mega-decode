@@ -69,8 +69,11 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_megakernel_serve.py::test_automatic_admits_a_slow_prompt_before_a_later_short_one",
         "tests/test_megakernel_serve.py::test_failed_scheduler_ends_stream_and_refuses_later_requests",
     ),
-    "serve and pi --sessions and --paged-kv": (
+    "serve and pi --sessions and --paged-kv; pi --no-paged-kv": (
+        "tests/test_app.py::test_pi_serves_only_its_own_endpoint",
         "tests/test_app.py::test_paged_kv_requires_multiple_sessions",
+        "tests/test_batch_cli.py::test_batch_paging_policy",
+        "tests/test_batch_cli.py::test_paged_qwen_keeps_worker_histories_resumable",
         "tests/test_megakernel_serve.py::test_auto_sessions_bound_echo_only_histories",
         "tests/test_megakernel_serve.py::test_prefill_oom_frees_parked_storage_for_retry",
         "tests/test_app.py::test_public_commands_use_and_display_loaded_sampling",

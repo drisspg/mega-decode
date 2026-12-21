@@ -102,11 +102,11 @@ class Profile(ABC):
                 use_draft = draft if size <= drafts else None
                 # Leave the exception handler before retrying: the traceback owns
                 # any tensors allocated by a partially constructed batch.
-                attempts = (
-                    (use_draft, None)
-                    if wide is None and use_draft and not packed
-                    else (use_draft,)
-                )
+                # Try a smaller resumable Qwen batch before dropping draft state.
+                shrink = self.provider == "qwen4" and isinstance(pool, DynamicPool) and size > 2
+                attempts = (use_draft,)
+                if wide is None and use_draft and not packed and not shrink:
+                    attempts = (use_draft, None)
                 for candidate in attempts:
                     try:
                         options = {}
@@ -201,8 +201,13 @@ class Qwen4(Profile):
         width = min(AUTO_WIDTH, budget // slot)
         drafts = 0
         if draft_cache is not None:
-            available = budget - width * slot
             cost = cache_bytes(draft_cache)
+            if isinstance(current_pool.get(), DynamicPool):
+                # Target-only workers would need a full prefill on return to solo.
+                paired = budget // (slot + cost)
+                if paired >= 2:
+                    width = min(width, paired)
+            available = budget - width * slot
             if available >= width * cost:
                 drafts = width
             elif available >= 2 * cost:

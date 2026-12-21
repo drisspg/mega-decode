@@ -267,15 +267,21 @@ def test_auto_glimmer_draft_oom(monkeypatch, fake_gpu, cache, capsys, packed):
     assert "Not enough free memory" in capsys.readouterr().err
 
 
-def test_speculative_capture_releases_allocations_before_retry(monkeypatch, fake_gpu, cache):
+@pytest.mark.parametrize("paged", [False, True])
+def test_speculative_capture_releases_allocations_before_retry(
+    monkeypatch, fake_gpu, cache, paged
+):
     fake_gpu((12, 1))
     draft = SimpleNamespace(context=SimpleNamespace(cache=cache))
     backend = SimpleNamespace(weights=object(), cache=cache, drafter=draft)
     loaded = SimpleNamespace(stops=set(), tokenizer=None, backend=backend)
     allocations = []
+    monkeypatch.setattr(runtime.Qwen4.server, "session_tensors", Mock(return_value=()))
 
     def capture(weights, width, length, **kwargs):
-        if kwargs.get("draft") is draft:
+        if paged:
+            assert kwargs["draft"] is draft
+        if kwargs["draft"] is draft and (not paged or width == 4):
             scratch = torch.empty(1)
             allocations.append(ref(scratch))
             raise torch.OutOfMemoryError
@@ -286,8 +292,12 @@ def test_speculative_capture_releases_allocations_before_retry(monkeypatch, fake
     monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
     monkeypatch.setattr(runtime, "batch_driver", lambda _: capture)
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
-    runtime.profile("qwen4").batch_server()
-    assert scheduler.call_args.args[0] == 3
+    selected = runtime.profile("qwen4")
+    pool = Mock(spec=runtime.DynamicPool)
+    monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
+    with cli.dynamic_kv(selected.device) if paged else nullcontext():
+        selected.batch_server()
+    assert scheduler.call_args.args[0] == (2 if paged else 3)
 
 
 def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache, capsys):
@@ -304,6 +314,17 @@ def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache, ca
     assert "continuing serially" in capsys.readouterr().err
     assert scheduler.call_args.args[0] is None
     assert scheduler.call_args.kwargs["solo"] is chat
+
+
+@pytest.mark.parametrize("budget,width,drafts", [(200, 2, 0), (410, 3, 3), (440, 4, 4)])
+def test_paged_qwen_keeps_worker_histories_resumable(fake_gpu, monkeypatch, budget, width, drafts):
+    fake_gpu((12, 1))
+    pool = Mock(spec=runtime.DynamicPool)
+    monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
+    selected = runtime.profile("qwen4")
+    with cli.dynamic_kv(selected.device):
+        plan = selected.auto_plan(SimpleNamespace(nbytes=100), SimpleNamespace(nbytes=10), budget)
+    assert plan == (width, selected.settings.max_len, drafts)
 
 
 @pytest.mark.parametrize("slots, speculative", [(4, []), (6, [2]), (8, [4, 3, 2])])
@@ -324,24 +345,31 @@ def test_auto_qwen_fits_draft_histories(monkeypatch, fake_gpu, cache, slots, spe
     assert [c.args[1] for c in calls if c.kwargs.get("draft") is draft] == speculative
 
 
-@pytest.mark.parametrize("width", [None, 2])
-def test_paged_batch_allocates_and_captures_inside_the_pool(monkeypatch, fake_gpu, width):
+@pytest.mark.parametrize(
+    "width,paged,enabled",
+    [
+        (None, None, True),
+        (None, False, False),
+        (None, True, True),
+        (2, None, False),
+        (2, True, True),
+    ],
+)
+def test_batch_paging_policy(monkeypatch, fake_gpu, width, paged, enabled):
     fake_gpu((12, 1))
-    from mega_decode.megakernel.paging import current_pool
-
     pool = object()
     monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
     selected = runtime.profile("qwen4", batch_size=width)
     scheduler = Mock()
 
     def capture(self):
-        assert current_pool.get() is pool
+        assert runtime.current_pool.get() is (pool if enabled else None)
         return object(), scheduler
 
     monkeypatch.setattr(runtime.Profile, "batch_server", capture)
     monkeypatch.setattr(cli, "make_app", Mock())
-    with cli.endpoint(selected, 0, sessions=None, paged=True):
-        assert current_pool.get() is None
+    with cli.endpoint(selected, 0, sessions=None, paged=paged):
+        assert runtime.current_pool.get() is None
     scheduler.close.assert_called_once_with()
 
 
