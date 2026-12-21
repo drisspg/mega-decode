@@ -7,6 +7,7 @@ Both paths write the same position-indexed cache layout as block decode.
 """
 
 import json
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -24,6 +25,7 @@ from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
 from mega_decode.megakernel.device import can_parallel_h2d, load_safetensors_cuda
+from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
 from mega_decode.megakernel.formats import BF16, KV_FORMATS, NVFP4
 from mega_decode.megakernel.kv_cache import (
     KVGroup,
@@ -34,7 +36,7 @@ from mega_decode.megakernel.kv_cache import (
     planes,
     quantize_nvfp4_kv,
 )
-from mega_decode.megakernel.paging import kv_pair
+from mega_decode.megakernel.paging import current_pool, kv_pair
 
 TEXT_PREFIX = "model.language_model."
 # A whole MLP matrix fits, without retaining a multi-GiB pinned block for the embedding.
@@ -304,8 +306,8 @@ def load_weights(
 
 
 class Cache(LayeredKV):
-    """Rotated keys and raw values, [layer, (sequence), position, KV head, channel], each layer
-    holding every position.
+    """Rotated keys and raw values, [layer, (sequence), position, KV head, channel]. Dynamic
+    paging can release old sliding rows without changing absolute position indices.
 
     ``Cache(k, v)`` is one BF16 group, whose tensors ``k`` and ``v`` return. A hybrid target
     can instead keep its full-attention layers in NVFP4 (``empty(kv="nvfp4")``), which only
@@ -378,14 +380,29 @@ class Cache(LayeredKV):
         ones in BF16: a model without full-attention layers stays one BF16 group."""
         if kv not in KV_FORMATS:
             raise ValueError(f"KV format {kv!r} is not one of {KV_FORMATS}")
+        pool = current_pool.get()
         batch = () if sequences is None else (sequences,)
-        tail = (*batch, max_len, config.num_key_value_heads, config.head_dim)
         axis = 1 + len(batch)
+        heads = config.num_key_value_heads, config.head_dim
+        if isinstance(pool, DynamicPool) and isinstance(config, DFlash2Config):
+            # The scheduler reserves for 16 noise rows, and a checkpoint must be
+            # able to split a row at a whole token. Keep other assistants dense.
+            row = math.prod(heads) * torch.bfloat16.itemsize
+            if config.block_size > 16 or pool.size % row:
+                shape = (config.num_hidden_layers, *batch, max_len, *heads)
+                token = current_pool.set(None)
+                try:
+                    return cls(*kv_pair(shape, device, axis=axis))
+                finally:
+                    current_pool.reset(token)
+            # A short verifier adds noise rows beyond the target capacity. Pad the
+            # draft stride so adjacent slots never share a physical page.
+            alignment = pool.size // row
+            max_len = math.ceil(max_len / alignment) * alignment
+        tail = (*batch, max_len, *heads)
         formats = [BF16] * config.num_hidden_layers
         if kv == NVFP4:
             formats = [NVFP4 if t == "full_attention" else BF16 for t in config.layer_types]
-        if NVFP4 not in formats:
-            return cls(*kv_pair((len(formats), *tail), device, axis=axis, zero=False))
         order = [fmt for fmt in KV_FORMATS if fmt in formats]
         groups = []
         for fmt in order:
@@ -394,6 +411,14 @@ class Cache(LayeredKV):
                 k, v = kv_pair(shape, device, axis=axis, zero=False)
             else:
                 k, v = (NVFP4Planes.empty(shape, device, axis=axis) for _ in range(2))
+            if isinstance(pool, DynamicPool):
+                # DFlash also rewrites only rejected and noise rows, not the committed prefix.
+                windows = tuple(
+                    config.sliding_window if kind == "sliding_attention" else 0
+                    for kind, storage in zip(config.layer_types, formats, strict=True)
+                    if storage == fmt
+                )
+                mark_append_only((*planes(k), *planes(v)), windows=windows)
             groups.append(KVGroup(fmt, max_len, k, v))
         cache = cls.__new__(cls)
         cache._init(

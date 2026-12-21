@@ -390,6 +390,7 @@ class Scheduler:
 
         previous = request.tokens
         prompt = request.ids + previous if previous else request.ids
+        sliding = self.histories.dynamic and self.histories.dynamic.sliding
 
         combined = previous.copy()
 
@@ -409,8 +410,8 @@ class Scheduler:
                 and self._fits(self.batch, request)
                 and self._fits(self.batch, head)
             )
-            if not handoff:
-                request.cache.reserve(len(request.ids) + len(tokens))
+            if not handoff and not sliding:
+                request.cache.reserve(0, len(request.ids) + len(tokens))
             return not handoff
 
         if self.solo_prefix is not None and not previous:
@@ -427,13 +428,15 @@ class Scheduler:
                     self._handoff(request)
                     return request.future.done()
         start = perf_counter()
-        request.cache.reserve(len(prompt))
+        options = {"reserve": request.cache.reserve} if sliding else {}
+        if not sliding:
+            request.cache.reserve(0, len(prompt))
         cached = len(self.solo.cached) if self.solo_prefix else 0
         fork = (
             self._checkpoint(prompt, cached, solo=True) if self.solo_prefix and not previous else 0
         )
         if fork:
-            self.solo.prefill(prompt[:fork])
+            self.solo.prefill(prompt[:fork], **options)
             request.cache.save(self.solo.cached, shared=True)
         extra = perf_counter() - start
         reply = self.solo.generate(
@@ -442,6 +445,7 @@ class Scheduler:
             self.sampling,
             stream,
             on_prefill=None if previous else lambda: notify(request.on_prefill),
+            **options,
         )
         if self.solo_prefix:
             reply.prefill_s += extra
@@ -508,14 +512,23 @@ class Scheduler:
                 # Never split a rounding-sensitive prefill for a sibling. A paged
                 # checkpoint still applies even if the other streams finish early.
                 shared_yield = self._shared_yield(ids, offset, chunk)
-        request.cache.reserve(len(ids))
+        sliding = self.histories.dynamic and self.histories.dynamic.sliding
+        if not sliding:
+            request.cache.reserve(0, len(ids))
         while True:
             interleave = slots is not None and any(
                 other for other in slots if other is not request
             )
-            end = min(offset + chunk, len(ids)) if interleave else len(ids)
+            # When siblings finish, return to the model's native prefill boundaries.
+            end = len(ids)
+            if interleave:
+                end = min(end, offset + chunk)
+            elif sliding:
+                end = min(end, offset + batch.prefill_capacity)
             if offset < fork < len(ids):
                 end = min(end, fork)
+            if sliding:
+                request.cache.reserve(offset, end)
             if end == len(ids):
                 break
             batch.prefill(index, ids[offset:end], offset)
@@ -549,7 +562,9 @@ class Scheduler:
             if request is None:
                 batch.positions[index] = 0
             elif self.histories.dynamic and index != paused:
-                request.cache.reserve(len(request.ids) + len(request.tokens))
+                # The emitted anchor is the next query, not part of the committed prefix.
+                used = len(request.ids) + len(request.tokens)
+                request.cache.reserve(used - 1, used)
         batch.advance()
         for index, tokens in enumerate(batch.readout()):
             request = slots[index]

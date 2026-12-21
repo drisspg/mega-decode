@@ -26,7 +26,6 @@ from mega_decode.glimmer.mlp import CommitContext
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.chat import compile_kernels
 from mega_decode.megakernel.device import hardware
-from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.formats import BF16
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 
@@ -77,7 +76,6 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         self.weights = weights
         if wider is None:
             cache = ref.Cache.empty(config, max_len, device=device, sequences=width, kv=kv)
-            mark_append_only(serve.session_views(cache, None, max_len))
         else:
             if (draft is None) != (wider.drafter is None) or kv != wider.cache.kv_format:
                 raise ValueError("shared Glimmer slots require the same draft mode and KV format")
@@ -109,6 +107,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         ):
             raise ValueError("shared Glimmer prefill requires the same target and draft weights")
         # Yield more often on the Spark NVFP4 prefill path without shrinking graph capacity.
+        self.prefill_capacity = chat.CHUNK
         if self.prefill_binding.encoder is not None:
             self.prefill_chunk = 512
         self.vocab = self.greedy = None
@@ -130,7 +129,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
                 self.prefill_binding.capture(
                     slot,
                     self.drafter.cache.slot(i) if self.drafter is not None else None,
-                    chunk_size=chat.CHUNK,
+                    chunk_size=self.prefill_capacity,
                 )
                 for i, slot in enumerate(self.slots)
             ]
@@ -234,9 +233,8 @@ class BatchDFlash:
             if wider is None
             else wider.cache.slot(slice(width))
         )
-        self.slot_bases = (torch.arange(width, device=device, dtype=torch.long) * capacity)[
-            :, None
-        ]
+        slots = torch.arange(width, device=device, dtype=torch.long)
+        self.slot_bases = slots[:, None] * self.cache.max_len
         self.context = self.kv = None
         if draft.kv is not None:
             self.context = CommitContext(self.weights, steps, sequences=width)

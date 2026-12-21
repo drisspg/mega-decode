@@ -283,7 +283,7 @@ def test_local_profiles(tmp_path, files, backend):
     "args, options, model, thinking, wire_effort, context",
     [
         ([], ["--no-tools"], "inkling/inkling-2-mini", "high", "high", 131072),
-        (["--model", "glimmer"], [], "glimmer/muse-glimmer-1.5-30b", "high", "high", 131072),
+        (["--model", "glimmer"], [], "glimmer/muse-glimmer-1.5-30b", "high", "high", 524288),
         (
             ["--reasoning-effort", "0.25"],
             ["--max-len", "4096", "--no-tools"],
@@ -454,7 +454,7 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     assert compaction["keepRecentTokens"] == min(20000, context // 4)
     override = compaction["modelOverrides"]["inkling/inkling-2-mini"]
     assert override["reserveTokens"] == context // 4
-    assert override["keepRecentTokens"] == context // 4
+    assert override["keepRecentTokens"] == min(50000, context // 4)
 
 
 def test_pi_overlay_handles_small_context_missing_source_codemode_and_unwritable_parent(
@@ -687,8 +687,25 @@ def test_glimmer_launch(launch, command):
     assert family.__name__ == "mega_decode.glimmer.chat"
     assert checkpoint == "meta-models/Muse-Glimmer-1.5-30B"
     assert options.backend == "megakernel-spec" and options.verify_tokens == 16
-    assert options.max_len == 131072 and options.sampling == driver.Sampling(1.0)
+    assert options.max_len == (524288 if command == ["pi"] else 131072)
+    assert options.sampling == driver.Sampling(1.0)
     assert options.reasoning_effort == "high"
+
+
+@pytest.mark.parametrize(
+    "args, context",
+    [
+        (["--backend", "megakernel-spec", "pi", "--paged-kv"], 524288),
+        (["--backend", "megakernel", "pi"], 131072),
+        (["pi", "--sessions", "1"], 131072),
+        (["pi", "--no-paged-kv"], 131072),
+        (["--backend", "megakernel-spec", "pi", "--batch-size", "2", "--paged-kv"], 131072),
+        (["pi", "--max-len", "131072"], 131072),
+    ],
+)
+def test_glimmer_pi_context(launch, args, context):
+    _, _, options = launch(["--model", "glimmer", *args])
+    assert options.max_len == context
 
 
 @pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
@@ -832,10 +849,12 @@ def modelopt_config(**quantization) -> dict:
     }
 
 
-def test_glimmer_loads_a_local_modelopt_checkpoint(launch, tmp_path):
+@pytest.mark.parametrize("command", ["chat", "pi"])
+def test_glimmer_loads_a_local_modelopt_checkpoint(launch, tmp_path, command):
     (tmp_path / "config.json").write_text(json.dumps({**modelopt_config(), "text_config": {}}))
-    _, checkpoint, options = launch(["--model", "glimmer", "--checkpoint", str(tmp_path), "chat"])
+    _, checkpoint, options = launch(["--model", "glimmer", "--checkpoint", str(tmp_path), command])
     assert checkpoint == str(tmp_path) and options.verify_tokens == 16
+    assert options.max_len == 131072
 
 
 @pytest.mark.parametrize(

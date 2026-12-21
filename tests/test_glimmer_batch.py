@@ -1064,12 +1064,36 @@ def build_scheduler(
         return Scheduler(batch, set(), GREEDY, solo=solo, solo_prefix=server.session_tensors)
 
 
-@pytest.mark.parametrize("kv", ["bf16", "nvfp4"])
+@pytest.mark.parametrize("heads,block", [(8, 64), (6, 16)])
+def test_nonstandard_draft_stays_fully_backed(requires_cuda, heads, block):
+    # Wide noise blocks can write beyond the growth margin. A token straddling
+    # two pages cannot be split into a shared head and private tail.
+    config = DFlash2Config(
+        num_hidden_layers=1, num_attention_heads=24, num_key_value_heads=heads, block_size=block
+    )
+    config.validate()
+    device = current_device()
+    length = 8192 + block - 16
+    with dynamic_kv(device) as pool:
+        cache = ref.Cache.empty(config, length, device=device)
+        assert pool.footprint([cache.k, cache.v], 2048) == cache.k.nbytes + cache.v.nbytes
+        assert pool.page_bytes(cache.k) is None
+        cache.k[0, 960:1025].fill_(1)
+        assert (cache.k[0, 1024] == 1).all()
+
+
+@pytest.mark.parametrize(
+    "kv,steps,block", [("bf16", 16, 16), ("nvfp4", 16, 16), ("bf16", 8, 16), ("bf16", 16, 32)]
+)
 @torch.no_grad()
-def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv):  # noqa: F811
+def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv, steps, block):  # noqa: F811
     """On dynamic pages, a solo reply handed to a batch slot, a history resumed from that slot
     and a prompt that extends another's shared checkpoint emit the unpaged scheduler's tokens.
     Each NVFP4 code row shares its first complete page; the sub-page scales stay private."""
+    if block != 16:
+        assistant = checkpoint / "assistant"
+        config = DFlash2Config.from_pretrained(assistant)
+        save_dflash2_checkpoint(assistant, replace(config, block_size=block))
     chunk = 2048
     monkeypatch.setattr(chat, "CHUNK", chunk)  # Match prefill boundaries, paged or not.
     # Which checkpoints may store NVFP4 is kv_format's test; this one tests the pages.
@@ -1083,8 +1107,12 @@ def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv)
     # Keep a private tail on every shared target plane, not just the scales.
     split = max_len // 2 + chunk
     monkeypatch.setattr("mega_decode.megakernel.scheduler.CHECKPOINT", split)
-    options = driver.ChatOptions("megakernel-spec", max_len=max_len, verify_tokens=16, kv_cache=kv)
-    first_prompt, second_prompt = list(range(20, 60)), list(range(100, 130))
+    options = driver.ChatOptions(
+        "megakernel-spec", max_len=max_len, verify_tokens=steps, kv_cache=kv
+    )
+    # Hand off and resume after both target and draft have expired whole pages.
+    first_prompt = [20 + i % 200 for i in range(CHECKPOINT + 40)]
+    second_prompt = list(range(100, 130))
     long_prompt = [3 + i % 200 for i in range(split + 20)]
     sibling = long_prompt[:split] + list(range(9, 29))
 
@@ -1110,10 +1138,20 @@ def test_paged_scheduler_replies_as_the_unpaged_one(checkpoint, monkeypatch, kv)
         if paged:
             fork = next(h for h in scheduler.histories.saved if h.ids == sibling[:split])
             shared = [p for p in fork.state if isinstance(p, SharedPrefix)]
+            # The 19- and 24-token windows fit entirely in the partial page.
+            # Only the single full-attention layer still needs complete pages.
             expected = [torch.bfloat16] * 2
+            counts = [2, 2] if kv == "bf16" else [0, 0, 1, 1]
             if kv == "nvfp4":
                 expected.extend([torch.uint8] * 2)
+            if block == 16:
+                expected.extend([torch.bfloat16] * 2)  # DFlash K and V
+                counts.extend([0, 0])
+            else:
+                # Dense draft plus one full layer and three sliding tails, K and V.
+                assert fork.nbytes == (2 * split + 3 * chunk) * 1024
             assert [p.pages.dtype for p in shared] == expected
+            assert [len(p.pages.pages) for p in shared] == counts
             assert all(p.tail.size(p.axis) == chunk for p in shared)
         return results
 

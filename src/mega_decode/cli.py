@@ -463,7 +463,7 @@ def pi(
             help="Keep Pi's codemode tool enabled (disabled by default for local models)."
         ),
     ] = False,
-    max_len: MaxLen = 131072,
+    max_len: MaxLen = None,
     verify_tokens: VerifyTokens = None,
     thinking: Thinking = None,
     sessions: Sessions = None,
@@ -477,8 +477,19 @@ def pi(
     batch_size: BatchSize = None,
 ):
     """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""
-    if thinking is None and ctx.parent.params["model"] == "qwen4":
+    params = ctx.parent.params
+    if thinking is None and params["model"] == "qwen4":
         thinking = True
+    if max_len is None:
+        paged_glimmer = (
+            params["model"] == "glimmer"
+            and params["checkpoint"] is None
+            and params["backend"] in (None, "megakernel-spec")
+            and batch_size is None
+            and sessions is None
+            and paged is not False
+        )
+        max_len = 524288 if paged_glimmer else 131072
     selected: Profile = ctx.obj(
         max_len=max_len, verify_tokens=verify_tokens, thinking=thinking, batch_size=batch_size
     )

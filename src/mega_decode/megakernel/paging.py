@@ -46,6 +46,7 @@ class DetachedPages:
     shape: torch.Size
     token_shape: torch.Size
     pages: list[Page]
+    tail: int = 0  # privately copied tokens after a shared, page-aligned prefix
 
     @property
     def nbytes(self) -> int:
@@ -78,6 +79,7 @@ class Region:
 
     def bind(self, tensor: torch.Tensor, axis: int) -> None:
         self.append_only = False
+        self.windows: tuple[int, ...] = ()
         self.dtype = tensor.dtype
         self.rows = math.prod(tensor.shape[:axis])
         self.token_shape = tensor.shape[axis + 1 :]
@@ -89,11 +91,20 @@ class Region:
         checked(cu.cuMemMap(address, page.size, 0, page.handle, 0))
         self.pages[address] = page
 
-    def prefix(self, length: int, size: int, rows: Iterable[int]) -> Iterator[int]:
+    def expired(self, row: int, length: int, size: int) -> int:
+        """Whole pages before the first key needed at position length."""
+        if not self.windows or not (window := self.windows[row]):
+            return 0
+        return max(0, (length - window) * self.token_bytes // size)
+
+    def prefix(
+        self, length: int, size: int, rows: Iterable[int], *, tail: int = 0
+    ) -> Iterator[int]:
         # Adjacent heads can occupy parts of the same physical page in the serial executor.
         for i in rows:
             offset = i * self.row_bytes
-            first = offset // size
+            # A shared checkpoint's private tail counts towards its window, too.
+            first = offset // size + self.expired(i, length + tail, size)
             # A sliding-window ring holds fewer rows than a history has tokens.
             live = min(length * self.token_bytes, self.row_bytes)
             end = math.ceil((offset + live) / size)
@@ -174,7 +185,7 @@ class PagePool:
         }
 
     def _selection(
-        self, view: torch.Tensor, saved: DetachedPages | None = None
+        self, view: torch.Tensor, saved: DetachedPages | None = None, *, tail: int = 0
     ) -> tuple[Region, list[int]] | None:
         if view.device != self.device or not view.numel():
             return None
@@ -191,7 +202,7 @@ class PagePool:
         ):
             return None
         if saved is not None and (
-            not saved.pages
+            (not saved.pages and not saved.tail)
             or saved.device != self.device
             or saved.dtype != view.dtype
             or saved.shape != view.shape
@@ -212,7 +223,12 @@ class PagePool:
         ]
         if max(rows) >= region.rows or len(set(rows)) != len(rows):
             return None
-        return region, list(region.prefix(view.size(axis), self.size, rows))
+        if saved is not None:
+            tail = saved.tail
+        addresses = list(region.prefix(view.size(axis), self.size, rows, tail=tail))
+        if saved is not None and len(saved.pages) != len(addresses):
+            return None
+        return region, addresses
 
     def page_bytes(self, view: torch.Tensor) -> int | None:
         """Whole-page snapshot cost, or None if the caller must copy this view."""

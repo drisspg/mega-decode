@@ -10,7 +10,7 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import available_hardware
-from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
+from mega_decode.megakernel.dynamic import DynamicPool
 from mega_decode.megakernel.paging import current_pool
 
 from . import serve
@@ -220,7 +220,6 @@ class GlimmerChatModel:
         )
         self.device = self.weights.embed.device
         self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device, kv=kv)
-        mark_append_only(serve.session_views(self.cache, None, self.max_len))
         self.drafter = None
         if options.backend == "megakernel-spec":
             from .dflash import DFlash

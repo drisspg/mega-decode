@@ -149,6 +149,41 @@ def test_decode_graph_follows_the_resident_position(monkeypatch, cuda_on_cpu):
     assert current == ["another"]
 
 
+def test_sliding_continuation_advances_by_commits_not_verifier_width(monkeypatch, cuda_on_cpu):
+    stream = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch.cuda, "stream", nullcontext)
+    reservations = []
+
+    def prefill(ids, start):
+        assert reservations[-1] == (start, start + len(ids))
+        return torch.tensor([1.0])
+
+    def decode(token, pos, row, sampling):
+        # Verify three rows, but commit only one token per step.
+        pos.add_(1)
+        row[0] = 1
+        row[1] = token.add_(1)[0]
+
+    backend = SimpleNamespace(
+        capturable=False, tokens_per_step=3, max_replay_steps=2, decode=decode, kernels=list
+    )
+    model = SimpleNamespace(
+        device="cpu", backend=backend, prefill=prefill, prefill_chunk=3, max_len=32, stops=set()
+    )
+    chat = Chat(model)
+    chat.cached = [1]
+    reply = chat.generate(
+        [1, 2, 3, 4, 5, 6],
+        4,
+        Sampling(),
+        lambda *_: None,
+        reserve=lambda start, end: reservations.append((start, end)),
+    )
+    assert reply.prompt_tokens == 5 and reply.tokens == [0, 1, 2, 3]
+    assert reservations == [(1, 4), (4, 6), (6, 12), (8, 14)]
+
+
 def test_failed_incremental_prefill_invalidates_prefix():
     chat = Chat.__new__(Chat)
     chat.cached = [1, 2]
@@ -501,7 +536,7 @@ def test_callback_can_switch_streams_between_token_readbacks(monkeypatch, captur
     )
     chat.pos, chat.cached = torch.zeros(1), [0]
     chat.decoder = lambda _: (run, torch.zeros(1, dtype=torch.long), rows)
-    chat.prefill = lambda _: (torch.tensor([1.0]), 1)
+    chat.prefill = lambda _, *, reserve: (torch.tensor([1.0]), 1)
     reply = chat.generate([0], 4, Sampling(), on_token)
     assert reply.tokens == [0, 1, 2, 3] and not reply.stopped  # the cap cut it
     assert lengths == sorted(lengths) and lengths[0] < 4, "the reply streams before its end"

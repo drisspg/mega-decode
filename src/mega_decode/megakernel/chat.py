@@ -381,8 +381,11 @@ def extends(ids: list[int], cached: list[int]) -> bool:
     return len(ids) > len(cached) and ids[: len(cached)] == cached
 
 
+type Reserve = Callable[[int, int], None]
+
+
 class Chat:
-    """A conversation whose caches hold every token fed so far (positions 0 .. len - 1)."""
+    """A conversation whose caches can extend the prefix fed so far."""
 
     def __init__(self, model: ChatModel):
         check_room(model.max_len)
@@ -393,16 +396,27 @@ class Chat:
         self.graphs: dict[Sampling, tuple] = {}  # policy -> (run, token in, rows out)
 
     @torch.no_grad()
-    def prefill(self, ids: list[int]) -> tuple[torch.Tensor, int]:
-        """Feed the tokens past the cached prefix; returns the last one's logits and how many
-        tokens were fed."""
+    def prefill(
+        self, ids: list[int], *, reserve: Reserve | None = None
+    ) -> tuple[torch.Tensor, int]:
+        """Feed the tokens past the cached prefix; return the last logits and count fed.
+
+        A sliding cache reserves each ``[start, end)`` at the model's native chunk
+        boundaries. Changing those boundaries can change attention rounding.
+        """
         # A failed prefill may already have overwritten rolling cache rows.
         cached, self.cached = self.cached, []
         start = len(cached) if extends(ids, cached) else 0
-        new = ids[start:]
-        logits = self.model.prefill(new, start)
+        if reserve is None or not ids:
+            logits = self.model.prefill(ids[start:], start)
+        else:
+            chunk = self.model.prefill_chunk
+            for offset in range(start, len(ids), chunk):
+                end = min(offset + chunk, len(ids))
+                reserve(offset, end)
+                logits = self.model.prefill(ids[offset:end], offset)
         self.cached = list(ids)
-        return logits, len(new)
+        return logits, len(ids) - start
 
     def steps(self, token: torch.Tensor, out: torch.Tensor, sampling: Sampling):
         """One run's decode steps: each feeds ``token`` at the next position (``self.pos`` + 1,
@@ -512,10 +526,12 @@ class Chat:
         on_token: Callable[[list[int], float], bool | None],
         *,
         on_prefill: Callable[[], bool | None] | None = None,
+        reserve: Reserve | None = None,
     ) -> Reply:
         """Decode a reply to the rendered prompt ``ids``, streaming through
         ``on_token(ids, elapsed)``. ``on_prefill`` can checkpoint the prompt on the current
         stream before decode overwrites it. Either callback may return False to end the reply.
+        ``reserve(start, end)`` prepares KV before each prefill chunk and decode replay.
         ``max_new_tokens``: None decodes until a stop token or full caches."""
         model = self.model
         sampling = check_sampling(sampling)
@@ -530,7 +546,7 @@ class Chat:
         with _fork_rng(self.pos.device) if capturing else nullcontext():
             run, fed, rows = self.decoder(sampling)  # before prefill: warm-up writes caches
         start = time.perf_counter()
-        logits, prefilled = self.prefill(ids)
+        logits, prefilled = self.prefill(ids, reserve=reserve)
         token = sample(logits, sampling)
         stream = torch.cuda.current_stream(rows.device)
         stream.synchronize()
@@ -548,7 +564,10 @@ class Chat:
             # A callback may switch streams. Order the D2H copy with its producer on the
             # stream we synchronize before reading the pinned storage.
             with torch.cuda.stream(stream):
-                run(len(cached) + fed_count)  # the in-flight run, if any, was read
+                position = len(cached) + fed_count  # only commits from completed runs
+                if reserve is not None:
+                    reserve(position, position + rows.shape[0] * (rows.shape[1] - 1))
+                run(position)
                 host_rows.copy_(rows, non_blocking=True)
 
         # A failed callback must not leave a reusable prefix after decode wraps a cache ring.

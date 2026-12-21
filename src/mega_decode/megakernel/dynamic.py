@@ -80,6 +80,11 @@ class PageSpan:
     addresses: list[int]
     saved: DetachedPages
 
+    def cost(self, view: torch.Tensor) -> int:
+        # A shared snapshot narrows the saved shape and copies the partial page.
+        tail = view.numel() - self.saved.shape.numel()
+        return self.saved.nbytes + tail * view.element_size()
+
     def copy_tail(self, view: torch.Tensor) -> SharedPrefix:
         axis = view.ndim - len(self.region.inner_strides)
         start = self.saved.shape[axis]
@@ -90,6 +95,8 @@ class PageSpan:
 
 class DynamicPool(PagePool):
     """Private writable slots, with immutable complete pages shared by explicit request."""
+
+    sliding = False
 
     def __init__(self, device: torch.device):
         super().__init__(device)
@@ -115,6 +122,21 @@ class DynamicPool(PagePool):
     def mapped_bytes(self) -> int:
         """Distinct mapped physical bytes, including zero, excluding detached-only pages."""
         return self.size * len({p for r in self.regions.values() for p in r.pages.values()})
+
+    def footprint(self, planes: Iterable[torch.Tensor], chunk: int) -> int:
+        """Peak backing for a full history, including one prefill chunk and decode slack."""
+        total = 0
+        for plane in planes:
+            region = self.regions.get(plane.data_ptr())
+            total += plane.nbytes
+            if region is not None and region.windows:
+                length = region.row_bytes // region.token_bytes
+                # A chunk can start at the last token of a page.
+                page = self.size // region.token_bytes
+                start = max(0, length - chunk - 64 - (page - 1))
+                for row in range(region.rows):
+                    total -= region.expired(row, start, self.size) * self.size
+        return total
 
     def allocate(self, shape: tuple[int, ...], axis: int, dtype: torch.dtype) -> torch.Tensor:
         # If one page can cover two slots, leave this tensor on private static backing.
@@ -143,9 +165,9 @@ class DynamicPool(PagePool):
             yield region, start, start + width
 
     def _selection(
-        self, view: torch.Tensor, saved: DetachedPages | None = None
+        self, view: torch.Tensor, saved: DetachedPages | None = None, *, tail: int = 0
     ) -> tuple[Region, list[int]] | None:
-        selection = super()._selection(view, saved)
+        selection = super()._selection(view, saved, tail=tail)
         if selection is not None and saved is not None:
             # A smaller destination might put an immutable page under the MTP dummy write.
             region, addresses = selection
@@ -161,18 +183,16 @@ class DynamicPool(PagePool):
             if region is None or region.row_bytes % self.size:
                 continue  # dense session state or an unaligned static allocation
             axis = view.ndim - len(region.inner_strides)
-            # A one-token view selects row starts even for trim-to-zero views.
-            if axis >= 0 and view.size(axis) == 0:
-                shape = list(view.shape)
-                shape[axis] = 1
-                selection = self._selection(view.as_strided(shape, view.stride()))
-            else:
-                selection = self._selection(view)
+            # Select row origins even if the live window no longer includes page zero.
+            if axis < 0 or view.size(axis) * region.token_bytes > region.row_bytes:
+                raise ValueError("Expected a row-aligned KV prefix")
+            shape = list(view.shape)
+            shape[axis] = 1
+            selection = self._selection(view.as_strided(shape, view.stride()))
             if selection is None:
                 raise ValueError("Expected a row-aligned KV prefix")
             width = view.size(axis) * region.token_bytes
-            pages = math.ceil(max(width, region.token_bytes) / self.size)
-            for start in selection[1][::pages]:
+            for start in selection[1][:: math.ceil(region.token_bytes / self.size)]:
                 yield region, start, start + width
 
     def pin_last(self, views: Iterable[torch.Tensor]) -> None:
@@ -188,9 +208,9 @@ class DynamicPool(PagePool):
         rows = (row for r in self.regions.values() for row in self._all_rows(r, length))
         self._resize(rows, "ensure")
 
-    def ensure(self, views: Iterable[torch.Tensor]) -> None:
-        """Grow selected rows, preserving already shared immutable prefixes."""
-        self._resize(self._rows(views), "ensure")
+    def ensure(self, views: Iterable[torch.Tensor], *, start: int = 0) -> None:
+        """Back upcoming writes, retiring sliding pages before the earliest query."""
+        self._resize(self._rows(views), "ensure", start_token=start)
 
     def trim(self, views: Iterable[torch.Tensor]) -> None:
         """Discard whole pages beyond selected prefixes except the MTP dummy row."""
@@ -206,6 +226,7 @@ class DynamicPool(PagePool):
         mode: Literal["ensure", "trim", "reset"],
         *,
         parked: set[int] | frozenset[int] = frozenset(),
+        start_token: int = 0,
     ) -> None:
         needed: set[int] = set()
         drop: PageTable = {}
@@ -213,9 +234,19 @@ class DynamicPool(PagePool):
         with torch.cuda.device(self.device):
             for region, start, end in rows:
                 last = start + region.row_bytes - (self.size if region.pin_last else 0)
+                first = start
+                if start_token and region.windows:
+                    row = (start - region.base) // region.row_bytes
+                    first += region.expired(row, start_token, self.size) * self.size
+                    for addr in range(start, first, self.size):
+                        page = region.pages[addr]
+                        if page is not self.zero:
+                            drop[addr] = self.zero
+                            if page not in self.readonly:
+                                spare.append(page)
                 if mode != "trim":
                     for addr in chain(
-                        range(start, min(end, last), self.size), (last,) if region.pin_last else ()
+                        range(first, min(end, last), self.size), (last,) if region.pin_last else ()
                     ):
                         page = region.pages[addr]
                         if (
@@ -242,6 +273,7 @@ class DynamicPool(PagePool):
 
     def plan(self, view: torch.Tensor, *, shared: bool = False) -> PageSpan | None:
         """Select backing without changing ownership or allocating replacement storage."""
+        tail = 0
         if shared:
             region = self.regions.get(view.untyped_storage().data_ptr())
             if region is None or not region.append_only or self.size % region.token_bytes:
@@ -251,15 +283,16 @@ class DynamicPool(PagePool):
                 return None  # a full sliding ring may overwrite any position
             width = self.size // region.token_bytes
             length = view.size(axis)
-            view = view.narrow(axis, 0, length - length % width)
-        selection = self._selection(view)
+            tail = length % width
+            view = view.narrow(axis, 0, length - tail)
+        selection = self._selection(view, tail=tail)
         if selection is None:
             return None
         region, addresses = selection
         pages = [region.pages[a] for a in addresses]
         if shared and self.zero in pages:
             return None
-        saved = DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages)
+        saved = DetachedPages(self.device, view.dtype, view.shape, region.token_shape, pages, tail)
         return PageSpan(region, addresses, saved)
 
     def move(
@@ -293,14 +326,14 @@ class DynamicPool(PagePool):
 
     def detach_many(self, spans: list[PageSpan], *, idle_tokens: int) -> None:
         """Keep the committed pages, recycle the speculative suffix, and reset in one remap."""
-        rows = []
+        rows = set()
         parked = set()
         for span in spans:
             region = span.region
             width = min(region.row_bytes, idle_tokens * region.token_bytes)
             for addr in span.addresses:
-                if (addr - region.base) % region.row_bytes == 0:
-                    rows.append((region, addr, addr + width))
+                start = addr - (addr - region.base) % region.row_bytes
+                rows.add((region, start, start + width))
             parked.update(span.addresses)
         self._resize(rows, "reset", parked=parked)
 
@@ -375,13 +408,25 @@ class DynamicPool(PagePool):
                 checked(cu.cuMemsetD8Async(addr, 0, self.size, stream.cuda_stream))
 
 
-def mark_append_only(planes: Iterable[torch.Tensor]) -> None:
-    """Opt target KV planes into immutable checkpoint sharing at model construction."""
+def mark_append_only(planes: Iterable[torch.Tensor], *, windows: tuple[int, ...] = ()) -> None:
+    """Share committed pages. Optional per-layer lookbacks fit [layer, (slot), token, ...].
+
+    Zero keeps all tokens. Only independent, page-aligned rows can release old pages.
+    """
     pool = current_pool.get()
-    if isinstance(pool, DynamicPool):
-        for plane in planes:
-            region = pool.regions[plane.untyped_storage().data_ptr()]
-            region.append_only = True
+    if not isinstance(pool, DynamicPool):
+        return
+    for plane in planes:
+        region = pool.regions[plane.untyped_storage().data_ptr()]
+        region.append_only = True
+        if (
+            any(windows)
+            and region.row_bytes % pool.size == 0
+            and pool.size % region.token_bytes == 0
+        ):
+            slots = region.rows // len(windows)
+            region.windows = tuple(window for window in windows for _ in range(slots))
+            pool.sliding = True
 
 
 @contextmanager

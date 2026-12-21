@@ -226,9 +226,15 @@ class Glimmer(Profile):
     server = glimmer_serve.GlimmerServer
 
     def auto_plan(self, cache, draft_cache, budget: int) -> tuple[int, int, int]:
-        slot = cache_bytes(cache)
+        def footprint(history) -> int:
+            pool = current_pool.get()
+            if isinstance(pool, DynamicPool) and pool.sliding:
+                return pool.footprint(history.session_views(history.max_len), glimmer_chat.CHUNK)
+            return cache_bytes(history)
+
+        slot = footprint(cache)
         if draft_cache is not None:
-            width = min(AUTO_WIDTH, budget // (slot + cache_bytes(draft_cache)))
+            width = min(AUTO_WIDTH, budget // (slot + footprint(draft_cache)))
             if width >= 2:
                 return width, self.settings.max_len, width
         return min(AUTO_WIDTH, budget // slot), self.settings.max_len, 0

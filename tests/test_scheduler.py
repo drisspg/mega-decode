@@ -73,6 +73,29 @@ class StatefulBatch(FakeBatch):
         super().advance()
 
 
+def test_sliding_batch_reserves_native_chunks_then_the_unfed_anchor():
+    batch = StatefulBatch()
+    batch.cache = torch.full((2, 256), -1)
+    batch.prefill_chunk, batch.prefill_capacity = 16, 64
+    prompt = [3] * 128
+    starts = []
+
+    def ensure(views, *, start=0):
+        if start >= len(prompt):
+            assert start == len(prompt) + len(batch.replays)
+        starts.append(start)
+
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        scheduler.histories.dynamic = SimpleNamespace(
+            sliding=True, ensure=ensure, reset=lambda views: None, plan=lambda *a, **kw: None
+        )
+        reply = scheduler.submit(prompt, 40, lambda *_: None).result(timeout=5)
+    assert [len(ids) for _, ids in batch.prefills] == [64, 64]
+    assert starts[:2] == [0, 64] and starts[-1] >= len(prompt)
+    fed = prompt + reply.tokens[:-1]
+    assert batch.cache[0, : len(fed)].tolist() == fed
+
+
 def test_dynamic_slots_share_prompt_but_not_draft_or_continuation(requires_cuda):
     device = current_device()
     n = 8192

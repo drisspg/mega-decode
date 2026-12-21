@@ -70,6 +70,11 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_megakernel_serve.py::test_failed_scheduler_ends_stream_and_refuses_later_requests",
     ),
     "serve and pi --sessions and --paged-kv; pi --no-paged-kv": (
+        "tests/test_app.py::test_glimmer_pi_context",
+        "tests/test_app.py::test_glimmer_loads_a_local_modelopt_checkpoint",
+        "tests/test_dynamic_pages.py::test_sliding_footprint_bounds_a_misaligned_chunk_in_each_slot",
+        "tests/test_scheduler.py::test_sliding_batch_reserves_native_chunks_then_the_unfed_anchor",
+        "tests/test_megakernel_chat.py::test_sliding_continuation_advances_by_commits_not_verifier_width",
         "tests/test_app.py::test_pi_serves_only_its_own_endpoint",
         "tests/test_app.py::test_paged_kv_requires_multiple_sessions",
         "tests/test_batch_cli.py::test_batch_paging_policy",

@@ -43,6 +43,21 @@ def host_pool(k: torch.Tensor, monkeypatch, *planes: torch.Tensor) -> DynamicPoo
     return pool
 
 
+def test_sliding_footprint_bounds_a_misaligned_chunk_in_each_slot(monkeypatch):
+    # 32 tokens/page. A 33-token window, 32-token chunk and 64 speculative rows
+    # need five pages even when misaligned. The other layer keeps all eight.
+    k = torch.empty((2, 3, 256, 1), dtype=torch.bfloat16)
+    pool = host_pool(k, monkeypatch)
+    token = current_pool.set(pool)
+    try:
+        mark_append_only((k,), windows=(33, 0))
+    finally:
+        current_pool.reset(token)
+    assert pool.footprint([k], 32) == 3 * (5 + 8) * pool.size
+    for slot in k.unbind(1):
+        assert pool.page_bytes(slot[:, :161]) == (2 + 6) * pool.size
+
+
 def test_scale_plane_pages_only_as_its_own_dtype(monkeypatch):
     scales = torch.empty((1, 16, 8), dtype=torch.float8_e4m3fn)
     pool = host_pool(scales, monkeypatch)
@@ -246,6 +261,45 @@ def test_nvfp4_planes_move_between_slots_by_page(requires_cuda, monkeypatch):
     assert not pool.compatible(bf16[:, :length], saved)  # the same shape at twice the bytes
     assert pool.restore(source[0], saved)
     assert torch.equal(slots.codes[:, 1, :length], written.codes)
+
+
+def test_sliding_pages_expire_without_losing_a_fork_or_full_attention(requires_cuda):
+    device = current_device()
+    with dynamic_kv(device) as pool:
+        n = pool.size // 256
+        k = pool.allocate((2, 2, 8 * n, 128), axis=2, dtype=torch.bfloat16)
+        mark_append_only((k,), windows=(n + 1, 0))
+        histories = Histories(device)
+    parent, child = k.unbind(1)
+    for page in range(5):
+        start = page * n
+        pool.ensure([parent[:, : start + n]], start=start)
+        parent[:, start : start + n].fill_(page + 1)
+    assert not parent[0, : 2 * n].count_nonzero()
+    assert (parent[0, 2 * n : 3 * n] == 3).all()  # earliest page for query 4n
+    assert (parent[1, :n] == 1).all()
+    # Zero page, two idle child pages, three local and five full parent pages.
+    assert pool.mapped_bytes == 11 * pool.size
+    end = 4 * n + 7
+    ids = [1] * end
+    histories.budget = 5 * pool.size + 2 * 7 * 256
+    histories.park(ids, [parent[:, :end]], shared=True)
+    assert histories.saved[0].nbytes == histories.budget
+    pool.ensure([parent], start=7 * n)
+    assert not parent[0, : 5 * n].count_nonzero()
+    assert histories.resume(ids + [2], lambda length: [child[:, :length]]) == ids
+    assert not child[0, : 3 * n].count_nonzero()
+    assert (child[:, 3 * n : 4 * n] == 4).all()
+    assert (child[:, 4 * n : end] == 5).all()
+    assert (child[1, :n] == 1).all()
+    assert access(pool, child[0, 0]) == READ
+    assert access(pool, child[0, end]) == WRITE
+    histories.budget += 8 * pool.size
+    child[:, end].fill_(6)
+    histories.park(ids + [2], [child[:, : end + 1]])
+    assert access(pool, child[0, 0]) == WRITE  # idle graph writes position zero
+    assert histories.resume(ids + [2, 3], lambda length: [child[:, :length]]) == ids + [2]
+    assert (child[:, end] == 6).all()
 
 
 def test_shared_checkpoint_charges_the_bytes_it_keeps(requires_cuda):

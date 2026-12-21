@@ -71,11 +71,14 @@ class Histories:
                     raise
                 self.saved.pop()
 
-    def resize(self, views: Views, *, reset: bool = False) -> None:
+    def resize(self, views: Views, *, reset: bool = False, start: int = 0) -> None:
         if self.dynamic:
-            resize = self.dynamic.reset if reset else self.dynamic.ensure
             live = list(views)
-            self._allocate(lambda: resize(live))
+            if start and self.dynamic.sliding:
+                self._allocate(lambda: self.dynamic.ensure(live, start=start))
+            else:
+                resize = self.dynamic.reset if reset else self.dynamic.ensure
+                self._allocate(lambda: resize(live))
 
     def _make_room(
         self, ids: list[int], cost: int, spans: list[PageSpan], restoring: _History | None
@@ -112,16 +115,12 @@ class Histories:
         dynamic = self.dynamic
         plans = [dynamic.plan(t, shared=shared) if dynamic else None for t in live]
         spans = [span for span in plans if span is not None]
-        cost = sum(t.nbytes for t in live)
-        if not shared and pool:
-            # Completed turns keep entire pages, including any unused bytes in the last.
-            if dynamic:
-                cost = sum(
-                    span.saved.nbytes if span else t.nbytes
-                    for t, span in zip(live, plans, strict=True)
-                )
-            else:
-                cost = sum(pool.page_bytes(t) or t.nbytes for t in live)
+        if pool and not dynamic and not shared:
+            cost = sum(pool.page_bytes(t) or t.nbytes for t in live)
+        else:
+            cost = sum(
+                span.cost(t) if span else t.nbytes for t, span in zip(live, plans, strict=True)
+            )
         if not self._make_room(ids, cost, spans, restoring):
             return
 
@@ -223,15 +222,22 @@ class Histories:
             pairs = list(zip(prefix(len(best)), saved.state, strict=False))
             # Bind immutable pages before growing the tail. Reversing this would
             # allocate a throwaway private copy of every page we just shared.
-            bindings = []
+            bindings, tails, copies = [], [], []
             for dest, src in pairs:
                 if isinstance(src, SharedPrefix):
                     bindings.append(src.binding(dest))
+                    tails.append(dest)
                 elif isinstance(src, DetachedPages):
                     bindings.append((dest, src))
+                else:
+                    copies.append(dest)
             if bindings and not self.pool.restore_many(bindings):
                 raise RuntimeError("Incompatible KV pages after restore preflight")
-            self.resize(dest for dest, src in pairs if not isinstance(src, DetachedPages))
+            # A shared tail never reaches discarded pages. A dense copy writes every row.
+            if tails:
+                self.resize(tails, start=len(best))
+            if copies:
+                self.resize(copies)
             for dest, src in pairs:
                 if isinstance(src, torch.Tensor):
                     dest.copy_(src)
@@ -279,12 +285,13 @@ class RequestCache:
                 self.histories.resize(dropped, reset=True)
         self.batch, self.slot = batch, slot
 
-    def reserve(self, used: int) -> None:
+    def reserve(self, start: int, end: int) -> None:
+        """Back writes in [start, end) and the first query's attention window."""
         # Include speculative writes and the next solo replay already in flight.
         # Each plane clips to its own (possibly padded) capacity.
-        if self.histories.dynamic and used + 32 > self.reserved:
-            self.reserved = used + 64
-            self.histories.resize(self.views(self.reserved))
+        if self.histories.dynamic and end + 32 > self.reserved:
+            self.reserved = end + 64
+            self.histories.resize(self.views(self.reserved), start=start)
 
     def reset(self) -> None:
         if self.histories.dynamic:
