@@ -1,5 +1,6 @@
 """A replacement gets fresh history while the other Inkling slots continue uninterrupted."""
 
+import functools
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import torch
 from mega_decode.inkling import dspark, prefill, quant, ref, serve
 from mega_decode.inkling.batch import DecodeBatch
 from mega_decode.inkling.draft import DSparkMegakernel
-from mega_decode.inkling.megakernel import InklingDecoder
+from mega_decode.inkling.megakernel import InklingDecoder, InklingVisitMegakernel
 from mega_decode.inkling.prefill_attention import flex_attend
 from mega_decode.inkling.spec import DecoderTargetBlock
 from mega_decode.megakernel.chat import SYNC_EVERY, SpecBackend
@@ -368,23 +369,63 @@ def test_swap_and_rewind_unequal_prompts(requires_sm100_or_sm121):
             assert torch.equal(tensor, getattr(saved, name)), name
 
 
+@torch.no_grad()
+def test_verifier_output_projection(requires_sm100_or_sm121):
+    """Check both O reductions against FP64 before a rounding flip reaches the MLP."""
+    device = current_device()
+    weights = random_weights(device, top_k=8)
+    config, layer = weights.config, weights.layers[0]
+    prefix = ref.InklingCache.empty(config, 128, device=device)
+    start = ref.CONV_RING - 1
+    prompt = torch.arange(start, device=device)
+    anchor = ref.forward_tokens(weights, prompt, 0, prefix).argmax()
+    for width, steps in ((1, 4), (2, 4), (3, 2)):
+        n = width * steps
+        cache = ref.InklingCache.empty(config, 128, device=device, sequences=width)
+        slot = cache.slots()[0]
+        restore(slot, prefix)
+        tokens = torch.arange(n, device=device)
+        tokens[0] = anchor
+        positions = tokens.new_zeros(width)
+        positions[0] = start
+        h = ref.rms_norm(weights.embed[tokens], weights.embed_norm, config.rms_eps)
+        visit = InklingVisitMegakernel(config, (layer,), tokens=n, sequences=width)
+        visit(layer, 0, 0, h, [], cache, positions)
+        # Use the launch's gated BF16 inputs: ref.attention rounds probabilities before PV.
+        packed = visit.last.values("o_in").contiguous()
+        inputs = packed.view(torch.bfloat16).view(n, -1)[:steps]
+        exact = inputs.double() @ layer.wo.double().T
+        rows = (start + torch.arange(steps, device=device)) % ref.CONV_RING
+        actual = slot.conv_attn[0, rows].double()
+        # Nearest BF16 error plus twice the FP32 accumulation allowance: crossing a
+        # midpoint can cost up to twice the sum error. Allow sqrt(K) eps at each
+        # row's RMS (~1.2e-6 here; max 2e-7 observed on the first two committed rows).
+        rms = exact.square().mean(dim=1, keepdim=True).sqrt()
+        allowance = inputs.shape[1] ** 0.5 * torch.finfo(torch.float32).eps * rms
+        rounding = (exact.bfloat16() - exact).abs()
+        excess = (actual - exact).abs() - rounding
+        assert (excess <= 2 * allowance).all(), (width, steps, excess.max())
+
+
 @pytest.mark.parametrize(
     "width,sampling,promote",
     [
-        (2, GREEDY, False),
-        (2, Sampling(1.0, 1), False),
-        (5, GREEDY, False),
-        (2, GREEDY, True),
-        pytest.param(2, Sampling(1.0, 1), True, id="sampled-promotion"),
+        (2, GREEDY, None),
+        (2, Sampling(1.0, 1), None),
+        (5, GREEDY, None),
+        (2, GREEDY, "target"),
+        pytest.param(2, GREEDY, "drafts", id="greedy-promotion"),
+        pytest.param(2, Sampling(1.0, 1), "drafts", id="sampled-promotion"),
     ],
 )
 @torch.no_grad()
 def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
     """Verify against isolated block forwards, committing only real rows.
 
-    Width 5 exceeds one MMA. At width 2 this tiny model has enough gate tiles for the
-    fused schedule on both devices. These short histories fit in two KV splits, so both
-    schedules use the same reduction tree. Top-1 sampling exercises rejection deterministically.
+    Width 5 exceeds one MMA, so it verifies one slot at a time. Short prefixes keep
+    the active KV splits alike, but the O projection also depends on total rows. Pad
+    each isolated causal block to the launch width to match that reduction exactly.
+    Top-1 sampling exercises rejection deterministically.
     """
     device = current_device()
     weights = random_weights(device, top_k=8)
@@ -393,16 +434,19 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         hidden_size=config.hidden_size, num_layers=1, num_q_heads=6, num_kv_heads=2,
         intermediate_size=1024, local_layers=(), target_visits=(0, 1, 2, config.num_visits),
     )  # fmt: skip
-    sampled_promotion = promote and sampling.temperature > 0
-    steps = 4 if sampled_promotion else 2
-    decoder = InklingDecoder(weights, steps, feature_visits=dc.target_visits[:-1])
+
+    @functools.cache
+    def isolated(rows: int) -> InklingDecoder:
+        return InklingDecoder(weights, rows, feature_visits=dc.target_visits[:-1])
+
+    steps = 4 if promote == "drafts" else 2
     target = [ref.InklingCache.empty(config, 128, device=device) for _ in range(width)]
     lengths = [15, 63, 12, 11, 10][:width]
     prompts = [torch.arange(n, device=device) for n in lengths]
     # Fix DSpark's proposal to the first history's prediction. The second will reject
     # and overwrite its stale position 64 after the swap, across both KV and ring wraps.
     anchor = ref.forward_tokens(weights, prompts[0], 0, target[0]).argmax()
-    first = decoder.decode_block(
+    first = isolated(steps).decode_block(
         anchor.expand(steps).contiguous(), anchor.new_tensor([15]), target[0]
     )
     forced = first[0].argmax().item()
@@ -414,7 +458,7 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
     solo = DSparkMegakernel(dw, 136, num_drafts=3 if promote else 1)
     expected = [solo.fork(136) for _ in range(width)]
     wide = None
-    if sampled_promotion:
+    if promote == "drafts":
         wide = DecodeBatch(weights, 4, 128, draft=solo, sampling=sampling, verify_tokens=2)
     elif promote:
         wide = DecodeBatch(weights, 4, 128)
@@ -442,7 +486,8 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         batch.positions[i] = lengths[i] = start + len(ids)
         batch.tokens[i] = logits.argmax()
 
-    def replay(graph=batch, verifier=decoder):
+    def replay(graph=batch):
+        verifier = isolated(graph.decoder.block_runners.visit.tokens)
         committed = []
         for i, pos in enumerate(lengths):
             block = graph.tokens.new_tensor(
@@ -452,7 +497,7 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
             logits, features = verifier.decode_block(
                 block, block.new_tensor([pos]), target[i], features=True
             )
-            ids = logits.argmax(-1).tolist()
+            ids = logits[: graph.decoder.block_tokens].argmax(-1).tolist()
             count = next((j + 1 for j, token in enumerate(ids) if token != forced), len(ids))
             committed.append(ids[:count])
             expected[i].commit_rows(features[:count], pos)
@@ -465,6 +510,8 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
             draft = graph.drafters[i]
             assert torch.equal(draft.hidden, expected[i].hidden)
             assert torch.equal(draft.f_rnn, expected[i].f_rnn)
+            live = torch.arange(end - len(committed[i]), end, device=device) % ref.CONV_RING
+            assert torch.equal(graph.slots[i].conv_attn[:, live], target[i].conv_attn[:, live])
             for cache, wanted in ((graph.slots[i], target[i]), (draft.cache, expected[i].cache)):
                 assert torch.equal(cache.k[:, :, :end], wanted.k[:, :, :end])
                 assert torch.equal(cache.v[:, :, :end], wanted.v[:, :, :end])
@@ -500,8 +547,8 @@ def test_paired_speculation(requires_sm100_or_sm121, width, sampling, promote):
         assert torch.equal(wide.tokens[:2], batch.tokens)
         for i in range(2):
             assert_caches_equal(wide.slots[i], batch.slots[i])
-        if sampled_promotion:
-            replay(wide, InklingDecoder(weights, 2, feature_visits=dc.target_visits[:-1]))
+        if promote == "drafts":
+            replay(wide)
         else:
             wide.advance()
             assert wide.positions[:2].tolist() == [n + 1 for n in lengths]
