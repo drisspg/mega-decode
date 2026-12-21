@@ -65,6 +65,13 @@ from mega_decode.megakernel.ring import (
     tma_partition,
 )
 
+# GB10: one CTA per (KV head, four query tokens, key split).
+SPARK_CTAS = 48
+SPARK_PARTS = 16 // layer_attention.UNIT_TOKENS
+SPARK_UNITS = 2 * SPARK_PARTS
+SPARK_SPLITS = SPARK_CTAS // SPARK_UNITS
+SPARK_SPLIT_MIN_KEYS = 8192
+
 
 class LayerKernel(WarpSpecialized):
     fixed_tokens = None
@@ -90,6 +97,7 @@ class LayerKernel(WarpSpecialized):
         independent: bool = False,
         kv: str = BF16,
         packed_draft: bool = False,
+        spark_split: bool = False,
     ):
         self.independent = independent
         self.kv = kv
@@ -111,7 +119,7 @@ class LayerKernel(WarpSpecialized):
         self.packed_draft = packed_draft
         if packed_draft:
             assert self.stream_draft and groups == 2 and not (h % 512 or q % 512 or m % 512)
-        # Targets split KV only on SM100 (drafts are excluded here). Let the loader donate
+        # Intra-CTA target splits are SM100 only (drafts are excluded here). Let the loader donate
         # registers for the paired W4A4 accumulators: with only the last group clamped this
         # removed spills at 64 rows (GB300, 30B, 64 keys: 472 -> 427 us per layer).
         if not draft and split_kv and groups >= 4 and self.factors[-3] == 5:
@@ -132,6 +140,11 @@ class LayerKernel(WarpSpecialized):
         self.split_kv = split_kv
         self.db_floats = layer_attention.SPLIT_FLOATS if split_kv else DBUF_FLOATS
         self.widths = (h, h, *self.outputs, q, m)
+        self.spark_split = spark_split
+        if spark_split:
+            self.db_floats = layer_attention.KV_STAGE_FLOATS
+            # One FP32 partial per CTA, backed by the stack's BF16 scratch.
+            self.widths += (2 * SPARK_CTAS * layer_attention.PARTIAL_FLOATS // 16,)
         if draft:
             self.widths += (draft_conv.width(h),)
         self.smem_plan = SmemPlan()
@@ -146,6 +159,8 @@ class LayerKernel(WarpSpecialized):
             kind += "_batch"
         if self.mixed:
             kind += "_mixed_" + "".join(map(str, self.factors))
+        if self.spark_split:
+            kind += "_spark_split"
         if self.packed_draft:
             kind += "_packed"
         if self.kv != BF16:
@@ -268,6 +283,59 @@ class LayerKernel(WarpSpecialized):
         grid_sync(p.state, self.sync, me.tid)
         return w
 
+    @cute.jit
+    def attend_spark(self, me, p, q, gate, out, scratch, db):
+        layout = cute.make_layout(
+            (
+                layer_attention.PARTIAL_ROW,
+                layer_attention.GROUP,
+                layer_attention.UNIT_TOKENS,
+                SPARK_SPLITS,
+                SPARK_UNITS,
+            )
+        )
+        partials = cute.make_tensor(cute.recast_ptr(scratch.iterator, dtype=Float32), layout)
+        cta = cute.arch.block_idx()[0]
+        unit, split = cta % SPARK_UNITS, cta // SPARK_UNITS
+        kv, part = unit // SPARK_PARTS, unit % SPARK_PARTS
+        start = Int32(p.pos[0])
+        first, end = layer_attention.split_keys(start, part, p.window, split, Int32(SPARK_SPLITS))
+        layer_attention.attend_split(
+            me,
+            q,
+            p.keys,
+            p.values,
+            start,
+            p.window,
+            kv,
+            part,
+            first,
+            end,
+            db,
+            partials[None, None, None, split, unit],
+            self.sync.sync,
+            causal_v=True,
+        )
+        grid_sync(p.state, self.sync, me.tid)
+        # 512 rows on 384 warps. The first 128 warps own a second row.
+        for row in cutlass.range(
+            cta * COMPUTE_WARPS + me.warp, 16 * self.nq, SPARK_CTAS * COMPUTE_WARPS, unroll=1
+        ):
+            token, head = row // self.nq, row % self.nq
+            owner = (
+                head // layer_attention.GROUP * SPARK_PARTS + token // layer_attention.UNIT_TOKENS
+            )
+            layer_attention.merge_splits(
+                me.lane,
+                partials[None, None, None, None, owner],
+                Int32(SPARK_SPLITS),
+                token,
+                head,
+                gate[token, None],
+                out[token, None],
+                None,
+            )
+
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
     def compute(self, p: PortableParams, *, w: Consumer, me: Local):
@@ -281,7 +349,7 @@ class LayerKernel(WarpSpecialized):
             gate = None
             prepared = proj
         else:
-            gate, attn, act = p.scratch[5:]
+            gate, attn, act = p.scratch[5:8]
             before, ffn, after, final = p.norms
             q_norm, k_norm, delta = None, None, None
             prepared = norm
@@ -325,23 +393,26 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("attention"):
-            layer_attention.attend(
-                me,
-                q,
-                p.keys,
-                p.values,
-                p.pos,
-                gate,
-                attn,
-                self.nq,
-                self.nkv,
-                tokens,
-                p.window,
-                self.draft,
-                db if cutlass.const_expr(self.split_kv) else None,
-                self.sync.sync if cutlass.const_expr(self.split_kv) else None,
-                head_major=self.stream_draft,
-            )
+            if cutlass.const_expr(self.spark_split):
+                self.attend_spark(me, p, q, gate, attn, p.scratch[8], db)
+            else:
+                layer_attention.attend(
+                    me,
+                    q,
+                    p.keys,
+                    p.values,
+                    p.pos,
+                    gate,
+                    attn,
+                    self.nq,
+                    self.nkv,
+                    tokens,
+                    p.window,
+                    self.draft,
+                    db if cutlass.const_expr(self.split_kv) else None,
+                    self.sync.sync if cutlass.const_expr(self.split_kv) else None,
+                    head_major=self.stream_draft,
+                )
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("out.proj"):
@@ -704,8 +775,8 @@ class Layers:
     slots. Warm it eagerly before capture: the first pass selects the resident
     grid for all recipes sharing the counters. Other widths need row-major weights.
 
-    A solo fixed-grid B200 target whose cache holds a block starting at
-    ``SPLIT_MIN_KEYS`` also builds ``split_ops``: full-attention layers on the
+    Eligible solo B200 and Spark targets build a second stack, ``split_ops``,
+    when the cache can reach ``split_from``. Its full-attention layers use the
     variant that splits keys over many CTAs. Setting ``split`` launches them
     (graphs keep the setting they captured). Both stacks are correct at any
     position; the split code slows a layer even when untaken, so callers set
@@ -916,6 +987,20 @@ class Layers:
             self.split_ops = tuple(
                 split[settings[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
             )
+        elif (
+            hw.gb10
+            and hw.sms == SPARK_CTAS
+            and not independent
+            and not draft
+            and full
+            and (h, m, nq, nkv, tokens) == (6656, 19968, 32, 2, 16)
+            and cache.max_len - tokens >= SPARK_SPLIT_MIN_KEYS
+            and set(settings) == {(META_RECIPE, BF16)}
+        ):
+            split_op = self.mixed_ops[0].with_settings(spark_split=True)
+            self.split_ops = tuple(
+                split_op if i in full else op for i, op in enumerate(self.mixed_ops)
+            )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
         elif (
@@ -953,7 +1038,9 @@ class Layers:
     @property
     def split_from(self) -> int | None:
         """The block start from which ``split`` pays off; None without ``split_ops``."""
-        return SPLIT_MIN_KEYS if self.split_ops else None
+        if not self.split_ops:
+            return None
+        return SPARK_SPLIT_MIN_KEYS if isinstance(self.op, LayerKernel) else SPLIT_MIN_KEYS
 
     def kernels(self):
         ops = dict.fromkeys(self.mixed_ops + self.split_ops or (self.op,))

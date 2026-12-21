@@ -627,7 +627,8 @@ def _store_fragment(frag, tile, tid):
 
 @cute.jit
 def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end, smem,
-                 partial, sync: cutlass.Constexpr, registers: cutlass.Constexpr = False):  # fmt: skip
+                 partial, sync: cutlass.Constexpr, registers: cutlass.Constexpr = False,
+                 causal_v: cutlass.Constexpr = False):  # fmt: skip
     """Publish this CTA's partial states of keys ``[first, end)`` into ``partial``.
 
     ``partial`` is (PARTIAL_ROW, GROUP, UNIT_TOKENS) FP32. ``smem`` holds
@@ -726,7 +727,13 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
                         logits[j, n] = x if (key >= visible) & (key <= position) else -Float32.inf
                 softmax_row(logits, h, maximum, total, out, probs)
             values_tile = cute.make_tensor((slot + tile_elems).align(16), layout)
-            tile_accumulate(probs, values_tile, out, me.lane, dims)
+            if cutlass.const_expr(causal_v):
+                # The four queries share a tile but not a causal boundary. A
+                # masked probability of zero cannot suppress a future NaN.
+                if kb <= position:
+                    tile_accumulate(probs, values_tile, out, me.lane, dims, position - kb)
+            else:
+                tile_accumulate(probs, values_tile, out, me.lane, dims)
             if cutlass.const_expr(nvfp4):  # noqa: SIM102
                 if staged < end:
                     _store_fragment(vf, v_next, me.tid)

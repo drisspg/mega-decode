@@ -99,10 +99,13 @@ def ring_tiles(ring, layout, tile, stages: cutlass.Constexpr):
 
 
 @cute.jit
-def tile_matrix(tile, row, col, lane, trans: cutlass.Constexpr):
+def tile_matrix(tile, row, col, lane, trans: cutlass.Constexpr, last=None):
     """Four 8x8 quadrants of a 16x16 matrix, top/bottom of the left then right half."""
     r = row + lane % 16
     c = col // 8 + lane // 16
+    if cutlass.const_expr(last is not None):
+        r = cutlass.min(r, last)
+        return ldmatrix_x4(tile[None, c ^ (r & 7), r], trans)
     return ldmatrix_x4(tile[None, c ^ (lane & 7), r], trans)
 
 
@@ -168,7 +171,7 @@ def softmax_row(logits, h: cutlass.Constexpr, maximum, total, out, probs,
 
 
 @cute.jit
-def tile_accumulate(probs, values, out, lane, col=0):
+def tile_accumulate(probs, values, out, lane, col=0, last=None):
     """Add probabilities (A registers) times a staged value tile to the fp32 outputs.
 
     ``out`` (value columns // 8, 4) holds the value columns from ``col``, a multiple of 16.
@@ -176,7 +179,7 @@ def tile_accumulate(probs, values, out, lane, col=0):
     for k in cutlass.range_constexpr(values.shape[2] // 16):
         a = [probs[k, j] for j in range(4)]
         for n in cutlass.range_constexpr(out.shape[0] // 2):
-            b = tile_matrix(values, 16 * k, col + 16 * n, lane, True)
+            b = tile_matrix(values, 16 * k, col + 16 * n, lane, True, last)
             for j in cutlass.range_constexpr(2):
                 acc = [out[2 * n + j, e] for e in range(4)]
                 acc = mma_bf16(acc, a, (b[2 * j], b[2 * j + 1]))

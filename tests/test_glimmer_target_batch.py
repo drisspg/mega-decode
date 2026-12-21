@@ -28,6 +28,7 @@ from mega_decode.megakernel.sampling import GREEDY, Sampling
 
 from .test_glimmer_dflash import full_head_draft
 from .test_glimmer_layer import _graph_names, _nvfp4_matrix, capture_layer_graph
+from .test_glimmer_layer_attention import SplitProbe, compile_split_probe, split_partials
 from .test_glimmer_mixed_sm100 import w4a4_weights
 from .test_glimmer_ref import assert_bf16_accuracy
 from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
@@ -84,17 +85,7 @@ def bf16_weights(hf: MuseGlimmerTextModel) -> tuple[ref.Weights, ref.Weights]:
 )
 def test_meta_recipe_batch_dispatch(monkeypatch, arch, sms, slots, steps, fixed):
     c = config("sliding_attention", "full_attention")
-    norm = torch.empty(c.hidden_size, dtype=torch.bfloat16)
-    projections = {
-        key: modelopt.NVFP4(
-            torch.empty(n, k // 2, dtype=torch.uint8),
-            torch.empty(n, k // 16, dtype=torch.float8_e4m3fn),
-            torch.ones(()),
-            torch.ones(()) if key.endswith("_proj") else None,
-        )
-        for key, n, k in ref._projections(c).values()
-    }
-    blocks = (ref.Layer(norm, norm, norm, norm, **projections),) * 2
+    blocks = (empty_meta_layer(c),) * 2
     hw = Hardware(arch, sms, 232448 if arch[0] == 10 else 101376)
     monkeypatch.setattr(layer, "hardware", lambda device: hw)
     cache = ref.Cache.empty(c, SPLIT_MIN_KEYS + 16, device="cpu", sequences=slots, kv=NVFP4)
@@ -107,6 +98,47 @@ def test_meta_recipe_batch_dispatch(monkeypatch, arch, sms, slots, steps, fixed)
         assert [op.full for op in ops] == [False, True]
     else:
         assert all(isinstance(op, layer.LayerKernel) for op in ops)
+
+
+def empty_meta_layer(c: MuseGlimmerTextConfig) -> ref.Layer:
+    norm = torch.empty(c.hidden_size, dtype=torch.bfloat16)
+    projections = {
+        key: modelopt.NVFP4(
+            torch.empty(n, k // 2, dtype=torch.uint8),
+            torch.empty(n, k // 16, dtype=torch.float8_e4m3fn),
+            torch.ones(()),
+            torch.ones(()) if key.endswith("_proj") else None,
+        )
+        for key, n, k in ref._projections(c).values()
+    }
+    return ref.Layer(norm, norm, norm, norm, **projections)
+
+
+def test_spark_split_dispatch(monkeypatch):
+    c = config("sliding_attention", "full_attention")
+    block = empty_meta_layer(c)
+    other = replace(block, down_proj=replace(block.down_proj, input_scale=None))
+
+    def stack(*, sms=48, capacity=8208, kv=BF16, slots=None, tokens=16, first=block):
+        hw = Hardware((12, 1), sms, 101376)
+        monkeypatch.setattr(layer, "hardware", lambda device: hw)
+        cache = ref.Cache.empty(c, capacity, device="cpu", sequences=slots, kv=kv)
+        return layer.Layers(c, (first, block), cache, tokens)
+
+    solo = stack()
+    assert solo.split_from == 8192
+    assert [op.spark_split for op in solo.mixed_ops] == [False, False]
+    assert [op.spark_split for op in solo.split_ops] == [False, True]
+    assert {op for _, op, _ in solo.kernels()} == set(solo.split_ops)
+    for fallback in (
+        stack(capacity=8207),
+        stack(sms=47),
+        stack(tokens=15),
+        stack(slots=1),
+        stack(kv=NVFP4),
+        stack(first=other),
+    ):
+        assert fallback.split_from is None and not fallback.split_ops
 
 
 def test_fixed_batch_rejects_unsupported_width_or_recipe():
@@ -197,6 +229,49 @@ def w4_layer(c: MuseGlimmerTextConfig, norm: torch.Tensor) -> ref.Layer:
         for key, n, k in ref._projections(c).values()
     }
     return ref.Layer(norm, norm, norm, norm, **projections)
+
+
+@torch.no_grad()
+def test_spark_split_attention_replay(requires_gb10):
+    torch.manual_seed(0)
+    c = config("full_attention")
+    norm = torch.ones(c.hidden_size, device="cuda", dtype=torch.bfloat16)
+    cache = ref.Cache.empty(c, 8224, device="cuda")
+    stack = layer.Layers(c, (w4_layer(c, norm),), cache, 16)
+    assert stack.split_ops[0].spark_split
+    stack.split = True
+    _, _, keys, values, window, _, _ = stack.layers[0]
+    pos = torch.tensor([8192], device="cuda")
+    x = norm.new_empty(16, c.hidden_size)
+    keys.normal_()
+    values.normal_()
+    stack(x.normal_(), pos)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        stack(x, pos)
+
+    probe = SplitProbe.get_or_build(6, phases=(1, 2))
+    run = compile_split_probe(probe, stack.gpu_arch)
+    partials = split_partials((probe.units, 6, probe.tokens // probe.parts, probe.nq // probe.nkv))
+    _, _, q, k, v, gate, out, *_ = stack.scratch
+    expected = torch.empty_like(out)
+    for start in (8192, 8208, 8197, 8179, 37, 0):
+        pos.fill_(start)
+        x.normal_()
+        saved = x.clone()
+        for buf in (keys[start:], values[start:], out, expected):
+            buf.fill_(torch.nan)
+        graph.replay()
+        run((q, k, v, keys, values, pos, stack.freq, gate, expected, partials), 0, window)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        assert torch.isfinite(x).all()
+        x.copy_(saved)
+        x[-1].fill_(torch.nan)
+        graph.replay()
+        assert torch.isnan(values[start + 15]).any()
+        assert torch.equal(out[:-1], expected[:-1])
+        x.copy_(saved)
+        graph.replay()
 
 
 @pytest.fixture
