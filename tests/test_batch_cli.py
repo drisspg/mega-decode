@@ -155,7 +155,9 @@ def test_paired_batch_reuses_the_loaded_draft(monkeypatch, fake_gpu, cache, mode
 
 
 @pytest.mark.parametrize("model", ["glimmer", "inkling"])
-def test_auto_uses_draft_with_resident_grid_and_memory_budget(monkeypatch, fake_gpu, cache, model):
+def test_auto_uses_draft_with_resident_grid_and_memory_budget(
+    monkeypatch, fake_gpu, cache, capsys, model
+):
     fake_gpu((12, 1))
     monkeypatch.setattr(
         runtime, "available_hardware", lambda _: SimpleNamespace(sms=48, gb10=True)
@@ -174,6 +176,7 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(monkeypatch, fake_
     runtime.profile(model).batch_server()
     assert [call.args[1] for call in factory.call_args_list] == [4, 3, 2]
     assert all(call.kwargs["draft"] is draft for call in factory.call_args_list)
+    assert "Concurrent decode: drafts for 2, 3, 4 agents\n" in capsys.readouterr().err
     if model == "inkling":
         assert factory.call_args.kwargs["verify_tokens"] == 4
         assert factory.call_args.kwargs["wider"] is factory.return_value
@@ -183,7 +186,9 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(monkeypatch, fake_
 
 
 @pytest.mark.parametrize("budget", [160, 240, 294, 320, 400])
-def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu, cache, budget):
+def test_auto_respects_post_load_budget_before_allocating(
+    monkeypatch, fake_gpu, cache, capsys, budget
+):
     fake_gpu((12, 1))
     loaded = SimpleNamespace(
         stops=set(),
@@ -204,6 +209,8 @@ def test_auto_respects_post_load_budget_before_allocating(monkeypatch, fake_gpu,
     if budget == 294:
         assert factory.call_args_list[0].kwargs["draft"] is None
         assert factory.call_args.kwargs["draft"] is loaded.backend.drafter
+        report = "Concurrent decode: drafts for 2 agents; target-only for 3, 4 agents\n"
+        assert report in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("budget, draft_slots", [(294, 2), (360, 4)])
@@ -280,6 +287,7 @@ def test_auto_glimmer_draft_oom(monkeypatch, fake_gpu, cache, capsys, packed):
             (2, None),
         ]
         assert scheduler.call_args.args[0] == 2
+        assert "Concurrent decode: target-only for 2, 3, 4 agents\n" in capsys.readouterr().err
         return
     assert factory.called and all(
         c.kwargs["draft"] is backend.drafter for c in factory.call_args_list
@@ -290,7 +298,7 @@ def test_auto_glimmer_draft_oom(monkeypatch, fake_gpu, cache, capsys, packed):
 
 @pytest.mark.parametrize("paged", [False, True])
 def test_speculative_capture_releases_allocations_before_retry(
-    monkeypatch, fake_gpu, cache, paged
+    monkeypatch, fake_gpu, cache, capsys, paged
 ):
     fake_gpu((12, 1))
     draft = SimpleNamespace(context=SimpleNamespace(cache=cache))
@@ -319,6 +327,10 @@ def test_speculative_capture_releases_allocations_before_retry(
     with cli.dynamic_kv(selected.device) if paged else nullcontext():
         selected.batch_server()
     assert scheduler.call_args.args[0] == (2 if paged else 3)
+    # Without a pair graph, two agents decode on the 3-wide one. Past the widest graph,
+    # requests queue.
+    report = "drafts for 2, 3 agents" if paged else "target-only for 2, 3, 4 agents"
+    assert f"Concurrent decode: {report}\n" in capsys.readouterr().err
 
 
 def test_auto_capture_oom_leaves_solo_available(monkeypatch, fake_gpu, cache, capsys):

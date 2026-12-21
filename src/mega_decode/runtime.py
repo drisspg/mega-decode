@@ -99,6 +99,8 @@ class Profile(ABC):
             # Build from the largest allocation. All narrower graphs share its
             # leading rows, but have private launch epochs and scratch.
             wide = None
+            mode = "target-only"
+            modes: dict[str, list[int]] = {"drafts": [], "target-only": []}
             for size in range(width, 1, -1):
                 use_draft = draft if size <= drafts else None
                 # Leave the exception handler before retrying: the traceback owns
@@ -131,7 +133,19 @@ class Profile(ABC):
                         continue
                     if candidate is not use_draft:
                         drafts = 2 if size > 2 and self.provider != "glimmer" else 0
+                    mode = "drafts" if candidate is not None else "target-only"
                     break
+                # A width without a graph of its own decodes on the next wider one.
+                if wide is not None:
+                    modes[mode].append(size)
+            # A drafter dropped for memory or an unsupported width otherwise shows only as
+            # slower decode.
+            report = "; ".join(
+                f"{mode} for {', '.join(map(str, reversed(sizes)))} agents"
+                for mode, sizes in modes.items()
+                if sizes
+            )
+            print(f"Concurrent decode: {report}", file=sys.stderr)
             return wide
 
         if self.batch_size is None:
