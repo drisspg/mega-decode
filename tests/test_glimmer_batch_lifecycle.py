@@ -25,6 +25,7 @@ from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import device
 from mega_decode.megakernel.device import capture_graph, current_device
+from mega_decode.megakernel.dynamic import Reserve
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import dequantize_nvfp4_kv
 from mega_decode.megakernel.sampling import GREEDY
@@ -445,12 +446,17 @@ def poison_ahead(batch: DecodeBatch, log: list[tuple[int, int, int]]) -> None:
     row before writing it, or a stale row of the slot's previous conversation, would show."""
     prefill = batch.prefill
 
-    def poisoned(index: int, ids: list[int], start: int = 0) -> torch.Tensor:
+    def poisoned(
+        index: int, ids: list[int], start: int = 0, *, reserve: Reserve | None = None
+    ) -> torch.Tensor:
         end = start + len(ids)
         log.append((index, start, len(ids)))
-        # The scheduler maps at least 32 rows past a prefill on dynamic pages.
+        # Dynamic pages need at least 32 rows mapped past the prefill. With sliding pages the
+        # prefill maps its own rows, so map them before poisoning.
+        if reserve is not None:
+            reserve(start, end)
         poison(batch.slots[index], slice(end, min(end + 32, LIFECYCLE_LEN)))
-        return prefill(index, ids, start)
+        return prefill(index, ids, start, reserve=reserve)
 
     batch.prefill = poisoned
 
