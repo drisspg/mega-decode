@@ -231,9 +231,13 @@ def test_prompt_verifier_uses_the_requested_slot(requires_sm100_or_sm121):
     assert_caches_equal(batch.slots[0], solo)
 
 
+@pytest.mark.parametrize("verify", [2, 4])
 @torch.no_grad()
-def test_import_solo_after_drained_replay(requires_sm100_or_sm121):
-    """Only the anchor needs to be refed; unused solo KV and f_rnn are not part of the prefix."""
+def test_import_solo_after_drained_replay(requires_sm100_or_sm121, verify):
+    """Only the anchor needs to be refed; unused solo KV and f_rnn are not part of the prefix.
+
+    Automatic batches verify four tokens for a pair and two on the wider graphs.
+    """
     device = current_device()
     weights = random_weights(device, top_k=8)
     c = weights.config
@@ -242,9 +246,9 @@ def test_import_solo_after_drained_replay(requires_sm100_or_sm121):
         intermediate_size=1024, local_layers=(), target_visits=(0, 1, 2, c.num_visits),
     )  # fmt: skip
     dw = dspark.random_weights(dc, c.vocab_size, c.vocab_size, device=device)
-    drafter = DSparkMegakernel(dw, 136, num_drafts=1)
+    drafter = DSparkMegakernel(dw, 136, num_drafts=verify - 1)
     cache = ref.InklingCache.empty(c, 128, device=device)
-    decoder = InklingDecoder(weights, 2, feature_visits=dc.target_visits[:-1])
+    decoder = InklingDecoder(weights, verify, feature_visits=dc.target_visits[:-1])
     target = DecoderTargetBlock(decoder, cache)
     prompt = SimpleNamespace(
         cache=cache,
@@ -253,8 +257,10 @@ def test_import_solo_after_drained_replay(requires_sm100_or_sm121):
         parallel_prefill=True,
         reserve_steps=lambda n: None,
     )
-    wide = DecodeBatch(weights, 4, 128, draft=drafter, prompt=prompt)
-    pair = DecodeBatch(weights, 2, 128, draft=drafter, prompt=prompt, wider=wide)
+    wide = DecodeBatch(weights, 4, 128, draft=drafter, prompt=prompt, verify_tokens=2)
+    pair = DecodeBatch(
+        weights, 2, 128, draft=drafter, prompt=prompt, wider=wide, verify_tokens=verify
+    )
     ids = list(range(17))
     target.prefill(ids, 0, drafter)
     target.prefill([10] * SYNC_EVERY, len(ids), drafter)

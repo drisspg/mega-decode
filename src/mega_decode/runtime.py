@@ -115,9 +115,8 @@ class Profile(ABC):
                         options = {}
                         if self.provider == "inkling" and candidate is not None:
                             # At most eight verifier rows; admission checks the final write.
-                            sampled_pair = size == 2 and sampling.temperature > 0
                             options["verify_tokens"] = (
-                                min(4, self.settings.verify_tokens) if sampled_pair else 2
+                                min(4, self.settings.verify_tokens) if size == 2 else 2
                             )
                         wide = create(size, length, draft=candidate, wider=wide, **options)
                     except (torch.OutOfMemoryError, UnsupportedBatch) as error:
@@ -185,9 +184,7 @@ class Inkling(Profile):
         block = inkling_chat.BLOCK
         floor = max(block, min(cache.max_len // 2, 8192))
         for needed in (floor, block):
-            plan = inkling_slots(
-                cache, budget, needed, draft_cache, sampled=self.settings.sampling.temperature > 0
-            )
+            plan = inkling_slots(cache, budget, needed, draft_cache)
             if plan is not None:
                 width, length, drafts = plan
                 pool = current_pool.get()
@@ -278,7 +275,7 @@ def slot_bytes(cache, chunk: int) -> int:
 
 
 def inkling_slots(
-    cache: inkling_ref.InklingCache, budget: int, needed: int, draft=None, *, sampled: bool = False
+    cache: inkling_ref.InklingCache, budget: int, needed: int, draft=None
 ) -> tuple[int, int, int] | None:
     """Fit (target slots, length, draft slots), favoring more live histories over speculation."""
     kv = cache.k.nbytes + cache.v.nbytes
@@ -289,7 +286,7 @@ def inkling_slots(
     target_peak = slot_bytes(cache, inkling_prefill.CHUNK)
     draft_peak = slot_bytes(draft, inkling_prefill.CHUNK) if draft is not None else 0
     for width in range(AUTO_WIDTH, 1, -1):
-        counts = (width, 2, 0) if sampled and width > 2 else (2, 0)
+        counts = (width, 2, 0) if width > 2 else (2, 0)
         for drafts in counts if draft is not None else (0,):
             if cache.max_len >= needed and width * target_peak + drafts * draft_peak <= budget:
                 return width, cache.max_len, drafts

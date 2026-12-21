@@ -154,9 +154,10 @@ def test_paired_batch_reuses_the_loaded_draft(monkeypatch, fake_gpu, cache, mode
     )
 
 
+@pytest.mark.parametrize("temperature", [None, 0.0])
 @pytest.mark.parametrize("model", ["glimmer", "inkling"])
 def test_auto_uses_draft_with_resident_grid_and_memory_budget(
-    monkeypatch, fake_gpu, cache, capsys, model
+    monkeypatch, fake_gpu, cache, capsys, model, temperature
 ):
     fake_gpu((12, 1))
     monkeypatch.setattr(
@@ -173,7 +174,7 @@ def test_auto_uses_draft_with_resident_grid_and_memory_budget(
     monkeypatch.setattr(driver, "load_chat", Mock(return_value=SimpleNamespace(model=loaded)))
     monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
     monkeypatch.setattr(runtime, "Scheduler", Mock())
-    runtime.profile(model).batch_server()
+    runtime.profile(model, temperature=temperature).batch_server()
     assert [call.args[1] for call in factory.call_args_list] == [4, 3, 2]
     assert all(call.kwargs["draft"] is draft for call in factory.call_args_list)
     assert "Concurrent decode: drafts for 2, 3, 4 agents\n" in capsys.readouterr().err
@@ -216,7 +217,7 @@ def test_auto_respects_post_load_budget_before_allocating(
 @pytest.mark.parametrize("budget, draft_slots", [(294, 2), (360, 4)])
 def test_inkling_width_before_drafts(cache, budget, draft_slots):
     """Four 256-token targets fit. At 294 bytes, only three could fit with drafts."""
-    assert runtime.inkling_slots(cache, budget, 256, cache, sampled=True) == (4, 256, draft_slots)
+    assert runtime.inkling_slots(cache, budget, 256, cache) == (4, 256, draft_slots)
 
 
 def test_shortened_draft_prices_its_own_page_padding():
