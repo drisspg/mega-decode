@@ -20,6 +20,7 @@ from mega_decode.megakernel import device as cuda_device
 from mega_decode.megakernel.chat import compile_kernels, console
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, hardware
+from mega_decode.megakernel.dynamic import Reserve, prefill_parts
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import NVFP4Planes, planes
 
@@ -531,6 +532,7 @@ class Slot:
         start: int = 0,
         *,
         draft_cache: ref.Cache | None = None,
+        reserve: Reserve | None = None,
     ) -> torch.Tensor:
         """Append or overwrite a nonempty suffix, returning independently owned logits."""
         if cache is not self.cache or self.storage != _storage(cache, draft_cache):
@@ -548,16 +550,17 @@ class Slot:
                 if self.draft_cache is not None
                 else None,
                 binding=b if b.ops is not KERNELS else None,
+                reserve=reserve,
             )
         _validate(cache, ids, start)
         if not b.submitting.acquire(blocking=False):
             raise RuntimeError("concurrent use of a Glimmer prefill binding")
         try:
-            for offset in range(0, len(ids), self.chunk_size):
-                part = ids[offset : offset + self.chunk_size]
+            parts = (ids[i : i + self.chunk_size] for i in range(0, len(ids), self.chunk_size))
+            for position, part in prefill_parts(parts, start, reserve):
                 host = torch.tensor(part, dtype=torch.int32, device="cpu", pin_memory=True)
                 b.ids[: len(part)].copy_(host, non_blocking=True)
-                b.begin(start + offset, len(part))
+                b.begin(position, len(part))
                 self.graph.replay()
             return self.logits.clone()
         finally:
@@ -756,14 +759,14 @@ def prompt(
     taps: tuple[int, ...],
     commit: Commit | None,
     binding: Binding | None = None,
+    reserve: Reserve | None = None,
 ) -> torch.Tensor:
     """Uncaptured oracle and fallback for an incomplete device-count binding."""
     _validate(cache, ids, start)
     if binding is not None and chunk_size > CAPACITY:
         raise ValueError(f"Glimmer prefill capacity is {CAPACITY} rows")
     tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
-    for part in tokens.split(chunk_size):
-        kernels = binding.begin(start, len(part)) if binding is not None else KERNELS
-        logits = chunk(weights, cache, part, start, taps, commit, kernels)
-        start += len(part)
+    for offset, part in prefill_parts(tokens.split(chunk_size), start, reserve):
+        kernels = binding.begin(offset, len(part)) if binding is not None else KERNELS
+        logits = chunk(weights, cache, part, offset, taps, commit, kernels)
     return logits

@@ -19,7 +19,7 @@ from mega_decode.inkling.ref import InklingCache, InklingWeights
 from mega_decode.inkling.spec import DecoderTargetBlock
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.constants import MMA_N
-from mega_decode.megakernel.dynamic import mark_append_only
+from mega_decode.megakernel.dynamic import Reserve, prefill_parts
 from mega_decode.megakernel.launch import LaunchEpochs
 from mega_decode.megakernel.ring import InsufficientSharedMemory
 from mega_decode.megakernel.sampling import GREEDY, Sampling
@@ -46,7 +46,6 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
         self.prompt = prompt
         if wider is None:
             self.cache = InklingCache.empty(config, max_len, device=device, sequences=width)
-            mark_append_only((self.cache.k, self.cache.v))
         else:
             # Each visit owns contiguous groups of heads and convolution rows.
             self.cache = InklingCache(
@@ -129,7 +128,9 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
             yield self.drafters[index].f_rnn
 
     @torch.no_grad()
-    def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
+    def prefill(
+        self, index: int, ids: list[int], start: int = 0, *, reserve: Reserve | None = None
+    ) -> torch.Tensor:
         weights, cache = self.decoder.weights, self.slots[index]
         if not ids or start < 0 or start + len(ids) > cache.max_len:
             raise ValueError("expected a nonempty Inkling prompt suffix within the cache")
@@ -144,19 +145,24 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
             target = DecoderTargetBlock(self.prompt.target.decoder, cache)
             if start + len(ids) + (-len(ids) % target.tokens) <= cache.max_len:
                 self.prompt.reserve_steps(len(ids))
-                return target.prefill(ids, start, draft)
+                chunks = (
+                    ids[i : i + self.prefill_chunk] for i in range(0, len(ids), self.prefill_chunk)
+                )
+                for offset, part in prefill_parts(chunks, start, reserve):
+                    logits = target.prefill(part, offset, draft)
+                return logits
         kernels = quant.QUANTIZED
         if isinstance(weights.layers[0].w13, quant.QuantExperts):
             kernels = prefill.PARALLEL if len(ids) >= prefill.MIN_PREFILL else prefill.ROUTED
-        for tokens in self.tokens.new_tensor(ids).split(self.prefill_chunk):
+        parts = self.tokens.new_tensor(ids).split(self.prefill_chunk)
+        for offset, tokens in prefill_parts(parts, start, reserve):
             if draft is not None:
                 logits, features = dspark.target_forward(
-                    weights, tokens, start, cache, draft.config.target_visits, False, kernels
+                    weights, tokens, offset, cache, draft.config.target_visits, False, kernels
                 )
-                draft.commit_rows(features, start)
+                draft.commit_rows(features, offset)
             else:
-                logits = ref.forward_tokens(weights, tokens, start, cache, kernels=kernels)
-            start += len(tokens)
+                logits = ref.forward_tokens(weights, tokens, offset, cache, kernels=kernels)
         return logits
 
     def project(self) -> torch.Tensor:

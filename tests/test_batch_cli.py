@@ -212,6 +212,27 @@ def test_inkling_width_before_drafts(cache, budget, draft_slots):
     assert runtime.inkling_slots(cache, budget, 256, cache, sampled=True) == (4, 256, draft_slots)
 
 
+def test_shortened_draft_prices_its_own_page_padding():
+    page = 8192
+    length = 2 * page - runtime.inkling_chat.BLOCK
+
+    def history(n):
+        k = torch.empty((1, 1, n, 128), dtype=torch.bfloat16, device="meta")
+        return SimpleNamespace(k=k, v=k.clone(), nbytes=2 * k.nbytes, max_len=n)
+
+    pool = runtime.DynamicPool.__new__(runtime.DynamicPool)
+    pool.size = 2**21
+    token = runtime.current_pool.set(pool)
+    try:
+        # Four targets fit, but even two drafts would each need a second page per head.
+        plan = runtime.inkling_slots(
+            history(length), 6 * 2 * pool.size + pool.size, page, history(2 * page)
+        )
+    finally:
+        runtime.current_pool.reset(token)
+    assert plan[0] == 4 and plan[2] == 0
+
+
 def test_inkling_tight_budget_fits_whole_blocks_without_shortening_requests():
     block = runtime.inkling_chat.BLOCK
     lengths = 8 * block

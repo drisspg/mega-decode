@@ -513,6 +513,7 @@ class Scheduler:
                 # checkpoint still applies even if the other streams finish early.
                 shared_yield = self._shared_yield(ids, offset, chunk)
         sliding = self.histories.dynamic and self.histories.dynamic.sliding
+        options = {"reserve": request.cache.reserve} if sliding else {}
         if not sliding:
             request.cache.reserve(0, len(ids))
         while True:
@@ -523,15 +524,11 @@ class Scheduler:
             end = len(ids)
             if interleave:
                 end = min(end, offset + chunk)
-            elif sliding:
-                end = min(end, offset + batch.prefill_capacity)
             if offset < fork < len(ids):
                 end = min(end, fork)
-            if sliding:
-                request.cache.reserve(offset, end)
             if end == len(ids):
                 break
-            batch.prefill(index, ids[offset:end], offset)
+            batch.prefill(index, ids[offset:end], offset, **options)
             offset = end
             if end == fork or end == shared_yield:
                 request.cache.save(ids[:end], shared=True)
@@ -545,7 +542,7 @@ class Scheduler:
             self._tick(batch, slots, paused=index)
             if request.finish_if_disconnected():
                 return
-        logits = batch.prefill(index, ids[offset:], offset)
+        logits = batch.prefill(index, ids[offset:], offset, **options)
         token = chat.sample(logits, self.sampling)
         batch.tokens[index].copy_(token[0])
         batch.positions[index] = len(ids)

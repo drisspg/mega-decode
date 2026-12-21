@@ -187,7 +187,9 @@ class MTPDrafter:
         )
         pool = current_pool.get()
         if isinstance(pool, DynamicPool):
-            pool.pin_last((self.cache.k, self.cache.v))
+            # Repair rewrites the predecessor even at a checkpoint boundary.
+            # Unlike target pages, draft pages must stay private.
+            pool.pin_last(self.cache.kv_planes)
         self.features = weights.decoder.embed.new_zeros((ref.CONV_RING, config.hc_size))
 
     def prefill_commit(self, features: torch.Tensor, positions: torch.Tensor) -> None:

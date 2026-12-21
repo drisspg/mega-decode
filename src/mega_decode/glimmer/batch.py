@@ -26,6 +26,7 @@ from mega_decode.glimmer.mlp import CommitContext
 from mega_decode.megakernel import batch
 from mega_decode.megakernel.chat import compile_kernels
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.dynamic import Reserve
 from mega_decode.megakernel.formats import BF16
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 
@@ -107,7 +108,6 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         ):
             raise ValueError("shared Glimmer prefill requires the same target and draft weights")
         # Yield more often on the Spark NVFP4 prefill path without shrinking graph capacity.
-        self.prefill_capacity = chat.CHUNK
         if self.prefill_binding.encoder is not None:
             self.prefill_chunk = 512
         self.vocab = self.greedy = None
@@ -129,7 +129,7 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
                 self.prefill_binding.capture(
                     slot,
                     self.drafter.cache.slot(i) if self.drafter is not None else None,
-                    chunk_size=self.prefill_capacity,
+                    chunk_size=chat.CHUNK,
                 )
                 for i, slot in enumerate(self.slots)
             ]
@@ -148,10 +148,12 @@ class DecodeBatch(batch.DecodeBatch[ref.Cache]):
         draft = self.drafter.cache.slot(index) if self.drafter is not None else None
         return serve.session_views(self.slots[index], draft, length)
 
-    def prefill(self, index: int, ids: list[int], start: int = 0) -> torch.Tensor:
+    def prefill(
+        self, index: int, ids: list[int], start: int = 0, *, reserve: Reserve | None = None
+    ) -> torch.Tensor:
         slot = self.prefill_slots[index]
         draft = self.drafter.cache.slot(index) if self.drafter is not None else None
-        return slot.prefill(self.slots[index], ids, start, draft_cache=draft)
+        return slot.prefill(self.slots[index], ids, start, draft_cache=draft, reserve=reserve)
 
     def _hidden(self, ids: torch.Tensor) -> torch.Tensor:
         w = self.weights

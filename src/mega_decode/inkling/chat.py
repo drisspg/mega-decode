@@ -83,7 +83,7 @@ from mega_decode.megakernel.chat import (
     download,
 )
 from mega_decode.megakernel.constants import BLOCK
-from mega_decode.megakernel.dynamic import mark_append_only
+from mega_decode.megakernel.dynamic import Reserve, prefill_parts
 
 DEFAULT_EFFORT = "low"
 EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -445,7 +445,6 @@ class InklingChatModel:
             raise ValueError(f"CONV_RING {CONV_RING} is too short for SYNC_EVERY {SYNC_EVERY}")
         self.max_len = options.max_len
         self.cache = InklingCache.empty(self.weights.config, options.max_len, device=self.device)
-        mark_append_only((self.cache.k, self.cache.v))
         self.backend = backend.from_options(self.weights, self.cache, checkpoint, options)
         self.label = f"the {options.backend} backend"
         self.effort = reasoning_effort(options)
@@ -466,11 +465,23 @@ class InklingChatModel:
             return None
         return warm_prefill(self.backend)
 
-    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
+    def prefill(
+        self, ids: list[int], start: int, *, reserve: Reserve | None = None
+    ) -> torch.Tensor:
         if isinstance(self.backend, EpochLimitedBackend):
             # At most one verify/target step or drafter context launch per prompt token.
             self.backend.reserve_steps(len(ids))
-        return self.backend.prefill(ids, start)
+        if reserve is None:
+            return self.backend.prefill(ids, start)
+        from mega_decode.inkling import prefill
+
+        if isinstance(self.backend, MegakernelSpec) and self.backend.parallel_prefill:
+            return prefill.prefill_prompt(self.backend, ids, start, reserve=reserve)
+        # CHUNK is a multiple of every verifier width: only the last block gets padded.
+        chunks = (ids[i : i + prefill.CHUNK] for i in range(0, len(ids), prefill.CHUNK))
+        for offset, part in prefill_parts(chunks, start, reserve):
+            logits = self.backend.prefill(part, offset)
+        return logits
 
     def reply_text(self, ids: list[int], *, final: bool = True) -> str:
         """Render the terminal reply without changing the assistant message kept in history."""

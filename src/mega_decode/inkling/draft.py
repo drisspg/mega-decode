@@ -156,19 +156,20 @@ class DSparkMegakernel:
     ) -> None:
         """Allocate mutable state; a paired slot views its backbone's cache and output."""
         c, device = self.config, self.weights.lm_head.device
-        self.max_len = -(-max_len // BLOCK) * BLOCK  # backbone reads whole KV blocks
+        max_len = -(-max_len // BLOCK) * BLOCK  # backbone reads whole KV blocks
         self.ctx = Launch(ctx, draft_table, device, trace)
         self.head = Launch(head, draft_table, device, trace)
         self.f_rnn = torch.zeros(c.hidden_size, device=device, dtype=torch.bfloat16)
         self.drafts = torch.zeros(self.num_drafts, device=device, dtype=torch.int64)
         self._backbone_op = backbone
         if slot is None:
-            self.cache = DSparkCache.empty(c, self.max_len, device=device)
+            self.cache = DSparkCache.empty(c, max_len, device=device)
             self.hidden = torch.zeros(TOKENS, c.hidden_size, device=device, dtype=torch.bfloat16)
             self._backbone = Launch(backbone, draft_table, device, trace)
         else:
             self.cache, self.hidden = slot
             self._backbone = None
+        self.max_len = self.cache.max_len
 
     @property
     def backbone(self) -> Launch:

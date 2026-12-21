@@ -105,9 +105,43 @@ def test_restore_solo_prefix_into_packed_slot(speculative):
         check(draft, batch.drafters[0].cache, batch.drafters[1].cache)
 
 
+def test_rolling_pages_follow_repeated_visits_and_paired_drafts(requires_cuda):
+    device = current_device()
+    config = ref.InklingConfig(
+        num_layers=2,
+        loop_start=0,
+        loop_end=2,
+        num_passes=2,
+        num_kv_heads=1,
+        hidden_size=32,
+        full_layers=(1,),
+    )
+    dc = dspark.DSparkConfig(num_kv_heads=1)
+    with dynamic_kv(device) as pool:
+        n = pool.size // (2 * dc.head_dim)
+        target = ref.InklingCache.empty(config, 4 * n, device=device, sequences=2)
+        draft = dspark.DSparkCache.empty(dc, 4 * n + 8, device=device, blocks=2)
+        assert draft.max_len == 5 * n
+    planes = (target.k, target.v, draft.k, draft.v)
+    for plane in planes:
+        plane[:, :, 0].fill_(1)
+    end = 2 * n + 2048
+    pool.ensure((p[:, :, :end] for p in planes), start=end - 1)
+    for plane in planes:
+        plane[:, :, end - 1].fill_(2)
+        assert (plane[:, :, end - 1] == 2).all()
+    for plane in (target.k, target.v):
+        assert plane[:, :, 0, 0].tolist() == [[0, 0], [1, 1]] * 2
+    for plane in (draft.k, draft.v):
+        assert plane[:, 0, 0, 0].tolist() == [0, 1, 0] * 2
+        assert pool.plan(plane[:, :, :end], shared=True) is not None
+
+
 def test_live_compaction_keeps_dspark_state_until_target_only_promotion(requires_cuda):
     device = current_device()
-    config = ref.InklingConfig(num_layers=2, num_passes=1, num_kv_heads=1, hidden_size=32)
+    config = ref.InklingConfig(
+        num_layers=2, loop_start=0, loop_end=2, num_passes=1, num_kv_heads=1, hidden_size=32
+    )
     dc = dspark.DSparkConfig(num_layers=1, num_kv_heads=1)
     pair = DecodeBatch.__new__(DecodeBatch)
     wide = DecodeBatch.__new__(DecodeBatch)
@@ -126,7 +160,7 @@ def test_live_compaction_keeps_dspark_state_until_target_only_promotion(requires
         histories = Histories(device)
 
     live = RequestCache(histories, None, pair, 1)
-    live.reserve(n + 1)
+    live.reserve(0, n + 1)
     for i, view in enumerate(pair.live_tensors(1, n + 1)):
         view.fill_(i + 1)
     live.bind(pair, 0, n + 1)

@@ -12,7 +12,7 @@ import torch
 from mega_decode.megakernel import sampling
 from mega_decode.megakernel.chat import Reply
 from mega_decode.megakernel.device import current_device
-from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only
+from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only, prefill_parts
 from mega_decode.megakernel.history import Histories, RequestCache, transfer
 from mega_decode.megakernel.paging import kv_pair
 from mega_decode.megakernel.scheduler import Scheduler
@@ -74,9 +74,17 @@ class StatefulBatch(FakeBatch):
 
 
 def test_sliding_batch_reserves_native_chunks_then_the_unfed_anchor():
-    batch = StatefulBatch()
+    class SlidingBatch(StatefulBatch):
+        prefill_chunk = 16
+
+        def prefill(self, index, ids, start=0, *, reserve=None):
+            parts = (ids[i : i + 64] for i in range(0, len(ids), 64))
+            for offset, part in prefill_parts(parts, start, reserve):
+                logits = super().prefill(index, part, offset)
+            return logits
+
+    batch = SlidingBatch()
     batch.cache = torch.full((2, 256), -1)
-    batch.prefill_chunk, batch.prefill_capacity = 16, 64
     prompt = [3] * 128
     starts = []
 

@@ -56,6 +56,7 @@ from rich.progress import (
 from rich.text import Text
 
 from .device import capture_graph
+from .dynamic import Reserve
 from .sampling import GREEDY, Sampling, sample_logits
 from .spec import DraftModel, SpecStep, TargetBlock
 
@@ -381,9 +382,6 @@ def extends(ids: list[int], cached: list[int]) -> bool:
     return len(ids) > len(cached) and ids[: len(cached)] == cached
 
 
-type Reserve = Callable[[int, int], None]
-
-
 class Chat:
     """A conversation whose caches can extend the prefix fed so far."""
 
@@ -407,14 +405,8 @@ class Chat:
         # A failed prefill may already have overwritten rolling cache rows.
         cached, self.cached = self.cached, []
         start = len(cached) if extends(ids, cached) else 0
-        if reserve is None or not ids:
-            logits = self.model.prefill(ids[start:], start)
-        else:
-            chunk = self.model.prefill_chunk
-            for offset in range(start, len(ids), chunk):
-                end = min(offset + chunk, len(ids))
-                reserve(offset, end)
-                logits = self.model.prefill(ids[offset:end], offset)
+        options = {"reserve": reserve} if reserve is not None else {}
+        logits = self.model.prefill(ids[start:], start, **options)
         self.cached = list(ids)
         return logits, len(ids) - start
 

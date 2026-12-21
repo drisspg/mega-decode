@@ -10,7 +10,7 @@ import typer
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import available_hardware
-from mega_decode.megakernel.dynamic import DynamicPool
+from mega_decode.megakernel.dynamic import DynamicPool, Reserve
 from mega_decode.megakernel.paging import current_pool
 
 from . import serve
@@ -272,9 +272,13 @@ class GlimmerChatModel:
         """``prefill`` feeds a prompt suffix in pieces of this many tokens from its start."""
         return CHUNK
 
-    def prefill(self, ids: list[int], start: int) -> torch.Tensor:
+    def prefill(
+        self, ids: list[int], start: int, *, reserve: Reserve | None = None
+    ) -> torch.Tensor:
         draft_cache = self.drafter.cache if self.drafter is not None else None
-        return self.prefill_slot.prefill(self.cache, ids, start, draft_cache=draft_cache)
+        return self.prefill_slot.prefill(
+            self.cache, ids, start, draft_cache=draft_cache, reserve=reserve
+        )
 
     def warm_prefill(self) -> torch.Tensor:
         from . import prefill

@@ -25,7 +25,7 @@ from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
 from mega_decode.megakernel.device import can_parallel_h2d, load_safetensors_cuda
-from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
+from mega_decode.megakernel.dynamic import DynamicPool, draft_capacity, mark_append_only
 from mega_decode.megakernel.formats import BF16, KV_FORMATS, NVFP4
 from mega_decode.megakernel.kv_cache import (
     KVGroup,
@@ -395,10 +395,7 @@ class Cache(LayeredKV):
                     return cls(*kv_pair(shape, device, axis=axis))
                 finally:
                     current_pool.reset(token)
-            # A short verifier adds noise rows beyond the target capacity. Pad the
-            # draft stride so adjacent slots never share a physical page.
-            alignment = pool.size // row
-            max_len = math.ceil(max_len / alignment) * alignment
+            max_len = draft_capacity(max_len, row)
         tail = (*batch, max_len, *heads)
         formats = [BF16] * config.num_hidden_layers
         if kv == NVFP4:

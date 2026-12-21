@@ -13,13 +13,14 @@ import typer
 from .glimmer import chat as glimmer_chat
 from .glimmer import serve as glimmer_serve
 from .inkling import chat as inkling_chat
+from .inkling import prefill as inkling_prefill
 from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
 from .megakernel.batch import UnsupportedBatch
 from .megakernel.device import available_hardware, current_device
-from .megakernel.dynamic import DynamicPool
+from .megakernel.dynamic import DynamicPool, draft_capacity
 from .megakernel.paging import current_pool
 from .megakernel.scheduler import AUTO_WIDTH, Scheduler
 from .qwen4 import chat as qwen4_chat
@@ -226,15 +227,9 @@ class Glimmer(Profile):
     server = glimmer_serve.GlimmerServer
 
     def auto_plan(self, cache, draft_cache, budget: int) -> tuple[int, int, int]:
-        def footprint(history) -> int:
-            pool = current_pool.get()
-            if isinstance(pool, DynamicPool) and pool.sliding:
-                return pool.footprint(history.session_views(history.max_len), glimmer_chat.CHUNK)
-            return cache_bytes(history)
-
-        slot = footprint(cache)
+        slot = slot_bytes(cache, glimmer_chat.CHUNK)
         if draft_cache is not None:
-            width = min(AUTO_WIDTH, budget // (slot + footprint(draft_cache)))
+            width = min(AUTO_WIDTH, budget // (slot + slot_bytes(draft_cache, glimmer_chat.CHUNK)))
             if width >= 2:
                 return width, self.settings.max_len, width
         return min(AUTO_WIDTH, budget // slot), self.settings.max_len, 0
@@ -255,6 +250,19 @@ def cache_bytes(cache) -> int:
     return sum(t.nbytes for t in vars(cache).values()) if nbytes is None else nbytes
 
 
+def slot_bytes(cache, chunk: int) -> int:
+    """Peak backing, including a native prefill chunk, not virtual address space."""
+    pool = current_pool.get()
+    if not isinstance(pool, DynamicPool) or not pool.sliding:
+        return cache_bytes(cache)
+    planes = (
+        cache.session_views(cache.max_len)
+        if hasattr(cache, "session_views")
+        else vars(cache).values()
+    )
+    return pool.footprint(planes, chunk)
+
+
 def inkling_slots(
     cache: inkling_ref.InklingCache, budget: int, needed: int, draft=None, *, sampled: bool = False
 ) -> tuple[int, int, int] | None:
@@ -264,13 +272,26 @@ def inkling_slots(
     block = inkling_chat.BLOCK
     target_bytes = kv // (cache.max_len // block)
     draft_bytes = 0 if draft is None else cache_bytes(draft) // (draft.max_len // block)
+    target_peak = slot_bytes(cache, inkling_prefill.CHUNK)
+    draft_peak = slot_bytes(draft, inkling_prefill.CHUNK) if draft is not None else 0
     for width in range(AUTO_WIDTH, 1, -1):
         counts = (width, 2, 0) if sampled and width > 2 else (2, 0)
         for drafts in counts if draft is not None else (0,):
-            # DSpark rounds up a full extra KV block for its eight rows of lookahead.
-            free = budget - width * rings - drafts * draft_bytes
+            if cache.max_len >= needed and width * target_peak + drafts * draft_peak <= budget:
+                return width, cache.max_len, drafts
+            # Price shorter slots conservatively: unaligned rows stay dense. A draft
+            # needs an extra block for lookahead, rounded up to a page when pooled.
+            free = budget - width * rings
             per_block = width * target_bytes + drafts * draft_bytes
-            length = min(cache.max_len, free // per_block * block)
+            length = min(cache.max_len, (free - drafts * draft_bytes) // per_block * block)
+            if drafts and isinstance(current_pool.get(), DynamicPool):
+                row = draft.k.stride(2) * draft.k.element_size()
+                while length >= needed:
+                    capacity = draft_capacity(length + block, row)
+                    cost = width * target_bytes * (length // block)
+                    if cost + drafts * draft_bytes * (capacity // block) <= free:
+                        break
+                    length -= block
             if length >= needed:
                 return width, length, drafts
     return None  # Try another pair of prompts later.

@@ -442,7 +442,7 @@ class Qwen4ChatModel:
         spec.check_rewind(config, SYNC_EVERY)
         self.max_len, self.thinking = options.max_len, options.thinking
         cache = ref.Qwen4Cache.empty(config, self.max_len, device=self.device)
-        mark_append_only((cache.k, cache.v))
+        mark_append_only(cache.kv_planes)
         if options.backend in SPEC_BACKENDS:
             draft_options = (
                 {"draft_token_ids": options.draft_token_ids}

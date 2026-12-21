@@ -48,7 +48,8 @@ from mega_decode.megakernel.device import (
     indexed,
     load_safetensors_cuda,
 )
-from mega_decode.megakernel.paging import kv_pair
+from mega_decode.megakernel.dynamic import DynamicPool
+from mega_decode.megakernel.paging import current_pool, kv_alloc, kv_pair
 
 CONV_RING = 32  # convolution inputs kept per layer, by position
 STATE_RING = 16  # recurrent states kept per linear-attention layer, by position
@@ -853,16 +854,29 @@ class Qwen4Cache:
             device,
             axis=2 + len(batch),
         )
+        # Raw keys follow K/V writes token for token. Pooled groups can be rewritten
+        # when a continuation finishes a partial group, so keep those private and dense.
+        raw_shape = (attn, *batch, max_len, config.index_head_dim)
+        pool = current_pool.get()
+        index_k = (
+            kv_alloc(raw_shape, torch.bfloat16, device, axis=1 + len(batch), zero=True)
+            if isinstance(pool, DynamicPool)
+            else zeros(*raw_shape)
+        )
         return cls(
             k=k,
             v=v,
-            index_k=zeros(attn, *batch, max_len, config.index_head_dim),
+            index_k=index_k,
             index_groups=zeros(attn, *batch, max_len // config.index_group, config.index_head_dim),
             conv=zeros(linear, *batch, CONV_RING, config.linear_conv_dim),
             state=zeros(*state, config.linear_v_dim, dtype=torch.float32),
             ple_conv=zeros(len(config.ple_layers), *batch, CONV_RING, config.hc_size),
             tokens=zeros(*batch, max_len, dtype=torch.long),
         )
+
+    @property
+    def kv_planes(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.k, self.v, self.index_k
 
     def slot(self, index: int | slice) -> "Qwen4Cache":
         """A view for a single prompt or a compact prefix of each layer's sequences."""

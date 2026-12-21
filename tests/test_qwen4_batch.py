@@ -8,14 +8,15 @@ import pytest
 import torch
 
 from mega_decode.megakernel.device import current_device
-from mega_decode.megakernel.dynamic import dynamic_kv
+from mega_decode.megakernel.dynamic import DynamicPool, dynamic_kv
 from mega_decode.megakernel.history import Histories, RequestCache, transfer
+from mega_decode.megakernel.paging import Region, current_pool
 from mega_decode.megakernel.sampling import GREEDY, Sampling
 from mega_decode.megakernel.scheduler import Scheduler
 from mega_decode.qwen4 import chat, mtp, prefill, ref
 from mega_decode.qwen4.batch import DecodeBatch
 from mega_decode.qwen4.mtp_kernel import MTPMegakernel
-from mega_decode.qwen4.serve import Qwen4Server
+from mega_decode.qwen4.serve import Qwen4Server, session_views
 
 from .qwen4_tiny import assert_mtp_prefix_close, prefill_mtp_oracle
 from .test_qwen4_spec import CONFIG, model  # noqa: F401
@@ -86,33 +87,71 @@ def test_resume_swapped_slots_via_solo(model):  # noqa: F811
     )
 
 
+def test_raw_index_pages_follow_solo_and_slot_prefixes():
+    # Keep the real row selection but back the virtual allocations with CPU storage.
+    pool = DynamicPool.__new__(DynamicPool)
+    pool.device = torch.device("cpu")
+    pool.size = 16 * CONFIG.index_head_dim * torch.bfloat16.itemsize
+    pool.regions = {}
+
+    def allocate(shape, axis, dtype):
+        tensor = torch.zeros(shape, dtype=dtype)
+        region = Region.__new__(Region)
+        region.base = tensor.data_ptr()
+        region.bind(tensor, axis)
+        pool.regions[region.base] = region
+        return tensor
+
+    pool.allocate = allocate
+    token = current_pool.set(pool)
+    try:
+        solo = ref.Qwen4Cache.empty(CONFIG, 96, device="cpu")
+        batch = ref.Qwen4Cache.empty(CONFIG, 64, device="cpu", sequences=2)
+    finally:
+        current_pool.reset(token)
+    for cache in (solo, batch.slot(1)):
+        views = list(session_views(cache, None, 33))
+        raw = next(view for view in views if view.data_ptr() == cache.index_k.data_ptr())
+        assert pool.page_bytes(raw) == 3 * pool.size
+        assert pool.page_bytes(cache.index_groups) is None
+
+
 def test_target_only_promotion_returns_unused_mtp_pages(requires_cuda):
     device = current_device()
-    config = replace(CONFIG, head_dim=256)
+    config = replace(CONFIG, head_dim=256, index_head_dim=128)
     with dynamic_kv(device) as pool:
-        n = pool.size // (2 * config.head_dim)
+        n = pool.size // (2 * config.index_head_dim)
         target = ref.Qwen4Cache.empty(config, 4 * n, device=device, sequences=3)
         draft = ref.Qwen4Cache.empty(config, 4 * n, device=device, sequences=2)
-        pool.pin_last([draft.k, draft.v])
+        weights = SimpleNamespace(decoder=SimpleNamespace(config=config, embed=target.k))
+        contexts = [
+            mtp.MTPDrafter(weights, target.tokens[i], 1, cache=draft.slot(i)) for i in range(2)
+        ]
         histories = Histories(device)
     wide, pair = (DecodeBatch.__new__(DecodeBatch) for _ in range(2))
     wide.slots = [target.slot(i) for i in range(3)]
     wide.drafter, wide.output = None, None
     pair.slots = wide.slots[:2]
     pair.output = torch.empty(2, 3)
-    contexts = [SimpleNamespace(cache=draft.slot(i), features=torch.zeros(8)) for i in range(2)]
     pair.drafter = SimpleNamespace(contexts=contexts)
     live = RequestCache(histories, None, pair, 1)
     initial = pool.mapped_bytes
-    live.reserve(n + 1)
-    assert pool.mapped_bytes == initial + 4 * pool.size
+    live.reserve(0, n + 1)
+    # Each model grows by two pages each of K and V and one page of raw keys.
+    assert pool.mapped_bytes == initial + 10 * pool.size
     pair.slots[1].k[:, :, n].fill_(3)
+    pair.slots[1].index_k[:, n].fill_(7)
     contexts[1].cache.k[:, :, n].fill_(4)
+    contexts[1].cache.index_k[:, n].fill_(8)
     live.bind(wide, 1, n + 1)
-    assert pool.mapped_bytes == initial + 2 * pool.size
+    assert pool.mapped_bytes == initial + 5 * pool.size
     assert (wide.slots[1].k[:, :, n] == 3).all()
+    assert (wide.slots[1].index_k[:, n] == 7).all()
     assert not contexts[1].cache.k[:, :, n].count_nonzero()
-    contexts[1].cache.k[:, :, -1].fill_(5)  # The idle pair still writes its predecessor.
+    assert not contexts[1].cache.index_k[:, n].count_nonzero()
+    # The idle pair still writes its predecessor.
+    contexts[1].cache.k[:, :, -1].fill_(5)
+    contexts[1].cache.index_k[:, -1].fill_(6)
 
 
 @torch.no_grad()

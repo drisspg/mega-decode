@@ -72,6 +72,7 @@ from mega_decode.inkling.act_quant import (
     quantize_dequantize,
 )
 from mega_decode.megakernel.device import can_parallel_h2d, indexed, load_safetensors_cuda
+from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.formats import NVFP4
 from mega_decode.megakernel.paging import kv_pair
 
@@ -331,6 +332,11 @@ class InklingCache:
             return torch.zeros(shape, device=device, dtype=torch.bfloat16)
 
         k, v = kv_pair((visits, sequences * kv, max_len, d), device, axis=2)
+        windows = tuple(
+            0 if config.is_full(layer) else config.sliding_window
+            for _, layer, _ in config.visits()
+        )
+        mark_append_only((k, v), windows=windows)
         rows = sequences * CONV_RING
         return cls(
             k=k,

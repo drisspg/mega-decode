@@ -111,7 +111,14 @@ def test_incremental_prefill_keeps_the_retry_block(monkeypatch, k, new, remainin
         tokens_per_step=k,
         prefill_blocks=blocks,
     )
-    assert prefill.prefill_prompt(backend, ids, start) == ids[-1]
+    spans = []
+    assert (
+        prefill.prefill_prompt(backend, ids, start, reserve=lambda a, b: spans.append((a, b)))
+        == ids[-1]
+    )
+    assert spans[-1] == (start + new - remaining, start + new)
+    if new == 4123:
+        assert spans[:-1] == [(37, 1411), (1411, 2785), (2785, 4157)]
     end = start + new - remaining
     expected = torch.full_like(cache, -1)
     expected[start:end] = torch.tensor(ids[: end - start])

@@ -155,8 +155,8 @@ def test_sliding_continuation_advances_by_commits_not_verifier_width(monkeypatch
     monkeypatch.setattr(torch.cuda, "stream", nullcontext)
     reservations = []
 
-    def prefill(ids, start):
-        assert reservations[-1] == (start, start + len(ids))
+    def prefill(ids, start, *, reserve):
+        reserve(start, start + len(ids))
         return torch.tensor([1.0])
 
     def decode(token, pos, row, sampling):
@@ -169,7 +169,7 @@ def test_sliding_continuation_advances_by_commits_not_verifier_width(monkeypatch
         capturable=False, tokens_per_step=3, max_replay_steps=2, decode=decode, kernels=list
     )
     model = SimpleNamespace(
-        device="cpu", backend=backend, prefill=prefill, prefill_chunk=3, max_len=32, stops=set()
+        device="cpu", backend=backend, prefill=prefill, max_len=32, stops=set()
     )
     chat = Chat(model)
     chat.cached = [1]
@@ -181,7 +181,7 @@ def test_sliding_continuation_advances_by_commits_not_verifier_width(monkeypatch
         reserve=lambda start, end: reservations.append((start, end)),
     )
     assert reply.prompt_tokens == 5 and reply.tokens == [0, 1, 2, 3]
-    assert reservations == [(1, 4), (4, 6), (6, 12), (8, 14)]
+    assert reservations == [(1, 6), (6, 12), (8, 14)]
 
 
 def test_failed_incremental_prefill_invalidates_prefix():

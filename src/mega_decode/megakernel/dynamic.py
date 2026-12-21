@@ -6,7 +6,7 @@ The executor orders all writes and mapping changes on its current stream.
 """
 
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sized
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -406,6 +406,30 @@ class DynamicPool(PagePool):
                 self._set_access(writable, self.access)
             for addr in fresh:
                 checked(cu.cuMemsetD8Async(addr, 0, self.size, stream.cuda_stream))
+
+
+type Reserve = Callable[[int, int], None]
+
+
+def prefill_parts[T: Sized](
+    parts: Iterable[T], start: int, reserve: Reserve | None
+) -> Iterator[tuple[int, T]]:
+    """Reserve each native prefill chunk without changing the model's rounding boundaries."""
+    for part in parts:
+        end = start + len(part)
+        if reserve is not None:
+            reserve(start, end)
+        yield start, part
+        start = end
+
+
+def draft_capacity(length: int, token_bytes: int) -> int:
+    """Pad a draft's lookahead so adjacent slots never share a physical page."""
+    pool = current_pool.get()
+    if isinstance(pool, DynamicPool) and pool.size % token_bytes == 0:
+        page = pool.size // token_bytes
+        return math.ceil(length / page) * page
+    return length
 
 
 def mark_append_only(planes: Iterable[torch.Tensor], *, windows: tuple[int, ...] = ()) -> None:

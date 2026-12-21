@@ -15,6 +15,7 @@ import torch
 from mega_decode.inkling import quant, ref
 from mega_decode.inkling.prefill_attention import flex_attend
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.dynamic import Reserve, prefill_parts
 from mega_decode.megakernel.formats import MXFP8, NVFP4
 
 if TYPE_CHECKING:
@@ -160,19 +161,24 @@ def warm_prefill(backend: "MegakernelSpec") -> torch.Tensor:
 
 
 @torch.no_grad()
-def prefill_prompt(backend: "MegakernelSpec", ids: list[int], start: int) -> torch.Tensor:
+def prefill_prompt(
+    backend: "MegakernelSpec", ids: list[int], start: int, *, reserve: Reserve | None = None
+) -> torch.Tensor:
     """Prefill the uncached suffix ``ids`` and return its last token's logits.
 
     Leave the final full or padded verify block to decode so a retry after ``Server.rewind``
     recomputes it with the same kernels.
     """
     if len(ids) < MIN_PREFILL:
+        if reserve is not None:
+            reserve(start, start + len(ids))
         return backend.prefill_blocks(ids, start)
     k = backend.tokens_per_step
     prefix = (len(ids) - 1) // k * k
     tokens = torch.tensor(ids[:prefix], device=backend.weights.embed.device)
     # Balance chunks instead of unpacking all experts again for a short remainder.
-    for chunk in tokens.chunk(math.ceil(prefix / CHUNK)):
-        prefill_chunk(backend, chunk, start)
-        start += chunk.numel()
-    return backend.prefill_blocks(ids[prefix:], start)
+    for offset, chunk in prefill_parts(tokens.chunk(math.ceil(prefix / CHUNK)), start, reserve):
+        prefill_chunk(backend, chunk, offset)
+    if reserve is not None:
+        reserve(start + prefix, start + len(ids))
+    return backend.prefill_blocks(ids[prefix:], start + prefix)
