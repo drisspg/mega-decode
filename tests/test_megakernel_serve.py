@@ -22,15 +22,28 @@ from mega_decode.glimmer import ref as glimmer_ref
 from mega_decode.glimmer.serve import GlimmerServer
 from mega_decode.inkling.serve import Server as InklingServer
 from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
+from mega_decode.megakernel.messages import StreamingReply, template_messages, typed
 from mega_decode.megakernel.scheduler import Scheduler
-from mega_decode.megakernel.serve import (
-    EchoedReply,
-    make_app,
-    retain_echo,
-    template_messages,
-    typed,
-)
+from mega_decode.megakernel.serve import EchoedReply, make_app, retain_echo
 from mega_decode.qwen4.serve import Qwen4Server
+
+
+def streamed_message(parser: StreamingReply, tokens: list[int], stride: int) -> dict:
+    """Check that a client receiving whole tool calls sees the message the server will echo."""
+    prefix, deltas = [], []
+    for start in range(0, len(tokens), stride):
+        prefix.extend(tokens[start : start + stride])
+        deltas.extend(parser.deltas(prefix))
+    deltas.extend(parser.finish())
+    message = parser.message
+    assert all(d.keys() <= {"reasoning_content", "content", "tool_calls"} for d in deltas)
+    for field in ("reasoning_content", "content"):
+        assert "".join(d.get(field, "") for d in deltas) == (message.get(field) or "")
+    calls = [c for d in deltas for c in d.get("tool_calls", [])]
+    assert calls == [{"index": i, **c} for i, c in enumerate(message.get("tool_calls", []))]
+    assert all(c["type"] == "function" and c["id"] for c in calls)
+    assert len({c["id"] for c in calls}) == len(calls)
+    return message
 
 
 class TinyTokenizer:
@@ -160,6 +173,11 @@ def post(app, write, **options):
     asyncio.run(asgi_post(app, send, **options))
 
 
+def disconnect_on_done(chunk: bytes) -> None:
+    if chunk == b"data: [DONE]\n\n":
+        raise BrokenPipeError
+
+
 def test_disconnect_after_body_does_not_start_prefill():
     chat = ScriptedChat()
     post(make_app(Qwen4Server(chat)), None, disconnected=True, tools=[LOOKUP])
@@ -170,18 +188,11 @@ def test_qwen_disconnect_rebuilds_state_and_keeps_last_complete_echo():
     chat = ScriptedChat([ord("x")])
     server = Qwen4Server(chat)
     server.echo = previous = EchoedReply([0], [1])
-    body = {
-        "messages": [{"role": "user", "content": "Ready?"}],
-        "tools": [{"type": "function", "function": {"name": "lookup"}}],
-    }
+    body = {"messages": [{"role": "user", "content": "Ready?"}], "tools": [LOOKUP]}
     ids = server.prompt_ids(body)
     chat.cached = ids[:-1]
 
-    def close_on_done(chunk):
-        if chunk == b"data: [DONE]\n\n":
-            raise BrokenPipeError
-
-    post(make_app(server), close_on_done, **body)
+    post(make_app(server), disconnect_on_done, **body)
     assert chat.model.prefills == [(len(ids) - 1, ids[-1:])]
     assert server.echo is previous
     chat.prefill(ids + [42])
@@ -212,8 +223,7 @@ def test_disconnect_mid_reply_stops_decoding(call):
     def close_on_first_write(chunk):
         raise BrokenPipeError
 
-    tools = [{"type": "function", "function": {"name": "lookup"}}]
-    post(make_app(Qwen4Server(chat)), close_on_first_write, tools=tools)
+    post(make_app(Qwen4Server(chat)), close_on_first_write, tools=[LOOKUP])
     assert chat.refused  # the GPU stops decoding for a client that is gone
 
 
@@ -805,13 +815,9 @@ def test_disconnected_history_keeps_echo_without_a_snapshot():
     server.echo = previous
     handler = make_app(server, sessions=2)
 
-    def disconnect(chunk):
-        if chunk == b"data: [DONE]\n\n":
-            raise BrokenPipeError
-
     # Qwen drops all device state on each disconnect, even before an unrelated request.
     for prompt in (body, {**body, "messages": []}, body, body):
-        post(handler, disconnect, **prompt)
+        post(handler, disconnect_on_done, **prompt)
     assert chat.model.prefills[-2:] == [(0, [17] + ids[-2:])] * 2
     assert server.echo is previous
 

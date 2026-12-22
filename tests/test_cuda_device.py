@@ -35,7 +35,6 @@ import pytest
 ROOT = Path(__file__).parents[1]
 SRC = ROOT / "src"
 DEVICE = SRC / "mega_decode" / "megakernel" / "device.py"  # the one reader of the current device
-READERS = {"current_device"}
 CUDA = re.compile(r"cuda(:\S*)?")  # with an index, or a placeholder for one
 # Functions that read torch's current or default device, wherever they are referenced: a
 # reference can be called later, as a default_factory is.
@@ -102,22 +101,17 @@ def is_ordinal(node: ast.AST | None) -> bool:
     return isinstance(node, ast.Constant) and type(node.value) is int
 
 
-def keeps_type(node: ast.AST | None) -> bool:
-    """A ``.type`` read, as of a device: ``x.device.type``."""
-    return isinstance(node, ast.Attribute) and node.attr == "type"
-
-
-def annotations(tree: ast.Module) -> set[int]:
-    """The ids of the nodes within the module's annotations, which name a type and call nothing."""
-    roots = []
+def annotations(tree: ast.Module) -> set[ast.AST]:
+    """Names within annotations refer to types, not graph captures."""
+    result = set()
     for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            args = node.args
-            every = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
-            roots += [a.annotation for a in every if a is not None] + [node.returns]
-        elif isinstance(node, ast.AnnAssign):
-            roots.append(node.annotation)
-    return {id(n) for root in roots if root is not None for n in ast.walk(root)}
+        if isinstance(node, (ast.arg, ast.AnnAssign)) and node.annotation is not None:
+            result.update(ast.walk(node.annotation))
+        elif (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.returns is not None
+        ):
+            result.update(ast.walk(node.returns))
+    return result
 
 
 def is_none_or_absent(node: ast.AST | None) -> bool:
@@ -161,12 +155,14 @@ def dotted(node: ast.AST, names: dict[str, str]) -> str | None:
     return classified(".".join([root, *reversed(attrs)]))
 
 
-def argument(call: ast.Call, name: str, position: int) -> ast.AST | None:
+def argument(call: ast.Call, name: str, position: int | None = None) -> ast.AST | None:
     """The value ``call`` passes for parameter ``name``, keyword or positional."""
     for keyword in call.keywords:
         if keyword.arg == name:
             return keyword.value
-    return call.args[position] if len(call.args) > position else None
+    if position is not None and position < len(call.args):
+        return call.args[position]
+    return None
 
 
 def names_no_device(call: ast.Call, path: str) -> bool:
@@ -261,6 +257,15 @@ def same_scope(node: ast.AST) -> Iterator[ast.AST]:
             yield from same_scope(child)
 
 
+def name_of(node: ast.AST) -> str | None:
+    """The bare name or final attribute, for tracking Triton aliases and CUDA events."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
 def unguarded(tree: ast.Module, names: dict[str, str], kernels: set[str]) -> list[int]:
     """The launches ``kernel[grid](...)`` of Triton kernels (``kernels``, the module's own
     and the names bound to them) outside a ``torch.cuda.device`` block or in a function defined
@@ -278,102 +283,81 @@ def unguarded(tree: ast.Module, names: dict[str, str], kernels: set[str]) -> lis
     kernels |= {
         target.id
         for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and (
-            (isinstance(node.value, ast.Name) and node.value.id in kernels)
-            or (isinstance(node.value, ast.Attribute) and node.value.attr in kernels)
-        )
+        if isinstance(node, ast.Assign) and name_of(node.value) in kernels
         for target in node.targets
         if isinstance(target, ast.Name)
     }
 
-    def launched(node: ast.AST) -> bool:
-        if not isinstance(node, ast.Subscript):
-            return False
-        kernel = node.value
-        return (isinstance(kernel, ast.Name) and kernel.id in kernels) or (
-            isinstance(kernel, ast.Attribute) and kernel.attr in kernels
-        )
-
-    guarded = set()
+    guarded_calls = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.With):
             continue
-        selects = [
-            isinstance(item.context_expr, ast.Call)
-            and dotted(item.context_expr.func, names) == "torch.cuda.device"
-            for item in node.items
-        ]
-        if True in selects:  # the later items and the body run on the selected device
-            inside = [item.context_expr for item in node.items[selects.index(True) + 1 :]]
-            guarded |= {id(inner) for n in inside + node.body for inner in same_scope(n)}
-    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
+        for i, item in enumerate(node.items):
+            expr = item.context_expr
+            if isinstance(expr, ast.Call) and dotted(expr.func, names) == "torch.cuda.device":
+                # Only direct calls are safe. A function bound here can be called later.
+                later = [other.context_expr for other in node.items[i + 1 :]]
+                guarded_calls.update(
+                    call.func
+                    for root in later + node.body
+                    for call in same_scope(root)
+                    if isinstance(call, ast.Call)
+                )
+                break
     return [
         node.lineno
         for node in ast.walk(tree)
         if (
             isinstance(node, (ast.Name, ast.Attribute))
             and dotted(node, names) in GUARDED
-            and not (id(node) in guarded and id(node) in called)
+            and node not in guarded_calls
         )
-        or (isinstance(node, ast.Call) and launched(node.func) and id(node) not in guarded)
+        or (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Subscript)
+            and name_of(node.func.value) in kernels
+            and node.func not in guarded_calls
+        )
     ]
 
 
-def device_violations(source: str, kernels: frozenset[str] = frozenset()) -> list[tuple[int, str]]:
-    """Each line, with the rule it breaks, that names a CUDA device literally, wherever the name
-    goes (a device argument, a constant, ``torch.device(type=...)``), gives a device as a bare
-    ordinal, keeps a ``.type`` (as a device's, which names the current GPU) anywhere but in a
-    comparison, a ``device_type=`` keyword or ``torch.device``'s type beside an index that is not
-    None, gives a parameter named ``device`` a default, calls ``.cuda()``, or reads torch's current
-    device: referencing a function that asks for it, a torch.cuda call that names no device or
-    captures on the current one (CUDA_DEVICE, CAPTURES, whose names are refused anywhere but in an
-    annotation) or that is unclassified, a torch.cuda.Event recorded or
-    waited on with the current stream, or a launch of one of its or ``kernels``' Triton kernels
-    outside the operands' device, or a GUARDED reference other than a call there. Reading the
-    default device (``torch.get_default_device``, in CURRENT) is refused too: tests hold it on the
-    operands' GPU, but callers need not. Also each call of one of the FACTORIES without a device
-    (absent or None): the default device need not hold the weights. ``Tensor.new_*`` allocates on
-    its tensor's device, so it needs none. Comparing a device type with ``==``, ``!=``, ``in`` or
-    ``not in`` a literal collection names no device."""
+def device_violations(source: str, kernels: frozenset[str] = frozenset()) -> set[tuple[int, str]]:
+    """Each offending line and its placement rule, including launches of imported ``kernels``.
+
+    A comparison can name a device type without selecting a GPU. A factory must still name
+    a device even with ``out=``, while ``Tensor.new_*`` allocates beside its tensor.
+    """
     tree = ast.parse(source)
     names = {"torch": "torch", **imported_names(tree, "torch")}
-    compared = set()
+    compared: set[ast.expr] = set()
+    typed: set[ast.expr] = set()
+    called: set[ast.expr] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Compare):
             operands = [node.left, *node.comparators]
             if all(isinstance(op, (ast.Eq, ast.NotEq)) for op in node.ops):
-                compared |= {id(operand) for operand in operands}
+                compared.update(operands)
             elif all(isinstance(op, (ast.In, ast.NotIn)) for op in node.ops):
-                compared |= {
-                    id(element)
-                    for operand in operands[1:]
-                    if isinstance(operand, (ast.Tuple, ast.List, ast.Set))
-                    for element in operand.elts
-                }
-
-    # The .type reads that name no device: compared, given as device_type=, rebuilt by
-    # torch.device beside an index, or a method called (Tensor.type).
-    typed = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Compare):
-            for operand in [node.left, *node.comparators]:
-                elements = operand.elts if isinstance(operand, (ast.Tuple, ast.List)) else []
-                typed |= {id(operand)} | set(map(id, elements))
+                for operand in node.comparators:
+                    if isinstance(operand, (ast.Tuple, ast.List, ast.Set)):
+                        compared.update(operand.elts)
+            # A .type comparison can also compare tuples or lists of types.
+            typed.update(operands)
+            for operand in operands:
+                if isinstance(operand, (ast.Tuple, ast.List)):
+                    typed.update(operand.elts)
         elif isinstance(node, ast.Call):
-            typed |= {id(node.func)} | {
-                id(k.value) for k in node.keywords if k.arg == "device_type"
-            }
-            if dotted(node.func, names) == "torch.device" and not is_none_or_absent(
-                argument(node, "index", 1)
+            called.add(node.func)
+            typed.update(k.value for k in node.keywords if k.arg == "device_type")
+            if (
+                dotted(node.func, names) == "torch.device"
+                and not is_none_or_absent(argument(node, "index", 1))
+                and (kind := argument(node, "type", 0)) is not None
             ):
-                typed.add(id(argument(node, "type", 0)))
+                typed.add(kind)
 
     def makes_event(node: ast.AST) -> bool:
         return isinstance(node, ast.Call) and dotted(node.func, names) == "torch.cuda.Event"
-
-    def name_of(node: ast.AST) -> str | None:
-        return getattr(node, "attr", getattr(node, "id", None))
 
     events = {
         name_of(target)
@@ -404,7 +388,7 @@ def device_violations(source: str, kernels: frozenset[str] = frozenset()) -> lis
             return ORDINAL
         if path in CURRENT:
             return None  # found as a reference
-        if path in FACTORIES and is_none_or_absent(argument(node, "device", len(node.args) + 1)):
+        if path in FACTORIES and is_none_or_absent(argument(node, "device")):
             return FACTORY
         if (
             not path.startswith(("torch.cuda.", "torch.accelerator."))
@@ -419,33 +403,39 @@ def device_violations(source: str, kernels: frozenset[str] = frozenset()) -> lis
             return NO_DEVICE
         return None
 
-    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     exempt = called | annotations(tree)  # a call is rule()'s; an annotation calls nothing
-    violations = []
+    violations = set()
     for node in ast.walk(tree):
-        if names_cuda(node) and id(node) not in compared:
-            violations.append((node.lineno, LITERAL))
+        if names_cuda(node) and node not in compared:
+            violations.add((node.lineno, LITERAL))
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             args = node.args
             positional = args.posonlyargs + args.args
             defaults = [*zip(positional[len(positional) - len(args.defaults) :], args.defaults)]
             defaults += zip(args.kwonlyargs, args.kw_defaults)
-            violations += [
+            violations.update(
                 (d.lineno, DEFAULT) for a, d in defaults if a.arg == "device" and d is not None
-            ]
+            )
         elif isinstance(node, ast.Call) and (broken := rule(node)):
-            violations.append((node.lineno, broken))
+            violations.add((node.lineno, broken))
         elif isinstance(node, (ast.Name, ast.Attribute)) and dotted(node, names) in CURRENT:
-            violations.append((node.lineno, CURRENT_READ))
-        elif keeps_type(node) and isinstance(node.ctx, ast.Load) and id(node) not in typed:
-            violations.append((node.lineno, TYPE_ONLY))
+            violations.add((node.lineno, CURRENT_READ))
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "type"
+            and isinstance(node.ctx, ast.Load)
+            and node not in typed
+            and node not in called  # Tensor.type(...)
+        ):
+            violations.add((node.lineno, TYPE_ONLY))
         elif (
             isinstance(node, (ast.Name, ast.Attribute))
             and dotted(node, names) in CAPTURES
-            and id(node) not in exempt
+            and node not in exempt
         ):
-            violations.append((node.lineno, CAPTURE))
-    return violations + [(line, UNGUARDED) for line in unguarded(tree, names, set(kernels))]
+            violations.add((node.lineno, CAPTURE))
+    violations.update((line, UNGUARDED) for line in unguarded(tree, names, set(kernels)))
+    return violations
 
 
 def first_party_names(tree: ast.Module, module: str, roots: set[str]) -> dict[str, str]:
@@ -465,14 +455,8 @@ def module_name(path: Path) -> str:
     return ".".join(path.relative_to(SRC).with_suffix("").parts)
 
 
+SOURCES = sorted(SRC.rglob("*.py"))
 EXAMPLES = sorted((ROOT / "examples").rglob("*.py"))
-# Each first-party module by every name it is imported as: an example by its stem, as its
-# siblings on its directory's path import it, or from examples.
-MODULES = {module_name(path): path for path in SRC.rglob("*.py")} | {
-    name: path
-    for path in EXAMPLES
-    for name in (path.stem, ".".join(path.relative_to(ROOT).with_suffix("").parts))
-}
 
 
 def current_device_paths(modules: dict[str, ast.Module]) -> set[str]:
@@ -500,9 +484,19 @@ def current_device_paths(modules: dict[str, ast.Module]) -> set[str]:
     return paths
 
 
-CURRENT_DEVICE = current_device_paths(
-    {name: ast.parse(path.read_text()) for name, path in MODULES.items()}
-)
+def source_names() -> tuple[set[str], frozenset[str]]:
+    """Current-device query paths and Triton kernels a different module might import."""
+    sources = {module_name(path): ast.parse(path.read_text()) for path in SOURCES}
+    kernels = frozenset(name for tree in sources.values() for name in triton_kernels(tree))
+    # An example may be imported by stem from a sibling, or by its examples package path.
+    for path in EXAMPLES:
+        tree = ast.parse(path.read_text())
+        sources[path.stem] = tree
+        sources[".".join(path.relative_to(ROOT).with_suffix("").parts)] = tree
+    return current_device_paths(sources), kernels
+
+
+CURRENT_DEVICE, KERNELS = source_names()
 
 
 def current_device_references(
@@ -557,114 +551,119 @@ def asks_beside_a_device(source: str, module: str) -> set[int]:
 
 
 @pytest.mark.parametrize(
-    "line, named",
+    "line, rules",
     [
-        ('def f(x, device="cuda"): ...', True),
-        ('def f(x, *, device="cuda:1"): ...', True),
-        ('torch.zeros(1, device="cuda")', True),
-        ("x = y.cuda()", True),
-        ('torch.device("cuda", torch.cuda.current_device())', True),
-        ('torch.device(type="cuda", index=0)', True),
-        ('x.to("cuda")', True),
-        ('torch.zeros(1, device=f"cuda:{index}")', True),
-        ('torch.zeros(1, device="cuda:%d" % index)', True),
-        ('torch.zeros(1, device="cuda:{}".format(index))', True),
-        ("def f(x, device=None): ...", True),
-        ('def f(x, *, device=torch.device("cpu")): ...', True),
-        ('torch.Generator("cuda")', True),
-        ('safe_open(path, "pt", "cuda:0")', True),
-        ('DEVICE = "cuda"', True),
-        ('device = device or "cuda"', True),
-        ('device = "cuda" if torch.cuda.is_available() else "cpu"', True),
-        ("torch.full((1,), -1, device=0)", True),
-        ("def f(x, *, device=0): ...", True),
-        ("torch.device(0)", True),
-        ("device = torch.accelerator.current_accelerator()", True),
-        ("index = torch.accelerator.current_device_index()", True),
-        ("index = torch.cuda.current_device()", True),
-        ("from torch.cuda import current_device as selected\nselected()", True),
-        ("from torch import cuda\ncuda.current_device()", True),
-        ("from torch.accelerator import current_accelerator\ncurrent_accelerator()", True),
-        ("import torch as t\nt.cuda.current_device()", True),
-        ("torch.cuda.synchronize()", True),
-        ("torch.cuda.Stream()", True),
-        ("torch.cuda.current_stream()", True),
-        ("torch.cuda.memory_allocated()", True),
-        ("torch.cuda.get_device_capability()", True),
-        ("torch.cuda.get_device_properties()", True),
-        ("torch.cuda.get_device_name()", True),
-        ("torch.cuda.mem_get_info()", True),
-        ("torch.cuda.mem_get_info(device)", False),
-        ("torch.cuda.max_memory_allocated()", True),
-        ("torch.cuda.reset_peak_memory_stats()", True),
-        ("torch.cuda.default_stream()", True),
-        ("torch.cuda.get_device_properties(0)", True),
-        ("torch.cuda.get_device_capability(0)", True),
-        ("torch.cuda.Stream(0)", True),
-        ("torch.cuda.synchronize(0)", True),
-        ("torch.cuda.synchronize(None)", True),
-        ("torch.cuda.synchronize(device=None)", True),
-        ("with torch.cuda.device(0): ...", True),
-        ("with torch.cuda.stream(None): ...", True),
-        ("with torch.cuda.graph(graph): ...", True),
-        ("with torch.cuda.graph(graph, stream=None): ...", True),
-        ("torch.cuda.Event(enable_timing=True).record()", True),
-        ("start = torch.cuda.Event()\nstart.record(None)", True),
-        ("self.start = torch.cuda.Event()\nself.start.record(stream=None)", True),
-        ("trace.record()", False),
-        ("torch.cuda.max_memory_reserved()", True),
-        ("torch.cuda.memory_stats()", True),
-        ("torch.cuda.manual_seed(seed)", True),
-        ("torch.manual_seed(seed)", False),
-        ("torch.cuda.manual_seed_all(seed)", True),
-        ("torch.cuda.ExternalStream(pointer, device)", True),
-        ('torch.cuda.nvtx.range_push("x")', True),
-        ("torch.cuda.set_rng_state_all(states)", True),
-        ("torch.Generator(device=device).manual_seed(seed)", False),
-        ("torch.cuda.set_device(0)", True),
-        ("torch.cuda.set_device(device)", True),
-        ("x = y.to(0)", True),
-        ("torch.cuda.Stream(device=None)", True),
-        ("state = torch.cuda.get_rng_state(device)", True),
-        ("x = y.to(device)", False),
-        ("torch.cuda.synchronize(device)", False),
-        ("torch.cuda.get_device_capability(x.device)", False),
-        ("torch.cuda.max_memory_allocated(device)", False),
-        ("with torch.cuda.device(device): ...", False),
-        ("with torch.cuda.stream(stream): ...", False),
-        ("torch.cuda.set_stream(stream)", True),
-        ("with torch.cuda.graph(graph, stream=stream): ...", True),
-        ("start = torch.cuda.Event(enable_timing=True)", False),
-        ("start.record(stream)", False),
-        ("done = torch.cuda.Event()\ndone.wait()", True),
-        ("self.done = torch.cuda.Event()\nself.done.wait(None)", True),
-        ("done = torch.cuda.Event()\ndone.wait(stream)", False),
-        ("h = pipeline.wait()", False),
-        ("torch.device(device.type, 0)", True),
-        ("torch.device(device.type, index=0)", True),
-        ("torch.device(device.type, device.index)", False),
-        ("token = torch.zeros(1, device=pos.device.type)", True),
-        ("device = torch.device(weights.embed.device.type)", True),
-        ("device = torch.device(type=x.device.type)", True),
-        ("x = y.to(pos.device.type)", True),
-        ("x = y.to(device=pos.device.type)", True),
-        ("x = y.to(device.type, dtype)", True),
-        ("x = y.to(x.dtype)", False),
-        ("ok = x.device.type == pos.device.type", False),
-        ("device = pos.device.type\ntoken = torch.zeros(1, device=device)", True),
-        ("c, device = w.config, w.embed.device.type", True),
-        ("kinds = {x.device.type}", True),
-        ('log(f"on {x.device.type}")', True),
-        ("ok = (a.type, b.type) == (x, y)", False),
-        ("ok = x.device.type in kinds", False),
-        ("x = y.type(torch.float32)", False),
-        ("torch.device(x.device.type, None)", True),
-        ("torch.device(x.device.type, index=None)", True),
-        ("torch.device(type=x.device.type, index=x.device.index)", False),
-        ("torch.Generator(x.device.type)", True),
-        ('safe_open(path, "pt", device.type)', True),
+        ('def f(x, device="cuda"): ...', [DEFAULT, LITERAL]),
+        ('def f(x, *, device="cuda:1"): ...', [DEFAULT, LITERAL]),
+        ('torch.zeros(1, device="cuda")', [LITERAL]),
+        ("x = y.cuda()", [DOT_CUDA]),
+        ('torch.device("cuda", torch.cuda.current_device())', [LITERAL, CURRENT_READ]),
+        ('torch.device(type="cuda", index=0)', [ORDINAL, LITERAL]),
+        ('x = y.to("cuda")', [LITERAL]),
+        ('x.to("cuda")', [LITERAL]),
+        ('torch.zeros(1, device=f"cuda:{index}")', [LITERAL]),
+        ('torch.zeros(1, device="cuda:%d" % index)', [LITERAL]),
+        ('torch.zeros(1, device="cuda:{}".format(index))', [LITERAL]),
+        ("def f(x, device=None): ...", [DEFAULT]),
+        ('def f(x, *, device=torch.device("cpu")): ...', [DEFAULT]),
+        ('torch.Generator("cuda")', [LITERAL]),
+        ('safe_open(path, "pt", "cuda:0")', [LITERAL]),
+        ('DEVICE = "cuda"', [LITERAL]),
+        ('device = device or "cuda"', [LITERAL]),
+        ('device = "cuda" if torch.cuda.is_available() else "cpu"', [LITERAL]),
+        ("torch.full((1,), -1, device=0)", [ORDINAL]),
+        ("def f(x, *, device=0): ...", [DEFAULT]),
+        ("torch.device(0)", [ORDINAL]),
+        ("device = torch.accelerator.current_accelerator()", [CURRENT_READ]),
+        ("index = torch.accelerator.current_device_index()", [CURRENT_READ]),
+        ("index = torch.cuda.current_device()", [CURRENT_READ]),
+        ("from torch.cuda import current_device as selected\nselected()", [CURRENT_READ]),
+        ("from torch import cuda\ncuda.current_device()", [CURRENT_READ]),
+        (
+            "from torch.accelerator import current_accelerator\ncurrent_accelerator()",
+            [CURRENT_READ],
+        ),
+        ("import torch as t\nt.cuda.current_device()", [CURRENT_READ]),
+        ("torch.cuda.synchronize()", [NO_DEVICE]),
+        ("torch.cuda.Stream()", [NO_DEVICE]),
+        ("torch.cuda.current_stream()", [NO_DEVICE]),
+        ("torch.cuda.memory_allocated()", [NO_DEVICE]),
+        ("torch.cuda.get_device_capability()", [NO_DEVICE]),
+        ("torch.cuda.get_device_properties()", [NO_DEVICE]),
+        ("torch.cuda.get_device_name()", [NO_DEVICE]),
+        ("torch.cuda.mem_get_info()", [NO_DEVICE]),
+        ("torch.cuda.mem_get_info(device)", []),
+        ("torch.cuda.max_memory_allocated()", [NO_DEVICE]),
+        ("torch.cuda.reset_peak_memory_stats()", [NO_DEVICE]),
+        ("torch.cuda.default_stream()", [UNCLASSIFIED]),
+        ("torch.cuda.get_device_properties(0)", [NO_DEVICE]),
+        ("torch.cuda.get_device_capability(0)", [NO_DEVICE]),
+        ("torch.cuda.Stream(0)", [NO_DEVICE]),
+        ("torch.cuda.synchronize(0)", [NO_DEVICE]),
+        ("torch.cuda.synchronize(None)", [NO_DEVICE]),
+        ("torch.cuda.synchronize(device=None)", [NO_DEVICE]),
+        ("with torch.cuda.device(0): ...", [NO_DEVICE]),
+        ("with torch.cuda.stream(None): ...", [NO_DEVICE]),
+        ("with torch.cuda.graph(graph): ...", [CAPTURE]),
+        ("with torch.cuda.graph(graph, stream=None): ...", [CAPTURE]),
+        ("torch.cuda.Event(enable_timing=True).record()", [EVENT]),
+        ("start = torch.cuda.Event()\nstart.record(None)", [EVENT]),
+        ("self.start = torch.cuda.Event()\nself.start.record(stream=None)", [EVENT]),
+        ("trace.record()", []),
+        ("torch.cuda.max_memory_reserved()", [NO_DEVICE]),
+        ("torch.cuda.memory_stats()", [NO_DEVICE]),
+        ("torch.cuda.manual_seed(seed)", [UNCLASSIFIED]),
+        ("torch.manual_seed(seed)", []),
+        ("torch.cuda.manual_seed_all(seed)", [UNCLASSIFIED]),
+        ("torch.cuda.ExternalStream(pointer, device)", [UNCLASSIFIED]),
+        ("torch.cuda.nvtx.range_push(name)", [UNCLASSIFIED]),
+        ('torch.cuda.nvtx.range_push("x")', [UNCLASSIFIED]),
+        ("torch.cuda.set_rng_state_all(states)", [UNCLASSIFIED]),
+        ("torch.Generator(device=device).manual_seed(seed)", []),
+        ("torch.cuda.set_device(0)", [UNCLASSIFIED]),
+        ("torch.cuda.set_device(device)", [UNCLASSIFIED]),
+        ("x = y.to(0)", [ORDINAL]),
+        ("torch.cuda.Stream(device=None)", [NO_DEVICE]),
+        ("state = torch.cuda.get_rng_state(device)", [UNCLASSIFIED]),
+        ("x = y.to(device)", []),
+        ("torch.cuda.synchronize(device)", []),
+        ("torch.cuda.get_device_capability(x.device)", []),
+        ("torch.cuda.max_memory_allocated(device)", []),
+        ("with torch.cuda.device(device): ...", []),
+        ("with torch.cuda.stream(stream): ...", []),
+        ("torch.cuda.set_stream(stream)", [UNCLASSIFIED]),
+        ("with torch.cuda.graph(graph, stream=stream): ...", [CAPTURE]),
+        ("start = torch.cuda.Event(enable_timing=True)", []),
+        ("start.record(stream)", []),
+        ("done = torch.cuda.Event()\ndone.wait()", [EVENT]),
+        ("self.done = torch.cuda.Event()\nself.done.wait(None)", [EVENT]),
+        ("done = torch.cuda.Event()\ndone.wait(stream)", []),
+        ("h = pipeline.wait()", []),
+        ("torch.device(device.type, 0)", [ORDINAL]),
+        ("torch.device(device.type, index=0)", [ORDINAL]),
+        ("torch.device(device.type, device.index)", []),
+        ("token = torch.zeros(1, device=pos.device.type)", [TYPE_ONLY]),
+        ("device = torch.device(weights.embed.device.type)", [TYPE_ONLY]),
+        ("device = torch.device(type=x.device.type)", [TYPE_ONLY]),
+        ("x = y.to(pos.device.type)", [TYPE_ONLY]),
+        ("x = y.to(device=pos.device.type)", [TYPE_ONLY]),
+        ("x = y.to(device.type, dtype)", [TYPE_ONLY]),
+        ("x = y.to(x.dtype)", []),
+        ("ok = x.device.type == pos.device.type", []),
+        ("device = pos.device.type\ntoken = torch.zeros(1, device=device)", [TYPE_ONLY]),
+        ("c, device = w.config, w.embed.device.type", [TYPE_ONLY]),
+        ("kinds = {x.device.type}", [TYPE_ONLY]),
+        ('log(f"on {x.device.type}")', [TYPE_ONLY]),
+        ("ok = (a.type, b.type) == (x, y)", []),
+        ("ok = x.device.type in kinds", []),
+        ("x = y.type(torch.float32)", []),
+        ("torch.device(x.device.type, None)", [TYPE_ONLY]),
+        ("torch.device(x.device.type, index=None)", [TYPE_ONLY]),
+        ("torch.device(type=x.device.type, index=x.device.index)", []),
+        ("torch.Generator(x.device.type)", [TYPE_ONLY]),
+        ('safe_open(path, "pt", device.type)', [TYPE_ONLY]),
         *(
-            (f"torch.cuda.{name}(x.device.type)", True)
+            (f"torch.cuda.{name}(x.device.type)", [TYPE_ONLY])
             for name in (
                 "synchronize",
                 "device",
@@ -675,87 +674,63 @@ def asks_beside_a_device(source: str, module: str) -> set[int]:
                 "memory_allocated",
             )
         ),
-        ("index = torch.get_device_module(x.device).current_device()", True),
-        ("torch.get_device_module(x.device).synchronize()", True),
-        ("torch.get_device_module(x.device).synchronize(x.device)", False),
-        ("torch.autocast(device_type=x.device.type)", False),
-        ("ok = torch.cuda.is_available()", False),
-        ("graph = torch.cuda.CUDAGraph()", True),
-        ("graph = torch.cuda.CUDAGraph()\ngraph.capture_begin()\ngraph.capture_end()", True),
-        ("field(default_factory=torch.cuda.current_device)", True),
-        ("from torch.cuda import current_device\nselected = current_device", True),
-        ("with torch.cuda.device(torch.get_default_device()): ...", True),
-        ("torch.cuda.synchronize(torch.get_default_device())", True),
-        ("torch.zeros(1, device=torch.get_default_device())", True),
-        ("x = y.to(torch.get_default_device())", True),
-        ("_d = torch.get_default_device()\ntorch.cuda.get_device_properties(_d)", True),
-        ("torch.accelerator.synchronize()", True),
-        ("from torch import get_default_device\nx = y.to(get_default_device())", True),
-        ("def f(graph: torch.cuda.CUDAGraph): ...", False),
-        ("_G = torch.cuda.CUDAGraph\n_G()", True),
-        ("from torch.cuda import graph as capture\nwith capture(g): ...", True),
-        ("make = partial(torch.cuda.graph, stream=stream)", True),
-        ("def f() -> tuple[torch.cuda.CUDAGraph, int]: ...", False),
-        ("graphs: list[torch.cuda.CUDAGraph] = []", False),
-        ("def f(*graphs: torch.cuda.CUDAGraph, **more: torch.cuda.CUDAGraph): ...", False),
-        ("from torch.cuda.graphs import CUDAGraph\ndef f(make=CUDAGraph): ...", True),
-        ("from torch.cuda import graphs\ngraph = graphs.CUDAGraph()", True),
-        ("with torch.cuda.graphs.graph(g, stream=stream): ...", True),
-        ("from torch.cuda.streams import Stream\nstream = Stream()", True),
-        ("device = current_device()", False),
-        ("def f(x, *, device): ...", False),
-        ("torch.zeros(1, device=x.device)", False),
-        ('ok = device.type == "cuda"', False),
-        ('ok = device.type != "cuda"', False),
-        ('ok = device.type in ("cuda", "cpu")', False),
-        ('ok = device.type not in {"cuda"}', False),
-        ('torch.device("meta")', False),
-        ("x.to(device)", False),
-        ('raise RuntimeError("needs a CUDA GPU")', False),
-        ("ids = torch.tensor(sorted(ids))", True),
-        ("from torch import zeros\nx = zeros(4)", True),
-        ('ids = torch.tensor(ids, device="cpu")', False),
-        ("torch.arange(n, out=buffer)", True),
-        ("torch.arange(n, out=buffer, device=buffer.device)", False),
-        ("x = torch.zeros(4, device=None)", True),
-        ("mask = torch.tril_indices(n, n)", True),
-        ("x = torch.asarray(rows)", True),
-        ("x = weights.new_tensor(ids)", False),
-        ('log(f"cuda graphs: {count}")', False),
+        ("index = torch.get_device_module(x.device).current_device()", [CURRENT_READ]),
+        ("torch.get_device_module(x.device).synchronize()", [NO_DEVICE]),
+        ("torch.get_device_module(x.device).synchronize(x.device)", []),
+        ("torch.autocast(device_type=x.device.type)", []),
+        ("ok = torch.cuda.is_available()", []),
+        ("graph = torch.cuda.CUDAGraph()", [CAPTURE]),
+        ("graph = torch.cuda.CUDAGraph()\ngraph.capture_begin()\ngraph.capture_end()", [CAPTURE]),
+        ("selected = torch.cuda.current_device", [CURRENT_READ]),
+        ("field(default_factory=torch.cuda.current_device)", [CURRENT_READ]),
+        ("from torch.cuda import current_device\nselected = current_device", [CURRENT_READ]),
+        ("with torch.cuda.device(torch.get_default_device()): ...", [CURRENT_READ]),
+        ("torch.cuda.synchronize(torch.get_default_device())", [CURRENT_READ]),
+        ("token = torch.zeros(1, device=torch.get_default_device())", [CURRENT_READ]),
+        ("torch.zeros(1, device=torch.get_default_device())", [CURRENT_READ]),
+        ("x = y.to(torch.get_default_device())", [CURRENT_READ]),
+        ("_d = torch.get_default_device()\ntorch.cuda.get_device_properties(_d)", [CURRENT_READ]),
+        ("torch.accelerator.synchronize()", [UNCLASSIFIED]),
+        ("from torch import get_default_device\nx = y.to(get_default_device())", [CURRENT_READ]),
+        ("def f(graph: torch.cuda.CUDAGraph): ...", []),
+        ("_G = torch.cuda.CUDAGraph", [CAPTURE]),
+        ("_G = torch.cuda.CUDAGraph\n_G()", [CAPTURE]),
+        ("from torch.cuda import graph as capture\nwith capture(g): ...", [CAPTURE]),
+        ("make = partial(torch.cuda.graph, stream=stream)", [CAPTURE]),
+        ("def f() -> tuple[torch.cuda.CUDAGraph, int]: ...", []),
+        ("graphs: list[torch.cuda.CUDAGraph] = []", []),
+        ("def f(*graphs: torch.cuda.CUDAGraph, **more: torch.cuda.CUDAGraph): ...", []),
+        ("from torch.cuda.graphs import CUDAGraph\ndef f(make=CUDAGraph): ...", [CAPTURE]),
+        ("from torch.cuda.graphs import CUDAGraph\ngraph = CUDAGraph()", [CAPTURE]),
+        ("from torch.cuda import graphs\ngraph = graphs.CUDAGraph()", [CAPTURE]),
+        ("with torch.cuda.graphs.graph(g, stream=stream): ...", [CAPTURE]),
+        ("from torch.cuda.streams import Stream\nstream = Stream()", [NO_DEVICE]),
+        ("device = current_device()", []),
+        ("def f(x, *, device): ...", []),
+        ("torch.zeros(1, device=x.device)", []),
+        ('ok = device.type == "cuda"', []),
+        ('ok = device.type != "cuda"', []),
+        ('ok = device.type in ("cuda", "cpu")', []),
+        ('ok = device.type not in {"cuda"}', []),
+        ('torch.device("meta")', []),
+        ("x.to(device)", []),
+        ('raise RuntimeError("needs a CUDA GPU")', []),
+        ("rows = torch.tensor(rows)", [FACTORY]),
+        ("ids = torch.tensor(sorted(ids))", [FACTORY]),
+        ("from torch import zeros\nx = zeros(4)", [FACTORY]),
+        ('ids = torch.tensor(ids, device="cpu")', []),
+        ("torch.arange(n, out=buffer)", [FACTORY]),
+        ("torch.arange(n, out=buffer, device=buffer.device)", []),
+        ("x = torch.zeros(4, device=None)", [FACTORY]),
+        ("mask = torch.tril_indices(n, n)", [FACTORY]),
+        ("x = torch.asarray(rows)", [FACTORY]),
+        ("x = weights.new_tensor(ids)", []),
+        ('log(f"cuda graphs: {count}")', []),
     ],
 )
-def test_finds_each_device_violation(line, named):
-    assert bool(device_violations(line)) == named
-
-
-@pytest.mark.parametrize(
-    "line, rule",
-    [
-        ("rows = torch.tensor(rows)", FACTORY),
-        ('x = y.to("cuda")', LITERAL),
-        ("torch.cuda.synchronize()", NO_DEVICE),
-        ("torch.cuda.nvtx.range_push(name)", UNCLASSIFIED),
-        ("index = torch.cuda.current_device()", CURRENT_READ),
-        ("with torch.cuda.graph(graph, stream=stream): ...", CAPTURE),
-        ("graph = torch.cuda.CUDAGraph()", CAPTURE),
-        ("_G = torch.cuda.CUDAGraph", CAPTURE),
-        ("token = torch.zeros(1, device=pos.device.type)", TYPE_ONLY),
-        ("device = torch.device(weights.embed.device.type)", TYPE_ONLY),
-        ("x = y.to(pos.device.type)", TYPE_ONLY),
-        ("device = pos.device.type\ntoken = torch.zeros(1, device=device)", TYPE_ONLY),
-        ("torch.cuda.get_device_capability(x.device.type)", TYPE_ONLY),
-        ("torch.device(x.device.type, None)", TYPE_ONLY),
-        ("index = torch.get_device_module(x.device).current_device()", CURRENT_READ),
-        ("from torch.cuda.graphs import CUDAGraph\ngraph = CUDAGraph()", CAPTURE),
-        ("torch.cuda.set_device(device)", UNCLASSIFIED),
-        ("selected = torch.cuda.current_device", CURRENT_READ),
-        ("with torch.cuda.device(torch.get_default_device()): ...", CURRENT_READ),
-        ("token = torch.zeros(1, device=torch.get_default_device())", CURRENT_READ),
-    ],
-)
-def test_each_violation_names_its_rule(line, rule):
-    """A host table is told to say device="cpu", not that it names a CUDA device."""
-    assert [found for _, found in device_violations(line)] == [rule]
+def test_finds_each_device_violation(line, rules):
+    """Check the diagnosis too: a host table needs device="cpu", not a CUDA literal warning."""
+    assert sorted(rule for _, rule in device_violations(line)) == sorted(rules)
 
 
 TRITON_KERNEL = "@triton.jit\ndef _kernel(X):\n    pass\n"
@@ -763,8 +738,6 @@ TRITON_KERNEL = "@triton.jit\ndef _kernel(X):\n    pass\n"
 BOUND_IN_A_GUARD = (
     "with torch.cuda.device(x.device):\n    check = torch.cuda.is_current_stream_capturing\n"
 )
-# Every Triton kernel in src, which another module may import and launch.
-KERNELS = frozenset().union(*(triton_kernels(ast.parse(p.read_text())) for p in SRC.rglob("*.py")))
 
 
 @pytest.mark.parametrize(
@@ -816,36 +789,31 @@ KERNELS = frozenset().union(*(triton_kernels(ast.parse(p.read_text())) for p in 
     ],
 )
 def test_finds_launches_and_guarded_calls_outside_their_device(launch, named):
-    assert bool(device_violations(TRITON_KERNEL + launch, KERNELS)) == named
-
-
-def lines_of(source: str, functions: set[str]) -> set[int]:
-    """The lines of the module's top-level ``functions``."""
-    return {
-        line
-        for node in ast.parse(source).body
-        if isinstance(node, ast.FunctionDef) and node.name in functions
-        for line in range(node.lineno, node.end_lineno + 1)
-    }
+    found = device_violations(TRITON_KERNEL + launch, KERNELS)
+    assert [rule for _, rule in found] == ([UNGUARDED] if named else [])
 
 
 @pytest.mark.parametrize(
     "path",
-    sorted(SRC.rglob("*.py")) + EXAMPLES,
+    SOURCES + EXAMPLES,
     ids=lambda path: str(path.relative_to(ROOT)),
 )
 def test_source_names_no_cuda_device(path):
     """Take the device from an argument or an existing tensor; an entry point that has
     neither, including each example, asks ``megakernel.device.current_device``."""
     source = path.read_text()
-    violations = set(device_violations(source, KERNELS))
-    if path == DEVICE:  # its READERS, and capture_graph's torch.cuda.graph on the named device
-        capture = lines_of(source, {"capture_graph"})
-        violations = {
-            (line, rule)
-            for line, rule in violations
-            if line not in lines_of(source, READERS) and not (rule == CAPTURE and line in capture)
-        }
+    violations = device_violations(source, KERNELS)
+    if path == DEVICE:
+        # Only the device reader needs a CUDA literal and the torch query. Only the capture
+        # wrapper needs to construct and enter graphs. Other checks still apply to both.
+        exceptions = {"current_device": {CURRENT_READ, LITERAL}, "capture_graph": {CAPTURE}}
+        for node in ast.parse(source).body:
+            if isinstance(node, ast.FunctionDef) and node.name in exceptions:
+                violations -= {
+                    (line, rule)
+                    for line in range(node.lineno, node.end_lineno + 1)
+                    for rule in exceptions[node.name]
+                }
     assert not violations, "\n".join(f"line {line} {rule}" for line, rule in sorted(violations))
 
 
@@ -905,7 +873,7 @@ def test_a_function_given_a_device_never_asks_for_the_current_one():
     """Its caller chose the GPU; only the entry point that chose it asks."""
     asks = {
         f"{path.relative_to(ROOT)}:{line}"
-        for path in sorted(SRC.rglob("*.py")) + EXAMPLES
+        for path in SOURCES + EXAMPLES
         for line in asks_beside_a_device(
             path.read_text(), module_name(path) if path.is_relative_to(SRC) else path.stem
         )

@@ -8,7 +8,6 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
-from unittest.mock import AsyncMock
 
 import pytest
 import torch
@@ -17,18 +16,17 @@ from huggingface_hub.errors import RemoteEntryNotFoundError
 from transformers import AutoTokenizer
 from typer.testing import CliRunner
 
-from mega_decode import cli
+from mega_decode import cli, pi
 from mega_decode.inkling import chat, ref
 from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.serve import make_app
 from mega_decode.qwen4 import block, head_kernel, mtp, mtp_kernel, prefill
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.serve import EFFORTS
-from mega_decode.runtime import Model, profile
+from mega_decode.runtime import Model, Profile, profile
 from tools.verify import real
 
-from .test_megakernel_serve import ScriptedChat, post
+from .test_megakernel_serve import ScriptedChat, asgi_post
 
 
 @pytest.fixture(autouse=True)
@@ -65,10 +63,14 @@ def sm100_host(fake_gpu):
 )
 def test_glimmer_tree_default(gpus, capability, sms, tree):
     gpus({0: capability}, sms=sms)
-    for precision in (None, "bf16", "nvfp4"):
-        for temperature in (None, 0):
-            config = profile("glimmer", precision=precision, temperature=temperature)
-            assert config.settings.tree == tree
+    assert profile("glimmer").settings.tree == tree
+    assert profile("glimmer", precision="nvfp4", temperature=0).settings.tree == tree
+
+
+def test_glimmer_tree_requires_solo_full_width_and_bf16_kv(gpus):
+    gpus({0: (10, 0)}, sms=148)
+    assert profile("glimmer", precision="bf16", temperature=0).settings.tree
+    assert profile("glimmer", precision="nvfp4").settings.tree
     greedy = {"precision": "nvfp4", "temperature": 0}
     assert not profile("glimmer", **greedy, verify_tokens=8).settings.tree
     assert not profile(
@@ -205,9 +207,7 @@ def test_qwen4_spark_profile(fake_gpu, monkeypatch, tmp_path):
     assert selected.settings.backend == "megakernel-spec"
     assert selected.checkpoint == "Qwen/Qwen4-35B-A3B-FP8"
     assert selected.settings.sampling == driver.Sampling(0.65, 4, 0.75)
-    config, _ = cli.pi_config(selected, 9876)
-    provider = config["providers"]["qwen4"]
-    assert provider["models"][0]["contextWindow"] == selected.settings.max_len == 32768
+    assert selected.settings.max_len == 32768
 
     def load(family, checkpoint, settings, *, device, revision):
         assert checkpoint == selected.checkpoint
@@ -298,55 +298,56 @@ def test_local_profiles(tmp_path, files, backend):
     assert settings.backend == backend
     assert settings.adapter is None and settings.sampling == driver.Sampling()
     assert settings.parallel_prefill == (backend == "megakernel-spec")
-    config, _ = cli.pi_config(selected, 9876)
-    provider = config["providers"]["inkling"]
-    assert provider["baseUrl"] == "http://127.0.0.1:9876/v1"
-    model = provider["models"][0]
-    assert model["maxTokens"] <= model["contextWindow"] == settings.max_len
+    assert settings.max_len == 40960
 
 
 @pytest.mark.parametrize(
-    "args, options, model, thinking, wire_effort, context",
+    "args, options, prompt, model, thinking, wire_effort, context",
     [
-        ([], ["--no-tools"], "inkling/inkling-2-mini", "high", "high", 131072),
-        (["--model", "glimmer"], [], "glimmer/muse-glimmer-1.5-30b", "high", "high", 524288),
-        (
+        pytest.param(
             ["--reasoning-effort", "0.25"],
             ["--max-len", "4096", "--no-tools"],
+            "-Hi",
             "inkling/inkling-2-mini",
             "high",
             "0.25",
             4096,
+            id="inkling-print",
         ),
-        (["--model", "qwen4"], ["--no-tools"], "qwen4/qwen4-35b-a3b", "high", "high", 131072),
-        (
-            ["--model", "qwen4"],
-            ["--no-thinking", "--no-tools", "--no-paged-kv"],
-            "qwen4/qwen4-35b-a3b",
-            "off",
-            "off",
-            131072,
+        pytest.param(
+            ["--model", "glimmer"],
+            [],
+            None,
+            "glimmer/muse-glimmer-1.5-30b",
+            "high",
+            "high",
+            524288,
+            id="glimmer-interactive",
         ),
-        (
+        pytest.param(
             ["--model", "qwen4"],
-            ["--thinking", "--no-tools"],
+            ["--sessions", "2"],
+            "Hi",
             "qwen4/qwen4-35b-a3b",
             "high",
             "high",
             131072,
+            id="qwen4-default-thinking",
+        ),
+        pytest.param(
+            ["--model", "qwen4"],
+            ["--no-thinking", "--codemode", "--no-paged-kv"],
+            "Hi",
+            "qwen4/qwen4-35b-a3b",
+            "off",
+            "off",
+            131072,
+            id="qwen4-codemode",
         ),
     ],
 )
 def test_pi_serves_only_its_own_endpoint(
-    tmp_path,
-    monkeypatch,
-    sm100_host,
-    args,
-    options,
-    model,
-    thinking,
-    wire_effort,
-    context,
+    tmp_path, monkeypatch, sm100_host, args, options, prompt, model, thinking, wire_effort, context
 ):
     # Exercise the real client launch, request and teardown without loading weights.
     from fastapi import FastAPI
@@ -356,11 +357,12 @@ def test_pi_serves_only_its_own_endpoint(
 
     @app.get("/v1")
     async def connected():
+        print("10 tokens in 0.50 s", file=sys.stderr)
         return PlainTextResponse("connected")
 
     @contextmanager
     def endpoint(selected, port, sessions, paged):
-        assert sessions is None
+        assert sessions == (2 if "--sessions" in options else None)
         assert paged is (False if "--no-paged-kv" in options else None)
         assert port == 0 and selected.settings.max_len == context
         assert selected.settings.sampling == (
@@ -373,15 +375,19 @@ def test_pi_serves_only_its_own_endpoint(
 
     binary = tmp_path / "pi"
     shebang = "#!/usr/bin/env python3"
-    if args:  # Exercise PI_NODE for an npm-style launcher without requiring Node in CI.
+    if prompt is None:  # Exercise PI_NODE for an npm-style launcher without requiring Node.
         shebang = "#!/usr/bin/env node"
         node = tmp_path / "node-22"
         node.write_text('#!/bin/sh\n[ "$1" = -e ] && exit 0\nexec python3 "$@"\n')
         node.chmod(0o755)
         monkeypatch.setenv("PI_NODE", str(node))
     pi_home = tmp_path / "pi-home"
+    pi_home.mkdir()
+    # A symlinked agent keeps its lexical parent for parent-relative extensions.
     user_agent_dir = pi_home / "agent"
-    user_agent_dir.mkdir(parents=True)
+    target = tmp_path / "dotfiles" / "agent"
+    target.mkdir(parents=True)
+    user_agent_dir.symlink_to(target)
     (pi_home / "shared.ts").write_text("// parent-relative extension")
     original_settings = {
         "theme": "herdr",
@@ -412,41 +418,25 @@ def test_pi_serves_only_its_own_endpoint(
 import json, os, sys
 from pathlib import Path
 from urllib.request import urlopen
-args = sys.argv
-# Pi releases predating --agent-dir still honor the config directory environment variable.
-assert "--agent-dir" not in args
-for disabled in (
-    "--no-extensions",
-    "--no-skills",
-    "--no-context-files",
-    "--no-themes",
-    "--no-prompt-templates",
-):
-    assert disabled not in args, f"unexpected {disabled}"
 agent_dir = Path(os.environ["PI_CODING_AGENT_DIR"])
 cfg = agent_dir / "models.json"
 providers = json.loads(cfg.read_text())["providers"]
 provider, = providers.values()
 url = provider["baseUrl"]
-# Print mode answers once; "--" keeps a prompt that starts with "-" from parsing as a flag.
-assert args[-4:] == ["--no-session", "--print", "--", "Hi"]
-assert Path(args[args.index("-e") + 1]).name == "tok_s.ts"
-assert Path(args[args.index("-e") + 1]).is_file()
 # Parent-relative paths resolve against the user agent dir's parent, not /tmp.
 assert (agent_dir / ".." / "shared.ts").resolve().read_text() == "// parent-relative extension"
 assert not (agent_dir / "settings.json.lock").exists()
 assert not (agent_dir / "settings.json").is_symlink()
 settings = json.loads((agent_dir / "settings.json").read_text())
-assert settings["theme"] == "herdr"
-assert "enabledModels" not in settings and "codemode" not in settings
-assert "defaultTools" not in settings  # stripping +codemode must not leave []
+assert (agent_dir / "settings.json").stat().st_mode & 0o777 == 0o600
 (agent_dir / "settings.json").write_text('{"mutated": true}')
 assert (agent_dir / "extensions" / "custom.ts").read_text() == "// user extension"
 with urlopen(url, timeout=5) as response:
     assert response.read() == b"connected"
-Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
-    "model": args[args.index("--model")+1], "thinking": args[args.index("--thinking")+1],
-    "providers": providers, "no_tools": "--no-tools" in args, "settings": settings}))
+Path("client.json").write_text(json.dumps({
+    "config": str(cfg), "argv": sys.argv[1:], "providers": providers, "settings": settings,
+}))
+sys.exit(0 if "--print" in sys.argv else 7)
 """
     )
     binary.chmod(0o755)
@@ -455,27 +445,59 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(user_agent_dir))
     monkeypatch.setattr(cli, "endpoint", endpoint)
-    result = CliRunner().invoke(cli.app, [*args, "pi", *options, "Hi"])
-    assert result.exit_code == 0, result.output
+    arguments = [*args, "pi", *options]
+    if prompt is not None:
+        arguments.extend(["--", prompt])
+    result = CliRunner().invoke(cli.app, arguments)
+    assert result.exit_code == (7 if prompt is None else 0), (result.output, result.exception)
+    summary = "session: 1 turn, 10 tokens in 0.50 s (20 tok/s)"
+    assert (summary in result.stderr) == (prompt is None)
     # User's own files stay untouched while the overlay exposed only our ephemeral server.
     assert json.loads((user_agent_dir / "models.json").read_text()) == {
         "providers": {"stale": {"baseUrl": "http://stale"}}
     }
     assert json.loads((user_agent_dir / "settings.json").read_text()) == original_settings
     client = json.loads(Path("client.json").read_text())
-    assert client["no_tools"] == ("--no-tools" in options)
-    assert client["model"] == model and client["thinking"] == thinking
+    argv = client["argv"]
+    assert "--offline" in argv and ("--no-tools" in argv) == ("--no-tools" in options)
+    # Older Pi releases honor PI_CODING_AGENT_DIR but don't support --agent-dir.
+    assert "--agent-dir" not in argv
+    assert not set(argv).intersection(
+        {
+            "--no-extensions",
+            "--no-skills",
+            "--no-context-files",
+            "--no-themes",
+            "--no-prompt-templates",
+        }
+    )
+    if prompt is None:
+        assert "--no-session" not in argv and "--print" not in argv
+    else:
+        assert argv[-4:] == ["--no-session", "--print", "--", prompt]
+    extension = Path(argv[argv.index("-e") + 1])
+    assert extension.name == "tok_s.ts" and extension.is_file()
+    assert argv[argv.index("--model") + 1] == model
+    assert argv[argv.index("--thinking") + 1] == thinking
     provider, model_id = model.split("/")
     (entry,) = client["providers"][provider]["models"]
     assert entry["id"] == model_id and entry["contextWindow"] == context
+    assert entry["maxTokens"] == min(65536, context)
     assert entry["thinkingLevelMap"][thinking] == wire_effort
     if provider == "qwen4":
         efforts = {EFFORTS.get(e, e) for e in entry["thinkingLevelMap"].values()}
         assert efforts == {"off", "low", "high", "xhigh"}
     assert not Path(client["config"]).exists()
     assert (tmp_path / "mega-decode").stat().st_mode & 0o077 == 0
-    assert client["url"].startswith("http://127.0.0.1:")
-    compaction = client["settings"]["compaction"]
+    assert client["providers"][provider]["baseUrl"].startswith("http://127.0.0.1:")
+    settings = client["settings"]
+    assert settings["theme"] == "herdr" and "enabledModels" not in settings
+    if "--codemode" in options:
+        assert settings["defaultTools"] == ["+codemode"]
+        assert settings["codemode"] == {"mode": "only"}
+    else:
+        assert "codemode" not in settings and "defaultTools" not in settings
+    compaction = settings["compaction"]
     assert compaction["reserveTokens"] == context // 4
     assert compaction["keepRecentTokens"] == min(20000, context // 4)
     override = compaction["modelOverrides"]["inkling/inkling-2-mini"]
@@ -483,99 +505,57 @@ Path("client.json").write_text(json.dumps({"config": str(cfg), "url": url,
     assert override["keepRecentTokens"] == min(50000, context // 4)
 
 
-def test_pi_overlay_handles_small_context_missing_source_codemode_and_unwritable_parent(
-    tmp_path, monkeypatch, sm100_host
-):
-    # Small context without user settings synthesizes safe compaction below Pi defaults.
-    overlay_small = tmp_path / "overlay-small"
-    overlay_small.mkdir()
-    cli.stage_pi_agent_dir(tmp_path / "missing", overlay_small, {"providers": {}}, context=4096)
-    small = json.loads((overlay_small / "settings.json").read_text())
-    assert small["compaction"] == {"reserveTokens": 1024, "keepRecentTokens": 1024}
+@pytest.mark.parametrize("context", [4096, 131072])
+def test_pi_synthesizes_settings_only_for_small_contexts(tmp_path, context):
+    pi.stage_pi_agent_dir(tmp_path / "missing", tmp_path, {"providers": {}}, context=context)
+    settings = tmp_path / "settings.json"
+    if context == 4096:
+        assert json.loads(settings.read_text())["compaction"] == {
+            "reserveTokens": 1024,
+            "keepRecentTokens": 1024,
+        }
+    else:
+        assert not settings.exists()
 
-    # Large context without user settings needs no synthetic settings.json.
-    overlay_large = tmp_path / "overlay-large"
-    overlay_large.mkdir()
-    cli.stage_pi_agent_dir(tmp_path / "missing", overlay_large, {"providers": {}}, context=131072)
-    assert not (overlay_large / "settings.json").exists()
 
-    # Unwritable parent fails closed instead of falling back to /tmp.
-    locked = tmp_path / "locked"
-    locked_agent = locked / "agent"
-    locked_agent.mkdir(parents=True)
-    with monkeypatch.context() as mp:
-        mp.setattr(cli.os, "access", lambda p, m: p != locked)
-        with pytest.raises(typer.BadParameter, match="not writable"):
-            cli.pi_overlay_parent(locked_agent)
+def test_pi_requires_a_writable_overlay_parent_before_loading(tmp_path, monkeypatch, sm100_host):
+    source = tmp_path / "agent"
+    source.mkdir()
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(source))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr(pi, "pi_command", lambda: ["pi"])
+    monkeypatch.setattr(os, "access", lambda p, mode: p != tmp_path)
+    monkeypatch.setattr(driver, "load_chat", lambda *_, **__: pytest.fail("loaded"))
+    result = CliRunner().invoke(cli.app, ["pi", "Hi"])
+    assert result.exit_code == 2 and "not writable" in result.output
 
-    # Symlinked agent directory preserves its lexical parent, not the symlink target's parent.
-    real_target = tmp_path / "dotfiles-pi" / "agent"
-    real_target.mkdir(parents=True)
-    logical_home = tmp_path / "logical-pi"
-    logical_home.mkdir()
-    linked_agent = logical_home / "agent"
-    linked_agent.symlink_to(real_target)
-    with monkeypatch.context() as mp:
-        mp.setenv("PI_CODING_AGENT_DIR", str(linked_agent))
-        source = cli.pi_agent_source()
-        assert source == linked_agent and cli.pi_overlay_parent(source) == logical_home
 
-    # Explicit empty defaultTools, allowlists, and UTF-8 BOM settings preserve Pi semantics.
-    for raw_tools, expected in [
+@pytest.mark.parametrize(
+    "tools, expected",
+    [
         ([], []),
         (["+codemode"], None),
         (["+codemode", "+tool_search"], ["+tool_search"]),
         (["read", "codemode"], ["read"]),
         (["codemode", "+grep"], []),
-    ]:
-        case_src = tmp_path / f"case-{len(expected or ())}-{raw_tools}"
-        case_src.mkdir()
-        (case_src / "settings.json").write_text(
-            json.dumps({"defaultTools": raw_tools}), encoding="utf-8-sig"
-        )
-        case_out = tmp_path / f"out-{case_src.name}"
-        case_out.mkdir()
-        cli.stage_pi_agent_dir(case_src, case_out, {"providers": {}}, context=131072)
-        adapted = json.loads((case_out / "settings.json").read_text())
-        assert adapted.get("defaultTools") == expected
-
-    # --codemode through the CLI launcher preserves codemode settings.
-    pi_home = tmp_path / "codemode-home"
-    source = pi_home / "agent"
-    source.mkdir(parents=True)
+    ],
+)
+def test_pi_preserves_tool_allowlists_and_modifiers(tmp_path, tools, expected):
+    source = tmp_path / "agent"
+    source.mkdir()
     (source / "settings.json").write_text(
-        json.dumps({"defaultTools": ["+codemode"], "codemode": {"mode": "only"}})
+        json.dumps({"defaultTools": tools}), encoding="utf-8-sig"
     )
-    seen = {}
-
-    @contextmanager
-    def fake_endpoint(*_args):
-        yield (
-            SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345)),
-            SimpleNamespace(serve=AsyncMock()),
-        )
-
-    @contextmanager
-    def fake_popen(_args, *, env):
-        seen["settings"] = json.loads(
-            (Path(env["PI_CODING_AGENT_DIR"]) / "settings.json").read_text()
-        )
-        yield SimpleNamespace(poll=lambda: 0, returncode=0, terminate=lambda: None)
-
-    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(source))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
-    monkeypatch.setattr(cli, "endpoint", fake_endpoint)
-    monkeypatch.setattr(cli, "pi_command", lambda: ["unused-pi"])
-    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
-    result = CliRunner().invoke(cli.app, ["pi", "--codemode", "Hi"])
-    assert result.exit_code == 0, result.output
-    assert seen["settings"]["defaultTools"] == ["+codemode"]
-    assert seen["settings"]["codemode"] == {"mode": "only"}
+    pi.stage_pi_agent_dir(source, tmp_path, {"providers": {}}, context=131072)
+    settings = json.loads((tmp_path / "settings.json").read_text())
+    assert settings.get("defaultTools") == expected
 
 
 @pytest.mark.parametrize("command", ["serve", "pi"])
-def test_paged_kv_requires_multiple_sessions(command, monkeypatch, sm100_host):
-    monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
+def test_paged_kv_requires_multiple_sessions(command, monkeypatch, sm100_host, tmp_path):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "agent"))
+    monkeypatch.setattr(pi, "pi_command", lambda: ["pi"])
     result = CliRunner().invoke(cli.app, [command, "--sessions", "1", "--paged-kv"])
     assert result.exit_code == 2 and "--paged-kv needs multiple sessions" in result.output
 
@@ -584,8 +564,6 @@ def test_paged_kv_requires_multiple_sessions(command, monkeypatch, sm100_host):
 def test_serve_listens_on_the_port_it_reports(monkeypatch, pick, sm100_host):
     """``--port 0`` must report the port it bound, in the line ``tools.verify real`` reads to
     connect."""
-    from mega_decode.runtime import Profile
-
     bound = []
     monkeypatch.setattr(Profile, "load", lambda self: ScriptedChat())
     monkeypatch.setattr(
@@ -609,26 +587,31 @@ def test_serve_listens_on_the_port_it_reports(monkeypatch, pick, sm100_host):
     [
         (["generate", "Hi"], ("generate", "Hi", 512)),
         (["chat"], ("chat", None)),
-        (["serve"], ("serve", 8765)),
+        (["serve"], ("serve", 8765, 1, False)),
+        (["serve", "--sessions", "2", "--paged-kv"], ("serve", 8765, 2, True)),
         (["generate", "Hi", "--max-tokens", "0"], "--max-tokens"),
         (["chat", "--max-tokens", "0"], "--max-tokens"),
         (["serve", "--port", "65536"], "--port"),
     ],
 )
 def test_command_defaults_and_bounds(monkeypatch, args, called):
-    from mega_decode.runtime import Profile
+    @contextmanager
+    def endpoint(selected, port, sessions, paged):
+        listener = SimpleNamespace(getsockname=lambda: ("127.0.0.1", port))
+        yield (
+            listener,
+            SimpleNamespace(run=lambda sockets: calls.append(("serve", port, sessions, paged))),
+        )
 
     calls = []
     monkeypatch.setattr(Profile, "generate", lambda self, *args: calls.append(("generate", *args)))
     monkeypatch.setattr(Profile, "chat", lambda self, *args: calls.append(("chat", *args)))
-    monkeypatch.setattr(
-        cli, "endpoint", lambda selected, port, sessions, paged: calls.append(("serve", port))
-    )
+    monkeypatch.setattr(cli, "endpoint", endpoint)
     result = CliRunner().invoke(cli.app, args)
     if isinstance(called, str):
         assert result.exit_code == 2 and called in result.output and not calls, result.output
     else:
-        assert calls == [called], (result.output, result.exception)
+        assert result.exit_code == 0 and calls == [called], (result.output, result.exception)
 
 
 @pytest.fixture
@@ -642,9 +625,10 @@ def launch(tmp_path, monkeypatch, sm100_host):
         raise ReachedLoad(family, checkpoint, options)
 
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-launch-pi"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setattr(driver, "load_chat", load)
     monkeypatch.setattr("mega_decode.megakernel.dynamic.dynamic_kv", nullcontext)
-    monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
+    monkeypatch.setattr(pi, "pi_command", lambda: ["pi"])
 
     def invoke(args):
         result = CliRunner().invoke(cli.app, args)
@@ -654,22 +638,30 @@ def launch(tmp_path, monkeypatch, sm100_host):
     return invoke
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+COMMANDS = [
+    pytest.param(["generate", "Hi"], id="generate"),
+    pytest.param(["chat"], id="chat"),
+    pytest.param(["serve"], id="serve"),
+    pytest.param(["pi", "Hi"], id="pi"),
+]
+
+
+@pytest.mark.parametrize("command", COMMANDS)
 def test_qwen4_precision_reaches_every_command(launch, command):
     family, checkpoint, options = launch(["--model", "qwen4", "--precision", "bf16", *command])
     assert family is qwen4_chat and checkpoint == "Qwen/Qwen4-35B-A3B"
     assert options.sampling == driver.Sampling(0.8, 9, 0.9)
+    assert options.thinking == (command[0] == "pi")
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["serve"], ["pi"]])
-def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch, command):
-    family, checkpoint, options = launch(["--temperature", "0.7", *command])
+def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch):
+    family, checkpoint, options = launch(["--temperature", "0.7", "generate", "Hi"])
     assert family is chat and checkpoint == ref.MODEL
     assert options.sampling == driver.Sampling(0.7)
     assert options.parallel_prefill and options.verify_tokens == 4
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+@pytest.mark.parametrize("command", COMMANDS)
 def test_inkling_launch_overrides_reach_resident_chat(launch, tmp_path, command):
     terminal = command[0] in {"generate", "chat"}
     _, _, options = launch(
@@ -701,19 +693,18 @@ def test_inkling_launch_overrides_reach_resident_chat(launch, tmp_path, command)
     "effort, level", [("none", "off"), ("0", "off"), ("0.0", "off"), ("max", "xhigh")]
 )
 def test_pi_preserves_named_levels_at_effort_extremes(effort, level):
-    config, selected = cli.pi_config(profile("inkling", reasoning_effort=effort), 8765)
+    config, selected = pi.pi_config(profile("inkling", reasoning_effort=effort), 8765)
     levels = config["providers"]["inkling"]["models"][0]["thinkingLevelMap"]
     assert selected == level and levels["high"] == "high"
     assert chat.parse_effort(levels[level]) == chat.parse_effort(effort)
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi"]])
-def test_glimmer_launch(launch, command):
-    family, checkpoint, options = launch(["--model", "glimmer", *command])
+def test_glimmer_launch(launch):
+    family, checkpoint, options = launch(["--model", "glimmer", "generate", "Hi"])
     assert family.__name__ == "mega_decode.glimmer.chat"
     assert checkpoint == "meta-models/Muse-Glimmer-1.5-30B"
     assert options.backend == "megakernel-spec" and options.verify_tokens == 16
-    assert options.max_len == (524288 if command == ["pi"] else 131072)
+    assert options.max_len == 131072
     assert options.sampling == driver.Sampling(1.0)
     assert options.reasoning_effort == "high"
 
@@ -721,6 +712,7 @@ def test_glimmer_launch(launch, command):
 @pytest.mark.parametrize(
     "args, context",
     [
+        (["pi"], 524288),
         (["--backend", "megakernel-spec", "pi", "--paged-kv"], 524288),
         (["--backend", "megakernel", "pi"], 131072),
         (["pi", "--sessions", "1"], 131072),
@@ -734,12 +726,13 @@ def test_glimmer_pi_context(launch, args, context):
     assert options.max_len == context
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+@pytest.mark.parametrize("command", COMMANDS)
 def test_glimmer_nvfp4_reaches_every_command(launch, command):
     family, checkpoint, options = launch(["--model", "glimmer", "--precision", "nvfp4", *command])
     assert family.__name__ == "mega_decode.glimmer.chat"
     assert checkpoint == "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
     assert options.backend == "megakernel-spec" and options.verify_tokens == 16
+    assert options.kv_cache == "auto"
 
 
 REAL_CHECKPOINTS = {
@@ -762,20 +755,23 @@ def test_real_serves_each_model_it_offers(launch, model):
         assert options.kv_cache == ("nvfp4" if model == "glimmer-nvfp4-kv" else "auto")
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
-@pytest.mark.parametrize("kv_cache", [None, "auto", "bf16", "nvfp4"])
-def test_glimmer_nvfp4_kv_cache_reaches_every_command(launch, command, kv_cache):
-    """--kv-cache reaches the chat options of the published NVFP4 package, which the loader
-    checks against the downloaded spec. It defaults to auto."""
-    option = [] if kv_cache is None else ["--kv-cache", kv_cache]
-    args = ["--model", "glimmer", "--precision", "nvfp4", *option, *command]
-    assert launch(args)[2].kv_cache == (kv_cache or "auto")
+@pytest.mark.parametrize("command", COMMANDS)
+def test_glimmer_nvfp4_kv_cache_reaches_every_command(launch, command):
+    args = ["--model", "glimmer", "--precision", "nvfp4", "--kv-cache", "nvfp4", *command]
+    assert launch(args)[2].kv_cache == "nvfp4"
 
 
-@pytest.mark.parametrize("model", ["inkling", "qwen4", "glimmer"])
+@pytest.mark.parametrize(
+    "model, precision",
+    [("inkling", None), ("qwen4", None), ("glimmer", None), ("glimmer", "nvfp4")],
+)
 @pytest.mark.parametrize("kv_cache", ["auto", "bf16"])
-def test_every_model_accepts_a_bf16_kv_cache(launch, model, kv_cache):
-    launch(["--model", model, "--kv-cache", kv_cache, "serve"])
+def test_every_model_accepts_a_bf16_kv_cache(launch, model, precision, kv_cache):
+    args = ["--model", model, "--kv-cache", kv_cache]
+    if precision:
+        args.extend(["--precision", precision])
+    _, _, options = launch([*args, "serve"])
+    assert options.kv_cache == (kv_cache if model == "glimmer" else "bf16")
 
 
 GLIMMER_KV_SPEC = {
@@ -964,7 +960,7 @@ def test_local_glimmer_1_0_or_capacity_is_a_usage_error_before_loading(
 
 @pytest.mark.parametrize("effort", ["low", "medium", "high", "xhigh"])
 def test_glimmer_pi_named_effort(sm100_host, effort):
-    _, level = cli.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
+    _, level = pi.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
     assert level == effort
 
 
@@ -1002,7 +998,7 @@ def test_target_only_inkling_disables_drafter_and_can_override_loops(launch):
     assert options.loops == 2 and options.adapter is None
 
 
-@pytest.mark.parametrize("command", [["generate", "Hi"], ["chat"], ["serve"], ["pi", "Hi"]])
+@pytest.mark.parametrize("command", COMMANDS)
 def test_qwen4_launch_overrides_reach_resident_chat(launch, command):
     _, _, options = launch(
         [
@@ -1070,7 +1066,7 @@ def test_invalid_launch_settings_do_not_load(monkeypatch, sm100_host, args, erro
 def test_spark_rejects_oversize_verify_block(monkeypatch, fake_gpu):
     fake_gpu((12, 1))
     monkeypatch.setattr(
-        cli, "pi_command", lambda: pytest.fail("looked for Pi before checking width")
+        pi, "pi_command", lambda: pytest.fail("looked for Pi before checking width")
     )
     result = CliRunner().invoke(cli.app, ["pi", "--verify-tokens", "8"])
     assert result.exit_code == 2 and "DGX Spark" in result.output
@@ -1235,7 +1231,7 @@ def test_qwen4_draft_vocab_reaches_the_mtp_drafter(tmp_path, monkeypatch, sm100_
     assert result.exception.args == ((1, 9, 4),)
 
 
-@pytest.mark.parametrize("command", ["generate", "chat", "serve", "pi"])
+@pytest.mark.parametrize("command", COMMANDS)
 @pytest.mark.parametrize("temperature", [0.0, 0.7], ids=["greedy", "sampled"])
 def test_public_commands_use_and_display_loaded_sampling(
     tmp_path, monkeypatch, sm100_host, command, temperature
@@ -1257,38 +1253,29 @@ def test_public_commands_use_and_display_loaded_sampling(
     monkeypatch.setattr(driver, "prepare", lambda _, sampling: prepared.append(sampling))
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
 
-    # Keep profile/loading and HTTP routing real, with scripted GPU output and no socket
-    # or Pi process. Request sampling fields deliberately disagree.
-    @contextmanager
-    def endpoint(selected, port, sessions, paged):
-        assert sessions == 2 and not paged
-        handler = make_app(selected.server(selected.load(), selected.settings.sampling), sessions)
+    # Exercise the actual endpoint with an in-process request whose sampling fields disagree.
+    async def serve(httpd, sockets):
         chunks = []
 
-        def request(sockets):
-            post(
-                handler,
-                chunks.append,
-                max_tokens=1,
-                temperature=0.25,
-                top_k=1,
-                top_p=0.1,
-                tools=[{"type": "function", "function": {"name": "lookup"}}],
-            )
-            assert b"data: [DONE]" in b"".join(chunks)
+        async def send(chunk):
+            chunks.append(chunk)
 
-        if command == "pi":
-            request([])
-        yield (
-            SimpleNamespace(getsockname=lambda: ("127.0.0.1", 12345)),
-            SimpleNamespace(run=request, serve=AsyncMock()),
+        await asgi_post(
+            httpd.config.app,
+            send,
+            max_tokens=1,
+            temperature=0.25,
+            top_k=1,
+            top_p=0.1,
+            tools=[{"type": "function", "function": {"name": "lookup"}}],
         )
+        assert b"data: [DONE]" in b"".join(chunks)
 
+    monkeypatch.setattr(cli.uvicorn.Server, "serve", serve)
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-pi-agent"))
-    monkeypatch.setattr(cli, "endpoint", endpoint)
-    monkeypatch.setattr(cli, "pi_command", lambda: ["unused-pi"])
+    monkeypatch.setattr(pi, "pi_command", lambda: ["unused-pi"])
     monkeypatch.setattr(
-        cli.subprocess,
+        subprocess,
         "Popen",
         lambda *_, **__: nullcontext(SimpleNamespace(poll=lambda: 0, returncode=0)),
     )
@@ -1302,12 +1289,12 @@ def test_public_commands_use_and_display_loaded_sampling(
         "7",
         "--top-p",
         "0.85",
-        command,
+        *command,
     ]
-    if command in {"serve", "pi"}:
+    if command[0] in {"serve", "pi"}:
         args.extend(["--sessions", "2"])
-    if command in {"generate", "pi"}:
-        args.append("Hi")
+    if command[0] == "serve":
+        args.extend(["--port", "0"])
     result = CliRunner().invoke(cli.app, args, input="Hi\n\n")
     assert result.exit_code == 0, (result.output, result.exception)
     assert prepared == [expected] and model.policies == [expected]

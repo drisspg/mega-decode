@@ -42,12 +42,8 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 
-from mega_decode.megakernel.device import (
-    can_parallel_h2d,
-    hardware,
-    indexed,
-    load_safetensors_cuda,
-)
+from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors_cuda, snapshot_dir
+from mega_decode.megakernel.device import hardware, indexed
 from mega_decode.megakernel.dynamic import DynamicPool
 from mega_decode.megakernel.paging import current_pool, kv_alloc, kv_pair
 
@@ -516,19 +512,17 @@ def checkpoint_dir(
     checkpoint = Path(path_or_repo)
     if checkpoint.is_file():
         return checkpoint.parent
-    if checkpoint.is_dir():
-        return checkpoint
-    from huggingface_hub import snapshot_download  # optional: the oracle needs only torch
-
-    return Path(
-        snapshot_download(
-            str(path_or_repo),
-            revision=checkpoint_revision(str(path_or_repo)) if revision is None else revision,
-            allow_patterns=["config.json", "generation_config.json", "*.safetensors*",
-                            "tokenizer-compat/*"],
-            tqdm_class=tqdm_class,
-        )
-    )  # fmt: skip
+    return snapshot_dir(
+        path_or_repo,
+        revision=checkpoint_revision(str(path_or_repo)) if revision is None else revision,
+        allow_patterns=[
+            "config.json",
+            "generation_config.json",
+            "*.safetensors*",
+            "tokenizer-compat/*",
+        ],
+        tqdm_class=tqdm_class,
+    )
 
 
 def tokenizer_dir(checkpoint: Path) -> Path:
@@ -675,7 +669,7 @@ def _load_text_state(
 
     if parallel:
 
-        def select_direct(source) -> list[str]:
+        def select_bulk(source) -> list[str]:
             keys = []
             for key in checkpoint_keys(source):
                 if (name := name_of(key)) is None:
@@ -687,17 +681,9 @@ def _load_text_state(
                 keys.append(key)
             return keys
 
-        if direct:
-            from mega_decode.megakernel.checkpoint import load_direct
-
-            preloaded = load_direct(
-                shard_files,
-                select_direct,
-                torch.device(device),
-                into={prefix + k: v for k, v in into.items()},
-            )
-        else:
-            preloaded = load_safetensors_cuda(shard_files, select_direct, device)
+        preloaded = load_safetensors_cuda(
+            shard_files, select_bulk, device, into={prefix + k: v for k, v in into.items()}
+        )
     stage = fp8 and torch.device(device).type == "cuda"
     for path in shard_files:
         with safe_open(str(path), framework="pt", device="cpu") as source:

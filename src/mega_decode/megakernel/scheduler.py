@@ -242,12 +242,12 @@ class Scheduler:
                         batch = self.batch
                         if batch is not None:
                             slots = [slots[0]] + [None] * (len(batch.tokens) - 1)
+                            if slots[0] is not None:
+                                self._admit(batch, 0, slots)
+                        # Let the waiting peer join before replaying the batch again.
                         continue
                     if incoming is not None:
-                        self._prefill(batch, incoming, slots[incoming], slots)
-                        if slots[incoming].future.done():
-                            slots[incoming].park()
-                            slots[incoming] = None
+                        self._admit(batch, incoming, slots)
                     if any(slots):
                         self._tick(batch, slots)
         except BaseException as error:  # noqa: BLE001 -- no caller can outlive a failed worker
@@ -374,7 +374,7 @@ class Scheduler:
             return head is not None and self._fits(self.batch, head)
 
     def _solo(self, request: _Request) -> bool:
-        """Yield only at a committed token boundary. Import or rebuild the emitted prefix."""
+        """Return False to yield to the batch at a committed token boundary."""
         handoff = False
         interrupted = False
         callback_error = None
@@ -390,8 +390,6 @@ class Scheduler:
 
         previous = request.tokens
         prompt = request.ids + previous if previous else request.ids
-        sliding = self.histories.dynamic and self.histories.dynamic.sliding
-
         combined = previous.copy()
 
         def stream(tokens, elapsed):
@@ -410,7 +408,7 @@ class Scheduler:
                 and self._fits(self.batch, request)
                 and self._fits(self.batch, head)
             )
-            if not handoff and not sliding:
+            if not handoff and not reserve:
                 request.cache.reserve(0, len(request.ids) + len(tokens))
             return not handoff
 
@@ -425,18 +423,15 @@ class Scheduler:
                 if request.finish_if_disconnected():
                     return True
                 if paired:
-                    self._handoff(request)
-                    return request.future.done()
+                    return False
         start = perf_counter()
-        options = {"reserve": request.cache.reserve} if sliding else {}
-        if not sliding:
-            request.cache.reserve(0, len(prompt))
+        reserve = request.cache.reserve_prompt(len(prompt))
         cached = len(self.solo.cached) if self.solo_prefix else 0
         fork = (
             self._checkpoint(prompt, cached, solo=True) if self.solo_prefix and not previous else 0
         )
         if fork:
-            self.solo.prefill(prompt[:fork], **options)
+            self.solo.prefill(prompt[:fork], **reserve)
             request.cache.save(self.solo.cached, shared=True)
         extra = perf_counter() - start
         reply = self.solo.generate(
@@ -445,7 +440,7 @@ class Scheduler:
             self.sampling,
             stream,
             on_prefill=None if previous else lambda: notify(request.on_prefill),
-            **options,
+            **reserve,
         )
         if self.solo_prefix:
             reply.prefill_s += extra
@@ -470,56 +465,52 @@ class Scheduler:
         request.tokens = reply.tokens
         request.start = perf_counter() - reply.decode_s
         request.prefill_s = reply.prefill_s
-        self._handoff(request)
-        return request.future.done()
+        return False
 
-    def _handoff(self, request: _Request) -> None:
-        """Start or advance slot zero before admitting the waiting prompt."""
-        batch = self.batch
-        offset = 0 if request.tokens else None
+    def _admit(self, batch: DecodeBatch, index: int, slots: list[_Request | None]) -> None:
+        """Start a prompt or continue a solo turn before admitting the next request."""
+        request = slots[index]
+        start = perf_counter()
+        committed = 0
         if request.tokens and self.solo_prefix is not None:
-            # Transfer only the committed prefix before the emitted anchor, never the
+            # Transfer only the prefix before the emitted anchor, never the
             # speculative suffix left in the drained solo graph's buffers.
-            offset = len(request.ids) + len(request.tokens) - 1
-            request.cache.bind(batch, 0, offset)
-            if batch.decode_handoff:
-                batch.tokens[0] = request.tokens[-1]
-                batch.positions[0] = offset
-                self._tick(batch, [request] + [None] * (len(batch.slots) - 1))
+            committed = len(request.ids) + len(request.tokens) - 1
+        request.cache.bind(batch, index, committed)
+        if committed and batch.decode_handoff:
+            batch.tokens[index] = request.tokens[-1]
+            batch.positions[index] = committed
+            self._tick(batch, slots)
+            return
+        first = self._prefill(batch, index, slots, committed)
+        if first is not None:
+            if not request.tokens:
+                request.prefill_s = perf_counter() - start
+            if request.emit(first, self.stops):
                 return
-        self._prefill(batch, 0, request, offset=offset)
-        if request.future.done():
-            request.park()
+        request.park()
+        slots[index] = None
 
     def _prefill(
-        self,
-        batch: DecodeBatch,
-        index: int,
-        request: _Request,
-        slots: list[_Request | None] | None = None,
-        *,
-        offset: int | None = None,
-    ) -> None:
-        start = perf_counter()
-        ids = request.ids + request.tokens if request.tokens else request.ids
+        self, batch: DecodeBatch, index: int, slots: list[_Request | None], offset: int
+    ) -> int | None:
+        """Return the sampled token, or None on disconnect between prompt chunks."""
+        request = slots[index]
         chunk = min(batch.prefill_chunk or ADMISSION_CHUNK, ADMISSION_CHUNK)
-        request.cache.bind(batch, index)
         fork = shared_yield = 0
-        if offset is None:
+        if request.tokens:
+            ids = request.ids + request.tokens
+        else:
+            ids = request.ids
             offset = request.cached = len(self.histories.resume(ids, request.cache.views))
             fork = self._checkpoint(ids, offset)
-            if batch.decode_handoff and slots is not None and len(ids) > offset + chunk:
+            if batch.decode_handoff and len(ids) > offset + chunk:
                 # Never split a rounding-sensitive prefill for a sibling. A paged
                 # checkpoint still applies even if the other streams finish early.
                 shared_yield = self._shared_yield(ids, offset, chunk)
-        sliding = self.histories.dynamic and self.histories.dynamic.sliding
-        options = {"reserve": request.cache.reserve} if sliding else {}
-        if not sliding:
-            request.cache.reserve(0, len(ids))
+        reserve = request.cache.reserve_prompt(len(ids))
         while True:
-            interleave = slots is not None and any(
-                other for other in slots if other is not request
-            )
+            interleave = any(other for other in slots if other is not request)
             # When siblings finish, return to the model's native prefill boundaries.
             end = len(ids)
             if interleave:
@@ -528,7 +519,7 @@ class Scheduler:
                 end = min(end, fork)
             if end == len(ids):
                 break
-            batch.prefill(index, ids[offset:end], offset, **options)
+            batch.prefill(index, ids[offset:end], offset, **reserve)
             offset = end
             if end == fork or end == shared_yield:
                 request.cache.save(ids[:end], shared=True)
@@ -541,15 +532,12 @@ class Scheduler:
             batch.positions[index] = end
             self._tick(batch, slots, paused=index)
             if request.finish_if_disconnected():
-                return
-        logits = batch.prefill(index, ids[offset:], offset, **options)
+                return None
+        logits = batch.prefill(index, ids[offset:], offset, **reserve)
         token = chat.sample(logits, self.sampling)
         batch.tokens[index].copy_(token[0])
         batch.positions[index] = len(ids)
-        first = int(token.item())
-        if not request.tokens:
-            request.prefill_s = perf_counter() - start
-        request.emit(first, self.stops)
+        return int(token.item())
 
     def _tick(
         self, batch: DecodeBatch, slots: list[_Request | None], paused: int | None = None

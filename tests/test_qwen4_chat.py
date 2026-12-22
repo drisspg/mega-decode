@@ -2,8 +2,9 @@
 
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ from mega_decode.megakernel.chat import (
 )
 from mega_decode.qwen4 import chat, fast, geometry, mtp, mtp_kernel, prefill, prefill_moe, ref
 
+from .chat_support import TURNS, byte_tokenizer
 from .qwen4_tiny import (
     assert_mtp_prefix_close,
     compare_logits,
@@ -39,9 +41,6 @@ from .qwen4_tiny import (
     prefill_mtp_oracle,
     tiny_weights,
 )
-
-# check_options validates the reference backend without touching its device.
-CUDA = torch.device("cuda")
 
 
 @pytest.fixture
@@ -58,15 +57,11 @@ def test_chat_defaults_to_speculation_and_forwards_the_draft_vocab(
 ):
     assert family_module(str(checkpoint)) is chat
     fake_gpu((10, 0))
-    loaded = []
 
     class Loaded(Exception):
         pass
 
-    def load_model(path, options, *, device):
-        loaded.append((path, options))
-        raise Loaded
-
+    load_model = Mock(side_effect=Loaded)
     monkeypatch.setattr(chat, "load_chat_model", load_model)
     args = ["--model", str(checkpoint), "--thinking"]
     expected = ChatOptions("megakernel-spec", thinking=True)
@@ -77,7 +72,7 @@ def test_chat_defaults_to_speculation_and_forwards_the_draft_vocab(
         expected = replace(expected, draft_token_ids=(1, 9, 4))
     result = CliRunner().invoke(chat.app, args)
     assert isinstance(result.exception, Loaded), result.output
-    assert loaded == [(checkpoint, expected)]
+    load_model.assert_called_once_with(checkpoint, expected, device=torch.device("cuda", 0))
 
 
 class GpuStage:
@@ -236,40 +231,47 @@ def test_cli_rejects_qwen4_options_before_loading(
     ],
 )
 def test_dev_cli_uses_resolved_sampling_for_each_turn(
-    fake_gpu, checkpoint, monkeypatch, backend, args, expected
+    fake_gpu, cuda_on_cpu, checkpoint, monkeypatch, backend, args, expected
 ):
     (checkpoint / "generation_config.json").write_text(
         json.dumps({"do_sample": True, "temperature": 0.6, "top_k": 7, "top_p": 0.85})
     )
     fake_gpu((10, 0))
-    # Keep real load_chat policy display and forwarding, without loading weights or graphs.
-    monkeypatch.setattr(
-        chat, "load_chat_model", lambda path, options, device: SimpleNamespace(device=device)
-    )
-    synchronized = []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synchronized.append(device))
-    monkeypatch.setattr(chat.driver, "Chat", lambda model: SimpleNamespace(model=model))
-    prepared = []
-    monkeypatch.setattr(
-        chat.driver, "prepare", lambda session, sampling: prepared.append(sampling)
-    )
-    turns, limits = [], []
 
-    def run(session, model_or_prompt, max_tokens, sampling):
-        turns.append(sampling)
-        limits.append(max_tokens)
+    def load_model(path, options, *, device):
+        return SimpleNamespace(device=device, max_len=options.max_len)
 
+    synchronize, prepare_chat, run = Mock(), Mock(), Mock()
+    monkeypatch.setattr(chat, "load_chat_model", load_model)
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+    monkeypatch.setattr(chat.driver, "prepare", prepare_chat)
     monkeypatch.setattr(chat.driver, "run_turn" if "--prompt" in args else "run_chat", run)
     result = CliRunner().invoke(
         chat.app,
         ["--model", str(checkpoint), "--backend", backend, "--max-new-tokens", "9", *args],
     )
     assert result.exit_code == 0, (result.output, result.exception)
-    assert prepared == turns == [chat.driver.Sampling(*expected)]
-    assert limits == [9]
-    assert synchronized == [torch.device("cuda", 0)]  # the model loaded on the current GPU
+    policy = Sampling(*expected)
+    synchronize.assert_called_once_with(torch.device("cuda", 0))
+    prepare_chat.assert_called_once_with(ANY, policy)
+    run.assert_called_once_with(prepare_chat.call_args.args[0], ANY, 9, policy)
     temperature, top_k, top_p = expected
     assert result.output.count(f"Sampling: T={temperature:g}, top-k={top_k}, top-p={top_p:g}") == 1
+
+
+def reference_sampling(model: str | Path, temperature: float | None = None, **filters) -> Sampling:
+    options = chat.check_options(
+        str(model),
+        "reference",
+        128,
+        temperature,
+        False,
+        None,
+        None,
+        device=torch.device("cuda"),
+        **filters,
+    )
+    return options.sampling
 
 
 @pytest.mark.parametrize(
@@ -288,7 +290,7 @@ def test_dev_cli_uses_resolved_sampling_for_each_turn(
 def test_malformed_generation_config_is_not_a_greedy_fallback(checkpoint, document, error):
     (checkpoint / "generation_config.json").write_text(document)
     with pytest.raises(typer.BadParameter) as exc:
-        chat.check_options(str(checkpoint), "reference", 128, None, False, None, None, device=CUDA)
+        reference_sampling(checkpoint)
     assert "generation_config.json" in str(exc.value) and error in str(exc.value)
 
 
@@ -342,13 +344,10 @@ def test_only_confirmed_missing_hub_config_falls_back(monkeypatch, missing_file)
 
     monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
     if missing_file:
-        settings = chat.check_options(
-            chat.MODEL, "reference", 128, None, False, None, None, device=CUDA
-        )
-        assert settings.sampling == (0.0, 0, 1.0)
+        assert reference_sampling(chat.MODEL) == (0.0, 0, 1.0)
     else:
         with pytest.raises(typer.BadParameter, match="offline"):
-            chat.check_options(chat.MODEL, "reference", 128, None, False, None, None, device=CUDA)
+            reference_sampling(chat.MODEL)
 
 
 @pytest.mark.parametrize(
@@ -370,15 +369,17 @@ def test_model_config_reports_hub_access_and_invalid_repo_errors(monkeypatch, er
         family_module("user/fork", revision="candidate")
 
 
-@pytest.mark.parametrize("filters", [{"top_k": -1}, {"top_p": 0.0}])
-def test_invalid_filter_does_not_contact_hub(monkeypatch, filters):
+@pytest.fixture
+def no_hub(monkeypatch):
     monkeypatch.setattr(
         "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
     )
+
+
+@pytest.mark.parametrize("filters", [{"top_k": -1}, {"top_p": 0.0}])
+def test_invalid_filter_does_not_contact_hub(no_hub, filters):
     with pytest.raises(typer.BadParameter, match="--top-"):
-        chat.check_options(
-            chat.MODEL, "reference", 128, None, False, None, None, device=CUDA, **filters
-        )
+        reference_sampling(chat.MODEL, **filters)
 
 
 @pytest.mark.parametrize(
@@ -390,14 +391,8 @@ def test_invalid_filter_does_not_contact_hub(monkeypatch, filters):
     ],
     ids=["greedy", "negative-greedy", "complete-sampled-policy"],
 )
-def test_explicit_policy_needs_no_generation_config(monkeypatch, temperature, filters, expected):
-    monkeypatch.setattr(
-        "huggingface_hub.hf_hub_download", lambda *_, **__: pytest.fail("accessed Hub")
-    )
-    settings = chat.check_options(
-        chat.MODEL, "reference", 128, temperature, False, None, None, device=CUDA, **filters
-    )
-    assert settings.sampling == expected
+def test_explicit_policy_needs_no_generation_config(no_hub, temperature, filters, expected):
+    assert reference_sampling(chat.MODEL, temperature, **filters) == expected
 
 
 def test_checkpoint_do_sample_controls_default_temperature(checkpoint):
@@ -405,10 +400,7 @@ def test_checkpoint_do_sample_controls_default_temperature(checkpoint):
         '{"do_sample": false, "temperature": 0.9, "top_k": 3}'
     )
     for override, expected in ((None, 0.0), (0.4, 0.4)):
-        settings = chat.check_options(
-            str(checkpoint), "reference", 128, override, False, None, None, device=CUDA
-        )
-        assert settings.sampling == (expected, 3, 1.0)
+        assert reference_sampling(checkpoint, override) == (expected, 3, 1.0)
 
 
 @pytest.mark.parametrize(
@@ -449,11 +441,9 @@ def resident_model(monkeypatch, tmp_path, options, tokenizer):
     """The chat model ``options`` load, on Qwen4's configuration but no checkpoint: its caches
     on the meta device."""
     (tmp_path / "config.json").write_text("{}")
-    weights = SimpleNamespace(config=ref.Qwen4Config(), embed=torch.zeros(1))
+    weights = SimpleNamespace(config=ref.Qwen4Config(), embed=torch.empty(0, device="meta"))
     monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", lambda _: tokenizer)
     monkeypatch.setattr(ref, "load_qwen4_weights", lambda _, *, device: weights)
-    empty = ref.Qwen4Cache.empty
-    monkeypatch.setattr(ref.Qwen4Cache, "empty", lambda *args, device: empty(*args, device="meta"))
     return chat.Qwen4ChatModel(tmp_path, options, device=weights.embed.device)
 
 
@@ -484,14 +474,9 @@ def test_terminal_streams_raw_tags_and_split_utf8_without_redecoding_the_reply(
 
 
 def test_prompt_renders_every_turn(monkeypatch, tmp_path):
-    tokenizer = Mock(apply_chat_template=lambda messages, **_: [m["content"] for m in messages])
+    tokenizer = byte_tokenizer()
     model = resident_model(monkeypatch, tmp_path, ChatOptions("reference"), tokenizer)
-    turns = [
-        {"role": "user", "content": "a"},
-        {"role": "assistant", "content": "b"},
-        {"role": "user", "content": "c"},
-    ]
-    assert model.prompt_ids(turns) == ["a", "b", "c"]
+    assert tokenizer.decode(model.prompt_ids(TURNS)) == "abc"
 
 
 @pytest.mark.parametrize(

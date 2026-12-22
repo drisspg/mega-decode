@@ -7,13 +7,22 @@ from unittest.mock import Mock
 
 import pytest
 from huggingface_hub import try_to_load_from_cache
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors
-from transformers import AutoTokenizer, TokenizersBackend
+from tokenizers import pre_tokenizers, processors
+from transformers import AutoTokenizer
 
 from mega_decode.glimmer import chat, serve
 from mega_decode.megakernel.serve import make_app
 
-from .test_megakernel_serve import ScriptedChat, listening, post, request, stream
+from .chat_support import byte_tokenizer
+from .test_megakernel_serve import (
+    ScriptedChat,
+    disconnect_on_done,
+    listening,
+    post,
+    request,
+    stream,
+    streamed_message,
+)
 
 MESSAGES = [
     {"role": "developer", "content": "You are Pi."},
@@ -44,15 +53,16 @@ READ = (
 @pytest.fixture(scope="module")
 def tiny():
     """A byte at a time, including when the checkpoint isn't cached."""
-    byte = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tokenizer = Tokenizer(models.BPE({c: i for i, c in enumerate(sorted(byte.alphabet()))}, []))
-    tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
-        [pre_tokenizers.Split("\n", "isolated"), byte]
+    tiny = byte_tokenizer(
+        "{{ messages[0].content }}", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"
     )
-    tokenizer.post_processor = processors.ByteLevel()
-    tokenizer.decoder = decoders.ByteLevel()
-    tokenizer.add_special_tokens(["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"])
-    return TokenizersBackend(tokenizer_object=tokenizer)
+    # Match the checkpoint's turn-isolating tokenizer so the prefix cache is exercised.
+    backend = tiny.backend_tokenizer
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split("\n", "isolated"), backend.pre_tokenizer]
+    )
+    backend.post_processor = processors.ByteLevel()
+    return tiny
 
 
 @pytest.fixture(scope="module")
@@ -73,24 +83,13 @@ def test_streamed_recipients_and_calls_at_different_chunk_boundaries(tiny):
         f" to=done<|message|>{done}{NEXT} to=user<|message|>ok"
     )
     for stride in (1, 7, len(tokens)):
-        parser = serve.ReplyParser(tiny, TOOLS)
-        deltas, prefix = [], []
-        for start in range(0, len(tokens), stride):
-            prefix.extend(tokens[start : start + stride])
-            deltas.extend(parser.deltas(prefix))
-        deltas.extend(parser.finish())
-        assert "".join(d.get("reasoning_content", "") for d in deltas) == quoted
-        assert parser.message["reasoning_content"] == quoted
-        assert "".join(d.get("content", "") for d in deltas) == "Checking.\n\nok"
-        assert parser.message["content"] == "Checking.\n\nok"
-        calls = [c for d in deltas for c in d.get("tool_calls", [])]
-        assert [c["index"] for c in calls] == [0, 1]
-        assert len({c["id"] for c in calls}) == 2
-        assert [c["function"] for c in calls] == [
+        message = streamed_message(serve.ReplyParser(tiny, TOOLS), tokens, stride)
+        assert message["reasoning_content"] == quoted
+        assert message["content"] == "Checking.\n\nok"
+        assert [c["function"] for c in message["tool_calls"]] == [
             {"name": "read", "arguments": '{"path": "a\\nb", "limit": 10}'},
             {"name": "done", "arguments": "{}"},
         ]
-        assert calls == [{"index": i, **c} for i, c in enumerate(parser.message["tool_calls"])]
 
 
 def test_text_streams_immediately_and_only_control_ids_switch_recipients(tiny):
@@ -113,13 +112,15 @@ def test_text_streams_immediately_and_only_control_ids_switch_recipients(tiny):
 def test_later_content_messages_start_a_new_paragraph(tiny):
     """Commentary, a malformed call and the answer are separate messages, however they stream."""
     parser = serve.ReplyParser(tiny, TOOLS)
-    tokens = tiny.encode(f" to=commentary<|message|>Checking.{NEXT} to=self<|message|>Hm.{NEXT}")
+    tokens = tiny.encode(" to=commentary<|message|> ")
+    assert parser.deltas(tokens) == [{"content": " "}]  # Even leading whitespace streams.
+    tokens.extend(tiny.encode(f"Checking.{NEXT} to=self<|message|>Hm.{NEXT}"))
     assert parser.deltas(tokens) == [{"content": "Checking."}, {"reasoning_content": "Hm."}]
     tokens.extend(tiny.encode(f" to=read<|message|>oops{NEXT} to=user<|message|>o"))
     assert parser.deltas(tokens) == [{"content": "\n\noops"}, {"content": "\n\no"}]
     tokens.extend(tiny.encode("k"))
     assert parser.deltas(tokens) == [{"content": "k"}]
-    assert parser.message["content"] == "Checking.\n\noops\n\nok"
+    assert parser.message["content"] == " Checking.\n\noops\n\nok"
 
 
 @pytest.mark.parametrize("body", [READ[:-1], READ.replace('name="read"', 'name="other"')])
@@ -428,14 +429,10 @@ def test_disconnect_replays_the_final_prefill_chunk(tokenizer, chunk):
         {"role": "user", "content": "Go"},
     ]
 
-    def disconnect(event):
-        if event == b"data: [DONE]\n\n":
-            raise BrokenPipeError
-
     with listening(server) as port:
         stream(port, MESSAGES, tools=[])
         ids = server.prompt_ids({"messages": history, "tools": []})
-        post(make_app(server), disconnect, messages=history, tools=[])
+        post(make_app(server), disconnect_on_done, messages=history, tools=[])
         stream(port, history, tools=[])
     _, (start, suffix), retry = server.chat.model.prefills
     assert suffix == ids[start:] and start % chunk, "the reused prefix must end mid-chunk"

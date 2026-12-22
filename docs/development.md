@@ -4,8 +4,9 @@
 
 ## Architecture
 
-- **[Runtime](../src/mega_decode/runtime.py):** Selects a model-specific decoder — [Inkling](../src/mega_decode/inkling), [Glimmer](../src/mega_decode/glimmer), or [Qwen4](../src/mega_decode/qwen4).
-- **[Shared decoder](../src/mega_decode/megakernel):** Handles sampling, CUDA graph replay, and [HTTP streaming](../src/mega_decode/megakernel/serve.py). See [the shared package notes](../src/mega_decode/megakernel/AGENTS.md) for device and launch contracts.
+- **Launch:** The [CLI](../src/mega_decode/cli.py) owns commands and server lifetime. [Pi](../src/mega_decode/pi.py) stages a private configuration and runs the client.
+- **Model selection:** The [runtime](../src/mega_decode/runtime.py) resolves options and loads [Inkling](../src/mega_decode/inkling), [Glimmer](../src/mega_decode/glimmer), or [Qwen4](../src/mega_decode/qwen4). [Batching](../src/mega_decode/batching.py) fits concurrent graphs around the loaded model. Each family supplies the graph and cache layout.
+- **Requests:** [Message conversion](../src/mega_decode/megakernel/messages.py) handles chat templates, tool arguments and reply deltas without HTTP. The [server](../src/mega_decode/megakernel/serve.py) streams replies; the [scheduler](../src/mega_decode/megakernel/scheduler.py) moves live requests between solo and batch graphs. See the [shared decoder contracts](../src/mega_decode/megakernel/AGENTS.md) for sampling, cache and launch rules.
 - **Warpdrive:** Provided by the [pinned Attention Gym dependency](../pyproject.toml). See Warpdrive's [warp roles](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/roles.md) and [compile cache](https://github.com/meta-pytorch/attention-gym/blob/0aa11a00b6d3043de92421610665f8720c5a2e04/docs/warpdrive/cache.md) docs for how kernels overlap loads with compute and reuse compiled binaries.
 
 To port a new model family, follow the [adding-megakernel-model skill](../.agents/skills/adding-megakernel-model/SKILL.md).
@@ -70,12 +71,12 @@ The historical [Qwen4 FP8](../examples/qwen4_fp8_ptx.json) record compares uncac
 
 ## Loading checkpoints on DGX Spark
 
-On GB10, the [shared checkpoint reader](../src/mega_decode/megakernel/checkpoint.py)
-reads the original shards in file order through bounded pinned buffers. It uses direct
-I/O where available and buffered reads otherwise. Copies are ordered on the caller's
-stream. No conversion step or second checkpoint is needed. Inkling and Glimmer use
-load_safetensors_cuda with a key selector. Qwen4 passes contiguous destination views
-to the same reader for expert rows and PLE shards.
+Each family chooses its revision, files and tensor keys. The [shared checkpoint reader](../src/mega_decode/megakernel/checkpoint.py)
+resolves a local directory or Hub snapshot. Its `load_safetensors_cuda` reads selected tensors
+through threaded pinned copies on datacenter GPUs. On GB10 it reads shards in file order
+through bounded pinned buffers, using direct I/O where available and buffered reads otherwise.
+Qwen4 can supply contiguous destination views for expert rows and PLE shards on GB10.
+Copies are ordered on the caller's stream. No conversion step or second checkpoint is needed.
 
 ## Reusing Decoder Primitives
 

@@ -3,33 +3,30 @@
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from typing import ClassVar
 
 import torch
 import typer
 
+from . import batching
 from .glimmer import chat as glimmer_chat
 from .glimmer import serve as glimmer_serve
 from .inkling import chat as inkling_chat
-from .inkling import prefill as inkling_prefill
 from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
 from .megakernel import chat as driver
 from .megakernel import serve
 from .megakernel.batch import UnsupportedBatch
 from .megakernel.device import available_hardware, current_device
-from .megakernel.dynamic import DynamicPool, draft_capacity
+from .megakernel.dynamic import DynamicPool
 from .megakernel.paging import current_pool
-from .megakernel.scheduler import AUTO_WIDTH, Scheduler
+from .megakernel.scheduler import Scheduler
 from .options import Backend, KVCache, Model, Precision
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
 from .qwen4.serve import Qwen4Server
-
-PACKED_OOM = "Not enough free memory for a packed Glimmer batch with its draft"
 
 
 @dataclass(frozen=True)
@@ -56,10 +53,6 @@ class Profile(ABC):
     def chat(self, max_tokens: int | None) -> None:
         driver.run_chat(self.load(), self.checkpoint, max_tokens, self.settings.sampling)
 
-    @abstractmethod
-    def auto_plan(self, cache, draft_cache, budget: int) -> tuple[int, int, int] | None:
-        """Fit (target slots, context length, draft slots) in the post-load budget."""
-
     def batch_server(self) -> tuple[serve.Server, Scheduler]:
         chat = self.load()
         sampling = self.settings.sampling
@@ -67,130 +60,34 @@ class Profile(ABC):
         pool = current_pool.get()
         if isinstance(pool, DynamicPool):
             pool.reset(server.session_tensors(64))
-        target = chat.model.backend if self.provider == "qwen4" else chat.model
-        create = partial(batch_driver(self.provider), target.weights, sampling=sampling)
-        if self.provider == "glimmer":
-            # Size and allocate batch slots in the resident chat's cache format.
-            create = partial(create, kv=target.cache.kv_format)
-        draft = chat.model.backend.drafter if self.settings.backend == "megakernel-spec" else None
-        draft_cache = None
-        if draft is not None:
-            draft_cache = draft.context.cache if self.provider == "qwen4" else draft.cache
-            if self.provider == "inkling":
-                create = partial(create, prompt=chat.model.backend)
-
-        def build():
-            # GB10 shares RAM with the host. Leave a quarter for scratch, prefill and the OS.
-            free, _ = torch.cuda.mem_get_info(self.device)
-            plan = self.auto_plan(target.cache, draft_cache, free * 3 // 4)
-            if plan is None:
-                return None
-            width, length, drafts = plan
-            packed = self.provider == "glimmer" and getattr(target.weights, "packed", False)
-            if packed and not drafts:
-                raise UnsupportedBatch(PACKED_OOM)
-            if width < 2:
-                raise UnsupportedBatch("Not enough free memory for two full contexts")
-
-            # Build from the largest allocation. All narrower graphs share its
-            # leading rows, but have private launch epochs and scratch.
-            wide = None
-            mode = "target-only"
-            modes: dict[str, list[int]] = {"drafts": [], "target-only": []}
-            for size in range(width, 1, -1):
-                use_draft = draft if size <= drafts else None
-                # Leave the exception handler before retrying: the traceback owns
-                # any tensors allocated by a partially constructed batch.
-                # Try a smaller resumable Qwen batch before dropping draft state.
-                shrink = self.provider == "qwen4" and isinstance(pool, DynamicPool) and size > 2
-                attempts = (use_draft,)
-                if wide is None and use_draft and not packed and not shrink:
-                    attempts = (use_draft, None)
-                for candidate in attempts:
-                    try:
-                        options = {}
-                        if self.provider == "inkling" and candidate is not None:
-                            # At most eight verifier rows; admission checks the final write.
-                            options["verify_tokens"] = (
-                                min(4, self.settings.verify_tokens) if size == 2 else 2
-                            )
-                        wide = create(size, length, draft=candidate, wider=wide, **options)
-                    except (torch.OutOfMemoryError, UnsupportedBatch) as error:
-                        if (
-                            packed
-                            and wide is None
-                            and size == 2
-                            and isinstance(error, torch.OutOfMemoryError)
-                        ):
-                            raise UnsupportedBatch(PACKED_OOM) from error
-                        if wide is None and size == 2 and candidate is attempts[-1]:
-                            raise
-                        continue
-                    if candidate is not use_draft:
-                        drafts = 2 if size > 2 and self.provider != "glimmer" else 0
-                    mode = "drafts" if candidate is not None else "target-only"
-                    break
-                # A width without a graph of its own decodes on the next wider one.
-                if wide is not None:
-                    modes[mode].append(size)
-            # A drafter dropped for memory or an unsupported width otherwise shows only as
-            # slower decode.
-            report = "; ".join(
-                f"{mode} for {', '.join(map(str, reversed(sizes)))} agents"
-                for mode, sizes in modes.items()
-                if sizes
-            )
-            print(f"Concurrent decode: {report}", file=sys.stderr)
-            return wide
-
+        batches = batching.Batches(self.provider, chat.model, self.settings)
         if self.batch_size is None:
             print("Preparing concurrent decode graphs...", file=sys.stderr)
             try:
-                batch = build()
+                # GB10 shares RAM with the host. Leave a quarter for scratch, prefill and the OS.
+                free, _ = torch.cuda.mem_get_info(self.device)
+                batch = batches.automatic(free * 3 // 4)
             except (UnsupportedBatch, torch.OutOfMemoryError) as error:
                 print(f"{error}; continuing serially.", file=sys.stderr)
                 batch = None
             return server, Scheduler(
                 batch, chat.model.stops, sampling, solo=chat, solo_prefix=server.session_tensors
             )
-        slot_bytes = cache_bytes(target.cache)
-        if draft is not None:
-            slot_bytes += cache_bytes(draft_cache)
-            create = partial(create, draft=draft)
-        free, _ = torch.cuda.mem_get_info(self.device)
-        if not isinstance(pool, DynamicPool) and self.batch_size * slot_bytes > free:
+        try:
+            free, _ = torch.cuda.mem_get_info(self.device)
+            batch = batches.fixed(self.batch_size, free)
+        except UnsupportedBatch as error:
+            raise typer.BadParameter(str(error), param_hint="--batch-size") from error
+        if batch is None:
             raise typer.BadParameter(
                 "Not enough free memory for these caches; reduce --batch-size or --max-len"
             )
-        try:
-            batch = create(self.batch_size, self.settings.max_len)
-        except UnsupportedBatch as error:
-            raise typer.BadParameter(str(error), param_hint="--batch-size") from error
         return server, Scheduler(batch, chat.model.stops, sampling)
 
 
 class Inkling(Profile):
     provider = "inkling"
     server = inkling_serve.Server
-
-    def auto_plan(
-        self, cache: inkling_ref.InklingCache, draft_cache, budget: int
-    ) -> tuple[int, int, int] | None:
-        # Preserve a useful context before trading rows for extra drafters.
-        block = inkling_chat.BLOCK
-        floor = max(block, min(cache.max_len // 2, 8192))
-        for needed in (floor, block):
-            plan = inkling_slots(cache, budget, needed, draft_cache)
-            if plan is not None:
-                width, length, drafts = plan
-                pool = current_pool.get()
-                if isinstance(pool, DynamicPool) and length < self.settings.max_len:
-                    # Keep rows page-aligned when the budget shortens a slot.
-                    rows = pool.size // (cache.k.size(-1) * cache.k.element_size())
-                    if length >= rows:
-                        length -= length % rows
-                return width, length, drafts
-        return None
 
     def load_chat(self) -> driver.Chat:
         if not torch.cuda.is_available():
@@ -201,26 +98,6 @@ class Inkling(Profile):
 class Qwen4(Profile):
     provider = "qwen4"
     server = Qwen4Server
-
-    def auto_plan(
-        self, cache: qwen4_ref.Qwen4Cache, draft_cache, budget: int
-    ) -> tuple[int, int, int]:
-        slot = cache_bytes(cache)
-        width = min(AUTO_WIDTH, budget // slot)
-        drafts = 0
-        if draft_cache is not None:
-            cost = cache_bytes(draft_cache)
-            if isinstance(current_pool.get(), DynamicPool):
-                # Target-only workers would need a full prefill on return to solo.
-                paired = budget // (slot + cost)
-                if paired >= 2:
-                    width = min(width, paired)
-            available = budget - width * slot
-            if available >= width * cost:
-                drafts = width
-            elif available >= 2 * cost:
-                drafts = 2
-        return width, self.settings.max_len, drafts
 
     def load_chat(self) -> driver.Chat:
         revision = qwen4_ref.checkpoint_revision(self.checkpoint)
@@ -233,14 +110,6 @@ class Glimmer(Profile):
     provider = "glimmer"
     server = glimmer_serve.GlimmerServer
 
-    def auto_plan(self, cache, draft_cache, budget: int) -> tuple[int, int, int]:
-        slot = slot_bytes(cache, glimmer_chat.CHUNK)
-        if draft_cache is not None:
-            width = min(AUTO_WIDTH, budget // (slot + slot_bytes(draft_cache, glimmer_chat.CHUNK)))
-            if width >= 2:
-                return width, self.settings.max_len, width
-        return min(AUTO_WIDTH, budget // slot), self.settings.max_len, 0
-
     def load_chat(self) -> driver.Chat:
         return driver.load_chat(
             glimmer_chat,
@@ -249,69 +118,6 @@ class Glimmer(Profile):
             device=self.device,
             revision=glimmer_chat.checkpoint_revision(self.checkpoint),
         )
-
-
-def cache_bytes(cache) -> int:
-    """One full history, including recurrent rings and index tensors."""
-    nbytes = getattr(cache, "nbytes", None)  # a layered cache counts its own planes
-    return sum(t.nbytes for t in vars(cache).values()) if nbytes is None else nbytes
-
-
-def slot_bytes(cache, chunk: int) -> int:
-    """Peak backing, including a native prefill chunk, not virtual address space."""
-    pool = current_pool.get()
-    if not isinstance(pool, DynamicPool) or not pool.sliding:
-        return cache_bytes(cache)
-    planes = (
-        cache.session_views(cache.max_len)
-        if hasattr(cache, "session_views")
-        else vars(cache).values()
-    )
-    return pool.footprint(planes, chunk)
-
-
-def inkling_slots(
-    cache: inkling_ref.InklingCache, budget: int, needed: int, draft=None
-) -> tuple[int, int, int] | None:
-    """Fit (target slots, length, draft slots), favoring more live histories over speculation."""
-    kv = cache.k.nbytes + cache.v.nbytes
-    rings = cache_bytes(cache) - kv
-    block = inkling_chat.BLOCK
-    target_bytes = kv // (cache.max_len // block)
-    draft_bytes = 0 if draft is None else cache_bytes(draft) // (draft.max_len // block)
-    target_peak = slot_bytes(cache, inkling_prefill.CHUNK)
-    draft_peak = slot_bytes(draft, inkling_prefill.CHUNK) if draft is not None else 0
-    for width in range(AUTO_WIDTH, 1, -1):
-        counts = (width, 2, 0) if width > 2 else (2, 0)
-        for drafts in counts if draft is not None else (0,):
-            if cache.max_len >= needed and width * target_peak + drafts * draft_peak <= budget:
-                return width, cache.max_len, drafts
-            # Price shorter slots conservatively: unaligned rows stay dense. A draft
-            # needs an extra block for lookahead, rounded up to a page when pooled.
-            free = budget - width * rings
-            per_block = width * target_bytes + drafts * draft_bytes
-            length = min(cache.max_len, (free - drafts * draft_bytes) // per_block * block)
-            if drafts and isinstance(current_pool.get(), DynamicPool):
-                row = draft.k.stride(2) * draft.k.element_size()
-                while length >= needed:
-                    capacity = draft_capacity(length + block, row)
-                    cost = width * target_bytes * (length // block)
-                    if cost + drafts * draft_bytes * (capacity // block) <= free:
-                        break
-                    length -= block
-            if length >= needed:
-                return width, length, drafts
-    return None  # Try another pair of prompts later.
-
-
-def batch_driver(model: Model):
-    if model == "qwen4":
-        from .qwen4.batch import DecodeBatch
-    elif model == "inkling":
-        from .inkling.batch import DecodeBatch
-    else:
-        from .glimmer.batch import DecodeBatch
-    return DecodeBatch
 
 
 def check_precision(
@@ -349,7 +155,7 @@ def profile(
 ) -> Profile:
     if batch_size is not None:
         try:
-            batch_driver(model).check_width(batch_size)
+            batching.batch_driver(model).check_width(batch_size)
         except ValueError as error:
             raise typer.BadParameter(str(error), param_hint="--batch-size") from error
         if backend == "megakernel-spec":

@@ -71,7 +71,8 @@ from mega_decode.inkling.act_quant import (
     mxfp8_block_values,
     quantize_dequantize,
 )
-from mega_decode.megakernel.device import can_parallel_h2d, indexed, load_safetensors_cuda
+from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors_cuda, snapshot_dir
+from mega_decode.megakernel.device import indexed
 from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.formats import NVFP4
 from mega_decode.megakernel.paging import kv_pair
@@ -385,18 +386,12 @@ def checkpoint_dir(
     checkpoint = Path(path_or_repo)
     if checkpoint.is_file():
         return checkpoint.parent
-    if checkpoint.is_dir():
-        return checkpoint
-    from huggingface_hub import snapshot_download  # optional: the oracle needs only torch
-
-    return Path(
-        snapshot_download(
-            str(path_or_repo),
-            revision=REVISIONS.get(str(path_or_repo)),
-            allow_patterns=["*.json", "model*.safetensors", "*.jinja", "tiktoken/*"]
-            + (["mtp.safetensors"] if drafter else []),
-            tqdm_class=tqdm_class,
-        )
+    return snapshot_dir(
+        path_or_repo,
+        revision=REVISIONS.get(str(path_or_repo)),
+        allow_patterns=["*.json", "model*.safetensors", "*.jinja", "tiktoken/*"]
+        + (["mtp.safetensors"] if drafter else []),
+        tqdm_class=tqdm_class,
     )
 
 
@@ -501,20 +496,20 @@ def load_inkling_weights(
     config = InklingConfig.from_hf(
         json.loads((checkpoint / "config.json").read_text()), fp32_lm_head=fp32_lm_head
     )
+
+    def text_keys(source: safe_open) -> list[str]:
+        return [name for name in source.keys() if name.startswith("model.llm.")]  # noqa: SIM118 (safe_open is not a dict)
+
     shards = sorted(checkpoint.glob("model*.safetensors"))
     target_str = safetensors_device(device)
     preloaded: dict[str, torch.Tensor] | None = None
     files = {}
     if can_parallel_h2d(device):
-        preloaded = load_safetensors_cuda(
-            shards,
-            lambda fh: [name for name in fh.keys() if name.startswith("model.llm.")],  # noqa: SIM118 (safe_open is not a dict)
-            device,
-        )
+        preloaded = load_safetensors_cuda(shards, text_keys, device)
     else:
         for shard in shards:
             handle = safe_open(str(shard), "pt", device=target_str)
-            files.update({name: handle for name in handle.keys() if name.startswith("model.llm.")})  # noqa: SIM118 (safe_open is not a dict)
+            files.update(dict.fromkeys(text_keys(handle), handle))
 
     def get(name: str, dtype: torch.dtype | None = torch.bfloat16) -> torch.Tensor:
         key = f"model.llm.{name}"

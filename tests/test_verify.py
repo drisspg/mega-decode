@@ -10,10 +10,10 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from collections.abc import Iterator, Mapping
-from contextlib import AbstractContextManager, contextmanager
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import pytest
 import typer
@@ -191,60 +191,121 @@ def can_make(directory: str, cwd: Path) -> bool:
     return True
 
 
+# What a gate's children need, as the tests, downloads and gpu-run do.
+NEEDED = {
+    "HOME": "/home/someone",
+    "HF_HOME": "/caches/huggingface",
+    "HF_HUB_CACHE": "/caches/huggingface/hub",
+    "HF_TOKEN": "hf_token",
+    "TMPDIR": "/scratch",
+    "XDG_RUNTIME_DIR": "/run/user/1000",
+    "https_proxy": "http://proxy:8080",
+}
+# What could select other code, change pytest collection, or strip assertions.
+SELECTING = {
+    "GIT_DIR": "/elsewhere/.git",
+    "GIT_WORK_TREE": "/elsewhere",
+    "GIT_INDEX_FILE": "/elsewhere/.git/index",
+    "UV_PROJECT": "/elsewhere",
+    "UV_WORKING_DIR": "/elsewhere",
+    "UV_PROJECT_ENVIRONMENT": "/elsewhere/.venv",
+    "PYTEST_ADDOPTS": "--collect-only",
+    "PYTEST_PLUGINS": "unwanted",
+    "PYTHONOPTIMIZE": "1",
+    "PYTHONHOME": "/elsewhere/python",
+    "PYTHONSAFEPATH": "1",
+    "PYTHONUSERBASE": "/elsewhere/user",
+    "PYTHONPATH": "/elsewhere/src",
+}
+
+
 @pytest.mark.parametrize(
-    "args", [["host"], ["feature", "serve --port"], ["device"]], ids=["host", "feature", "device"]
+    ("args", "parity", "all_tests"),
+    [
+        pytest.param(["host"], False, True, id="host"),
+        pytest.param(["host"], True, True, id="host-parity"),
+        pytest.param(["device"], False, True, id="reserved-device"),
+        pytest.param(["device", "--no-reserve"], False, True, id="device"),
+        pytest.param(
+            ["device", "--no-reserve", "tests/test_app.py"], True, False, id="device-tests-parity"
+        ),
+        pytest.param(["feature", "serve --port"], False, False, id="feature"),
+    ],
 )
-def test_a_gates_tests_start_with_the_failing_gpu_run_first_on_path(args, tmp_path, monkeypatch):
-    """A plugin, or any module imported before tests/__init__.py, could keep the gpu-run it finds
-    and reserve a GPU from a gate that hides GPUs or already holds one, and a test could still
-    find the real one through an absolute path or a login shell's PATH, where only a lock
-    directory gpu-run cannot make stops it, provided it inherits no reservation to reuse: not the
-    one device's gpu-run exports, nor an outer one the gate started in. Python's startup records
-    what the tests' interpreter finds, before any of pytest runs; device's reservation itself
-    must still find the real gpu-run, its lock directory and the outer reservation. The test
-    checks that device's reservation is the stand-in before it runs: this process keeps the
-    outer reservation, made up as it is. The checkout's src, first on the tests' path, holds the
-    probe."""
+def test_a_gate_launches_pytest_with_its_sources_policy_and_reservation_guard(
+    args, parity, all_tests, tmp_path, monkeypatch
+):
+    """Probe Python startup before any pytest plugin could keep the real gpu-run. Only device's
+    reservation may see it, the lock directory or the outer GPU. Every child needs the checkout's
+    sources and caches, not the caller's project or pytest options. Only gates running every
+    test check feature rows; supplying a parity source makes host enforce those tests too."""
     found, reserved, bin, site = (tmp_path / name for name in ("found", "reserved", "bin", "src"))
     for directory in (bin, site):
         directory.mkdir()
     # Records what the reservation inherits, then exports a reservation as the real one does.
-    reserve = (
+    wrapper = (
         f'#!/bin/sh\necho "$GPU_RUN_LOCK_DIR $GPU_RUN_GPU_UUID" > "{reserved}"\nshift 4\n'
         f'export GPU_RUN_GPU_UUID=GPU-00000000-device GPU_RUN_GPU_INDEX={NO_GPU}\nexec "$@"\n'
     )
-    (bin / "gpu-run").write_text(reserve)
+    (bin / "gpu-run").write_text(wrapper)
     (bin / "gpu-run").chmod(0o755)
+    source = tmp_path / "transformers"
+    monkeypatch.delenv("MEGA_DECODE_TRANSFORMERS_SRC", raising=False)
+    if parity:
+        (source / "transformers/models/qwen4_moe").mkdir(parents=True)
+        (source / "transformers/__init__.py").touch()
+        monkeypatch.setenv("MEGA_DECODE_TRANSFORMERS_SRC", str(source))
+    stale = site / "__pycache__/edited.cpython-312.pyc"
+    stale.parent.mkdir()
+    stale.touch()
     (site / "sitecustomize.py").write_text(
-        f"import json, os, pathlib, shutil\n"
-        f"pathlib.Path({str(found)!r}).write_text(json.dumps({FOUND}))\nos._exit(0)\n"
+        f"import json, os, pathlib, shutil, sys\n"
+        f"record = [{FOUND}, sys.orig_argv, pathlib.Path({str(stale)!r}).exists()]\n"
+        f"pathlib.Path({str(found)!r}).write_text(json.dumps(record))\nos._exit(0)\n"
     )
     monkeypatch.setenv("PATH", f"{bin}{os.pathsep}{os.environ['PATH']}")
-    for name, value in OUTER.items():
+    for name, value in (OUTER | NEEDED | SELECTING).items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("tools.verify.cli.ROOT", tmp_path)
     run = subprocess.run
+    reserve = args[0] == "device" and "--no-reserve" not in args
+
+    def check_environment(env: Mapping[str, str]) -> None:
+        assert env.items() >= NEEDED.items()
+        assert not env.keys() & SELECTING.keys() - {"PYTHONPATH"}
+        paths = [str(site), str(tmp_path)] + ([str(source)] if parity else [])
+        assert env["PYTHONPATH"].split(os.pathsep) == paths
+        if args[0] != "device":
+            assert env["CUDA_VISIBLE_DEVICES"] == ""
 
     def tests_only(command: list[str], **popen) -> subprocess.CompletedProcess:
+        check_environment(popen["env"])
         if "pytest" in command:
             return run(command, **popen)
         return subprocess.CompletedProcess(command, 0)
 
-    def reserved_by_the_stand_in(command: list[str], **popen) -> AbstractContextManager:
-        assert command[0] == str(bin / "gpu-run"), f"device would reserve with {command}"
+    def guarded_launch(command: list[str], **popen) -> AbstractContextManager:
+        check_environment(popen["env"])
+        if reserve:
+            assert command[0] == str(bin / "gpu-run"), f"device would reserve with {command}"
         return process_group(command, **popen)
 
     monkeypatch.setattr(subprocess, "run", tests_only)
-    monkeypatch.setattr("tools.verify.cli.process_group", reserved_by_the_stand_in)
+    monkeypatch.setattr("tools.verify.cli.process_group", guarded_launch)
     result = CliRunner().invoke(app, args, catch_exceptions=False)
     assert result.exit_code == 0, result.output
-    gpu_run, lock_dir, *reservation = json.loads(found.read_text())
+    (gpu_run, lock_dir, *reservation), command, existed = json.loads(found.read_text())
+    options = command[: command.index("--")]
+    policy = "host-parity" if args[0] == "host" and parity else args[0]
+    assert f"--fail-on-skip={policy}" in options and not existed
+    assert options[options.index("-c") + 1] == str(tmp_path / "pyproject.toml")
+    assert ("--check-rows" in options) == all_tests
     assert gpu_run == str(ROOT.resolve() / "tests/no-reservations/gpu-run")
     assert lock_dir == NO_LOCKS and not can_make(lock_dir, tmp_path)
     assert reservation == [None, None]
     # Only device reserves, with the lock directory and reservation it inherits.
     expected = f"{OUTER['GPU_RUN_LOCK_DIR']} {OUTER['GPU_RUN_GPU_UUID']}\n"
-    expected = expected if args[0] == "device" else None
+    expected = expected if reserve else None
     assert (reserved.read_text() if reserved.exists() else None) == expected
 
 
@@ -313,12 +374,11 @@ def pytest_outcomes(tmp_path: Path, files: dict[str, str], *flags: str) -> dict[
     [
         ((), {"skipped": 7, "xfailed": 1}),
         (("--fail-on-skip=device",), {"failed": 3, "error": 1, "skipped": 3, "xfailed": 1}),
-        (("--fail-on-skip=host",), {"failed": 5, "skipped": 2, "xfailed": 1}),
         (("--fail-on-skip=host", "-n", "2"), {"failed": 5, "skipped": 2, "xfailed": 1}),
         (("--fail-on-skip=host-parity",), {"failed": 6, "skipped": 1, "xfailed": 1}),
         (("--fail-on-skip=feature",), {"failed": 6, "error": 1, "xfailed": 1}),
     ],
-    ids=["no-flag", "device", "host", "host-xdist", "host-parity", "feature"],
+    ids=["no-flag", "device", "host-xdist", "host-parity", "feature"],
 )
 def test_fail_on_skip_fails_all_but_the_commands_expected_skips(tmp_path, flags, outcomes):
     """A run must not pass by skipping, whether a gate fixture or a test body skips, and the
@@ -563,66 +623,6 @@ def test_a_tests_git_runs_in_this_checkout_when_someone_else_owns_it():
     assert result.returncode == 0, result.stderr
 
 
-# What a gate's children need, as the tests, downloads and gpu-run do.
-NEEDED = {
-    "HOME": "/home/someone",
-    "HF_HOME": "/caches/huggingface",
-    "HF_HUB_CACHE": "/caches/huggingface/hub",
-    "HF_TOKEN": "hf_token",
-    "TMPDIR": "/scratch",
-    "XDG_RUNTIME_DIR": "/run/user/1000",
-    "https_proxy": "http://proxy:8080",
-}
-# What would point a gate's children at other code: git's, uv's and Python's selections.
-SELECTING = {
-    "GIT_DIR": "/elsewhere/.git",
-    "GIT_WORK_TREE": "/elsewhere",
-    "GIT_INDEX_FILE": "/elsewhere/.git/index",
-    "UV_PROJECT": "/elsewhere",
-    "UV_WORKING_DIR": "/elsewhere",
-    "UV_PROJECT_ENVIRONMENT": "/elsewhere/.venv",
-    "PYTHONHOME": "/elsewhere/python",
-    "PYTHONSAFEPATH": "1",
-    "PYTHONUSERBASE": "/elsewhere/user",
-    "PYTHONPATH": "/elsewhere/src",
-}
-
-
-@pytest.mark.parametrize(
-    ("args", "children"),
-    [(["host"], 4), (["device", "--no-reserve"], 1), (["feature", "serve --port"], 1)],
-    ids=["host", "device", "feature"],
-)
-def test_every_child_a_gate_starts_inherits_what_it_needs_and_no_other_code(
-    args, children, tmp_path, monkeypatch
-):
-    """Inherited, git's repository variables, uv's project selection or Python's path would make
-    the lockfile check, ruff or the tests check another checkout; the cache, token, proxy,
-    scratch and lock directories must still reach them."""
-    for name, value in (NEEDED | SELECTING).items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.delenv("MEGA_DECODE_TRANSFORMERS_SRC", raising=False)
-    monkeypatch.setattr("tools.verify.cli.ROOT", tmp_path)
-    launched = []
-
-    def run(command: list[str], **popen) -> subprocess.CompletedProcess:
-        launched.append(popen["env"])
-        return subprocess.CompletedProcess(command, 0)
-
-    @contextmanager
-    def group(command: list[str], **popen) -> Iterator[SimpleNamespace]:
-        yield SimpleNamespace(wait=lambda: run(command, **popen).returncode)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr("tools.verify.cli.process_group", group)
-    assert CliRunner().invoke(app, args).exit_code == 0
-    assert len(launched) == children
-    for env in launched:
-        assert env.items() >= NEEDED.items()
-        assert not env.keys() & SELECTING.keys() - {"PYTHONPATH"}
-        assert env["PYTHONPATH"].split(os.pathsep) == [str(tmp_path / "src"), str(tmp_path)]
-
-
 def test_verify_refuses_a_uv_run_that_may_have_moved_it(tmp_path):
     """uv run reads UV_WORKING_DIR and UV_PROJECT before Python starts, and can start another
     checkout's verify in that checkout, where verify and its working directory agree."""
@@ -635,16 +635,15 @@ def test_verify_refuses_a_uv_run_that_may_have_moved_it(tmp_path):
         assert result.returncode == 2 and name in result.stderr, result.stderr
 
 
-@pytest.mark.parametrize("top", ["src", "tests", "tools", "examples"])
 @pytest.mark.parametrize("cache", ["in-tree", "prefix"])
 def test_removed_bytecode_runs_a_same_size_edit_that_kept_its_modification_time(
-    tmp_path, monkeypatch, cache, top
+    tmp_path, monkeypatch, cache
 ):
     """Python trusts bytecode whose source kept its size and modification second, as a
     scripted edit or a time-preserving copy can leave it, in the tree or under an inherited
     PYTHONPYCACHEPREFIX; a gate's tests must run the source of any module they import, an
     example's too."""
-    module = tmp_path / top / "edited.py"
+    module = tmp_path / "examples" / "edited.py"
     module.parent.mkdir()
     module.write_text("VALUE = 1\n")
     times = module.stat()
@@ -695,7 +694,12 @@ def test_removing_bytecode_spares_a_virtual_environment_git_and_a_nested_reposit
         return source.parent / "__pycache__" / name
 
     sources = (
+        "src/mega_decode/cli.py",
+        "tests/conftest.py",
+        "tools/verify/cli.py",
         "examples/replay.py",
+    )
+    spared = (
         ".venv/lib/python3.12/site-packages/torch/__init__.py",
         ".git/hooks/sentinel.py",
         "agent_space/experiment/module.py",
@@ -703,12 +707,14 @@ def test_removing_bytecode_spares_a_virtual_environment_git_and_a_nested_reposit
         "agent_space/bare.git/hooks/sentinel.py",
     )
     compiled = [bytecode(checkout / source) for source in sources]
-    compiled.append(walked / f"agent_space/walked/module.{sys.implementation.cache_tag}.pyc")
-    for path in compiled:
+    kept = [bytecode(checkout / source) for source in spared]
+    kept.append(walked / f"agent_space/walked/module.{sys.implementation.cache_tag}.pyc")
+    for path in compiled + kept:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.touch()
     remove_bytecode(checkout)
-    assert [path.exists() for path in compiled] == [False, True, True, True, True, True, True]
+    assert [path for path in compiled if path.exists()] == []
+    assert [path for path in kept if not path.exists()] == []
 
 
 def test_removing_bytecode_skips_a_directory_it_cannot_look_inside(tmp_path, monkeypatch):
@@ -958,61 +964,6 @@ def test_a_transformers_source_without_its_package_is_refused(tmp_path, monkeypa
         assert result.exit_code == 2 and "--transformers-src" in result.output, result.output
 
 
-@pytest.mark.parametrize(
-    ("args", "overrides", "parity"),
-    [
-        pytest.param(["host"], {"CUDA_VISIBLE_DEVICES": ""}, False, id="host"),
-        pytest.param(["host"], {"CUDA_VISIBLE_DEVICES": ""}, True, id="host-parity"),
-        pytest.param(["device", "--no-reserve"], {}, False, id="device"),
-        pytest.param(["device", "--no-reserve"], {}, True, id="device-parity"),
-        pytest.param(
-            ["feature", "serve --port"], {"CUDA_VISIBLE_DEVICES": ""}, False, id="feature"
-        ),
-    ],
-)
-def test_a_gate_runs_its_tests_from_the_sources_under_its_skip_policy(
-    args, overrides, parity, tmp_path, monkeypatch
-):
-    """Launching without the gate's skip policy, configuration or environment would let it pass
-    on skipped tests, stale bytecode, another checkout's sources, an untracked pytest.ini,
-    PYTEST_ADDOPTS=--collect-only or PYTHONOPTIMIZE's stripped asserts, and host would skip the
-    Hugging Face parity tests that a Transformers source enables."""
-    policy = "host-parity" if args[0] == "host" and parity else args[0]
-    source = tmp_path / "transformers"
-    (source / "transformers/models/qwen4_moe").mkdir(parents=True)
-    (source / "transformers/__init__.py").touch()
-    monkeypatch.delenv("MEGA_DECODE_TRANSFORMERS_SRC", raising=False)
-    if parity:
-        monkeypatch.setenv("MEGA_DECODE_TRANSFORMERS_SRC", str(source))
-    stale = tmp_path / "src" / "__pycache__" / "edited.cpython-312.pyc"
-    stale.parent.mkdir(parents=True)
-    stale.touch()
-    monkeypatch.setattr("tools.verify.cli.ROOT", tmp_path)
-    monkeypatch.setenv("PYTEST_ADDOPTS", "--collect-only")
-    monkeypatch.setenv("PYTEST_PLUGINS", "unwanted")
-    monkeypatch.setenv("PYTHONOPTIMIZE", "1")
-    launched = []
-
-    def run(command: list[str], **popen) -> subprocess.CompletedProcess:
-        launched.append((command, popen["env"], stale.exists()))
-        return subprocess.CompletedProcess(command, 0)
-
-    @contextmanager
-    def group(command: list[str], **popen) -> Iterator[SimpleNamespace]:
-        yield SimpleNamespace(wait=lambda: run(command, **popen).returncode)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr("tools.verify.cli.process_group", group)
-    assert CliRunner().invoke(app, args).exit_code == 0
-    [(command, env, existed)] = [launch for launch in launched if "pytest" in launch[0]]
-    assert f"--fail-on-skip={policy}" in command and not existed
-    assert command[command.index("-c") + 1] == str(tmp_path / "pyproject.toml")
-    assert env.items() >= overrides.items()
-    assert not env.keys() & {"PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE"}
-    paths = [str(tmp_path / "src"), str(tmp_path), *([str(source)] if parity else [])]
-    assert env["PYTHONPATH"].split(os.pathsep)[: len(paths)] == paths
-
-
 def test_only_the_gate_chooses_its_pytest_options(tmp_path, monkeypatch):
     """An untracked pytest.ini, an addopts line or a test argument that is an option would
     otherwise let a failing test go unrun."""
@@ -1029,8 +980,13 @@ def test_only_the_gate_chooses_its_pytest_options(tmp_path, monkeypatch):
         assert result.returncode != 0, tests
 
 
-def test_host_lints_a_same_size_edit_that_kept_its_modification_time(tmp_path, monkeypatch):
-    """Ruff's cache trusts a file's size and modification time, which a scripted edit can keep."""
+def test_host_reports_lint_and_format_errors_despite_stale_caches_and_ruff_env(
+    tmp_path, monkeypatch, capfd
+):
+    """A scripted edit can keep the size and mtime Ruff trusts. RUFF_OUTPUT_FILE must not
+    redirect its findings away from the gate."""
+    report = tmp_path / "report.txt"
+    monkeypatch.setenv("RUFF_OUTPUT_FILE", str(report))
     (tmp_path / "ruff.toml").touch()  # Ruff's defaults, not a user configuration
     module = tmp_path / "module.py"
     module.write_text("VALUE = 1\n")
@@ -1047,28 +1003,10 @@ def test_host_lints_a_same_size_edit_that_kept_its_modification_time(tmp_path, m
     kept = module.stat()
     module.write_text("VALUE=xyz\n")
     os.utime(module, ns=(kept.st_atime_ns, kept.st_mtime_ns))
-    output = CliRunner().invoke(app, ["host"]).output
-    assert "ruff check: FAILED" in output and "ruff format: FAILED" in output, output
-
-
-def test_host_prints_ruffs_findings_wherever_its_variables_send_them(tmp_path, monkeypatch, capfd):
-    """Ruff reads RUFF_ variables such as RUFF_OUTPUT_FILE, which would write its findings to a
-    file instead of the gate's output."""
-    (tmp_path / "ruff.toml").touch()
-    (tmp_path / "module.py").write_text("import os\n")
-    report = tmp_path / "report.txt"
-    monkeypatch.setenv("RUFF_OUTPUT_FILE", str(report))
-    run = subprocess.run
-
-    def ruff_check_only(command: list[str], **popen) -> subprocess.CompletedProcess:
-        if "ruff check" in shlex.join(command):
-            return run(command, **popen)
-        return subprocess.CompletedProcess(command, 0)
-
-    monkeypatch.setattr(subprocess, "run", ruff_check_only)
-    monkeypatch.setattr("tools.verify.cli.ROOT", tmp_path)
-    assert "ruff check: FAILED" in CliRunner().invoke(app, ["host"]).output
-    assert "F401" in capfd.readouterr().out
+    result = CliRunner().invoke(app, ["host"])
+    assert result.exit_code == 1
+    assert "ruff check: FAILED" in result.output and "ruff format: FAILED" in result.output
+    assert "F821" in capfd.readouterr().out
     assert not report.exists()
 
 
@@ -1101,17 +1039,18 @@ def test_host_checks_its_own_checkouts_lockfile(selection, tmp_path, monkeypatch
 
     monkeypatch.setattr(subprocess, "run", lock_only)
     monkeypatch.setattr("tools.verify.cli.ROOT", checkout)
-    output = CliRunner().invoke(app, ["host"]).output
-    assert "lockfile: FAILED" in output, output
+    result = CliRunner().invoke(app, ["host"])
+    assert result.exit_code == 1 and "lockfile: FAILED" in result.output, result.output
 
 
-@pytest.mark.parametrize("failure", ["exit", "missing"])
+HOST_STEPS = ("uv lock --check", "ruff check", "ruff format --check", "-m pytest")
+
+
 @pytest.mark.parametrize(
-    "step", ["uv lock --check", "ruff check", "ruff format --check", "-m pytest"]
+    ("step", "code"),
+    [*((step, 1) for step in HOST_STEPS), ("uv lock --check", 127)],
 )
-def test_host_fails_on_any_failed_step_after_running_them_all(
-    step, failure, tmp_path, monkeypatch
-):
+def test_host_fails_on_any_failed_step_after_running_them_all(step, code, tmp_path, monkeypatch):
     """Dropping a step, stopping at a failure or exiting 0 after one would each let a commit
     through unchecked."""
     monkeypatch.setattr("tools.verify.cli.ROOT", tmp_path)
@@ -1122,12 +1061,13 @@ def test_host_fails_on_any_failed_step_after_running_them_all(
         ran.append(text)
         if step not in text:
             return subprocess.CompletedProcess(command, 0)
-        if failure == "missing":
+        if code == 127:
             raise FileNotFoundError(command[0])
         return subprocess.CompletedProcess(command, 1)
 
     monkeypatch.setattr(subprocess, "run", run)
     result = CliRunner().invoke(app, ["host"])
     assert result.exit_code == 1, result.output
-    assert len(ran) == 4 and sum(step in text for text in ran) == 1
-    assert f"FAILED (exit {127 if failure == 'missing' else 1})" in result.output
+    for required in HOST_STEPS:
+        assert any(required in text for text in ran), ran
+    assert f"FAILED (exit {code})" in result.output

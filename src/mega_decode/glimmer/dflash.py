@@ -17,13 +17,8 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
-from safetensors import safe_open
 
-from mega_decode.megakernel.device import (
-    available_hardware,
-    can_parallel_h2d,
-    load_safetensors_cuda,
-)
+from mega_decode.megakernel.device import available_hardware
 from mega_decode.megakernel.sampling import Sampling, categorical
 
 from . import modelopt, ref
@@ -481,11 +476,6 @@ def dflash2_weights_from_state_dict(
     )
 
 
-def _validate_scale(key: str, tensor: torch.Tensor) -> None:
-    if tensor.numel() == 1 and not 0 < tensor.item() < math.inf:
-        raise ValueError(f"{key}: expected a finite positive scale")
-
-
 def load_dflash2_weights(checkpoint: Path, *, device: str | torch.device) -> DFlash2Weights:
     """Load a BF16 or W4A16_NVFP4 ``DFlash2DraftModel`` directly from safetensors."""
     metadata = json.loads((checkpoint / "config.json").read_text())
@@ -497,33 +487,7 @@ def load_dflash2_weights(checkpoint: Path, *, device: str | torch.device) -> DFl
     if not shards:
         raise ValueError(f"no safetensors files found in {checkpoint}")
 
-    state: dict[str, torch.Tensor] = {}
-    if can_parallel_h2d(target_device):
-
-        def select_bulk(source) -> list[str]:
-            return [
-                key
-                for key in source.offset_keys()
-                if not (quantized and key.endswith(".weight_scale_2"))
-            ]
-
-        state = load_safetensors_cuda(shards, select_bulk, target_device)
-        if quantized:
-            for path in shards:
-                with safe_open(path, framework="pt", device="cpu") as source:
-                    for key in source.offset_keys():
-                        if key.endswith(".weight_scale_2"):
-                            tensor = source.get_tensor(key)
-                            _validate_scale(key, tensor)
-                            state[key] = tensor.to(target_device)
-    else:
-        for path in shards:
-            with safe_open(path, framework="pt", device="cpu") as source:
-                for key in source.offset_keys():
-                    tensor = source.get_tensor(key)
-                    if quantized and key.endswith(".weight_scale_2"):
-                        _validate_scale(key, tensor)
-                    state[key] = tensor.to(target_device)
+    state = ref.load_shards(shards, target_device, quantized=quantized, assistant=True)
     return dflash2_weights_from_state_dict(config, state, quantized=quantized)
 
 

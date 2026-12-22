@@ -6,7 +6,6 @@ import dataclasses
 import functools
 import importlib
 import sys
-import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -44,12 +43,16 @@ from mega_decode.megakernel.chat import ChatOptions
 from mega_decode.megakernel.launch import LaunchEpochs, index_rows
 from mega_decode.megakernel.spec import SpecStep
 from mega_decode.qwen4 import bench as qwen4_bench
-from mega_decode.qwen4 import common, mtp_kernel, mtp_repair
+from mega_decode.qwen4 import common, mtp, mtp_kernel, mtp_repair
 from mega_decode.qwen4 import ref as qwen4_ref
 from mega_decode.qwen4.indexed_half import IndexedWorkspace
 
 from .conftest import CudaOnCpu, CurrentGpu
+from .inkling_tiny import HIDDEN, VOCAB
 from .test_glimmer_dflash import make_dflash2_state
+
+GPU0 = torch.device("cuda", 0)
+GPU1 = torch.device("cuda", 1)
 
 
 @pytest.fixture
@@ -88,26 +91,29 @@ def launches(monkeypatch):
 
     Tests build their operands under a default device, then leave it before calling the code
     under test, so only the operands can tell it their GPU."""
-    current = [0]
+    current = 0
 
     @contextmanager
     def select(device):
+        nonlocal current
         # As torch.cuda.device: an ordinal or index-less "cuda" is a GPU, a CPU device is refused.
         device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
         if device.type != "cuda":
             raise ValueError(f"Expected a cuda device, but got: {device}")
-        previous, current[0] = current[0], current[0] if device.index is None else device.index
+        previous = current
+        if device.index is not None:
+            current = device.index
         try:
             yield
         finally:
-            current[0] = previous
+            current = previous
 
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: current[0])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
     monkeypatch.setattr(torch.cuda, "device", select)
     seen = []
 
     def record(kernel):
-        monkeypatch.setattr(kernel, "run", lambda *_, **__: seen.append(current[0]))
+        monkeypatch.setattr(kernel, "run", lambda *_, **__: seen.append(current))
 
     record.seen = seen
     return record
@@ -125,77 +131,56 @@ def test_eager_draft_argmax_launches_on_its_operands_gpu(launches):
     assert launches.seen == [1, 1, 1]
 
 
-H, N, LOWRANK, KEYS = 256, 2, 8, 64  # MTP widths: hidden, HC streams, low rank, key columns
-MTP_CONFIG = SimpleNamespace(
-    hidden_size=H,
-    hc_count=N,
-    hc_size=N * H,
-    hc_lowrank=LOWRANK,
-    rms_eps=1e-6,
-    index_group=4,
-    num_kv_heads=1,
-    head_dim=32,
-    index_head_dim=32,
-    rotary_dim=16,
+MTP_CONFIG = dataclasses.replace(
+    qwen4_ref.KERNEL_TEST_CONFIG, layer_types=(qwen4_ref.INDEXED,), ple_layers=()
 )
 
 
-@pytest.mark.usefixtures("fake_tensors")
-def test_eager_mtp_input_fusion_launches_on_its_operands_gpu(launches):
+def mtp_weights(decoder: qwen4_ref.Qwen4Weights) -> mtp.MTPWeights:
+    """An indexed decoder and its MTP projections, all on fake GPU 0."""
+    decoder = on_gpu0(decoder)
+    h = decoder.config.hidden_size
+    empty = decoder.embed.new_empty
+    return mtp.MTPWeights(
+        decoder, empty(h), empty(decoder.config.hc_size), empty(h, h), empty(h, h)
+    )
+
+
+@pytest.fixture
+def mtp_draft(fake_tensors) -> mtp.MTPWeights:
+    return mtp_weights(qwen4_ref.random_weights(MTP_CONFIG, device="cpu"))
+
+
+def test_eager_mtp_input_fusion_launches_on_its_operands_gpu(launches, mtp_draft):
     launches(mtp_kernel._norm_rows)
-    # GPU 1 is current; the operands are on GPU 0, which slicing's device guard needs to exist.
-    with torch.cuda.device(1):
-        with torch.device("cuda:0"):
-            weights = SimpleNamespace(
-                decoder=SimpleNamespace(config=MTP_CONFIG, embed=torch.empty(16, H)),
-                fc_hidden=torch.empty(H, H),
-                fc_embedding=torch.empty(H, H),
-            )
-            inputs = object.__new__(mtp_kernel.MTPInputs)
-            inputs.weights, inputs.scale = weights, torch.empty(3 * H)
-            inputs.means, inputs.squares = torch.empty(2), torch.empty(3 * H)
-            inputs.normed, inputs.streams = torch.empty(3 * H), torch.empty(N, H)
-            inputs.embedding = torch.empty(1, H)
-            hidden, ids = torch.empty(N * H), torch.zeros(1, dtype=torch.long)
-        inputs(hidden, ids)
+    hidden = mtp_draft.decoder.embed.new_empty(mtp_draft.decoder.config.hc_size)
+    ids = torch.zeros(1, dtype=torch.long, device=GPU0)
+    with on_gpu1():
+        inputs = mtp_kernel.MTPInputs(mtp_draft)
+        assert inputs(hidden, ids).device == GPU0
     assert launches.seen == [0, 0]
+    assert misplaced(inputs) == {}
 
 
-@pytest.mark.usefixtures("fake_tensors")
-def test_eager_mtp_repair_launches_on_its_operands_gpu(launches):
-    for kernel in ("_prepare", "_fuse_norm", "_silu", "_mix", "_write_cache"):
-        launches(getattr(mtp_repair, kernel))
-    rows, t = 4, 2
-    # GPU 1 is current; the operands are on GPU 0, which slicing's device guard needs to exist.
-    with torch.cuda.device(1):
-        with torch.device("cuda:0"):
-            layer = SimpleNamespace(
-                attn_hc=SimpleNamespace(
-                    norm=torch.empty(N * H),
-                    down=torch.empty(LOWRANK, N * H),
-                    up=torch.empty(N * H, LOWRANK),
-                ),
-                mixer=SimpleNamespace(k_norm=None, index_k_norm=None),
-            )
-            weights = SimpleNamespace(
-                decoder=SimpleNamespace(config=MTP_CONFIG, embed=None, layers=[layer]),
-                fc_hidden=torch.empty(H, H),
-                fc_embedding=torch.empty(H, H),
-                pre_fc_norm_hidden=None,
-                pre_fc_norm_embedding=None,
-            )
-            cache = SimpleNamespace(k=None, v=None, index_k=None, index_groups=None, max_len=64)
-            repair = object.__new__(mtp_repair.MTPRepair)
-            repair.context = SimpleNamespace(
-                weights=weights, cache=cache, target_tokens=None, features=torch.empty(8, N * H)
-            )
-            repair.keys, repair.freq = torch.empty(H, KEYS), None
-            repair.h_in, repair.h_proj = torch.empty(rows, N * H), torch.empty(rows, N * H)
-            repair.e_in, repair.e_proj = torch.empty(rows, H), torch.empty(rows, H)
-            repair.low, repair.proj = torch.empty(rows, LOWRANK), torch.empty(rows, KEYS)
-            hidden, positions = torch.empty(t, N * H), torch.arange(t)
+@pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
+def test_eager_mtp_repair_launches_on_its_operands_gpu(launches, mtp_draft):
+    for kernel in (
+        mtp_repair._prepare,
+        mtp_repair._fuse_norm,
+        mtp_repair._silu,
+        mtp_repair._mix,
+        mtp_repair._write_cache,
+    ):
+        launches(kernel)
+    tokens = torch.empty(64, dtype=torch.long, device=GPU0)
+    hidden = mtp_draft.decoder.embed.new_empty(2, mtp_draft.decoder.config.hc_size)
+    positions = torch.arange(2, device=GPU0)
+    with on_gpu1():
+        context = mtp.MTPDrafter(mtp_draft, tokens, num_drafts=1)
+        repair = mtp_repair.MTPRepair(context)
         repair(hidden, positions)
     assert launches.seen == [0] * 5
+    assert misplaced(repair) == {}
 
 
 @pytest.fixture
@@ -223,7 +208,7 @@ PROCESS_TARGET = CompileTarget("cuda", configured_arch="sm_90a", capability=(9, 
 
 
 @pytest.fixture
-def gpus_apart(monkeypatch, primary, sms, others, isolated_hardware):
+def gpus_apart(monkeypatch, launches, primary, sms, others, isolated_hardware):
     """GPU 0, which holds the tests' operands, with ``sms`` SMs (a B200 by default),
     and every other GPU, including the current one an index-less "cuda" names, of capability
     ``others``: a 24-SM GB10 (SM121) unless a test asks for SM100, so asking the wrong GPU
@@ -235,11 +220,11 @@ def gpus_apart(monkeypatch, primary, sms, others, isolated_hardware):
     from attn_gym.warpdrive.cache import target
     from cutlass.cutlass_dsl import CuTeDSL
 
-    asked = []
+    asked: set[torch.device] = set()
 
     def ordinal(device) -> int:
         device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        asked.append(device)
+        asked.add(device)
         return torch.cuda.current_device() if device.index is None else device.index
 
     def capability(device):
@@ -267,9 +252,6 @@ def gpus_apart(monkeypatch, primary, sms, others, isolated_hardware):
     target._query_compile_target.cache_clear()
 
 
-GPU0 = torch.device("cuda", 0)
-
-
 @contextmanager
 def on_gpu1():
     """GPU 1 current, and an index-less "cuda" resolved to it, for the code under test. The
@@ -280,7 +262,7 @@ def on_gpu1():
         yield
 
 
-@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.usefixtures("fake_tensors")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("quantized", [False, True])
 def test_eager_dflash_commit_launches_on_its_operands_gpu(monkeypatch, gpus_apart, quantized):
@@ -307,7 +289,7 @@ def test_eager_dflash_commit_launches_on_its_operands_gpu(monkeypatch, gpus_apar
         commit = commit_kv.CommitKV(model, cache, 2)
         commit(context(features), positions)
     assert seen == [("sm_100a", {GPU0})] * 2
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
 
 
 @pytest.mark.usefixtures("fake_tensors")
@@ -332,7 +314,16 @@ def test_eager_glimmer_heads_and_unpacking_launch_on_their_operands_gpu(launches
     assert {tensor.device for tensor in outputs} == {GPU0}
 
 
-@pytest.mark.usefixtures("fake_tensors", "launches")
+def nvfp4(rows: int, cols: int, input_scale: torch.Tensor | None = None) -> modelopt.NVFP4:
+    return modelopt.NVFP4(
+        torch.empty(rows, cols // 2, dtype=torch.uint8),
+        torch.empty(rows, cols // 16, dtype=torch.float8_e4m3fn),
+        torch.ones(()),
+        input_scale,
+    )
+
+
+@pytest.mark.usefixtures("fake_tensors")
 @pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
 def test_glimmer_vocab_uses_the_weights_gpu(primary, gpus_apart, monkeypatch):
     calls = []
@@ -343,16 +334,12 @@ def test_glimmer_vocab_uses_the_weights_gpu(primary, gpus_apart, monkeypatch):
     monkeypatch.setattr(modelopt._w4a16, "run", record)
     n, k = modelopt.VOCAB, glimmer_dims.H
     with torch.device(GPU0):
-        head = modelopt.NVFP4(
-            torch.empty(n, k // 2, dtype=torch.uint8),
-            torch.empty(n, k // 16, dtype=torch.float8_e4m3fn),
-            torch.ones(()),
-        )
+        head = nvfp4(n, k)
         x = torch.empty(16, k, dtype=torch.bfloat16)
     with on_gpu1():
         for rows in (1, 15, 16):
             assert head.linear(x[:rows]).device == GPU0
-    assert set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
     tile = 16 if primary == (12, 1) else 64
     assert calls == [(0, (1, n // tile))] * 3
 
@@ -399,7 +386,7 @@ def compiler(monkeypatch):
         fn.cache_clear()
 
 
-@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.usefixtures("fake_tensors")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
     gpus_apart, sms, compiler, monkeypatch, launches
@@ -408,11 +395,7 @@ def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
     monkeypatch.setattr(torch, "compile", lambda *a, **kw: pytest.fail("unexpected torch.compile"))
     c = glimmer_ref.MuseGlimmerTextConfig()
     with torch.device(GPU0):
-        weight = modelopt.NVFP4(
-            torch.empty(c.vocab_size, c.hidden_size // 2, dtype=torch.uint8),
-            torch.empty(c.vocab_size, c.hidden_size // 16, dtype=torch.float8_e4m3fn),
-            torch.ones(()),
-        )
+        weight = nvfp4(c.vocab_size, c.hidden_size)
         x = torch.empty(16, c.hidden_size, dtype=torch.bfloat16)
     with on_gpu1():
         head = head_sm100.VocabHead(weight, c)
@@ -422,22 +405,17 @@ def test_glimmer_vocab_head_compiles_and_allocates_on_its_weights_gpu(
         ]
         logits, partials = head(x), head.project(x, greedy=True)
     assert launches.seen == [0]
-    assert head.ctas == sms and set(gpus_apart) == {GPU0}
+    assert head.ctas == sms and gpus_apart == {GPU0}
     assert misplaced(head) == {}
     assert logits.device == partials.device == GPU0
 
 
-@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.usefixtures("fake_tensors")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("native", [False, True])
 def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native, monkeypatch):
     with torch.device(GPU0):
-        weight = modelopt.NVFP4(
-            torch.empty(256, 256, dtype=torch.uint8),
-            torch.empty(256, 32, dtype=torch.float8_e4m3fn),
-            torch.ones(()),
-            torch.ones(()),
-        )
+        weight = nvfp4(256, 512, input_scale=torch.ones(()))
         x = torch.empty(17, 512, dtype=torch.bfloat16)
         live = torch.zeros(1, dtype=torch.int32)
     # Fake tensors have no scale data. The device tests exercise this check.
@@ -456,26 +434,18 @@ def test_glimmer_prefill_gemm_uses_the_weights_gpu(gpus_apart, compiler, native,
         ]
         for w in (weight, plain, packed):
             assert projections.linear(x, w).device == GPU0
-    assert set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
     assert misplaced(projections) == {}
 
 
-@pytest.mark.usefixtures("fake_tensors", "launches", "gpus_apart")
+@pytest.mark.usefixtures("fake_tensors", "gpus_apart")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("primary", [(10, 3), (12, 1)], ids=["GB300", "GB10"])
 def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypatch):
     monkeypatch.setattr(prefill, "_load_fa4", lambda _: (None, "unavailable"))
     config, layers, _ = glimmer_target_layer(packed=False)
     with torch.device(GPU0):
-
-        def nvfp4(rows):
-            return modelopt.NVFP4(
-                torch.empty(rows, 3328, dtype=torch.uint8),
-                torch.empty(rows, 416, dtype=torch.float8_e4m3fn),
-                torch.ones(()),
-            )
-
-        q, short = nvfp4(4096), nvfp4(64)
+        q, short = nvfp4(4096, config.hidden_size), nvfp4(64, config.hidden_size)
         fp8 = modelopt.FP8(
             torch.empty(256, 6656, dtype=torch.float8_e4m3fn), torch.ones(()), torch.ones(())
         )
@@ -518,7 +488,7 @@ def test_glimmer_prefill_binds_only_eligible_weights(primary, compiler, monkeypa
             fallback.assert_called_with(x, weight)
 
 
-@pytest.mark.usefixtures("fake_tensors", "launches")
+@pytest.mark.usefixtures("fake_tensors")
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("quantized", [False, True])
 def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
@@ -531,19 +501,17 @@ def test_glimmer_prefill_buffers_and_append_compiles_use_weights_gpu(
         assistant, make_dflash2_state(assistant, device=GPU0)
     )
     with torch.device(GPU0):
-        table = torch.empty(128, config.hidden_size, dtype=torch.bfloat16)
-        if quantized:
-            table = modelopt.NVFP4(
-                torch.empty(128, 3328, dtype=torch.uint8),
-                torch.empty(128, 416, dtype=torch.float8_e4m3fn),
-                torch.ones(()),
-            )
+        table = (
+            nvfp4(128, config.hidden_size)
+            if quantized
+            else torch.empty(128, config.hidden_size, dtype=torch.bfloat16)
+        )
     weights = glimmer_ref.Weights(config, table, table, tuple(layers), layers[0].input_norm)
     with on_gpu1():
         binding = prefill.bind(weights, draft, kv="nvfp4" if quantized else "bf16")
         calls = compiler(binding.kernels())
     assert binding.capturable
-    assert set(gpus_apart) == {GPU0} and misplaced(binding) == {}
+    assert gpus_apart == {GPU0} and misplaced(binding) == {}
     assert {arch for _, arch in calls} == {"sm_100a"}
     assert [name for name, _ in calls] == [
         *(["Dense"] * 6),  # Four packed target groups and two row-major draft shapes.
@@ -591,7 +559,7 @@ def glimmer_target_layer(packed: bool = True):
     ids=["B200", "GB200", "smaller-SM100", "GB300", "smaller-SM103", "GB10"],
 )
 def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
-    launches, gpus_apart, primary, sms, arch, packed_grid, portable, compiler
+    gpus_apart, primary, sms, arch, packed_grid, portable, compiler
 ):
     """The full block needs the widest grid. Shorter blocks always use the portable layer,
     whose pipeline and K/V split depend on the architecture even below that grid size."""
@@ -627,7 +595,7 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
     assert (layers.op.w.n, draft.op.w.n, context.op.w.n, commit.stages) == stages
     assert compiled == [(kernel, arch) for kernel in [*kernels, "LayerKernel"]]
     assert draft.op.split_kv == (not packed_grid)
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
     assert {"state", "freq", "scratch[0]"} <= held_tensors(layers).keys()
     assert {"state", "out"} <= held_tensors(context).keys()
     assert misplaced(layers, draft, context, commit) == {}
@@ -637,7 +605,7 @@ def test_glimmer_b200_kernels_are_chosen_for_and_allocate_on_their_caches_gpu(
 @pytest.mark.parametrize(
     "capacity,kv,split", [(4111, "bf16", False), (4112, "bf16", True), (4112, "nvfp4", False)]
 )
-def test_packed_glimmer_long_stack_on_cache_gpu(launches, gpus_apart, capacity, kv, split):
+def test_packed_glimmer_long_stack_on_cache_gpu(gpus_apart, capacity, kv, split):
     with FakeTensorMode():
         _, layers, _ = glimmer_target_layer()
         config = glimmer_ref.MuseGlimmerTextConfig(
@@ -655,17 +623,10 @@ def test_packed_glimmer_long_stack_on_cache_gpu(launches, gpus_apart, capacity, 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 def test_the_packed_glimmer_target_checks_its_operands_gpu_for_capture(
-    launches, gpus_apart, monkeypatch
+    gpus_apart, monkeypatch, capturing
 ):
     """Its first launch must run eagerly; it asks whether the stream of its operands' GPU, not
     the current one, is capturing. Its features are on that GPU too."""
-    asked = []
-
-    def capturing():
-        asked.append(torch.cuda.current_device())
-        return False
-
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
     monkeypatch.setattr(glimmer_layer, "compile_layer", lambda op, gpu_arch: lambda *_: None)
     with FakeTensorMode():
         config, layer, cache = glimmer_target_layer()
@@ -673,7 +634,7 @@ def test_the_packed_glimmer_target_checks_its_operands_gpu_for_capture(
         pos = torch.zeros(1, dtype=torch.long, device=GPU0)
         with on_gpu1():
             features = glimmer_layer.Layers(config, layer, cache, 16)(x, pos)
-    assert asked == [0] and features.device == GPU0
+    assert capturing.asked == [0] and features.device == GPU0
 
 
 @pytest.mark.parametrize("operands, default", [("cpu", "meta"), ("gpu", "cpu")])
@@ -704,39 +665,24 @@ def test_host_constants_follow_their_operands_not_the_default_device(operands, d
 
 
 @pytest.mark.parametrize("profiled", ["replay_timed", "graph_nodes"])
-def test_a_profiled_graph_keeps_its_gpu_current_until_the_profiler_exits(
-    launches, monkeypatch, profiled
-):
+def test_a_profiled_graph_keeps_its_gpu_current_until_the_profiler_exits(timeline, profiled):
     """The profiler synchronizes the current GPU when it exits."""
-    exits = []
-
-    class Profile:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_):
-            exits.append(torch.cuda.current_device())
-
-        def events(self):
-            return [SimpleNamespace(device_type=None)]
-
-    monkeypatch.setattr(torch.profiler, "profile", lambda **_: Profile())
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: None)
-    monkeypatch.setattr(torch.cuda, "Event", lambda **_: MagicMock())
-    graph = SimpleNamespace(replay=lambda: None)
-    captured = bench_support.Captured(graph, 1, None, None, torch.device("cuda", 1))
-    with contextlib.suppress(RuntimeError):  # graph_nodes finds no CUDA nodes
-        if profiled == "replay_timed":
-            bench_support.replay_timed(captured, 2, 0)
-        else:
-            qwen4_bench.graph_nodes(captured)
+    captured, _, exits = timeline
+    if profiled == "replay_timed":
+        bench_support.replay_timed(captured, 2, 0)
+    else:
+        qwen4_bench.graph_nodes(captured)
     assert exits == [1]
 
 
-def test_a_benchmark_waits_for_its_capture_on_the_graphs_gpu(monkeypatch):
-    synchronized = []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synchronized.append(device))
+@pytest.fixture
+def synchronized(monkeypatch) -> list[torch.device | None]:
+    devices = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: devices.append(device))
+    return devices
+
+
+def test_a_benchmark_waits_for_its_capture_on_the_graphs_gpu(monkeypatch, synchronized):
     monkeypatch.setattr(bench_support, "capture_graph", lambda device, *_: (device, None))
     assert bench_support.capture(lambda: None, 1, device=GPU1).graph == GPU1
     assert synchronized == [GPU1]
@@ -750,19 +696,18 @@ def test_a_benchmark_captures_only_on_a_named_gpu(monkeypatch):
         bench_support.capture(lambda: None, 1, device=torch.device("cuda"))
 
 
-def test_settling_replays_every_graph_and_waits_for_each_of_their_gpus(monkeypatch):
-    synchronized, replays = [], []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synchronized.append(device))
+def test_settling_replays_every_graph_and_waits_for_each_of_their_gpus(monkeypatch, synchronized):
+    replays = []
     monkeypatch.setattr(bench_support.time, "monotonic", iter([0, 0, 1]).__next__)
     graphs = [
         bench_support.Captured(
             SimpleNamespace(replay=lambda i=i: replays.append(i)), 1, None, None, device
         )
-        for i, device in enumerate([torch.device("cuda", d) for d in (1, 0, 1)])
+        for i, device in enumerate((GPU1, GPU0, GPU1))
     ]
     bench_support.settle(graphs, seconds=1)
     assert replays == [0, 1, 2]
-    assert sorted(synchronized, key=str) == [torch.device("cuda", 0), torch.device("cuda", 1)]
+    assert sorted(synchronized, key=str) == [GPU0, GPU1]
 
 
 @pytest.mark.usefixtures("fake_tensors")
@@ -792,9 +737,6 @@ def test_a_trace_session_runs_on_the_traced_launchs_gpu_and_restores_it(launches
     assert compiled == [1]
     assert session.prof.tensor.device == placeholder.device
     assert launch.trace_buffer is placeholder and torch.cuda.current_device() == 0
-
-
-GPU1 = torch.device("cuda", 1)
 
 
 def test_rope_frequencies_are_computed_on_the_cpu_whatever_the_default_device():
@@ -861,9 +803,7 @@ class NamedDevices(TorchFunctionMode):
 
 
 class OnlyOnGpu0(TorchFunctionMode):
-    """Refuses each torch function given or making a CUDA tensor off GPU0, naming the line of
-    mega_decode that called it: a misplaced tensor that construction goes on to use would
-    otherwise fail the fake mode's device check there, which names neither."""
+    """Check transient CUDA operands and results too, not just tensors a runner keeps."""
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
@@ -875,10 +815,8 @@ class OnlyOnGpu0(TorchFunctionMode):
     @staticmethod
     def check(value):
         for tensor in tree_leaves(value):
-            if isinstance(tensor, torch.Tensor) and tensor.is_cuda and tensor.device != GPU0:
-                stack = reversed(traceback.extract_stack())
-                caller = next(frame.line for frame in stack if "/mega_decode/" in frame.filename)
-                raise AssertionError(f"{caller} is on {tensor.device}")
+            if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                assert tensor.device == GPU0
 
 
 def test_speculative_and_quantized_steps_allocate_on_their_operands_device():
@@ -1013,7 +951,7 @@ def misplaced(*owners) -> dict[str, torch.device]:
     ],
 )
 def test_inkling_runners_allocate_and_compile_for_their_weights_gpu(
-    launches, gpus_apart, primary, sms, arch, native, stages
+    gpus_apart, primary, sms, arch, native, stages
 ):
     """With GPU 1 current, the visit, message and head runners of weights on GPU 0 target GPU
     0's architecture and build their launches, buffers and placeholders there."""
@@ -1047,13 +985,13 @@ def test_inkling_runners_allocate_and_compile_for_their_weights_gpu(
     assert {"no_embed[0]", "no_gates[0]"} <= held_tensors(visit).keys()
     assert {"launch.table", "launch.scratch"} <= held_tensors(msg).keys()
     assert misplaced(visit, msg, head) == {}
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("sms", [32])  # at most the small experts' 48 gate/up tiles
 def test_the_inkling_decoder_keeps_its_step_state_on_its_weights_gpu(
-    launches, gpus_apart, monkeypatch, compiler
+    gpus_apart, monkeypatch, compiler
 ):
     """With GPU 1 current, a decoder of weights on GPU 0 builds and compiles its one-token and
     block runners for GPU 0's architecture, and puts their states, its block features and every
@@ -1077,12 +1015,12 @@ def test_the_inkling_decoder_keeps_its_step_state_on_its_weights_gpu(
     held = held_tensors(decoder).keys()
     assert {"token_runners.states", "block_runners.states", "block_features"} <= held
     assert misplaced(decoder) == {}
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 def test_the_dspark_drafter_allocates_launches_and_compiles_on_its_weights_gpu(
-    launches, gpus_apart, monkeypatch
+    gpus_apart, monkeypatch
 ):
     """With GPU 1 current, a drafter whose weights are on GPU 0 puts its cache, state, outputs,
     packed weights and launches on GPU 0, compiles for GPU 0's architecture, and hands every
@@ -1117,7 +1055,7 @@ def test_the_dspark_drafter_allocates_launches_and_compiles_on_its_weights_gpu(
     assert misplaced(drafter, eager) == {}
     assert targets == ["sm_100a"] * 3
     assert operands == [{GPU0}] * 3  # commit's context launch, then the backbone and head
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
 
 
 @pytest.mark.parametrize(
@@ -1155,7 +1093,6 @@ def qwen4_on_gpu0(weights, monkeypatch):
     [None, ("attention", "mlp", "visit", "staged"), "visit", "staged"],
     ids=["halves", "mixed", "visits", "staged"],
 )
-@pytest.mark.usefixtures("launches")
 def test_the_qwen4_runner_allocates_and_launches_on_its_weights_gpu(
     gpus_apart, monkeypatch, layer_mode, compiler
 ):
@@ -1172,31 +1109,23 @@ def test_the_qwen4_runner_allocates_and_launches_on_its_weights_gpu(
     assert compiled and {arch for _, arch in compiled} == {"sm_100a"}
     assert len(runner.stage_runners) > 5 and "logits" in held_tensors(runner)
     assert misplaced(runner) == {}
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
 
 
 @pytest.mark.filterwarnings("ignore:Accessing the data pointer of FakeTensor")
 @pytest.mark.parametrize("primary, arch", [((10, 3), "sm_103a"), ((12, 1), "sm_121a")])
 @pytest.mark.parametrize("others", [(10, 0)])
-@pytest.mark.usefixtures("launches")
 def test_the_qwen4_spec_backend_keeps_its_verifier_and_drafter_on_its_weights_gpu(
     gpus_apart, monkeypatch, compiler, primary, arch
 ):
     """The verifier and MTP drafter compile for GPU 0 and keep their generations, caches,
     buffers and shortlist there, even when the current GPU has a different architecture."""
-    from mega_decode.qwen4 import mtp
     from mega_decode.qwen4.chat import MegakernelSpec
 
-    config = qwen4_ref.KERNEL_TEST_CONFIG
-    h, streams = config.hidden_size, config.hc_size
-    weights = qwen4_ref.random_weights(config, device="cpu")
-    indexed = dataclasses.replace(config, layer_types=(qwen4_ref.INDEXED,), ple_layers=())
-    decoder = qwen4_ref.random_weights(indexed, device="cpu")
+    weights = qwen4_ref.random_weights(qwen4_ref.KERNEL_TEST_CONFIG, device="cpu")
+    decoder = qwen4_ref.random_weights(MTP_CONFIG, device="cpu")
     with FakeTensorMode(allow_non_fake_inputs=True):
-        with torch.device(GPU0):
-            norms = (torch.empty(n, dtype=torch.bfloat16) for n in (h, streams))
-            projections = (torch.empty(h, h, dtype=torch.bfloat16) for _ in range(2))
-            draft = mtp.MTPWeights(on_gpu0(decoder), *norms, *projections)
+        draft = mtp_weights(decoder)
         weights, cache = qwen4_on_gpu0(weights, monkeypatch)
         with on_gpu1(), OnlyOnGpu0():
             backend = MegakernelSpec(weights, cache, draft, draft_token_ids=(2, 1, 3))
@@ -1206,7 +1135,7 @@ def test_the_qwen4_spec_backend_keeps_its_verifier_and_drafter_on_its_weights_gp
     assert {"target.generations", "drafter.context.cache.k", "drafter.repair.h_in"} <= held
     assert "drafter.token_ids" in held  # the --draft-vocab shortlist
     assert misplaced(backend) == {}
-    assert gpus_apart and set(gpus_apart) == {GPU0}
+    assert gpus_apart == {GPU0}
 
 
 @pytest.mark.usefixtures("launches")
@@ -1279,10 +1208,14 @@ def test_the_dspark_drafter_loads_its_checkpoint_onto_its_targets_gpu(
         return tiny_drafter_dir
 
     monkeypatch.setattr(dspark, "checkpoint_dir", checkpoint_dir)
-    target = SimpleNamespace(embed=SimpleNamespace(device=GPU1))
-    with contextlib.suppress(Exception):  # the stand-in target holds no tensors to share
-        dspark.load_dspark_weights(target, "org/inkling")
-    assert requested == [True] and opened[:1] == [GPU1]
+    target = SimpleNamespace(
+        embed=SimpleNamespace(device=GPU1),
+        embed_norm=torch.ones(HIDDEN, dtype=torch.bfloat16),
+        lm_head=torch.zeros(VOCAB, HIDDEN, dtype=torch.bfloat16),
+    )
+    weights = dspark.load_dspark_weights(target, "org/inkling")
+    assert weights.embed is target.embed
+    assert requested == [True] and opened == [GPU1]
 
 
 def test_qwen4_checkpoint_tensors_load_onto_the_requested_gpu(tmp_path, cuda_on_cpu):
@@ -1351,9 +1284,20 @@ def test_the_inkling_chat_model_keeps_its_cache_beside_its_weights(monkeypatch, 
 
 @pytest.fixture
 def timeline(launches, monkeypatch):
-    """The replays, synchronizations, event records and event reads of a benchmark, in order;
-    events record on the stream named by its device."""
-    log = []
+    """A captured graph, its ordered replay, synchronization and event log, and the current
+    GPU at each profiler exit. Each stream is represented by its device."""
+    log, exits = [], []
+
+    @contextmanager
+    def profile(**kwargs):
+        node = SimpleNamespace(
+            device_type=torch.autograd.DeviceType.CUDA,
+            device_time=1,
+            time_range=SimpleNamespace(start=0, end=1),
+            name="kernel",
+        )
+        yield SimpleNamespace(events=lambda: [SimpleNamespace(device_type=None), node])
+        exits.append(torch.cuda.current_device())
 
     class Event:
         def __init__(self, **_):
@@ -1366,12 +1310,6 @@ def timeline(launches, monkeypatch):
         def synchronize(self):  # waits for the GPU of the stream it was recorded on
             log.append(("sync", self.stream))
 
-        def query(self):
-            return True
-
-        def wait(self, stream=None):
-            pass
-
         def elapsed_time(self, other):
             log.append(("read",))
             return 1.0
@@ -1381,15 +1319,15 @@ def timeline(launches, monkeypatch):
     monkeypatch.setattr(
         torch.cuda, "synchronize", lambda device=None: log.append(("sync", device))
     )
-    monkeypatch.setattr(torch.profiler, "profile", lambda **_: MagicMock())
+    monkeypatch.setattr(torch.profiler, "profile", profile)
     graph = SimpleNamespace(replay=lambda: log.append(("replay",)))
-    return bench_support.Captured(graph, 1, None, None, GPU1), log
+    return bench_support.Captured(graph, 1, None, None, GPU1), log, exits
 
 
 def test_benchmarks_time_and_wait_for_the_graphs_gpu(timeline):
     """Each benchmark records its events on, and waits for, the graph's GPU only, and reads an
     event only once it has waited for every record before."""
-    captured, log = timeline
+    captured, log, _ = timeline
     for benchmark in (
         functools.partial(bench_support.benchmark_cuda_graph_stats, num_iters=2, warmup_iters=1),
         functools.partial(bench_support.replay_timed, reps=2, warmup=1),
@@ -1403,9 +1341,7 @@ def test_benchmarks_time_and_wait_for_the_graphs_gpu(timeline):
                 assert before[-1] == "sync", log
 
 
-def test_preparing_a_chat_waits_for_its_gpu(monkeypatch):
-    synchronized = []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synchronized.append(device))
+def test_preparing_a_chat_waits_for_its_gpu(monkeypatch, synchronized):
     model = SimpleNamespace(backend=SimpleNamespace(kernels=list), warm_prefill=lambda: None)
     chat = SimpleNamespace(
         model=model, decoder=lambda sampling: None, pos=SimpleNamespace(device=GPU1)
@@ -1414,10 +1350,8 @@ def test_preparing_a_chat_waits_for_its_gpu(monkeypatch):
     assert synchronized == [GPU1]
 
 
-def test_loading_a_chat_builds_its_model_on_the_gpu_it_is_given(monkeypatch):
+def test_loading_a_chat_builds_its_model_on_the_gpu_it_is_given(monkeypatch, synchronized):
     monkeypatch.setattr(driver, "download", lambda model, resolve: model)
-    synchronized = []
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: synchronized.append(device))
     monkeypatch.setattr(driver, "Chat", lambda model: model)
     monkeypatch.setattr(driver, "prepare", lambda chat, sampling: None)
     family = SimpleNamespace(

@@ -84,6 +84,7 @@ from mega_decode.megakernel.chat import (
     check_sampling,
     download,
 )
+from mega_decode.megakernel.checkpoint import snapshot_dir
 from mega_decode.megakernel.constants import BLOCK
 from mega_decode.megakernel.dynamic import Reserve, prefill_parts
 
@@ -378,18 +379,11 @@ LORA_A = re.compile(
 
 
 def adapter_dir(adapter: str, tqdm_class: type | None = None) -> Path:
-    path = Path(adapter)
-    if path.is_dir():
-        return path
-    from huggingface_hub import snapshot_download
-
-    return Path(
-        snapshot_download(
-            adapter,
-            revision=ref.REVISIONS.get(adapter),
-            allow_patterns=["adapter_*"],
-            tqdm_class=tqdm_class,
-        )
+    return snapshot_dir(
+        adapter,
+        revision=ref.REVISIONS.get(adapter),
+        allow_patterns=["adapter_*"],
+        tqdm_class=tqdm_class,
     )
 
 

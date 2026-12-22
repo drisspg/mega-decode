@@ -3,17 +3,18 @@ chat template (skipped without the tokenizer in the Hub cache)."""
 
 import copy
 import json
-import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from mega_decode.megakernel.serve import template_messages
+from mega_decode.megakernel.messages import template_messages
 from mega_decode.qwen4 import ref, serve
 from mega_decode.qwen4.serve import Qwen4Server, ReplyParser
 
-from .test_megakernel_serve import ScriptedChat, listening, request, stream
+from .chat_support import byte_tokenizer
+from .test_megakernel_serve import ScriptedChat, listening, request, stream, streamed_message
 
 
 def tool(name: str, **parameters: str) -> dict:
@@ -37,48 +38,11 @@ def call_text(name: str, **parameters: str) -> str:
     return f"<tool_call>\n<function={name}>\n{written}</function>\n</tool_call>"
 
 
-class CharacterTokenizer:
-    """Checkpoint-free stream: a tag is one token, ordinary text arrives character by character."""
-
-    tags = ("<think>", "</think>", "<tool_call>", "</tool_call>")
-
-    def convert_tokens_to_ids(self, tag):
-        return -1 - self.tags.index(tag)
-
-    def encode(self, text):
-        pieces = re.findall("|".join(self.tags) + "|.", text, flags=re.DOTALL)
-        return [ord(p) if len(p) == 1 else self.convert_tokens_to_ids(p) for p in pieces]
-
-    def decode(self, ids, *, skip_special_tokens):
-        assert not skip_special_tokens
-        return "".join(chr(t) if t >= 0 else self.tags[-1 - t] for t in ids)
-
-
-def streamed(text: str, size: int, thinking: bool = False) -> dict:
-    """The message a client assembles from a reply arriving ``size`` tokens at a time."""
-    tokenizer = CharacterTokenizer()
-    tokens = tokenizer.encode(text)
-    parser = ReplyParser(tokenizer, thinking, TOOLS)
-    deltas = [d for end in range(size, len(tokens), size) for d in parser.deltas(tokens[:end])]
-    deltas += parser.deltas(tokens) + parser.finish()
-    message = {"reasoning_content": "", "content": "", "tool_calls": []}
-    for delta in deltas:
-        for key, value in delta.items():
-            message[key] += value
-    for index, call in enumerate(message["tool_calls"]):
-        assert call["index"] == index and call["type"] == "function" and call["id"]
-    assert len({call["id"] for call in message["tool_calls"]}) == len(message["tool_calls"])
-    # The parser's own message, which the server renders into the next prompt, says the same.
-    assert (parser.message.get("reasoning_content") or "") == message["reasoning_content"]
-    assert (parser.message["content"] or "") == message["content"]
-    assert [c["id"] for c in parser.message.get("tool_calls", [])] == [
-        c["id"] for c in message["tool_calls"]
-    ]
-    message["tool_calls"] = [
-        (c["function"]["name"], json.loads(c["function"]["arguments"]))
-        for c in message["tool_calls"]
-    ]
-    return message
+@pytest.fixture(scope="module")
+def tiny():
+    return byte_tokenizer(
+        "{{ messages[0].content }}", "<think>", "</think>", "<tool_call>", "</tool_call>"
+    )
 
 
 WHY_ANSWER = {"reasoning_content": "why", "content": "answer"}
@@ -169,62 +133,59 @@ REPLIES = {
 
 
 @pytest.mark.parametrize("name", REPLIES)
-def test_streamed_reply_is_the_same_at_every_chunk_boundary(name):
+def test_streamed_reply_is_the_same_at_every_chunk_boundary(tiny, name):
     thinking, text, expected = REPLIES[name]
-    expected = {"reasoning_content": "", "content": "", "tool_calls": [], **expected}
-    for size in (1, 2, 3, 7, len(text)):
-        assert streamed(text, size, thinking) == expected, f"{size} tokens at a time"
+    tokens = tiny.encode(text)
+    for size in (1, 2, 3, 7, len(tokens)):
+        message = streamed_message(ReplyParser(tiny, thinking, TOOLS), tokens, size)
+        if calls := message.get("tool_calls"):
+            message["tool_calls"] = [
+                (c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls
+            ]
+        assert message == {"role": "assistant", "content": None, **expected}, f"{size} tokens"
 
 
-def test_text_streams_immediately_but_an_open_call_waits_for_its_end():
-    tokenizer = CharacterTokenizer()
-    parser = ReplyParser(tokenizer, True, TOOLS)
+def test_text_streams_immediately_but_an_open_call_waits_for_its_end(tiny):
+    parser = ReplyParser(tiny, True, TOOLS)
     prefix = "why</think>\n\nx <"
-    assert parser.deltas(tokenizer.encode("why")) == [{"reasoning_content": "why"}]
-    assert parser.deltas(tokenizer.encode("why</think>\n\n")) == []  # no text yet
-    assert parser.deltas(tokenizer.encode(prefix)) == [{"content": "\n\nx <"}]
+    assert parser.deltas(tiny.encode("why")) == [{"reasoning_content": "why"}]
+    assert parser.deltas(tiny.encode("why</think>\n\n")) == []  # no text yet
+    assert parser.deltas(tiny.encode(prefix)) == [{"content": "\n\nx <"}]
     incomplete = "<tool_call>\n<function=read>\n</function>"
-    assert parser.deltas(tokenizer.encode(prefix + incomplete)) == []
+    assert parser.deltas(tiny.encode(prefix + incomplete)) == []
     assert parser.finish() == [{"content": incomplete}]
     assert "tool_calls" not in parser.message
 
 
-def test_long_control_free_reply_decodes_linear_token_volume():
-    class CountedTokenizer(CharacterTokenizer):
-        decoded = 0
-
-        def decode(self, ids, *, skip_special_tokens):
-            self.decoded += len(ids)
-            return super().decode(ids, skip_special_tokens=skip_special_tokens)
-
-    tokenizer = CountedTokenizer()
-    parser = ReplyParser(tokenizer, False, TOOLS)
+def test_long_control_free_reply_decodes_linear_token_volume(tiny, monkeypatch):
+    decode = Mock(wraps=tiny.decode)
+    monkeypatch.setattr(tiny, "decode", decode)
+    parser = ReplyParser(tiny, False, TOOLS)
     text = "answer " * 100 + "�" * 100
     tokens = []
-    for token in tokenizer.encode(text):
+    for token in tiny.encode(text):
         tokens.append(token)
         parser.deltas(tokens)
     parser.finish()
     assert parser.message["content"] == text
     # Count decoder input, not wall time or calls. Allow UTF-8 lookbehind, but not replay.
-    assert tokenizer.decoded < 10 * len(tokens)
+    assert sum(len(call.args[0]) for call in decode.call_args_list) < 10 * len(tokens)
 
 
 @pytest.mark.parametrize("bare", [False, True], ids=["wrapped", "bare"])
-def test_call_arrives_once_whole(bare):
+def test_call_arrives_once_whole(tiny, bare):
     """A declaration may be bare or wrapped as OpenAI's; a parameter it gives no type is text."""
     (read,) = TOOLS[:1]
     read = {**read, "function": copy.deepcopy(read["function"])}
     read["function"]["parameters"]["properties"]["note"] = {"description": "free text"}
-    tokenizer = CharacterTokenizer()
-    parser = ReplyParser(tokenizer, False, [read["function"] if bare else read])
-    tokens = tokenizer.encode(call_text("read", path="a.py", limit="10", note="10"))
+    parser = ReplyParser(tiny, False, [read["function"] if bare else read])
+    tokens = tiny.encode(call_text("read", path="a.py", limit="10", note="10"))
     assert parser.deltas(tokens[:-1]) == []
     [delta] = parser.deltas(tokens)
     [call] = delta["tool_calls"]
     arguments = '{"path": "a.py", "limit": 10, "note": "10"}'
     assert call["function"] == {"name": "read", "arguments": arguments}
-    assert parser.deltas(tokens + tokenizer.encode("\n")) == [] and parser.finish() == []
+    assert parser.deltas(tokens + tiny.encode("\n")) == [] and parser.finish() == []
     assert parser.message == {
         "role": "assistant",
         "content": None,
@@ -383,11 +344,7 @@ def test_tool_loop_turn_keeps_generated_tokens_and_round_trips(tokenizer, effort
     if effort != "off":
         reply = "\nRead it first.\n</think>" + reply
     tokens = tokenizer(reply, add_special_tokens=False).input_ids
-    parser = qwen4.parser(body)
-    deltas = [d for end in range(1, len(tokens) + 1) for d in parser.deltas(tokens[:end])]
-    deltas += parser.finish()
-    message = parser.message
-    assert "".join(d.get("content", "") for d in deltas) == message["content"]
+    message = streamed_message(qwen4.parser(body), tokens, stride=1)
     assert message["content"] == "\n\nI will look.\n\n\n"
     assert message.get("reasoning_content") == (None if effort == "off" else "\nRead it first.\n")
     calls = [(c["function"]["name"], c["function"]["arguments"]) for c in message["tool_calls"]]

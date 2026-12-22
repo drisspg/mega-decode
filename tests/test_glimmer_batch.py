@@ -461,10 +461,12 @@ def test_batch_server_builds_slots_in_the_chat_cache_format(monkeypatch, fake_gp
     fake_gpu((10, 0))
     config = MuseGlimmerTextConfig(num_hidden_layers=4, head_dim=128, num_key_value_heads=2)
     cache = ref.Cache.empty(config, 512, device="meta", kv=kv)
-    loaded = SimpleNamespace(stops={42}, tokenizer=None, cache=cache, weights=object())
+    loaded = SimpleNamespace(
+        stops={42}, tokenizer=None, cache=cache, weights=SimpleNamespace(packed=False)
+    )
     monkeypatch.setattr(driver, "load_chat", lambda *a, **kw: SimpleNamespace(model=loaded))
     factory = Mock()
-    monkeypatch.setattr(runtime, "batch_driver", lambda _: factory)
+    monkeypatch.setattr("mega_decode.glimmer.batch.DecodeBatch", factory)
     monkeypatch.setattr(runtime, "Scheduler", Mock())
     free = 3 * cache.nbytes
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 2 * free))

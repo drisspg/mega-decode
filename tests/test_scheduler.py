@@ -964,10 +964,14 @@ def test_handoff_reserves_the_last_verifier_block(capacity, handoff):
         assert torch.equal(batch.cache[0, :2], source)
 
 
-@pytest.mark.parametrize("stopped", [False, True], ids=["cap", "stop"])
-def test_decode_handoff_finishes_on_first_tick(stopped):
+@pytest.mark.parametrize(
+    "decode_handoff, stopped, expected",
+    [(True, False, [3, 4, 5]), (True, True, [3, 4]), (False, False, [3, 4, 4])],
+    ids=["decode-cap", "decode-stop", "prefill-cap"],
+)
+def test_handoff_finishes_before_admitting_the_peer(decode_handoff, stopped, expected):
     batch = StatefulBatch()
-    batch.decode_handoff = True
+    batch.decode_handoff = decode_handoff
     source = torch.tensor([1, 3])
     streamed = []
 
@@ -997,11 +1001,12 @@ def test_decode_handoff_finishes_on_first_tick(stopped):
         reply = first.result(timeout=5)
         assert peer.result(timeout=5).tokens == [6]
     assert reply.stopped is stopped
-    assert reply.tokens == ([3, 4] if stopped else [3, 4, 5])
+    assert reply.tokens == expected
     assert streamed == [[3, 4], reply.tokens]
-    assert batch.replays == [[2, 0]]
     assert batch.cache[0, :3].tolist() == [1, 3, 4]
-    assert not batch.prefills  # Slot zero was freed, so the peer ran solo.
+    # Slot zero was freed, so the peer ran solo.
+    assert batch.replays == ([[2, 0]] if decode_handoff else [])
+    assert batch.prefills == ([] if decode_handoff else [(0, [4])])
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode", "disconnect"])

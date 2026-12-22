@@ -5,18 +5,15 @@ import posixpath
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from typer.testing import CliRunner
 
 from tests.conftest import fail_skip
 from tests.skips import GB10_ONLY, NEEDS_CUDA
 from tools.verify import features
-from tools.verify.cli import app, pytest_command
+from tools.verify.cli import pytest_command
 from tools.verify.gpu import gate_environment
 
 ROOT = Path(__file__).parents[1]
@@ -38,21 +35,6 @@ def pytest_runtest_call(item):
 """
 LISTED = features.FEATURES["serve --port"][0]
 UNLISTED = "tests/test_verify_features.py::test_every_row_names_tests_by_their_node_ids"
-
-
-def pytest_run(
-    *options: str, tests: Iterable[str] = (), path: str = ""
-) -> subprocess.CompletedProcess:
-    """Run pytest as a gate does, with GPUs hidden and ``path`` on PYTHONPATH."""
-    paths = os.pathsep.join(filter(None, (path, os.environ.get("PYTHONPATH"))))
-    return subprocess.run(
-        pytest_command("-p", "no:cacheprovider", "-q", *options, tests=tests),
-        cwd=ROOT,
-        env=gate_environment(ROOT, CUDA_VISIBLE_DEVICES="", PYTHONPATH=paths),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
 
 
 def test_every_row_names_tests_by_their_node_ids():
@@ -144,38 +126,6 @@ def test_a_gate_that_runs_every_test_fails_a_row_naming_a_test_it_would_not_run(
 
 
 @pytest.mark.parametrize(
-    ("args", "every_test"),
-    [
-        (["host"], True),
-        (["device", "--no-reserve"], True),
-        (["device", "--no-reserve", LISTED], False),
-        (["feature", "serve --port"], False),
-    ],
-    ids=["host", "device", "device-tests", "feature"],
-)
-def test_the_gates_that_run_every_test_check_the_rows(args, every_test, tmp_path, monkeypatch):
-    """host and a full device run ask for the rows' check themselves, or a row naming a test
-    they would not run passes; a run of named tests runs only those."""
-    monkeypatch.setattr("tools.verify.cli.ROOT", tmp_path)
-    monkeypatch.delenv("MEGA_DECODE_TRANSFORMERS_SRC", raising=False)
-    launched = []
-
-    def run(command: list[str], **popen) -> subprocess.CompletedProcess:
-        launched.append(command)
-        return subprocess.CompletedProcess(command, 0)
-
-    @contextmanager
-    def group(command: list[str], **popen) -> Iterator[SimpleNamespace]:
-        yield SimpleNamespace(wait=lambda: run(command).returncode)
-
-    monkeypatch.setattr(subprocess, "run", run)
-    monkeypatch.setattr("tools.verify.cli.process_group", group)
-    assert CliRunner().invoke(app, args).exit_code == 0
-    [pytest_run] = [command for command in launched if "pytest" in command]
-    assert ("--check-rows" in pytest_run[: pytest_run.index("--")]) == every_test
-
-
-@pytest.mark.parametrize(
     ("command", "reason", "nodeid", "outcome"),
     [
         pytest.param("host", NEEDS_CUDA, LISTED, "failed", id="host"),
@@ -207,40 +157,40 @@ def test_a_listed_test_fails_a_skip_its_gate_lets_others_take(command, reason, n
     assert fail_skip(report, config).outcome == outcome
 
 
-@pytest.mark.parametrize(("nodeid", "outcome"), [(LISTED, "failed"), (UNLISTED, "skipped")])
-def test_a_listed_test_that_fails_as_expected_fails(nodeid, outcome):
-    """A listed test marked xfail that ran and failed leaves its feature as untested as a skip;
-    an unlisted one stays an expected failure."""
-    path = nodeid.partition("::")[0]
-    longrepr = (path, 1, "AssertionError")
-    report = pytest.TestReport(nodeid, (path, 0, nodeid), {}, "skipped", longrepr, "call")
-    report.wasxfail = "quarantined"
-    config = SimpleNamespace(getoption=lambda name: "host")  # any gate's command
-    assert fail_skip(report, config).outcome == outcome
-
-
-@pytest.mark.parametrize(("run", "failure"), [(False, "error"), (True, "failed")])
-def test_a_gate_fails_a_listed_test_that_xfails(run, failure, tmp_path):
-    """Quarantining a listed test with xfail, whether it fails or does not run, would otherwise
-    pass its row with no test of its feature; an unlisted test keeps its expected failure."""
-    (tmp_path / "quarantine.py").write_text(QUARANTINE.format(run=run))
-    options = ("-p", "quarantine", "-n", "2", "--fail-on-skip=feature")
-    result = pytest_run(*options, tests=[LISTED, UNLISTED], path=str(tmp_path))
+@pytest.mark.parametrize(
+    ("gate", "plugin", "failure", "allowed"),
+    [
+        pytest.param("host", SKIPPING, "error", "skipped", id="skip"),
+        pytest.param("feature", QUARANTINE.format(run=False), "error", "xfailed", id="no-run"),
+        pytest.param("host", QUARANTINE.format(run=True), "failed", "xfailed", id="xfail"),
+    ],
+)
+def test_xdist_fails_every_skipped_or_quarantined_parameter_of_a_listed_test(
+    gate, plugin, failure, allowed, tmp_path
+):
+    """A skip or xfail is allowed for the unlisted test only. Failing at setup (including
+    xfail without running) is an error; failing in the test body is a failure."""
+    (tmp_path / "quarantine.py").write_text(plugin)
+    options = (
+        "-p",
+        "no:cacheprovider",
+        "-q",
+        "-p",
+        "quarantine",
+        "-n",
+        "2",
+        f"--fail-on-skip={gate}",
+    )
+    result = subprocess.run(
+        pytest_command(*options, tests=[LISTED, UNLISTED]),
+        cwd=ROOT,
+        env=gate_environment(ROOT, CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(tmp_path)),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     summary = result.stdout.splitlines()[-1]
     outcomes = {kind.removesuffix("s"): int(n) for n, kind in re.findall(r"(\d+) (\w+)", summary)}
-    # one failure for each of LISTED's parameters: an error if the test did not run
-    assert outcomes.keys() == {failure, "xfailed"} and outcomes["xfailed"] == 1, summary
-    assert result.returncode == 1, summary
-
-
-def test_the_gate_applies_the_skip_rule_across_xdist_workers(tmp_path):
-    """host lets a test skip for want of a GPU, but under xdist still fails the skip of each
-    parameter of a listed test."""
-    (tmp_path / "skip_every_test.py").write_text(SKIPPING)
-    options = ("-p", "skip_every_test", "-n", "2", "--fail-on-skip=host")
-    result = pytest_run(*options, tests=[LISTED, UNLISTED], path=str(tmp_path))
-    summary = result.stdout.splitlines()[-1]
-    outcomes = {kind.removesuffix("s"): int(n) for n, kind in re.findall(r"(\d+) (\w+)", summary)}
-    # a skip at setup that fails is an error, one for each of LISTED's parameters
-    assert outcomes.keys() == {"error", "skipped"} and outcomes["skipped"] == 1, summary
-    assert outcomes["error"] > 1, summary
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    assert outcomes.keys() == {failure, allowed} and outcomes[allowed] == 1, summary
+    assert outcomes[failure] > 1, summary

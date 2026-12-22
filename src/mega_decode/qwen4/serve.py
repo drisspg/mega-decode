@@ -26,9 +26,7 @@ The template tokenizes message text as it tokenizes its own tags, so a message q
 tiktoken encoder would keep them text).
 """
 
-import json
 import re
-import uuid
 from collections.abc import Iterator
 from io import StringIO
 from typing import TYPE_CHECKING
@@ -36,6 +34,13 @@ from typing import TYPE_CHECKING
 import torch
 
 from mega_decode.megakernel import serve
+from mega_decode.megakernel.messages import (
+    CONSTRAINTS,
+    IncrementalReply,
+    function_call,
+    template_ids,
+    typed,
+)
 
 if TYPE_CHECKING:
     from mega_decode.qwen4 import mtp, ref
@@ -98,11 +103,12 @@ class ReplyTextDecoder:
         return delta
 
 
-class ReplyParser(serve.StreamingReply):
+class ReplyParser(IncrementalReply):
     """Only control tokens delimit reasoning and calls. A call waits for its closing token;
     ``finish`` sends an incomplete call as text, so it is never run."""
 
     def __init__(self, tokenizer, thinking: bool, tools: list[dict]):
+        super().__init__()
         self.decoder = ReplyTextDecoder(tokenizer)
         self.tags = {
             tokenizer.convert_tokens_to_ids(t): t for t in (THINK, END_THINK, CALL, END_CALL)
@@ -115,24 +121,7 @@ class ReplyParser(serve.StreamingReply):
         self.parameters = {
             f["name"]: (parameter_schemas(f), f.get("parameters")) for f in functions
         }
-        self.consumed = 0
-        self.parts = {"reasoning_content": StringIO(), "content": StringIO()}
-        self.started: set[str] = set()
-        self.calls: list[dict] = []
         self.call_body: StringIO | None = None
-
-    @property
-    def message(self) -> dict:
-        message: dict = {"role": "assistant", "content": None}
-        message.update((key, self.parts[key].getvalue()) for key in self.started)
-        if self.calls:
-            message["tool_calls"] = self.calls.copy()
-        return message
-
-    def deltas(self, tokens: list[int]) -> list[dict]:
-        new = tokens[self.consumed :]
-        self.consumed = len(tokens)
-        return self.parse(new, final=False)
 
     def finish(self) -> list[dict]:
         return self.parse([], final=True)
@@ -146,7 +135,7 @@ class ReplyParser(serve.StreamingReply):
                 start = i + 1
         yield self.decoder.append(tokens[start:], final=final), None
 
-    def parse(self, tokens: list[int], final: bool) -> list[dict]:
+    def parse(self, tokens: list[int], final: bool = False) -> list[dict]:
         texts = {key: [] for key in self.parts}
         calls = []
         for text, tag in self.spans(tokens, final):
@@ -170,31 +159,14 @@ class ReplyParser(serve.StreamingReply):
         if final and self.call_body is not None:
             texts[self.part].extend((CALL, self.call_body.getvalue()))
             self.call_body = None
-        deltas = [
-            delta for key, chunks in texts.items() if (delta := self.text_delta(key, chunks))
-        ]
+        deltas = []
+        for key, chunks in texts.items():
+            if delta := self.text_delta(key, "".join(chunks), defer_blank=True):
+                deltas.append(delta)
         for name, arguments in calls:
-            call = {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": {"name": name, "arguments": json.dumps(arguments)},
-            }
-            deltas.append({"tool_calls": [{"index": len(self.calls), **call}]})
-            self.calls.append(call)
+            call = function_call(name, arguments)
+            deltas.append(self.call_delta(call))
         return deltas
-
-    def text_delta(self, key: str, chunks: list[str]) -> dict | None:
-        """Leading whitespace waits for a part's first text. After that, stream all whitespace."""
-        text = "".join(chunks)
-        if not text:
-            return None
-        self.parts[key].write(text)
-        if key not in self.started:
-            if text.isspace():
-                return None
-            self.started.add(key)
-            text = self.parts[key].getvalue()
-        return {key: text}
 
     def call(self, text: str) -> tuple[str, dict] | None:
         """Read the body between call tokens, with arguments in the types the tool declares."""
@@ -207,8 +179,8 @@ class ReplyParser(serve.StreamingReply):
             key, value = parameter.groups()
             schema = schemas.get(key)
             # A parameter with no stated type stays text.
-            stated = isinstance(schema, dict) and not serve.CONSTRAINTS.isdisjoint(schema)
-            arguments[key] = serve.typed(value, schema, root) if stated else value
+            stated = isinstance(schema, dict) and not CONSTRAINTS.isdisjoint(schema)
+            arguments[key] = typed(value, schema, root) if stated else value
             pos = parameter.end()
         return (function[1], arguments) if END_FUNCTION.fullmatch(text, pos) else None
 
@@ -251,7 +223,7 @@ class Qwen4Server(serve.Server):
         return EFFORTS.get(effort, effort)
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
-        return serve.template_ids(
+        return template_ids(
             self.tokenizer,
             messages,
             self.prefix,

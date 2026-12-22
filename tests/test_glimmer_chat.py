@@ -5,10 +5,10 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import huggingface_hub as hub
 import pytest
 import torch
 import typer
-from huggingface_hub import try_to_load_from_cache
 from transformers import (
     AutoTokenizer,
     MuseGlimmerConfig,
@@ -24,6 +24,7 @@ from mega_decode.glimmer.dflash import DFlash2Config
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.spec import greedy_host_loop
 
+from .chat_support import byte_tokenizer
 from .test_glimmer_dflash import save_dflash2_checkpoint
 
 
@@ -38,6 +39,35 @@ def fake_tokenizer(top: int = 2) -> SimpleNamespace:
     )
 
 
+def stub_decoders(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Stand in for the GPU stages and record each drafter's cache length and verify width."""
+    drafters = []
+
+    def drafter(checkpoint, weights, max_len, tokens):
+        drafters.append((max_len, tokens))
+        return SimpleNamespace(
+            taps=(0, 2),
+            weights=None,
+            cache=None,
+            num_drafts=tokens - 1,
+            kernels=lambda: [("shared-head",), ("draft",)],
+        )
+
+    def target(weights, cache, tokens=1, taps=(), *, prefill_binding):
+        return SimpleNamespace(
+            prefill_binding=prefill_binding,
+            cache=cache,
+            tokens=tokens,
+            taps=taps,
+            fast_head=False,
+            kernels=lambda: [("target",), ("shared-head",)],
+        )
+
+    monkeypatch.setattr(dflash, "DFlash", drafter)
+    monkeypatch.setattr(runner, "Target", target)
+    return drafters
+
+
 @pytest.mark.parametrize(
     ("backend", "drafted"),
     [(["--backend", "megakernel"], False), ([], True)],
@@ -47,53 +77,23 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
     """From the CLI to Glimmer's chat model: --max-len sizes the target's cache and the
     drafter's, only the speculative backend loads a DFlash drafter, which shares its verify width
     and taps with the target, --reasoning-effort reaches the prompts and the sampling options the
-    chat's policy. Stand-ins replace what
-    needs the GPU or the checkpoint's weights."""
+    chat's policy."""
     (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))  # the 30B's shape
     (tmp_path / "assistant").mkdir()
     (tmp_path / "assistant" / "config.json").write_text(json.dumps(DFlash2Config().to_dict()))
     config = SimpleNamespace(num_hidden_layers=1, num_key_value_heads=1, head_dim=1)
     weights = SimpleNamespace(config=config, embed=torch.zeros(1))
-    tokenizer = fake_tokenizer()
-    drafters, efforts = [], []
-
-    class Drafter:
-        taps = (0, 2)
-        weights = cache = None
-
-        def __init__(self, checkpoint, weights, max_len, tokens):
-            self.num_drafts = tokens - 1
-            drafters.append((max_len, tokens))
-
-        def kernels(self):
-            return [("shared-head",), ("draft",)]
-
-    def target(weights, cache, tokens=1, taps=(), *, prefill_binding=None):
-        return SimpleNamespace(
-            prefill_binding=prefill_binding,
-            cache=cache,
-            tokens=tokens,
-            taps=taps,
-            fast_head=False,
-            vocab=None,
-            kernels=lambda: [("target",), ("shared-head",)],
-        )
+    tokenizer = byte_tokenizer("{{ reasoning_effort }}")
+    drafters = stub_decoders(monkeypatch)
 
     def load(family, model, options, *, device, revision=None):
         assert options.sampling == driver.Sampling(0.7, 5, 0.9)
         raise Loaded(family.load_chat_model(Path(model), options, device=device))
 
-    def prompt_ids(tokenizer, messages, effort):
-        efforts.append(effort)
-        return [0]
-
     fake_gpu((10, 0))
     monkeypatch.setattr(driver, "load_chat", load)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
     monkeypatch.setattr(ref, "load_weights", lambda *_, **__: weights)
-    monkeypatch.setattr(dflash, "DFlash", Drafter)
-    monkeypatch.setattr(runner, "Target", target)
-    monkeypatch.setattr(serve, "prompt_ids", prompt_ids)
     args = ["--model", "glimmer", "--checkpoint", str(tmp_path), *backend]
     args += ["--temperature", "0.7", "--top-k", "5", "--top-p", "0.9"]
     args += ["--reasoning-effort", "medium", "serve", "--max-len", "1024"]
@@ -109,10 +109,9 @@ def test_launch_options_reach_the_chat_model(tmp_path, monkeypatch, fake_gpu, ba
     else:
         loaded = model.backend
     assert loaded.cache is model.cache
-    assert (loaded.tokens, loaded.taps) == ((16, Drafter.taps) if drafted else (1, ()))
+    assert (loaded.tokens, loaded.taps) == ((16, model.drafter.taps) if drafted else (1, ()))
     assert drafters == ([(1024, 16)] if drafted else [])
-    model.prompt_ids([{"role": "user", "content": "Hi"}])
-    assert efforts == ["medium"]
+    assert tokenizer.decode(model.prompt_ids([{"role": "user", "content": "Hi"}])) == "medium"
 
 
 @pytest.fixture
@@ -258,11 +257,10 @@ def test_block_replays_and_recovers_after_rejected_suffix(checkpoint, width, kv,
     ],
 )
 def test_profile_loads_the_pinned_target_on_the_current_gpu(
-    gpus, monkeypatch, tmp_path, precision, target
+    gpus, cuda_on_cpu, monkeypatch, tmp_path, precision, target
 ):
     """The served profile downloads the target --precision names at its pin and loads it on the
     current GPU."""
-    hub = pytest.importorskip("huggingface_hub")
     gpus({0: (10, 0), 1: (10, 0)}, current=1)
     downloads = []
 
@@ -272,10 +270,11 @@ def test_profile_loads_the_pinned_target_on_the_current_gpu(
 
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
     monkeypatch.setattr(
-        chat, "GlimmerChatModel", lambda *_, device: SimpleNamespace(device=device)
+        chat,
+        "GlimmerChatModel",
+        lambda _, options, *, device: SimpleNamespace(device=device, max_len=options.max_len),
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
-    monkeypatch.setattr(driver, "Chat", lambda model: SimpleNamespace(model=model))
     monkeypatch.setattr(driver, "prepare", lambda session, sampling: None)
     session = runtime.profile("glimmer", precision=precision).load()
     assert downloads == [target]
@@ -314,13 +313,15 @@ def glimmer_config(recipes: dict | None = None, **text) -> dict:
     ids=["bf16", "nvfp4", "nvfp4-vision-fp8", "vision-only", "fp8", "mixed", "unread"],
 )
 def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
-    monkeypatch, tmp_path, isolated_hardware, recipes, precision
+    monkeypatch, tmp_path, gpus, recipes, precision
 ):
     """The model's device reaches the weights, the B200 packing check and the cache, and a
     checkpoint without assistant/ downloads the assistant at its pin that matches the
     precision of the text projections the loader reads: the NVFP4 one only for NVFP4 weights,
     whatever the recipes of other modules say."""
-    hub = pytest.importorskip("huggingface_hub")
+    # Only the requested GPU supports B200 packing, not the current GPU.
+    gpus({0: (12, 1), 1: (10, 0)}, sms=148)
+    stub_decoders(monkeypatch)
     (tmp_path / "config.json").write_text(json.dumps(glimmer_config(recipes)))
     expected_assistant = (
         (chat.NVFP4_ASSISTANT, chat.NVFP4_ASSISTANT_REVISION)
@@ -328,31 +329,21 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
         else (chat.ASSISTANT, chat.ASSISTANT_REVISION)
     )
     device = torch.device("cuda", 1)
-    placed = {}
     downloads = []
 
-    def properties(device):
-        placed["packing"] = device
-        return SimpleNamespace(
-            major=10, minor=0, multi_processor_count=148, shared_memory_per_block_optin=232448
-        )
-
     def load_weights(checkpoint, *, device, pack_if):
-        placed["weights"] = device
         assert checkpoint.precision == precision
-        assert pack_if(MuseGlimmerTextConfig())  # the 30B target's shape
+        assert pack_if(checkpoint.config), "packing must use the requested B200"
         return SimpleNamespace(
             config=checkpoint.config, embed=SimpleNamespace(device=device), layers=()
         )
 
     def empty(config, max_len, *, device, kv):
         assert kv == "bf16"
-        placed["cache"] = device
         return SimpleNamespace(k=SimpleNamespace(device=device))
 
     def capture(cache, draft_cache, *, chunk_size, overlap):
-        assert placed["weights"] == cache.k.device
-        placed["attention"] = cache.k.device
+        return SimpleNamespace(cache=cache)
 
     def snapshot_download(repo, *, revision, **_):
         downloads.append((repo, revision))
@@ -362,34 +353,14 @@ def test_chat_model_builds_on_its_device_with_the_pinned_assistant(
         return str(snapshot)
 
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: fake_tokenizer())
-    monkeypatch.setattr(torch.cuda, "get_device_properties", properties)
     monkeypatch.setattr(ref, "load_weights", load_weights)
     monkeypatch.setattr(ref.Cache, "empty", empty)
     monkeypatch.setattr(prefill, "for_serving", lambda *_, kv: SimpleNamespace(capture=capture))
     monkeypatch.setattr(hub, "snapshot_download", snapshot_download)
-    monkeypatch.setattr(
-        dflash,
-        "DFlash",
-        lambda *_: SimpleNamespace(
-            taps=(0,), num_drafts=15, weights=None, cache=None, kernels=list
-        ),
-    )
-    monkeypatch.setattr(
-        runner,
-        "Target",
-        lambda weights, cache, *_, prefill_binding: SimpleNamespace(
-            cache=cache,
-            tokens=16,
-            fast_head=False,
-            vocab=None,
-            kernels=list,
-            prefill_binding=prefill_binding,
-        ),
-    )
     options = driver.ChatOptions("megakernel-spec", max_len=128, verify_tokens=16)
     model = chat.load_chat_model(tmp_path, options, device=device)
-    assert model.device == device
-    assert placed == {"weights": device, "packing": device, "cache": device, "attention": device}
+    assert model.weights.embed.device == model.device == model.cache.k.device == device
+    assert model.prefill_slot.cache is model.cache
     assert downloads == [expected_assistant]
 
 
@@ -559,8 +530,12 @@ def test_a_quantized_kv_recipe_is_not_a_checkpoint_glimmer_loads(tmp_path):
 
 def test_pinned_nvfp4_checkpoint_declares_an_nvfp4_kv_cache():
     """The published NVFP4 package's own spec passes, if this machine has it."""
-    config = try_to_load_from_cache(chat.NVFP4_MODEL, "config.json", revision=chat.NVFP4_REVISION)
-    spec = try_to_load_from_cache(chat.NVFP4_MODEL, modelopt.KV_SPEC, revision=chat.NVFP4_REVISION)
+    config = hub.try_to_load_from_cache(
+        chat.NVFP4_MODEL, "config.json", revision=chat.NVFP4_REVISION
+    )
+    spec = hub.try_to_load_from_cache(
+        chat.NVFP4_MODEL, modelopt.KV_SPEC, revision=chat.NVFP4_REVISION
+    )
     if not (isinstance(config, str) and isinstance(spec, str)):
         pytest.skip(f"needs the cached config of {chat.NVFP4_MODEL}@{chat.NVFP4_REVISION}")
     assert kv_format(Path(config).parent, "nvfp4") == "nvfp4"

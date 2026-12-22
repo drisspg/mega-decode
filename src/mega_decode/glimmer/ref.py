@@ -8,7 +8,7 @@ Both paths write the same position-indexed cache layout as block decode.
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -24,7 +24,7 @@ from transformers import MuseGlimmerTextConfig
 from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
-from mega_decode.megakernel.device import can_parallel_h2d, load_safetensors_cuda
+from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors_cuda
 from mega_decode.megakernel.dynamic import DynamicPool, draft_capacity, mark_append_only
 from mega_decode.megakernel.formats import BF16, KV_FORMATS, NVFP4
 from mega_decode.megakernel.kv_cache import (
@@ -226,6 +226,58 @@ def _transfer(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:
     return out
 
 
+def load_shards(
+    shards: list[Path],
+    device: torch.device,
+    *,
+    quantized: bool,
+    assistant: bool = False,
+    pack_keys: Collection[str] = (),
+) -> dict[str, Tensor]:
+    """Load Glimmer target or assistant tensors, validating scalar scales on the CPU."""
+
+    def pack(key: str, tensor: Tensor) -> Tensor:
+        if tensor.ndim != 2:
+            raise ValueError(f"{key}: expected a checkpoint matrix")
+        return pack_projection(tensor)
+
+    def keys(source: safe_open) -> Iterator[tuple[str, bool]]:
+        for key in source.offset_keys():
+            if assistant:
+                yield key, quantized and key.endswith(".weight_scale_2")
+            elif key.startswith((TEXT_PREFIX, "lm_head.")):
+                scale = (
+                    quantized
+                    and key.endswith((".weight_scale", ".weight_scale_2", ".input_scale"))
+                    and tuple(source.get_slice(key).get_shape()) in ((), (1,))
+                )
+                yield key, scale
+
+    state = {}
+    parallel = can_parallel_h2d(device)
+    if parallel:
+        state = load_safetensors_cuda(
+            shards, lambda src: [key for key, scale in keys(src) if not scale], device
+        )
+        for key in pack_keys:
+            if key in state:
+                state[key] = pack(key, state[key])
+        if not quantized:
+            return state
+
+    for path in shards:
+        with safe_open(path, framework="pt", device="cpu") as source:
+            for key, scale in keys(source):
+                if parallel and not scale:
+                    continue
+                tensor = source.get_tensor(key)
+                if scale and tensor.numel() == 1:
+                    modelopt.check_scale(key, tensor)
+                tensor = tensor.to(device) if assistant else _transfer(tensor, device)
+                state[key] = pack(key, tensor) if key in pack_keys else tensor
+    return state
+
+
 def load_weights(
     checkpoint: Path | Checkpoint,
     *,
@@ -254,54 +306,7 @@ def load_weights(
             for i in range(config.num_hidden_layers)
         }
     shards = sorted(checkpoint.path.glob("*.safetensors"))
-    scale_suffixes = (".weight_scale", ".weight_scale_2", ".input_scale")
-
-    def is_scalar_scale(key: str, shape: tuple[int, ...]) -> bool:
-        return key.endswith(scale_suffixes) and shape in ((), (1,))
-
-    state = {}
-    if can_parallel_h2d(device):
-
-        def select_bulk(source) -> list[str]:
-            selected = []
-            for key in source.offset_keys():
-                if not key.startswith((TEXT_PREFIX, "lm_head.")):
-                    continue
-                if mixed and is_scalar_scale(key, tuple(source.get_slice(key).get_shape())):
-                    continue
-                selected.append(key)
-            return selected
-
-        state = load_safetensors_cuda(shards, select_bulk, device)
-        if mixed:
-            for path in shards:
-                with safe_open(path, framework="pt", device="cpu") as source:
-                    for key in source.offset_keys():
-                        if key.startswith((TEXT_PREFIX, "lm_head.")) and is_scalar_scale(
-                            key, tuple(source.get_slice(key).get_shape())
-                        ):
-                            tensor = source.get_tensor(key)
-                            modelopt.check_scale(key, tensor)
-                            state[key] = _transfer(tensor, device)
-        for key in pack_keys:
-            if key in state:
-                if state[key].ndim != 2:
-                    raise ValueError(f"{key}: expected a checkpoint matrix")
-                state[key] = pack_projection(state[key])
-    else:
-        for path in shards:
-            with safe_open(path, framework="pt", device="cpu") as source:
-                for key in source.offset_keys():
-                    if key.startswith((TEXT_PREFIX, "lm_head.")):
-                        tensor = source.get_tensor(key)
-                        if mixed and is_scalar_scale(key, tuple(tensor.shape)):
-                            modelopt.check_scale(key, tensor)
-                        tensor = _transfer(tensor, device)
-                        if key in pack_keys:
-                            if tensor.ndim != 2:
-                                raise ValueError(f"{key}: expected a checkpoint matrix")
-                            tensor = pack_projection(tensor)
-                        state[key] = tensor
+    state = load_shards(shards, device, quantized=mixed, pack_keys=pack_keys)
     return weights_from_state_dict(config, state, packed=packed, recipes=recipes)
 
 

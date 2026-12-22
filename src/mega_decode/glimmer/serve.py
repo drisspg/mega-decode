@@ -5,9 +5,7 @@ The prompt ends at ``<|start|>assistant``. Each message continues with
 ``<|eom|>`` separates messages within a reply, whereas ``<|eot|>`` stops generation.
 """
 
-import json
 import re
-import uuid
 from collections.abc import Iterator
 from datetime import date
 from io import StringIO
@@ -17,6 +15,15 @@ import torch
 from tokenizers.decoders import DecodeStream
 
 from mega_decode.megakernel import serve
+from mega_decode.megakernel.messages import (
+    IncrementalReply,
+    TokenPrefix,
+    function_call,
+    quote,
+    template_ids,
+    template_messages,
+    typed,
+)
 
 if TYPE_CHECKING:
     from . import ref
@@ -64,7 +71,7 @@ def render(
     effort: str,
     tools: list[dict] | None,
     generation_prompt: bool,
-    prefix: serve.TokenPrefix | None = None,
+    prefix: TokenPrefix | None = None,
 ) -> list[int]:
     if effort in ("off", "none", "minimal"):
         effort = "low"  # Glimmer has no non-reasoning mode.
@@ -76,12 +83,12 @@ def render(
         content = message.get("content")
         if isinstance(content, list) and any(part["type"] != "text" for part in content):
             raise ValueError("Glimmer supports text messages only")
-    return serve.template_ids(
+    return template_ids(
         tokenizer,
-        serve.quote([joined(message) for message in messages], REWRITTEN),
+        quote([joined(message) for message in messages], REWRITTEN),
         prefix,
         quoted=True,
-        tools=serve.quote(functions(tools), REWRITTEN) or None,
+        tools=quote(functions(tools), REWRITTEN) or None,
         reasoning_effort=effort,
         current_date=CURRENT_DATE,
         add_generation_prompt=generation_prompt,
@@ -91,7 +98,7 @@ def render(
 def prompt_ids(
     tokenizer, messages: list[dict], effort: str, tools: list[dict] | None = None
 ) -> list[int]:
-    return render(tokenizer, serve.template_messages(messages), effort, tools, True)
+    return render(tokenizer, template_messages(messages), effort, tools, True)
 
 
 # ATEM deliberately isn't XML: the template writes string values unescaped and verbatim.
@@ -121,18 +128,14 @@ def tool_call(recipient: str, body: str, parameters: dict) -> dict | None:
         key, value = parameter.groups()
         key = attribute(key)
         # The template writes strings bare. Invalid arguments stay as written.
-        arguments[key] = serve.typed(value, schemas.get(key), parameters)
+        arguments[key] = typed(value, schemas.get(key), parameters)
         pos = parameter.end()
     if not END.fullmatch(body, pos):
         return None
-    return {
-        "id": f"call_{uuid.uuid4().hex[:24]}",
-        "type": "function",
-        "function": {"name": recipient, "arguments": json.dumps(arguments)},
-    }
+    return function_call(recipient, arguments)
 
 
-class ReplyParser(serve.StreamingReply):
+class ReplyParser(IncrementalReply):
     """Stream text by recipient, buffering just the current header or ATEM invocation.
 
     Only control token IDs switch channels. A quoted call in reasoning or a truncated
@@ -140,6 +143,7 @@ class ReplyParser(serve.StreamingReply):
     """
 
     def __init__(self, tokenizer, tools: list[dict] | None = None):
+        super().__init__()
         self.tokenizer = tokenizer.backend_tokenizer
         self.decoder = DecodeStream()
         self.tags = {tokenizer.convert_tokens_to_ids(tag): tag for tag in (START, MESSAGE, EOM)}
@@ -150,27 +154,9 @@ class ReplyParser(serve.StreamingReply):
             if not isinstance(properties, dict):
                 raise TypeError("function parameter properties must be an object")
             self.parameters[fn["name"]] = fn["parameters"]
-        self.consumed = 0
         self.recipient: str | None = None  # None while reading the header
         self.buffer = StringIO()
         self.content_separator = ""  # divides this message's content from an earlier one's
-        self.text = {field: StringIO() for field in TEXT_FIELDS.values()}
-        self.calls: list[dict] = []
-
-    @property
-    def message(self) -> dict:
-        message = {"role": "assistant", "content": None}
-        message.update(
-            (field, text.getvalue()) for field, text in self.text.items() if text.tell()
-        )
-        if self.calls:
-            message["tool_calls"] = self.calls.copy()
-        return message
-
-    def deltas(self, tokens: list[int]) -> list[dict]:
-        new = tokens[self.consumed :]
-        self.consumed = len(tokens)
-        return self.parse(new)
 
     def finish(self) -> list[dict]:
         # Chat removes the stop. Close the final message and flush incomplete UTF-8.
@@ -206,20 +192,16 @@ class ReplyParser(serve.StreamingReply):
             if tag == MESSAGE:
                 header = text.strip().removeprefix("assistant ")
                 self.recipient = header.removeprefix("to=") if header.startswith("to=") else "user"
-                self.content_separator = "\n\n" if self.text["content"].tell() else ""
+                self.content_separator = "\n\n" if "content" in self.started else ""
                 return None
             if recipient in self.parameters and (
                 call := tool_call(recipient, text, self.parameters[recipient])
             ):
-                self.calls.append(call)
-                return {"tool_calls": [{"index": len(self.calls) - 1, **call}]}
+                return self.call_delta(call)
             field = "content"  # A malformed or incomplete call is text, not an action.
-        if not text:
-            return None
-        if field == "content":
+        if field == "content" and text:
             text, self.content_separator = self.content_separator + text, ""
-        self.text[field].write(text)
-        return {field: text}
+        return self.text_delta(field, text)
 
 
 def assistant_message(tokenizer, ids: list[int], effort: str) -> dict:

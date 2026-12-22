@@ -9,7 +9,6 @@ shared serving code owns the HTTP stream, echoed replies, and cancellation.
 
 import json
 import re
-import uuid
 from collections.abc import Iterator
 
 import torch
@@ -19,12 +18,13 @@ from mega_decode.inkling.chat import PART, parse_effort
 from mega_decode.inkling.dspark import DSparkCache
 from mega_decode.megakernel import serve
 from mega_decode.megakernel.chat import Chat, Sampling, SpecBackend
+from mega_decode.megakernel.messages import StreamingReply, function_call, parse_json, template_ids
 
 # The opening of a tool call body in the chat template's form.
 CALL_PREFIX = re.compile(r'\{"name":\s*"([^"]*)",\s*"args":\s*')
 
 
-class ReplyParser(serve.StreamingReply):
+class ReplyParser(StreamingReply):
     """OpenAI deltas of a growing reply decoded with its special tokens."""
 
     def __init__(self, tokenizer):
@@ -68,23 +68,16 @@ class ReplyParser(serve.StreamingReply):
         template's ``{"name":NAME,"args":ARGS}``, so ARGS streams minus the last character,
         which may be the closing brace. A closed body in another form is sent whole."""
         prefix = CALL_PREFIX.match(body)
-        parsed = {} if prefix else serve.parse_json(body)
+        parsed = {} if prefix else parse_json(body)
         if index not in self.calls:
             if prefix is None and not closed:
                 return None  # the name is still being written
             calls = self.message.setdefault("tool_calls", [])
-            function = {
-                "name": (prefix[1] if prefix else parsed.get("name")) or name.strip(),
-                "arguments": "",
-            }
-            call = {
-                "id": f"call_{uuid.uuid4().hex[:24]}",
-                "type": "function",
-                "function": function,
-            }
+            call_name = (prefix[1] if prefix else parsed.get("name")) or name.strip()
+            call = function_call(call_name)
             calls.append(call)
             self.calls[index] = (len(calls) - 1, call)
-            delta = {"index": len(calls) - 1, **call, "function": dict(function)}
+            delta = {"index": len(calls) - 1, **call, "function": call["function"].copy()}
         else:
             position, call = self.calls[index]
             delta = {"index": position, "function": {}}
@@ -149,7 +142,7 @@ class Server(serve.Server):
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort")
-        return serve.template_ids(
+        return template_ids(
             self.tokenizer,
             messages,
             self.prefix,

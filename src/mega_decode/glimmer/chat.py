@@ -9,6 +9,7 @@ import torch
 import typer
 
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.checkpoint import snapshot_dir
 from mega_decode.megakernel.device import available_hardware
 from mega_decode.megakernel.dynamic import DynamicPool, Reserve
 from mega_decode.megakernel.paging import current_pool
@@ -173,17 +174,11 @@ def checkpoint_revision(model: str) -> str:
 def checkpoint_dir(
     model: str, tqdm_class: type | None = None, *, revision: str, options: driver.ChatOptions
 ) -> Path:
-    if Path(model).is_dir():
-        return Path(model)
-    from huggingface_hub import snapshot_download
-
-    return Path(
-        snapshot_download(
-            model,
-            revision=revision,
-            tqdm_class=tqdm_class,
-            allow_patterns=["*.json", "*.safetensors", "chat_template.jinja"],
-        )
+    return snapshot_dir(
+        model,
+        revision=revision,
+        allow_patterns=["*.json", "*.safetensors", "chat_template.jinja"],
+        tqdm_class=tqdm_class,
     )
 
 

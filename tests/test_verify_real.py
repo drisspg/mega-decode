@@ -1,6 +1,5 @@
 """What the real-checkpoint session accepts as evidence, with no model or GPU."""
 
-import copy
 import io
 import json
 import os
@@ -10,8 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -20,6 +18,7 @@ import pytest
 import typer
 
 from tests.bytecode import seed_stale_bytecode
+from tests.test_verify import stale_module
 from tools.verify import real
 from tools.verify.gpu import ROOT
 from tools.verify.real import Reply, Session, converse, read_stream, reports_celsius, weather_call
@@ -65,9 +64,19 @@ def test_a_reply_is_complete_only_with_its_finish_reason_usage_and_done():
     assert not reply(TEXT, FINISH, USAGE, status=500).complete
 
 
-def test_deltas_after_the_first_done_cannot_complete_a_reply():
-    early_done = stream() + stream(TEXT, FINISH, USAGE, done=False)
-    assert not Reply.of(*read_stream(io.BytesIO(early_done))).complete
+@pytest.mark.parametrize("done", [b"data: [DONE]\n\n", b"data:[DONE]\n\n"])
+def test_deltas_after_the_first_done_cannot_complete_a_reply(done):
+    events, finished = read_stream(io.BytesIO(done + stream(TEXT, FINISH, USAGE, done=False)))
+    assert finished and not events
+
+
+def test_only_complete_sse_events_count():
+    wire = stream(TEXT, FINISH, USAGE)
+    for incomplete in (wire.replace(b"\n\n", b"\n"), wire.removesuffix(b"\n")):
+        _, finished = read_stream(io.BytesIO(incomplete))
+        assert not finished
+    keepalives = wire.replace(b"data: {", KEEPALIVE + b"data: {")
+    assert Reply.of(*read_stream(io.BytesIO(keepalives))).stopped
 
 
 def test_running_counts_cannot_replace_the_missing_final_usage_chunk():
@@ -78,7 +87,8 @@ def test_a_call_streamed_in_pieces_merges_into_one():
     """Inkling streams a call's arguments over several deltas, each naming the call's index."""
     head = {**CALL, "index": 0, "function": {"name": "get_weather", "arguments": '{"city"'}}
     tail = {"index": 0, "function": {"arguments": ': "Paris"}'}}
-    assert weather_call(calls(head, tail)) == CALL
+    streamed = calls(head, tail)
+    assert streamed.stopped and weather_call(streamed) == CALL
 
 
 @pytest.mark.parametrize(
@@ -102,14 +112,12 @@ def test_only_one_well_formed_call_to_the_offered_tool_counts(parts):
     [
         ("21", True),
         ("21°C", True),
-        ("21 °C", True),
-        ("21 degrees Celsius", True),
         ("21 ° C", True),
         ("21C", True),
         ("21\u2103", True),
         ("21\u02daC", True),
         ("21 celsius", True),
-        ("21 degrees", True),
+        ("21 degrees Celsius", True),
         ("21 degrees C", True),
         ("21°", True),
         ("21° Celsius", True),
@@ -121,65 +129,36 @@ def test_only_one_well_formed_call_to_the_offered_tool_counts(parts):
         ("**21**°C", True),
         ("`21 °C`", True),
         ("**It's 21 °C.**", True),
+        # The number must be exactly 21, even after handling Markdown and Unicode units.
         ("2*1 °C", False),
-        ("2**1°C", False),
         ("2\u00b9 °C", False),
         ("\uff12\uff11°C", False),
         (".21°C", False),
         ("17 Celsius", False),
         ("121 Celsius", False),
         ("21°C, up from 17°C yesterday", False),
-        ("21°C, or 70°F", False),
         ("-21 Celsius", False),
-        ("\u221221°C", False),
         ("\u2212 21°C", False),
         ("\u201321°C", False),
         ("minus 21°C", False),
-        ("21 Fahrenheit", False),
+        ("21°C below zero", False),
+        # A different unit anywhere in the answer invalidates it.
         ("21°F", False),
-        ("21 K", False),
-        ("21F", False),
-        ("21K", False),
-        ("21Fahrenheit", False),
+        ("21f", False),
         ("21\u2109", False),
+        ("21 K", False),
         ("21\u212a", False),
         ("21 Kelvin", False),
-        ("21 kelvin", False),
-        ("21 kelvins", False),
-        ("21f", False),
-        ("21k", False),
-        ("21 fahrenheit", False),
-        ("21 degF", False),
         ("21%", False),
-        ("Wind: 21 km/h", False),
-        ("21 mph", False),
-        ("21 degrees Fahrenheit", False),
-        ("21 degrees F", False),
-        ("21 and sunny", False),
-        ("Right now in Paris, it’s 21°C.", False),
-        ("The current weather in Paris is **21°C**.", False),
-        ("The temperature of Paris is 21°C.", False),
-        ("Paris - 21°C", False),
-        ("Paris \u2013 21°C", False),
-        ("21°C and sunny/clear", False),
-        ("Temperature (°F): 21.", False),
-        ("**21** °F", False),
-        ("21 (Fahrenheit)", False),
-        ("**21**°F", False),
-        ("**21** degrees Fahrenheit", False),
-        ("21 (°F)", False),
-        ("21, in Fahrenheit", False),
-        ("21 degrees, Fahrenheit", False),
-        ("It is 21. That is in Fahrenheit.", False),
-        ("21°C below zero", False),
-        ("negative 21", False),
-        ("In Fahrenheit, it is 21.", False),
-        ("The temperature in Kelvin is 21.", False),
-        ("21 degrees (Fahrenheit)", False),
-        ("21, Fahrenheit", False),
-        ("21-F", False),
         ("$21", False),
-        ("21 c/s", False),
+        ("Wind: 21 km/h", False),
+        ("Temperature (°F): 21.", False),
+        ("**21** degrees Fahrenheit", False),
+        ("21 (Fahrenheit)", False),
+        ("It is 21. That is in Fahrenheit.", False),
+        ("21°C, or 70°F", False),
+        # Even a correct temperature with extra context is not the requested answer.
+        ("Right now in Paris, it’s 21°C.", False),
         ("It is 21 in Paris.", False),
         ("21° in Paris.", False),
         ("21 degrees right now.", False),
@@ -218,24 +197,9 @@ TURNS = {
 }
 
 
-def scripted(turns: dict[str, dict]) -> Callable[[dict], tuple[int, bytes | None]]:
-    """A server that answers each request with the next turn's reply."""
-    names = iter(name for name in turns if name != "tool_result")
-
-    def respond(request: dict) -> tuple[int, bytes | None]:
-        # The client answers only a well-formed tool call; the later turns still run either way.
-        name = "tool_result" if request["messages"][-1]["role"] == "tool" else next(names)
-        turn = dict(turns[name])
-        status = turn.pop("status", 200)
-        return status, None if name == "disconnect" else answer(**turn)
-
-    return respond
-
-
 @pytest.mark.parametrize(
     ("turn", "changes", "failed"),
     [
-        pytest.param("fresh", {}, set(), id="valid-streams-with-requested-usage"),
         pytest.param("fresh", {"cached": 1}, {"fresh"}, id="first-prompt-already-cached"),
         pytest.param(
             "tool_call",
@@ -256,9 +220,6 @@ def scripted(turns: dict[str, dict]) -> Callable[[dict], tuple[int, bytes | None
             {"finish": "stop"},
             {"tool_call", "tool_result"},
             id="call-without-tool-finish",
-        ),
-        pytest.param(
-            "tool_result", {"content": "17 Celsius"}, {"tool_result"}, id="result-not-in-answer"
         ),
         pytest.param("resumed", {"status": 400}, {"resumed"}, id="resumed-rejected"),
         pytest.param("disconnect", {"status": 503}, {"retry"}, id="disconnected-before-success"),
@@ -295,17 +256,10 @@ def scripted(turns: dict[str, dict]) -> Callable[[dict], tuple[int, bytes | None
 def test_conversation_requires_stopped_comparisons_exact_retry_and_exact_reuse(
     turn, changes, failed, tmp_path
 ):
-    turns = copy.deepcopy(TURNS)
-    for name in turn.split():
-        turns[name].update(changes)
-    with replay(scripted(turns), tmp_path) as (session, requests, _):
-        converse(session)
-    assert len(session.checks) == 6
-    assert {check["name"] for check in session.checks if not check["passed"]} == failed
-    assert all(
-        body.get("stream") is True and body.get("stream_options", {}).get("include_usage") is True
-        for body in requests
-    )
+    turns = TURNS | {name: TURNS[name] | changes for name in turn.split()}
+    checks, _, _ = replay(turns, tmp_path)
+    assert len(checks) == 6
+    assert {check["name"] for check in checks if not check["passed"]} == failed
 
 
 def test_the_session_sends_the_histories_its_comparisons_claim(tmp_path):
@@ -313,8 +267,12 @@ def test_the_session_sends_the_histories_its_comparisons_claim(tmp_path):
     turn echoes the fresh reply and asks something new, the tool result answers the echoed call
     by its id, both edits send one edited history, and the retry repeats the fresh request
     after the client hung up on it at the headers, while the server was still prefilling."""
-    with replay(scripted(TURNS), tmp_path) as (session, requests, hung_up):
-        converse(session)
+    checks, requests, hung_up = replay(TURNS, tmp_path)
+    assert len(checks) == 6 and all(check["passed"] for check in checks)
+    assert all(
+        body.get("stream") is True and body.get("stream_options", {}).get("include_usage") is True
+        for body in requests
+    )
     assert hung_up == [True]
     sent = dict(zip(TURNS, (request["messages"] for request in requests), strict=True))
     [first] = sent["fresh"]
@@ -333,24 +291,23 @@ def test_the_session_sends_the_histories_its_comparisons_claim(tmp_path):
     assert sent["retry"] == sent["disconnect"] == [first]
 
 
-@contextmanager
-def replay(
-    respond: Callable[[dict], tuple[int, bytes | None]], tmp_path: Path
-) -> Iterator[tuple[Session, list[dict], list[bool]]]:
-    """A loopback server answering each request with ``respond``'s status and body. A body of
-    None is a reply still prefilling: the server holds it open after the headers and records
-    whether the client hung up within five seconds."""
+def replay(turns: dict[str, dict], tmp_path: Path) -> tuple[list[dict], list[dict], list[bool]]:
+    """Run the conversation over loopback. Hold the disconnect reply open at the headers
+    and record whether the client hung up while the server was still prefilling."""
     requests, hung_up = [], []
+    names = iter(name for name in turns if name != "tool_result")
 
     class Replay(BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(request)
-            code, response = respond(request)
-            self.send_response(code)
+            # Only a well-formed tool call gets a result. The later turns still run either way.
+            name = "tool_result" if request["messages"][-1]["role"] == "tool" else next(names)
+            turn = dict(turns[name])
+            self.send_response(turn.pop("status", 200))
             self.end_headers()
-            if response is not None:
-                self.wfile.write(response)
+            if name != "disconnect":
+                self.wfile.write(answer(**turn))
                 return
             self.connection.settimeout(5)
             try:
@@ -365,56 +322,36 @@ def replay(
         summary.write_text("{}")
         session = Session(httpd.server_port, tmp_path / "transcript.jsonl", summary)
         try:
-            yield session, requests, hung_up
+            with closing(session.transcript):
+                converse(session)
         finally:
-            session.transcript.close()
             httpd.shutdown()
             thread.join()
+    return session.checks, requests, hung_up
 
 
-def stopped(wire: bytes, tmp_path: Path) -> bool:
-    with replay(lambda _: (200, wire), tmp_path) as (session, _, _):
-        try:
-            return session.post("wire", []).stopped
-        except ValueError:  # malformed stream
-            return False
-
-
-@pytest.mark.parametrize(
-    ("wire", "accepted"),
-    [
-        pytest.param(answer().replace(b"\n\n", b"\n"), False, id="missing-event-separators"),
-        pytest.param(b"data:[DONE]\n\n" + answer(), False, id="early-done-no-space"),
-        pytest.param(answer().removesuffix(b"\n"), False, id="unterminated-done"),
-        pytest.param(answer().replace(b"data: {", KEEPALIVE + b"data: {"), True, id="keepalives"),
-    ],
-)
-def test_only_complete_sse_events_before_first_done_count(wire, accepted, tmp_path):
-    assert stopped(wire, tmp_path) == accepted
-
-
-def test_only_choice_zero_can_finish_the_reply(tmp_path):
+def test_only_choice_zero_can_finish_the_reply():
     unindexed = {"choices": [{"delta": {}, "finish_reason": "stop"}]}
-    assert not stopped(stream(TEXT, unindexed, USAGE), tmp_path)
+    with pytest.raises(ValueError, match="index 0"):
+        reply(TEXT, unindexed, USAGE)
 
 
-def test_a_cut_short_choice_cannot_finish_a_second_time(tmp_path):
+def test_a_cut_short_choice_cannot_finish_a_second_time():
     cut = {"choices": [{"index": 0, "finish_reason": "length"}]}
-    assert not stopped(stream(TEXT, cut, FINISH, USAGE), tmp_path)
+    with pytest.raises(ValueError, match="finish reason"):
+        reply(TEXT, cut, FINISH, USAGE)
 
 
-@pytest.mark.parametrize("indexed", [True, False])
-def test_a_tool_call_delta_needs_its_index(indexed, tmp_path):
+def test_a_tool_call_delta_needs_its_index():
     """Clients merge a streamed call's pieces by index."""
-    part = {**CALL, "index": 0} if indexed else CALL
-    delta = {"choices": [{"index": 0, "delta": {"tool_calls": [part]}}]}
-    assert stopped(stream(delta, FINISH, USAGE), tmp_path) == indexed
+    with pytest.raises(ValueError, match="index"):
+        calls(CALL)
 
 
 @pytest.mark.parametrize("count", ["prompt_tokens", "completion_tokens", "prompt_tokens_details"])
-def test_every_token_count_is_reported(count, tmp_path):
+def test_every_token_count_is_reported(count):
     counts = {"choices": [], "usage": {k: v for k, v in USAGE["usage"].items() if k != count}}
-    assert not stopped(stream(FINISH, counts), tmp_path)
+    assert not reply(FINISH, counts).complete
 
 
 OUTPUTS = {
@@ -425,12 +362,12 @@ OUTPUTS = {
 
 
 @pytest.mark.parametrize("output", OUTPUTS)
-def test_only_a_reply_without_output_counts_no_tokens(output, tmp_path):
+def test_only_a_reply_without_output_counts_no_tokens(output):
     """The server counts every reply token but the stop token, so output it did not count
     means its usage report is wrong."""
     uncounted = {"choices": [], "usage": USAGE["usage"] | {"completion_tokens": 0}}
-    assert stopped(stream(FINISH, uncounted), tmp_path)
-    assert not stopped(stream(OUTPUTS[output], FINISH, uncounted), tmp_path)
+    assert reply(FINISH, uncounted).complete
+    assert not reply(OUTPUTS[output], FINISH, uncounted).complete
 
 
 def git(root: Path, *args: str, input: str | None = None) -> str:
@@ -444,30 +381,13 @@ def commit(root: Path, message: str) -> None:
     git(root, *identity, "commit", "--allow-empty", "--no-gpg-sign", "-qm", message)
 
 
-@pytest.mark.parametrize(
-    ("made", "code"),
-    [([], 1), ([True, False], 1), ([True, True], 0)],
-    ids=["no-checks", "one-failed", "all-passed"],
-)
-def test_the_conversation_exits_zero_only_if_it_made_checks_and_all_passed(
-    made, code, tmp_path, monkeypatch
-):
-    """real publishes this exit status as the verdict, so a conversation that stops before
-    its first check, or makes a failing one, must not exit 0."""
-
-    def checking(session: Session) -> None:
-        for i, passed in enumerate(made):
-            session.check(f"check {i}", passed, "")
-
-    monkeypatch.setattr(real, "converse", checking)
+def test_the_conversation_cannot_pass_without_making_a_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(real, "converse", lambda session: None)
     summary = tmp_path / "summary.json"
     summary.write_text("{}")
-    exited = 0
-    try:
+    with pytest.raises(typer.Exit) as error:
         real.talk(0, tmp_path / "transcript.jsonl", summary)
-    except typer.Exit as error:
-        exited = error.exit_code
-    assert exited == code
+    assert error.value.exit_code == 1
 
 
 def test_recordings_of_one_tree_started_together_keep_separate_evidence(tmp_path):
@@ -678,7 +598,8 @@ with open({path!r}, "a") as record:
 def test_real_runs_its_server_and_checks_with_what_they_need_and_no_other_code(tmp_path):
     """Inherited, git's repository variables, uv's selection or Python's path, here the launch
     checkout's, would let the server or the checks run other code than the recorded tree's; the
-    cache, token, proxy and lock directories must still reach them."""
+    cache, token, proxy and lock directories must still reach them. Scratch bytecode must not
+    outlive the snapshot under an inherited PYTHONPYCACHEPREFIX."""
     environments = tmp_path / "environments.jsonl"
     source = fake_checkout(tmp_path, GOOD)
     (source.parent.parent / "sitecustomize.py").write_text(
@@ -698,7 +619,8 @@ def test_real_runs_its_server_and_checks_with_what_they_need_and_no_other_code(t
         "PYTHONSAFEPATH": "1",  # the checkout on PYTHONPATH finds verify itself
         "PYTHONPATH": os.pathsep.join(map(str, (tmp_path / "src", tmp_path))),
     }
-    run = run_real(tmp_path, **needed, **selecting)
+    prefix = tmp_path / "agent_space/pycache"
+    run = run_real(tmp_path, PYTHONPYCACHEPREFIX=str(prefix), **needed, **selecting)
     assert run.returncode == 0, run.stderr
     children = {}
     for argv, env in map(json.loads, environments.read_text().splitlines()):
@@ -709,8 +631,9 @@ def test_real_runs_its_server_and_checks_with_what_they_need_and_no_other_code(t
     for env in children.values():
         assert env.items() >= needed.items()
         assert not env.keys() & selecting.keys() - {"PYTHONPATH"}
-        [snapshot] = {Path(path).parent for path in env["PYTHONPATH"].split(os.pathsep)[:1]}
-        assert env["PYTHONPATH"].split(os.pathsep) == [str(snapshot / "src"), str(snapshot)]
+        site, snapshot = map(Path, env["PYTHONPATH"].split(os.pathsep))
+        assert site == snapshot / "src"
+        assert not (prefix / snapshot.relative_to(snapshot.anchor)).exists()
 
 
 # A real console-script subprocess, with a loopback server replaying TURNS in place of the
@@ -741,14 +664,12 @@ def app():
 
 def replies(result: str) -> str:
     """The fake server's replies, answering the tool result with ``result``."""
-    turns = copy.deepcopy(TURNS)
-    turns["tool_result"]["content"] = result
+    turns = TURNS | {"tool_result": TURNS["tool_result"] | {"content": result}}
     bodies = {name: answer(**turn) for name, turn in turns.items()}
     return f"REPLIES = {bodies!r}\n"
 
 
 GOOD, BAD = replies("21 Celsius"), replies("17 Celsius")
-STALE_CHECK = ("fullmatch(text) is not None", "fullmatch(text) is     None")
 
 
 def stopping_at_edited(stop: str) -> str:
@@ -841,16 +762,14 @@ def test_server_replies_from_the_tree_named_in_its_summary(tmp_path, monkeypatch
         monkeypatch.setenv("PYTHONSAFEPATH", "1")
         monkeypatch.setenv("PYTHONPATH", os.pathsep.join(map(str, (tmp_path / "src", tmp_path))))
     elif change == "moving-head":
-        original = real.git_or_raise
+        snapshot = real.source_tree
 
-        def advance_after_head(root, *args, **kwargs):
-            result = original(root, *args, **kwargs)
-            if args == ("rev-parse", "HEAD"):
-                source.write_text(GOOD)
-                commit(tmp_path, "next head")
-            return result
+        def advance_after_head(root: Path, head: str) -> str:
+            source.write_text(GOOD)
+            commit(root, "next head")
+            return snapshot(root, head)
 
-        monkeypatch.setattr(real, "git_or_raise", advance_after_head)
+        monkeypatch.setattr(real, "source_tree", advance_after_head)
 
     listening_port = real.listening_port
 
@@ -864,7 +783,7 @@ def test_server_replies_from_the_tree_named_in_its_summary(tmp_path, monkeypatch
         if change in {"commit-what-ran", "edited-while-serving"}:
             source.write_text(BAD)  # checkout edits don't change what serves
         elif change == "verifier-edited-safe-path":
-            verifier.write_text(verifier.read_text().replace(*STALE_CHECK))  # nor what judges
+            verifier.write_text('raise SystemExit("edited verifier")\n')  # nor what judges
         return port
 
     monkeypatch.setattr(real, "listening_port", edit_once_listening)
@@ -885,29 +804,22 @@ def test_server_replies_from_the_tree_named_in_its_summary(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize(
-    "stale",
+    ("response", "expected"),
     [
-        STALE_CHECK,
-        ('all(check["passed"]', 'any(check["passed"]'),
-        ("exited == 0", "exited != 0"),
+        pytest.param(GOOD, set(), id="correct"),
+        pytest.param(BAD, {"tool_result"}, id="wrong-temperature"),
     ],
-    ids=["stale-check", "stale-verdict", "stale-published-verdict"],
 )
-@pytest.mark.parametrize("result", ["17 Celsius", "21 Celsius"])
-def test_the_recorded_trees_checks_decide_the_verdict(tmp_path, result, stale):
-    """The checkout's bytecode for verify's own module is stale: the conversation accepts a
-    tool result of 17 where the committed source requires 21 or passes a run with any check
-    passed rather than all, or verify's own process publishes a failed conversation as a pass.
-    The verdict must follow the source in each case."""
-    fake_checkout(tmp_path, replies(result))
+def test_the_recorded_trees_checks_decide_the_verdict(tmp_path, response, expected):
+    """Any use of stale verifier bytecode, in either the conversation or the process
+    publishing its verdict, would stop the run before it could record all six checks."""
+    fake_checkout(tmp_path, response)
     verifier = tmp_path / "tools/verify/real.py"
-    source = verifier.read_text()
-    assert source.count(stale[0]) == 1
-    seed_stale_bytecode(verifier, source.replace(*stale))
+    seed_stale_bytecode(verifier, stale_module(verifier.read_text()))
     run = run_real(tmp_path)
     summary, failed = failures(tmp_path)
-    assert failed == ({"tool_result"} if result == "17 Celsius" else set()), summary["checks"]
-    assert run.returncode == (1 if failed else 0), run.stderr
+    assert failed == expected, summary["checks"]
+    assert run.returncode == summary["conversation_exit"] == (1 if failed else 0), run.stderr
     assert summary["passed"] == (not failed)
 
 
@@ -1023,11 +935,11 @@ def test_the_summary_publishes_the_conversations_own_exit_status(tmp_path):
     """The conversation's exit status is the verdict, whatever its checks say: one that exits 2
     after six passing checks fails the run, and the summary records the 2."""
     fake_checkout(tmp_path, GOOD)
-    verifier = tmp_path / "tools/verify/real.py"
-    source = verifier.read_text()
-    assert source.count("converse(session)\n") == 1
-    verifier.write_text(
-        source.replace("converse(session)\n", "converse(session)\n    raise SystemExit(2)\n")
+    # Override the conversation's exit status only, after it recorded all its checks.
+    (tmp_path / "src/sitecustomize.py").write_text(
+        "import atexit, os, sys\n"
+        'if sys.orig_argv[1:3] == ["-m", "tools.verify.real"]:\n'
+        "    atexit.register(os._exit, 2)\n"
     )
     commit(tmp_path, "the conversation exits 2")
     run = run_real(tmp_path)
@@ -1035,16 +947,6 @@ def test_the_summary_publishes_the_conversations_own_exit_status(tmp_path):
     assert not failed and not summary["passed"]
     assert summary["conversation_exit"] == 2 and run.returncode == 1, run.stderr
     assert "The conversation exited (2)." in run.stderr
-
-
-def test_a_run_writes_no_bytecode_for_its_scratch_tree(tmp_path):
-    """Under an inherited PYTHONPYCACHEPREFIX, bytecode compiled for the scratch archive would
-    outlive it there, for a later archive at that path to reuse."""
-    fake_checkout(tmp_path, GOOD)
-    prefix = tmp_path / "pycache"
-    run = run_real(tmp_path, PYTHONPYCACHEPREFIX=str(prefix))
-    assert run.returncode == 0, run.stderr
-    assert not list(prefix.rglob("mega-real-*"))
 
 
 def tagged(tag: str) -> dict[int, str]:

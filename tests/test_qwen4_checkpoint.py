@@ -49,6 +49,12 @@ def test_hub_checkpoint_revision_is_pinned_and_overridable(tmp_path):
     with patch("huggingface_hub.snapshot_download", return_value=str(tmp_path)) as download:
         assert ref.checkpoint_dir("Qwen/Qwen4-35B-A3B") == tmp_path
         assert download.call_args.kwargs["revision"] == "c06f0c19d9411aba77f8d5948f69ae825c7161cb"
+        assert set(download.call_args.kwargs["allow_patterns"]) == {
+            "config.json",
+            "generation_config.json",
+            "*.safetensors*",
+            "tokenizer-compat/*",
+        }
         ref.checkpoint_dir(ref.FP8_MODEL)
         assert download.call_args.kwargs["revision"] == ref.FP8_REVISION
         ref.checkpoint_dir(ref.FP8_MODEL, revision="my-revision")

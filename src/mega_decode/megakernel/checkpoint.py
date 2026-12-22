@@ -1,4 +1,4 @@
-"""File-order safetensors reads into decoder storage on DGX Spark.
+"""Local or Hub checkpoints and selected safetensors transfers to CUDA.
 
 The file cache competes with CUDA allocations for the same physical memory on GB10.
 Read aligned ranges into pinned buffers instead of faulting in a second copy of the model.
@@ -16,6 +16,8 @@ from typing import Any
 
 import torch
 
+from .device import hardware, indexed
+
 _ALIGNMENT = 4096
 _CHUNK = 16 << 20
 _WORKERS = 6
@@ -24,6 +26,99 @@ type _Chunk = tuple[int, int, _Spans]
 type _Job = tuple[int, int | None, int, int, _Spans]
 
 _UNSUPPORTED = {errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS}
+
+
+def snapshot_dir(
+    path_or_repo: str | Path,
+    *,
+    revision: str | None,
+    allow_patterns: list[str],
+    tqdm_class: type | None,
+) -> Path:
+    """Use a local directory as is, or download the family's files from the Hub."""
+    path = Path(path_or_repo)
+    if path.is_dir():
+        return path
+    from huggingface_hub import snapshot_download
+
+    return Path(
+        snapshot_download(
+            str(path_or_repo),
+            revision=revision,
+            allow_patterns=allow_patterns,
+            tqdm_class=tqdm_class,
+        )
+    )
+
+
+def can_parallel_h2d(device: torch.device | str) -> bool:
+    """Whether ``device`` is a real, indexed CUDA GPU suitable for
+    multi-threaded pinned H2D checkpoint loading."""
+    dev = torch.device(device)
+    if dev.type != "cuda" or dev.index is None or not torch.cuda.is_available():
+        return False
+    try:
+        hardware(dev)
+        return True
+    except (AssertionError, RuntimeError):
+        return False
+
+
+def load_safetensors_cuda(
+    shards: Sequence[Path],
+    select_keys: Callable[[Any], list[str]],
+    device: torch.device | str,
+    *,
+    workers: int = 8,
+    into: dict[str, torch.Tensor] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Load selected tensors onto an indexed CUDA device, last shard wins.
+
+    GB10 reads in file order, optionally into the model's contiguous packed views.
+    Other GPUs use threaded pinned copies."""
+    from safetensors import safe_open
+
+    target = indexed(device)
+    if hardware(target).gb10:
+        return _load_direct(shards, select_keys, target, into=into)
+    if into:
+        raise ValueError("packed checkpoint destinations require GB10")
+    # Deduplicate in shard order (last shard wins) before dispatching across workers.
+    selected: dict[str, Path] = {}
+    for shard in shards:
+        with safe_open(str(shard), "pt", device="cpu") as fh:
+            for key in select_keys(fh):
+                selected[key] = shard
+    if not selected:
+        return {}
+    items = list(selected.items())
+    caller = torch.cuda.current_stream(target)
+    n = min(workers, len(items))
+
+    def load_chunk(chunk: list[tuple[str, Path]]) -> dict[str, torch.Tensor]:
+        stream = torch.cuda.Stream(device=target)
+        out: dict[str, torch.Tensor] = {}
+        by_shard: dict[Path, list[str]] = {}
+        for key, shard in chunk:
+            by_shard.setdefault(shard, []).append(key)
+        with torch.cuda.stream(stream):
+            for shard, keys in by_shard.items():
+                with safe_open(str(shard), "pt", device="cpu") as fh:
+                    for key in keys:
+                        tensor = fh.get_tensor(key).pin_memory().to(target, non_blocking=True)
+                        tensor.record_stream(caller)
+                        out[key] = tensor
+        stream.synchronize()
+        return out
+
+    if n == 1:
+        return load_chunk(items)
+    chunks = [items[i::n] for i in range(n)]
+    result: dict[str, torch.Tensor] = {}
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        for part in pool.map(load_chunk, chunks):
+            result.update(part)
+    return result
 
 
 def _read(
@@ -121,18 +216,14 @@ def _open_direct(path: Path, stack: ExitStack) -> int | None:
     return fd
 
 
-def load_direct(
+def _load_direct(
     shards: Sequence[Path],
     select_keys: Callable[[Any], list[str]],
     device: torch.device,
     *,
-    into: dict[str, torch.Tensor] | None = None,
+    into: dict[str, torch.Tensor] | None,
 ) -> dict[str, torch.Tensor]:
-    """Load selected keys on the caller's stream, optionally into contiguous packed views.
-
-    As in the threaded CUDA loader, later shards replace earlier keys. The model owns
-    layout and validation; the transport never casts or repacks a tensor.
-    """
+    """Read on the caller's stream without casting or repacking the model's tensors."""
     from safetensors import safe_open
 
     selected = {}

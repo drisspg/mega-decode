@@ -12,7 +12,7 @@ import torch
 
 from .batch import DecodeBatch
 from .chat import extends
-from .dynamic import DynamicPool, PageSpan, SharedPrefix
+from .dynamic import DynamicPool, PageSpan, Reserve, SharedPrefix
 from .paging import DetachedPages, Page, current_pool
 
 type Views = Iterable[torch.Tensor]
@@ -284,6 +284,13 @@ class RequestCache:
             if dropped:
                 self.histories.resize(dropped, reset=True)
         self.batch, self.slot = batch, slot
+
+    def reserve_prompt(self, length: int) -> dict[str, Reserve]:
+        """Back the full prompt or pass a sliding model a callback for its native chunks."""
+        if self.histories.dynamic and self.histories.dynamic.sliding:
+            return {"reserve": self.reserve}
+        self.reserve(0, length)
+        return {}
 
     def reserve(self, start: int, end: int) -> None:
         """Back writes in [start, end) and the first query's attention window."""
