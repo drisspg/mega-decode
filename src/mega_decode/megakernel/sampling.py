@@ -159,3 +159,13 @@ def sample_logits(logits: torch.Tensor, sampling: Sampling) -> tuple[torch.Tenso
     """Return the token and the exact conditional used to draw it (needed for verification)."""
     draw = sampling_region(_draw, logits, sampling)
     return draw(logits, sampling)
+
+
+def _draw_rows(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
+    return tiled_categorical(probabilities(logits, *sampling))
+
+
+def draw_rows(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
+    """One token for each row of a verified block. A race over the whole vocabulary for every
+    row would cost too much, so always draw a tile first."""
+    return sampling_region(_draw_rows, logits, sampling)(logits, sampling)

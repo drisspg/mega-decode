@@ -412,6 +412,8 @@ def test_verifier_output_projection(requires_sm100_or_sm121):
     [
         (2, GREEDY, None),
         (2, Sampling(1.0, 1), None),
+        (2, Sampling(1.5, 1), None),
+        (5, Sampling(1.0, 1), None),
         (5, GREEDY, None),
         (2, GREEDY, "target"),
         pytest.param(2, GREEDY, "drafts", id="greedy-promotion"),

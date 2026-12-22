@@ -12,7 +12,11 @@ import torch
 
 from mega_decode.inkling import dspark, prefill, quant, ref, serve
 from mega_decode.inkling.chat import MegakernelSpec
-from mega_decode.inkling.draft import DSparkMegakernel, PairedBackbone
+from mega_decode.inkling.draft import (
+    GREEDY_DRAFT_MAX_TEMPERATURE,
+    DSparkMegakernel,
+    PairedBackbone,
+)
 from mega_decode.inkling.megakernel import InklingDecoder, InklingHeadMegakernel
 from mega_decode.inkling.multi_kernel import UnsupportedMultiVisit
 from mega_decode.inkling.ref import InklingCache, InklingWeights
@@ -192,7 +196,10 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
         for i in range(2 * len(self.pairs), len(self.drafters)):
             self.drafters[i].block_states(self.tokens[i], starts[i])
         q = None
-        if sampling.temperature > 0:
+        # Greedy drafts take one head launch per slot, but sampled ones share a batched head:
+        # at temperature 1, two slots gained 10% from greedy drafts and four lost 6%.
+        greedy = sampling.temperature <= GREEDY_DRAFT_MAX_TEMPERATURE and len(self.drafters) <= 2
+        if sampling.temperature > 0 and not greedy:
             d = self.drafters[0]
             hidden = torch.stack([slot.hidden[: d.num_drafts] for slot in self.drafters])
             context = torch.stack([slot.f_rnn for slot in self.drafters])

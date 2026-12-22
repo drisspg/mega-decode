@@ -1,7 +1,6 @@
 """Generate or chat with Inkling, Qwen4 or Glimmer, serve a streaming endpoint, or launch Pi on one GPU.
 
-At positive temperature, speculation uses rejection sampling against the filtered target
-distribution. Filters default to off for Inkling and Glimmer and to the checkpoint settings for Qwen4.
+At positive temperature, speculation samples exactly the filtered target distribution. Filters default to off for Inkling and Glimmer and to the checkpoint settings for Qwen4.
 HTTP and Pi ignore per-request sampling fields; set them here at startup.
 """
 

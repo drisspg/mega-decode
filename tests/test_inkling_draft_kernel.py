@@ -176,7 +176,7 @@ def test_sample_conditions_next_draft_on_draw(weights, monkeypatch):
     # conditional must describe a draw given the actual preceding tokens.
     with torch.random.fork_rng(devices=[anchor.device]):
         torch.cuda.manual_seed(17)
-        tokens, filtered = kernels.sample(anchor, pos, sampling.Sampling(0.7, 16, 0.7))
+        tokens, filtered = kernels.sample(anchor, pos, sampling.Sampling(1.5, 16, 0.7))
     assert (filtered.gather(1, tokens[:, None]) > 0).all()
 
     def proposal(ids):
@@ -188,7 +188,7 @@ def test_sample_conditions_next_draft_on_draw(weights, monkeypatch):
             return device_int(next(draws)).reshape(())
 
         monkeypatch.setattr(sampling, "categorical", draw)
-        tokens, q = kernels.sample(anchor, pos, sampling.Sampling(0.7))
+        tokens, q = kernels.sample(anchor, pos, sampling.Sampling(1.5))
         assert torch.equal(q, torch.stack(distributions))
         assert tokens.tolist() == ids
         assert q.shape == (3, VOCAB)
@@ -200,6 +200,17 @@ def test_sample_conditions_next_draft_on_draw(weights, monkeypatch):
     assert torch.equal(a[0], b[0])
     assert not torch.equal(a[1], b[1])
     torch.testing.assert_close(filtered, sampling.probabilities(a.log(), 1.0, 16, 0.7))
+
+
+@torch.no_grad()
+def test_moderate_temperatures_take_the_fused_heads_greedy_drafts(weights):
+    _, kernels = committed_pair(weights, 24, 3)
+    anchor, pos = device_int(17), device_int(24)
+    expected = kernels.propose(anchor, pos).clone()
+    drafts, q = kernels.sample(anchor, pos, sampling.Sampling(1.0, 16, 0.7))
+    assert q is None and torch.equal(drafts, expected)
+    drafts, q = kernels.sample(anchor, pos, sampling.Sampling(1.5))
+    assert q.shape == (3, VOCAB)
 
 
 @torch.no_grad()

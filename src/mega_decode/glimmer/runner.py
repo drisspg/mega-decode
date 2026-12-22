@@ -5,13 +5,7 @@ Linear caches let a rejected suffix be overwritten from the next anchor. The lay
 
 import torch
 
-from mega_decode.megakernel.sampling import (
-    GREEDY,
-    Sampling,
-    probabilities,
-    sampling_region,
-    tiled_categorical,
-)
+from mega_decode.megakernel.sampling import GREEDY, Sampling, draw_rows
 from mega_decode.megakernel.spec import SpecStep
 
 from . import heads, modelopt, prefill, ref
@@ -129,11 +123,6 @@ class GlimmerStep(SpecStep):
         self.drafter.commit(features, positions, last=last)
 
 
-def draw_rows(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
-    # One race over the vocabulary per row costs too much for 16 rows.
-    return tiled_categorical(probabilities(logits, *sampling))
-
-
 class GlimmerTreeStep:
     """Solo step sharing a chain's weights and linear caches.
 
@@ -185,7 +174,7 @@ class GlimmerTreeStep:
         # The tree is fixed before these draws, so following one independent target draw
         # per node samples exactly the target's distribution. No draft q is needed.
         if sampling.temperature > 0:
-            verified = sampling_region(draw_rows, logits, sampling)(logits, sampling)
+            verified = draw_rows(logits, sampling)
         else:
             verified = logits.argmax(-1)
         # Each feature projection is row-local. Keep physical node order

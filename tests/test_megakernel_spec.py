@@ -233,12 +233,13 @@ def host_chat(monkeypatch, backend, logits: torch.Tensor, max_len: int) -> Chat:
     return chat
 
 
-@pytest.mark.parametrize("drafts", [None, "uniform", "policy"])
+@pytest.mark.parametrize("drafts", [None, "uniform", "policy", "fixed"])
 def test_chat_samples_replies_from_the_policys_distribution(monkeypatch, drafts):
     """A terminal reply, through the chat's own decoder and steps, has the target distribution
     under the whole policy (temperature, top-k and top-p each move it), one token a step or
     through ``SpecStep`` whatever the drafter proposes: uniform drafts, half of which the policy
-    excludes, or drafts from the policy itself, which the step accepts every time."""
+    excludes, drafts from the policy itself, which the step accepts every time, or fixed drafts
+    without probabilities, which the target's own draws must match."""
     logits = torch.tensor([0.04, 0.06, 0.2, 0.7]).log()
     steps = []
 
@@ -256,6 +257,8 @@ def test_chat_samples_replies_from_the_policys_distribution(monkeypatch, drafts)
             return torch.zeros(self.num_drafts, dtype=torch.long)
 
         def sample(self, anchor, pos, sampling):
+            if drafts == "fixed":
+                return torch.tensor([3, 2]), None
             q = torch.full((logits.numel(),), 1 / logits.numel())
             if drafts == "policy":
                 q = probabilities(logits, *sampling)
@@ -284,6 +287,8 @@ def test_chat_samples_replies_from_the_policys_distribution(monkeypatch, drafts)
     torch.testing.assert_close(frequencies, expected, atol=3 / n**0.5, rtol=0)
     if drafts == "policy":  # every step commits all its tokens, but for the last run's
         assert len(steps) < n / Target.tokens + SYNC_EVERY
+    if drafts == "fixed":  # Token 3 has over half the mass, so most first drafts match.
+        assert len(steps) < n / 1.5
 
 
 def test_a_policy_differing_in_one_option_gets_its_own_decoder(monkeypatch):
@@ -396,7 +401,7 @@ def test_device_accept_matches_host_reference(graph, temperature, compile_accept
     assert drafter.last.item() == fed[-1]
 
 
-@pytest.mark.parametrize("mode", ["sampled", "split", "batch-logits"])
+@pytest.mark.parametrize("mode", ["sampled", "drawn", "split", "batch-logits"])
 def test_independent_commit_lengths(mode):
     # One-hot draws pin every acceptance decision, including the all-accepted bonus.
     verified = torch.tensor([[8, 9, 10], [2, 7, 6], [3, 4, 5]])
@@ -415,7 +420,8 @@ def test_independent_commit_lengths(mode):
     else:
         # Inkling, Qwen4 and Glimmer's unfused verifier share this batch path.
         state = SimpleNamespace(tokens=token, positions=pos)
-        out, last = DecodeBatch.accept(state, logits, drafts, None, GREEDY)
+        sampling = Sampling(1, 1) if mode == "drawn" else GREEDY
+        out, last = DecodeBatch.accept(state, logits, drafts, None, sampling)
     assert last.tolist() == [0, 1, 2]
     assert token.tolist() == [8, 7, 5]
     assert pos.tolist() == [5, 33, 22]

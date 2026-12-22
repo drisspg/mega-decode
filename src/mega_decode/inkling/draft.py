@@ -69,6 +69,12 @@ def rope_table(config: DSparkConfig, max_len: int, device) -> torch.Tensor:
     return torch.cat([angles.cos(), angles.sin()], dim=-1)
 
 
+# Up to here the fused head's greedy drafts beat sampled ones: fewer match the target's draws,
+# but the step skips the torch head and the draft distributions. On a GB300 (152 SMs), 512-token
+# replies gained 16% at 0.7, 8% at 1.0 and 4% at 1.2, broke even at 1.3 and lost 22% at 1.5.
+GREEDY_DRAFT_MAX_TEMPERATURE = 1.2
+
+
 class DSparkMegakernel:
     """The DSpark drafter of ``weights`` as megakernel launches over a position-indexed cache
     of ``max_len`` positions, drafting ``num_drafts`` tokens (default the block's 7; ``k - 1``
@@ -312,7 +318,9 @@ class DSparkMegakernel:
         anchor: torch.Tensor,
         pos: torch.Tensor,
         sampling: Sampling,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if sampling.temperature <= GREEDY_DRAFT_MAX_TEMPERATURE:
+            return self.propose(anchor, pos), None
         # The fused greedy head returns only argmaxes. Reuse the backbone's mask states
         # (already stripped of the anchor) with the torch head for rejection sampling.
         self.block_states(anchor, pos)

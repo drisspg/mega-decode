@@ -32,6 +32,7 @@ from .sampling import (
     GREEDY,
     Sampling,
     categorical,
+    draw_rows,
     probabilities,
     sampling_region,
     tiled_categorical,
@@ -68,9 +69,10 @@ class SamplingDrafter(Protocol):
         anchor: torch.Tensor,
         pos: torch.Tensor,
         sampling: Sampling,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Sample drafts and return them with the fp32 (num_drafts, vocab) conditional
-        probabilities used to draw them, each conditioned on the preceding draws."""
+        probabilities used to draw them, each conditioned on the preceding draws. None means
+        that the drafts are fixed proposals, for the target's own draws to match."""
         ...
 
 
@@ -129,6 +131,18 @@ def accept_sampled(logits, drafts, q, token, pos, out, sampling: Sampling):
     accepted, tokens = rejection_sample(drafts, q, p, tiled=use_tiles(logits, sampling.top_k))
     commit_prefix(tokens, accepted, token, pos, out)
     return accepted
+
+
+def accept_drawn(logits, drafts, token, pos, out, sampling: Sampling):
+    """Draw every row from the target and commit up to the first draw that differs from its
+    draft. For drafts chosen without regard to these draws, each committed token has exactly
+    the target's distribution. Fewer drafts match than under ``rejection_sample``, but no
+    draft distribution is needed."""
+    verified = draw_rows(logits, sampling)
+    matches = drafts == verified[..., :-1]
+    last = matches.long().cumprod(-1).sum(-1)
+    commit_prefix(verified, last, token, pos, out)
+    return last
 
 
 def greedy_prefix(
@@ -237,7 +251,8 @@ class SpecStep:
     ``TargetBlock`` names none, and later steps reuse them, so it refuses stream capture there:
     run it eagerly before capturing one, as ``capture_graph``'s warm-up does.
     ``compile_accept=True`` compiles greedy acceptance with a chunked vocabulary argmax.
-    Positive temperatures require a sampling drafter for rejection sampling."""
+    Positive temperatures require a sampling drafter, verified by rejection sampling or,
+    where it returns no probabilities, by ``accept_drawn``."""
 
     def __init__(
         self,
@@ -277,12 +292,14 @@ class SpecStep:
                 raise ValueError("this speculative backend decodes greedily only (temperature 0)")
             drafts, q = self.drafter.sample(token, anchor_pos, sampling)
         else:
-            drafts = self.drafter.propose(token, anchor_pos)
+            drafts, q = self.drafter.propose(token, anchor_pos), None
         ids = torch.cat([token.reshape(1), drafts])
         logits, features = self.target(ids, anchor_pos)
-        if sampling.temperature > 0:
+        if q is not None:
             accept = sampling_region(accept_sampled, logits, sampling)
             accepted = accept(logits, drafts, q, token, pos, out, sampling)
+        elif sampling.temperature > 0:
+            accepted = accept_drawn(logits, drafts, token, pos, out, sampling)
         else:
             accepted = self.accept(
                 drafts, token, pos, out, offsets, logits=logits, split=self.split

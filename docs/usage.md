@@ -56,7 +56,7 @@ uv run --locked mega-decode --model qwen4 --temperature 0 serve --max-len 8192 -
 | `--sessions N` | `serve`, `pi` | Keep up to N conversation histories on the GPU. Select serial requests with a history limit. `serve` defaults to 1. |
 | `--max-len N` | after command | Total cache capacity for prompt, history, and reply. Glimmer supports up to 1,048,576 tokens if memory permits, and no more than a local checkpoint's `max_position_embeddings`. Serial prefill reuses the cache when the new prompt extends cached tokens; editing earlier turns or compacting a session can force a full prefill. |
 
-At positive temperatures, [rejection sampling](../src/mega_decode/megakernel/spec.py) uses the target's filtered probabilities for the block. Block and single-token operations can round differently, so even greedy replies can differ between backends.
+At positive temperatures, [speculation](../src/mega_decode/megakernel/spec.py) samples from the target's filtered probabilities for the block, by rejection sampling or by matching fixed drafts against the target's own draws. Block and single-token operations can round differently, so even greedy replies can differ between backends.
 
 ## Using Pi as a Coding Agent
 

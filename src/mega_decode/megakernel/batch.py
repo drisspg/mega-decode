@@ -67,13 +67,15 @@ class DecodeBatch[Slot](ABC):
         """Commit one prefix per sequence. Return [count, tokens...] and last row indices.
 
         Logits have shape [slots, steps, vocab], proposals [slots, steps - 1].
-        For sampling, q holds the proposal distributions in the target vocabulary.
+        For rejection sampling, q holds the proposal distributions in the target vocabulary.
         """
         width, steps, _ = logits.shape
         out = self.tokens.new_empty(width, steps + 1)
-        if sampling.temperature > 0:
+        if q is not None:
             accept = sampling_region(spec.accept_sampled, logits, sampling)
             last = accept(logits, proposals, q, self.tokens, self.positions, out, sampling)
+        elif sampling.temperature > 0:
+            last = spec.accept_drawn(logits, proposals, self.tokens, self.positions, out, sampling)
         else:
             offsets = torch.arange(1, steps + 1, device=logits.device)
             last = spec.accept_drafts(
