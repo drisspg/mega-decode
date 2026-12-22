@@ -200,6 +200,7 @@ def test_qwen4_spark_profile(fake_gpu, monkeypatch, tmp_path):
     monkeypatch.setattr(
         driver, "model_config", lambda *a, **kw: pytest.fail("unexpected Hub lookup")
     )
+    assert profile("qwen4", backend="megakernel-spec").settings.backend == "megakernel-spec"
     vocab = tmp_path / "ids.json"
     vocab.write_text("[1, 2]")
     selected = profile("qwen4", draft_vocab=vocab)
@@ -652,6 +653,32 @@ def test_qwen4_precision_reaches_every_command(launch, command):
     assert family is qwen4_chat and checkpoint == "Qwen/Qwen4-35B-A3B"
     assert options.sampling == driver.Sampling(0.8, 9, 0.9)
     assert options.thinking == (command[0] == "pi")
+
+
+@pytest.mark.parametrize(
+    "args, backend",
+    [
+        (["generate", "Hi"], "dflash2"),
+        (["chat"], "dflash2"),
+        (["serve"], "dflash2"),
+        (["pi"], "megakernel-spec"),
+        (["pi", "--sessions", "2"], "dflash2"),
+        (["serve", "--batch-size", "2"], "megakernel"),
+        (["--precision", "bf16", "chat"], "megakernel-spec"),
+    ],
+)
+def test_qwen4_spark_defaults(launch, fake_gpu, args, backend):
+    fake_gpu((12, 1))
+    _, _, options = launch(["--model", "qwen4", *args])
+    assert options.backend == backend
+    assert options.sampling.temperature > 0
+
+
+def test_qwen4_spark_local_snapshot_keeps_mtp(launch, fake_gpu, tmp_path):
+    fake_gpu((12, 1))
+    (tmp_path / "config.json").write_text("{}")
+    _, _, options = launch(["--model", "qwen4", "--checkpoint", str(tmp_path), "chat"])
+    assert options.backend == "megakernel-spec"
 
 
 def test_inkling_launches_with_sampled_speculation_and_parallel_prefill(launch):

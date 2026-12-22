@@ -2,6 +2,13 @@
 
 Decode megakernels for Inkling 2 Mini, Qwen4-35B-A3B and Muse Glimmer 1.5 30B (`src/mega_decode/{inkling,qwen4,glimmer}`), their [shared driver and its contracts](src/mega_decode/megakernel/AGENTS.md), and the `mega-decode` CLI, HTTP server and Pi launcher. To port a model, follow the [adding-megakernel-model skill](.agents/skills/adding-megakernel-model/SKILL.md).
 
+## Choosing a decode path
+
+- Start with the command a user actually runs, without tuning flags. Check the resolved checkpoint, backend, sampling policy and verify width. Exercise the checkpoint's sampling defaults as well as greedy decode; a temperature-zero run alone doesn't justify a new default.
+- Preserve Pi's automatic transition from one request to overlapping agents. Test the return to solo decode and prefix reuse after an edit. Don't require the user to predict concurrency or special-case subagent prompts.
+- Extend the family's Warpdrive kernels rather than replacing them with a PyTorch loop. For fusion work, inspect a replay trace: one CUDA graph is not one kernel. Keep family-specific scheduling with the model and share mechanisms that already have multiple callers.
+- Compare warm generation on the same prompts and hardware. Separate prefill from decode and per-request from aggregate throughput. Report the actual precision, sampling settings and concurrency. Keep run-by-run numbers and traces out of the README; use it for commands and supported behavior.
+
 ## Verify
 
 There is no hosted CI: these commands are the CI, run locally from the repository root (prefix each with `uv run --locked python -m tools.verify`).

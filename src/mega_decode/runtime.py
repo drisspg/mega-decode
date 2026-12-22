@@ -151,6 +151,7 @@ def profile(
     reasoning_effort: str | None = None,
     show_thinking: bool = False,
     batch_size: int | None = None,
+    auto_batch: bool = False,
     kv_cache: KVCache = "auto",
 ) -> Profile:
     if batch_size is not None:
@@ -191,11 +192,13 @@ def profile(
                 "--reasoning-effort applies only to --model inkling or glimmer"
             )
         check_precision(checkpoint, precision, ("fp8", "bf16"), "qwen4")
-        if backend is None:
-            backend = qwen4_chat.DEFAULT_BACKEND
         if max_len is None:
             max_len = 32768 if spark else 524288
         model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
+        if backend is None:
+            # Pi's automatic scheduler and draft shortlists need the MTP backend.
+            solo_fp8 = spark and model_id == qwen4_ref.FP8_MODEL and not auto_batch
+            backend = "dflash2" if solo_fp8 and draft_vocab is None else qwen4_chat.DEFAULT_BACKEND
         settings = qwen4_chat.check_options(
             model_id,
             backend=backend,

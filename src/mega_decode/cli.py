@@ -339,7 +339,11 @@ def pi(
         )
         max_len = 524288 if paged_glimmer else 131072
     selected: Profile = ctx.obj(
-        max_len=max_len, verify_tokens=verify_tokens, thinking=thinking, batch_size=batch_size
+        max_len=max_len,
+        verify_tokens=verify_tokens,
+        thinking=thinking,
+        batch_size=batch_size,
+        auto_batch=sessions is None and batch_size is None,
     )
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
     server = endpoint(selected, 0, sessions, paged)

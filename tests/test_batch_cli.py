@@ -293,7 +293,7 @@ def test_speculative_capture_releases_allocations_before_retry(
         return width
 
     factory.side_effect = capture
-    selected = runtime.profile("qwen4")
+    selected = runtime.profile("qwen4", auto_batch=True)
     pool = Mock(spec=DynamicPool)
     monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
     with dynamic_kv(selected.device) if paged else nullcontext():
@@ -329,7 +329,7 @@ def test_auto_qwen_fits_draft_histories(monkeypatch, resident, slots, speculativ
     chat, factory, _ = resident("qwen4")
     draft = chat.model.backend.drafter
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (slots * 107, 2048))
-    runtime.profile("qwen4").batch_server()
+    runtime.profile("qwen4", auto_batch=True).batch_server()
     calls = factory.call_args_list
     assert calls[0].args[1] == 4
     assert [c.args[1] for c in calls if c.kwargs.get("draft") is draft] == speculative
@@ -349,7 +349,7 @@ def test_batch_paging_policy(monkeypatch, fake_gpu, width, paged, enabled):
     fake_gpu((12, 1))
     pool = object()
     monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
-    selected = runtime.profile("qwen4", batch_size=width)
+    selected = runtime.profile("qwen4", batch_size=width, auto_batch=width is None)
     scheduler = Mock()
 
     def capture(self):

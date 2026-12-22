@@ -131,6 +131,7 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_app.py::test_pi_serves_only_its_own_endpoint",
     ),
     "qwen4 --backend dflash2": (
+        "tests/test_app.py::test_qwen4_spark_defaults",
         "tests/test_app.py::test_qwen4_generate_selects_profile",
         "tests/test_qwen4_chat.py::test_cli_rejects_qwen4_options_before_loading",
         "tests/test_qwen4_dflash.py::test_causal_window_and_rewind",

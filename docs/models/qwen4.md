@@ -11,7 +11,7 @@ uv run --locked mega-decode --model qwen4 generate 'Explain speculative decoding
 uv run --locked mega-decode --model qwen4 --precision bf16 generate 'Explain speculative decoding in two sentences.'
 uv run --locked mega-decode --model qwen4 --backend megakernel generate 'Explain a CUDA graph.'
 uv run --locked mega-decode --model qwen4 pi --no-tools 'What is the capital of France?'
-uv run --locked mega-decode --model qwen4 --backend dflash2 --temperature 0 generate --verify-tokens 4 'Write a merge sort in Python.'
+uv run --locked mega-decode --model qwen4 --backend dflash2 generate --verify-tokens 4 'Write a merge sort in Python.'
 uv run --locked mega-decode --model qwen4 serve
 ```
 
@@ -19,8 +19,9 @@ uv run --locked mega-decode --model qwen4 serve
 
 - **Sampling:** Both Hub checkpoints default to temperature `1.0`, top-k `20`, and top-p `0.95`. Local checkpoints read `generation_config.json` and fall back to greedy if the file is missing or sampling is off. Sampling can help avoid [repetitive greedy replies](../../examples/reproduce_qwen4_greedy_loop.py).
 - **Thinking mode:** Pass `--thinking` after the command to enable reasoning. Pi starts at `high`; pass `pi --no-thinking` to disable it.
+- **Backend selection:** On DGX Spark, the built-in FP8 checkpoint uses DFlash-2 for `generate`, `chat`, serial `serve` and Pi with explicit `--sessions`. Pi's automatic batching, local snapshots, draft shortlists and other GPUs keep MTP. Use `--backend megakernel-spec` to choose MTP without downloading the separate assistant. [Fixed batches](../usage.md#streaming-http-server) default to target-only decode.
 - **MTP verification & cache:** The checkpoint's [multi-token predictor](../../src/mega_decode/qwen4/mtp_kernel.py) supports verification widths `2`, `3` (default), and `4`. Cache capacity must be a multiple of 4 because the attention index groups tokens in fours.
-- **DFlash-2 (opt-in):** `--backend dflash2` loads the [pinned RadixArk assistant](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8) instead of MTP. It proposes a single chain using a 2,048-token sliding window. Verification includes the anchor: widths `2`, `3` and `4` (default) use one target pass; `8` uses two four-row passes. At positive temperature, the verifier samples from the filtered target and accepts matching proposals. Single-request decode only; no `--batch-size` or `--draft-vocab`.
+- **DFlash-2:** `--backend dflash2` loads the [pinned RadixArk assistant](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8) instead of MTP. It proposes a single chain using a 2,048-token sliding window. Verification includes the anchor: widths `2`, `3` and `4` (default) use one target pass; `8` uses two four-row passes. At positive temperature, the verifier samples from the filtered target and accepts matching proposals. Single-request decode only; no `--batch-size` or `--draft-vocab`.
 - **DGX Spark:** Pass `--backend spark` to select single-token PyTorch decode instead of Warpdrive.
 - **Mixed GPUs:** Decode kernels target the selected GPU. Until Attention Gym accepts a compile target for its GDN prefill kernels, Qwen4 also requires CuTeDSL's default to match that GPU. If it differs, set `CUTE_DSL_ARCH` to `sm_100a`, `sm_103a` or `sm_121a` for the selected GPU before starting the process.
 
@@ -30,7 +31,7 @@ For short turns, the [chat driver](../../src/mega_decode/qwen4/chat.py) can repl
 
 On DGX Spark, the [gate and up projection](../../src/mega_decode/qwen4/prefill_moe.py) reads routed rows directly from the input instead of copying each token eight times. The fused activation still rounds SiLU to BF16 before multiplying by the up projection. The 4,096-token cutoff for taller FP8 tiles is a heuristic: with eight routes per token, that gives an average of 128 rows per expert.
 
-On GB10, the driver replays at most **two blocks**. With a 3,072-token cached prefix, single-token replay beat batched prefill at two tokens (52 vs. 62 ms) but lost at three (77 vs. 63 ms). With the default three-token verifier, replay won at six tokens (67 vs. 74 ms) but lost at seven (98 vs. 75 ms). These are medians of five warm runs on the pinned FP8 checkpoint, not universal cutoffs.
+On GB10, the driver replays at most **two blocks**. With a 3,072-token cached prefix, single-token replay beat batched prefill at two tokens (52 vs. 62 ms) but lost at three (77 vs. 63 ms). With the three-token MTP verifier, replay won at six tokens (67 vs. 74 ms) but lost at seven (98 vs. 75 ms). These are medians of five warm runs on the pinned FP8 checkpoint, not universal cutoffs.
 
 To reproduce, set `CHECKPOINT` to the local FP8 snapshot directory and run from the repository root on GB10:
 
@@ -44,7 +45,7 @@ With FP8 weights, batched prefill and Spark decode use BF16 activations for rout
 
 ## Optional Draft Vocabulary
 
-The drafter scores the full vocabulary by default. A [shortlist for English and code](../../examples/draft_vocab/ids_comb-96.json) reduces draft work, though it may lower acceptance on other text. Only the drafter is restricted; the target still scores the full vocabulary before filtering.
+The MTP drafter scores the full vocabulary by default. A [shortlist for English and code](../../examples/draft_vocab/ids_comb-96.json) reduces draft work, though it may lower acceptance on other text. Only the drafter is restricted; the target still scores the full vocabulary before filtering.
 
 ```bash
 uv run --locked mega-decode --model qwen4 --draft-vocab examples/draft_vocab/ids_comb-96.json generate 'Write a Python binary search.'
