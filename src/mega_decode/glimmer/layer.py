@@ -640,6 +640,7 @@ def _mixed_target(
     full: bool = False,
     kv: str = BF16,
     batch: int = 0,
+    tree: bool = False,
 ) -> TargetKernel:
     # Warpdrive roles bind a fixed set of ring endpoints at compile time.
     if not any(layer_quant.is_w4(f) for f in packing):
@@ -656,6 +657,7 @@ def _mixed_target(
         full=full,
         kv=kv,
         batch=batch,
+        tree=tree,
         **STRICT_CHECKS,
     )
 
@@ -801,11 +803,12 @@ class Layers:
 
     Eligible solo B200 and Spark targets build a second stack, ``split_ops``,
     when the cache can reach ``split_from``. Its full-attention layers use the
-    variant that splits keys over many CTAs. Setting ``split`` launches them
-    (graphs keep the setting they captured). Both stacks are correct at any
-    position; the split code slows a layer even when untaken, so callers set
-    ``split`` from ``split_from``, the block start where it pays off. In a
-    batch, each full layer makes the decision on-device per slot.
+    variant that splits keys over many CTAs. A tree has one only on B200 and
+    over BF16 KV. Setting ``split`` launches them (graphs keep the setting they
+    captured). Both stacks are correct at any position; the split code slows a
+    layer even when untaken, so callers set ``split`` from ``split_from``, the
+    block start where it pays off. In a batch, each full layer makes the
+    decision on-device per slot.
 
     Layers that a cache stores in NVFP4 (``ref.Cache.empty(kv="nvfp4")``) run kernels
     specialized for its code and scale planes (``layer_attention``).
@@ -999,11 +1002,9 @@ class Layers:
             if draft:
                 self.op = self.mixed_ops[0]
         if tree:
-            # The split stacks stage one common causal history per four
-            # queries. Only the per-query path can gather different ancestors.
             self.op = self.op.with_settings(tree=True)
             self.mixed_ops = tuple(op.with_settings(tree=True) for op in self.mixed_ops)
-        elif (
+        if (
             not draft
             and not independent
             and full
@@ -1012,12 +1013,13 @@ class Layers:
             ops = self.mixed_ops or (self.op,) * len(layers)
             split = {}
             if isinstance(self.op, TargetKernel):
-                if recipes or NVFP4 not in kvs:
+                # Tree splits gather BF16 rows only (layer_attention.attend_split).
+                if NVFP4 not in kvs or (recipes and not tree):
                     split = {
-                        (packing, kv): _mixed_target(config, packing, full=True, kv=kv)
+                        (packing, kv): _mixed_target(config, packing, full=True, kv=kv, tree=tree)
                         for packing, kv in {settings[i] for i in full}
                     }
-            elif grid := _split_grid(hw, nq, nkv, tokens):
+            elif not tree and (grid := _split_grid(hw, nq, nkv, tokens)):
                 split = {settings[i]: ops[i].with_settings(split_ctas=grid) for i in full}
             if split:
                 # Give a uniform stack per-layer ops too, so kernels() lists both

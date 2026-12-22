@@ -19,6 +19,8 @@ from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import BF16, KV_BLOCK, NVFP4
 from mega_decode.megakernel.kv_cache import NVFP4Planes, dequantize_nvfp4_kv, quantize_nvfp4_kv
 
+from .test_glimmer_tree import paths_for
+
 
 class Probe(WarpSpecialized):
     """Test only: stream ordering takes the place of the parent layer's grid barrier."""
@@ -280,22 +282,25 @@ class SplitProbe(WarpSpecialized):
     parts = tokens // layer_attention.UNIT_TOKENS
     units = nkv * parts
 
-    def __init__(self, limit: int, kv: str = BF16, phases: tuple[int, ...] = (0, 1, 2)):
-        self.limit, self.kv, self.phases = limit, kv, phases
+    def __init__(
+        self, limit: int, kv: str = BF16, phases: tuple[int, ...] = (0, 1, 2), tree: bool = False
+    ):
+        self.limit, self.kv, self.phases, self.tree = limit, kv, phases, tree
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("DB", Float32, align=16)
         self.sync = NamedBarrier(threads=COMPUTE_THREADS)
 
     def get_name(self) -> str:
         variant = f"_{self.kv}_{''.join(map(str, self.phases))}"
-        return f"glimmer_split_attention_probe_{self.limit}{variant}"
+        tree = "_tree" if self.tree else ""
+        return f"glimmer_split_attention_probe_{self.limit}{variant}{tree}"
 
     @role(warps=range(COMPUTE_WARPS))
     @cute.jit
     def compute(self, p, *, me: Local):
         q, k, v, keys, values, pos, freq, gate, out, partials = p.args
         t = cute.arch.block_idx()[0]
-        start = Int32(pos[0])
+        start, _ = layer_attention._blocks(keys, pos, self.tokens)
         parts = self.parts
         splits = layer_attention.split_count(start, p.window, parts, self.limit)
         if cutlass.const_expr(p.phase == 0):
@@ -307,10 +312,16 @@ class SplitProbe(WarpSpecialized):
             unit, split = t % self.units, t // self.units
             if split < splits:
                 kv, part = unit // parts, unit % parts
-                first, end = layer_attention.split_keys(start, part, p.window, split, splits)
+                if cutlass.const_expr(self.tree):
+                    paths = pos[1]
+                    first, end = layer_attention.tree_split_keys(start, p.window, split, splits)
+                else:
+                    paths = None
+                    first, end = layer_attention.split_keys(start, part, p.window, split, splits)
                 layer_attention.attend_split(
                     me, q, keys, values, start, p.window, kv, part, first, end,
                     self.buffer("DB"), partials[None, None, None, split, unit], self.sync.sync,
+                    paths=paths,
                 )  # fmt: skip
         else:
             token, head = t // 4, (t % 4) * 8 + me.warp
@@ -342,6 +353,8 @@ def compile_split_probe(op: SplitProbe, gpu_arch: str):
     k = make_fake_compact_tensor(BFloat16, (op.tokens, op.nkv * 128))
     cache = fake_cache(op.kv, capacity, width=op.nkv * 128)
     pos = make_fake_compact_tensor(Int64, (1,))
+    if op.tree:
+        pos = pos, make_fake_compact_tensor(Int32, (op.tokens, op.tokens + 1), assumed_align=4)
     freq = make_fake_compact_tensor(Float32, (64,))
     shape = (layer_attention.PARTIAL_ROW, layer_attention.GROUP, layer_attention.UNIT_TOKENS)
     partials = make_fake_compact_tensor(
@@ -429,6 +442,76 @@ def test_split_attention_replay(limit, requires_sm100_or_sm121):
             budget = (low - high).abs() + eps * (magnitude + 2 * high.abs())
             excess = (out - high).abs() - budget
             assert excess.max() <= 0, (capacity, start, excess.max())
+
+
+@pytest.mark.usefixtures("fp32_bf16_matmul_reductions")
+@pytest.mark.parametrize("limit", [32, 3])
+def test_tree_split_attention(limit, requires_sm100_or_sm121):
+    """Every node attends to the prefix and its own ancestors, as the last row of a linear
+    block would, wherever the block falls in the tiles and the splits."""
+    op = SplitProbe.get_or_build(limit, tree=True)
+    launch = compile_split_probe(op, requires_sm100_or_sm121.gpu_arch)
+    gen = torch.Generator(device="cuda").manual_seed(617)
+    freq = ref.inverse_frequency(MuseGlimmerTextConfig(), "cuda")
+    tokens, nq, nkv = op.tokens, op.nq, op.nkv
+    branches = [[0, 3, 4, 6, 8, 15], [0, 1, 2, 5, 7, 10, 12, 14], [0, 1, 2, 5, 9, 11, 13]]
+    trees = ([list(range(tokens))], branches, [[0, node] for node in range(1, tokens)])
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    gate = rand(tokens, nq * 128)
+    partials = split_partials(
+        (op.units, limit, layer_attention.UNIT_TOKENS, layer_attention.GROUP)
+    )
+
+    def attend(inputs, block, window):
+        q, k, v, keys, values = (x.clone() for x in inputs)
+        out = torch.empty_like(q)
+        partials.fill_(torch.nan)
+        launch((q, k, v, keys, values, block, freq, gate, out, partials), 1, window)
+        return keys, values, out
+
+    # Blocks at a tile boundary, inside one tile and across two, before any prefix, and
+    # with windows whose lower edge differs between depths.
+    for start, window in (
+        (0, 8192), (32, 8192), (37, 8192), (91, 8192), (24, 13), (90, 40), (2059, 2048),
+    ):  # fmt: skip
+        for tree in trees:
+            q, k = (rand(tokens, n * 128) for n in (nq, nkv))
+            for x in (q, k):
+                x.random_(-128, 128, generator=gen).mul_(1 / 64)
+            v = rand(tokens, nkv * 128)
+            keys, values = (rand(start + tokens + 5, nkv * 128) for _ in range(2))
+            keys[start:] = values[start:] = torch.nan
+            pos = torch.tensor([start], device="cuda")
+            block = pos, paths_for(*tree).to("cuda")
+            inputs = (q, k, v, keys, values)
+            stored_k, stored_v, actual = attend(inputs, block, window)
+            for branch in tree:
+                # Later rows of a shorter branch only pad the oracle's block.
+                order = branch + [0] * (tokens - len(branch))
+                linear = (q[order], k[order], v[order], keys, values, pos, freq)
+                _, expected_k, expected_v, low, high, magnitude = oracle(
+                    (*linear, (gate[order],), actual), start, True, window, False
+                )
+                eps = torch.finfo(q.dtype).eps
+                budget = (low - high).abs() + eps * (magnitude + 2 * high.abs())
+                excess = ((actual[order] - high).abs() - budget)[: len(branch)]
+                assert excess.max() <= 0, (start, window, branch, excess.max())
+                rows = [start + node for node in branch]
+                for stored, expected in ((stored_k, expected_k), (stored_v, expected_v)):
+                    assert torch.equal(stored[rows], expected[start : start + len(branch)])
+
+                # No query may read a key it cannot see, even with zero probability: rows
+                # before every window, and nodes off the branch.
+                poison = [x.clone() for x in inputs]
+                for x in poison[:3]:
+                    x[[node for node in range(tokens) if node not in branch]] = torch.nan
+                for x in poison[3:]:
+                    x[: max(0, start - window + 1)] = torch.nan
+                *_, poisoned = attend(poison, block, window)
+                assert torch.equal(poisoned[branch], actual[branch])
 
 
 NAN_SCALE = 0x7F  # An E4M3 NaN: a decoded row of NaNs.

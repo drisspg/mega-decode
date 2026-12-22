@@ -103,7 +103,8 @@ class GlimmerStep(SpecStep):
         sampling: Sampling = GREEDY,
     ) -> None:
         assert pos.dtype == torch.int32, "GlimmerStep requires an int32 position"
-        if self.tree is not None and not self.target.layers.split:
+        split = self.target.layers.split
+        if self.tree is not None and self.tree.select(split):
             return self.tree(token, pos, out, sampling)
         head = self.target.greedy
         if head is None or sampling.temperature > 0:
@@ -156,6 +157,15 @@ class GlimmerTreeStep:
             self.head.selector.tree_kernel(),
             *self.commit.kernels(),
         ]
+
+    def select(self, split: bool) -> bool:
+        """Launch the target's split or unsplit stack from now on. False without that stack:
+        GB10 splits only a chain's keys."""
+        layers = self.target.layers
+        if split and not layers.split_ops:
+            return False
+        layers.split = split
+        return True
 
     @torch.no_grad()
     def __call__(

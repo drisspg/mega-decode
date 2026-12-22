@@ -878,7 +878,12 @@ class TargetKernel(WarpSpecialized):
         unit, split = t % UNITS, t // UNITS
         if split < splits:
             kv, part = unit // PARTS, unit % PARTS
-            first, end = layer_attention.split_keys(start, part, p.window, split, splits)
+            if cutlass.const_expr(self.tree):
+                first, end = layer_attention.tree_split_keys(start, p.window, split, splits)
+                paths = p.pos[1]
+            else:
+                first, end = layer_attention.split_keys(start, part, p.window, split, splits)
+                paths = None
             if me.tid < 32:
                 # The Q writers acquired the appended K/V before arriving.
                 if me.tid < Q_GROUPS:
@@ -889,6 +894,7 @@ class TargetKernel(WarpSpecialized):
             layer_attention.attend_split(
                 me, q, p.keys, p.values, start, p.window, kv, part, first, end,
                 self.buffer("DB"), partials[None, None, None, split, unit], self.sync.sync,
+                paths=paths,
             )  # fmt: skip
         self.sync.sync()
         if me.tid < 32:

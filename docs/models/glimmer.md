@@ -88,9 +88,9 @@ After the final RMSNorm, the 15 draft rows go through the shared `lm_head` and t
 
 ### Tree verification
 
-[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for short, solo decode, greedy or sampled, with the built-in BF16 and NVFP4 pairs on DGX Spark and B200-class GPUs, including GB300. Batched steps, long-prefix split attention, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. Either pair moves from the tree to the chain when a block starts at 4,096 cached tokens on a B200-class GPU, or 8,192 on DGX Spark, where [split attention](#hardware-coverage) takes over. The step takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5, whatever the sampling temperature. The budget is 15 nodes total, not 15 per branch.
+[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for solo decode, greedy or sampled, with the built-in BF16 and NVFP4 pairs on DGX Spark and B200-class GPUs, including GB300. Batched steps, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. On B200-class GPUs the tree covers every length and [splits its keys](#split-attention-in-a-tree) from 4,096 cached tokens. On DGX Spark either pair moves from the tree to the chain when a block starts at 8,192 cached tokens, where [split attention](#hardware-coverage) takes over. The step takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5, whatever the sampling temperature. The budget is 15 nodes total, not 15 per branch.
 
-Each target layer uses depth for RoPE and the sliding window, and gathers just the query's ancestors after the committed prefix. The existing assistant KV commit finds the matching path, packs the target rows in place and writes only the accepted assistant rows. The path ends with one bonus prediction. There is no host tree walk or standalone packing kernel. The tree uses unsplit target attention and dense target logits. The chain keeps its packed greedy head on B200. Neither arm uses long-context split attention in this benchmark.
+Each target layer uses depth for RoPE and the sliding window, and gathers just the query's ancestors after the committed prefix. The existing assistant KV commit finds the matching path, packs the target rows in place and writes only the accepted assistant rows. The path ends with one bonus prediction. There is no host tree walk or standalone packing kernel. The tree uses dense target logits. The chain keeps its packed greedy head on B200.
 
 At temperature 0 the step follows the target's top token at each node. Otherwise it draws one target token per node, after `--top-k` and `--top-p`, and follows the branch that holds it. The tree is fixed before those draws, so the output follows the target's distribution exactly, with no rejection step.
 
@@ -100,7 +100,9 @@ Run [the comparison](../../examples/bench_glimmer_tree.py) on a reserved GPU wit
 uv run --locked python examples/bench_glimmer_tree.py --rounds 2 --cap 512
 ```
 
-The script times fixed-position replays separately from prompt-to-prompt generation. It checks exact output IDs at temperature 0, pools accepted drafts over full steps (excluding bonuses), and counts only returned decode tokens for throughput. Prefill and its first prediction are excluded.
+By default the prompts are short, so neither arm splits its keys. `--context 8000` puts about that many tokens of source code before each of eight other questions, from the Python standard library, and splits both arms; repeat it for more lengths.
+
+The script times fixed-position replays separately from prompt-to-prompt generation. It checks exact output IDs at temperature 0 (past the split it reports where they differ), pools accepted drafts over full steps (excluding bonuses), and counts only returned decode tokens for throughput. Prefill and its first prediction are excluded.
 
 On one DGX Spark (GB10) with NVFP4 weights, nine 512-token generations matched the chain token for token in both run orders. The tree averaged 3.73 accepted drafts per step vs. 2.87 and decoded at 56.4 vs. 46.0 tokens/s. Six prompts were used to tune the ranking temperature. On the other three, throughput was 64.6 vs. 52.4 tokens/s. This measures short, solo greedy decode, not prefill or serving.
 
@@ -124,7 +126,34 @@ At temperature 1 on the same GB300, 16 rounds of the nine prompts gave each arm 
 
 Sampled trees have not been measured on DGX Spark or B200.
 
-**Long contexts:** a greedy generation that crosses into split attention can pick another token: the tree and the chain cross at different block starts, and the split and unsplit reductions round differently. On the same GB300, 4 of 12 generations that started near position 3,890 and crossed 4,096 differed between tree and chain. With split attention off all 12 were identical, and the chain differed from itself in 6 of 12 when the switch moved by five positions. That points to the switch rather than the tree.
+#### Split attention in a tree
+
+Past 4,096 cached tokens, full-attention layers divide the keys over 136 CTAs in [17 ranges](#meta-nvfp4-checkpoint). All 16 nodes see the same committed prefix, so its 32-key tiles run through the chain's own loop. The one or two tiles from the block's first key on differ per query. A CTA that owns one stages all 16 block rows, and each lane looks up its query's ancestors there. Sliding layers keep the unsplit tree attention.
+
+**Exactness:** a branch's hidden rows equal the split chain's for the same linear history, bit for bit, with one exception. A chain sizes the ranges separately for each group of four rows, but a tree uses the first group's size for every node. When a block straddles a multiple of 544 keys (17 ranges of 32), the chain's later rows use one more tile per range, so tree nodes at depth 4 or more can round differently. The root and depths 1 to 3 always match. The [tests](../../tests/test_glimmer_tree_split.py) check those later rows against the FP64 oracle. The commit moves K and V without changing them, so wherever the hidden rows match, the committed target and assistant rows equal the linear verifier's. After a later row rounds differently, so can its K and V in the following layers.
+
+On GB300 (sm_103a, 152 SMs), one GPU per weight pair and with compile jobs using the host's CPU during many runs, each arm decoded up to 512 tokens after eight prompts of about 8,170, 32,170 and 128,170 tokens. Each prompt is a different stretch of the Python 3.12 standard library followed by a question about it, at low reasoning effort. Both arms split their keys and share each prompt's prefill, and their order alternates:
+
+| Weights, temperature | Context | Rounds | Accepted drafts per step, chain / tree | ms per step, chain / tree | Decode tokens/s, chain / tree | Gain (95% interval) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4, 0 | 8K | 4 | 2.32 / 3.16 | 6.54 / 6.61 | 505 / 624 | +23.5% (+18.4 to +27.6) |
+| NVFP4, 0 | 32K | 4 | 2.17 / 2.95 | 7.16 / 7.23 | 439 / 544 | +23.9% (+20.3 to +27.1) |
+| NVFP4, 0 | 128K | 4 | 2.40 / 3.14 | 9.77 / 9.69 | 346 / 425 | +22.8% (+16.5 to +27.3) |
+| NVFP4, 1 | 8K | 10 | 2.01 / 2.58 | 6.76 / 6.76 | 442 / 526 | +18.9% (+14.7 to +23.0) |
+| NVFP4, 1 | 32K | 10 | 2.07 / 2.62 | 7.40 / 7.41 | 412 / 486 | +18.0% (+12.7 to +22.6) |
+| NVFP4, 1 | 128K | 9 | 2.08 / 2.60 | 10.02 / 9.89 | 306 / 362 | +18.1% (+12.2 to +22.7) |
+| BF16, 0 | 8K | 3 | 2.06 / 2.83 | 10.58 / 10.81 | 287 / 351 | +22.5% (+17.4 to +26.0) |
+| BF16, 0 | 32K | 3 | 2.20 / 2.98 | 11.17 / 11.41 | 285 / 347 | +21.6% (+18.0 to +24.4) |
+| BF16, 0 | 128K | 2 | 2.29 / 3.00 | 13.44 / 13.81 | 243 / 287 | +18.2% (+13.6 to +22.0) |
+| BF16, 1 | 8K | 8 | 2.04 / 2.69 | 10.78 / 10.98 | 281 / 334 | +19.0% (+14.5 to +23.5) |
+| BF16, 1 | 32K | 7 | 2.12 / 2.61 | 11.39 / 11.59 | 273 / 309 | +13.4% (+8.8 to +17.9) |
+| BF16, 1 | 128K | 5 | 2.03 / 2.51 | 13.69 / 14.02 | 221 / 249 | +12.8% (+9.1 to +16.6) |
+
+The interval resamples the eight prompts, then the rounds within each. At temperature 0 the rounds of a prompt repeat the same tokens, so only the prompts add information. The prompts are source code with questions about it; other text was not measured at these lengths. The split tree has not run on a B200.
+
+At temperature 0 the arms' outputs were identical at 8K. At 32K and 128K, 11 of 32 prompt and weight pairs differed, always after the first multiple of 544 past the prompt.
+
+**Crossing 4,096:** a greedy generation that crosses into split attention can pick another token: the tree and the chain cross at different block starts, and the split and unsplit reductions round differently. On the same GB300, 4 of 12 generations that started near position 3,890 and crossed 4,096 differed between tree and chain, measured when the tree still fell back to the chain past the switch. With split attention off all 12 were identical, and the chain differed from itself in 6 of 12 when the switch moved by five positions. That points to the switch rather than the tree.
 
 ## BF16 Decode vs. Prefill
 

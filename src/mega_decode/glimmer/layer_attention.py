@@ -626,12 +626,34 @@ def split_count(start, window, parts: cutlass.Constexpr, limit: cutlass.Constexp
 
 
 @cute.jit
+def _split_width(lo, hi, splits):
+    """Keys per split: whole tiles, enough for ``splits`` to cover ``[lo, hi)``."""
+    return ((hi - lo + SPLIT_TILE - 1) // SPLIT_TILE + splits - 1) // splits * SPLIT_TILE
+
+
+@cute.jit
 def split_keys(start, part, window, split, splits):
     """Whole tiles of the unit's keys for ``split``; trailing splits may be empty."""
     lo, hi = unit_keys(start, part, window)
-    per = ((hi - lo + SPLIT_TILE - 1) // SPLIT_TILE + splits - 1) // splits * SPLIT_TILE
+    per = _split_width(lo, hi, splits)
     first = cutlass.min(lo + split * per, hi)
     return first, cutlass.min(first + per, hi)
+
+
+@cute.jit
+def tree_split_keys(start, window, split, splits):
+    """Logical keys ``[first, end)`` of ``split`` for all 16 nodes of a tree: the committed prefix,
+    then one key per depth.
+
+    One range serves every node, so its width follows ``split_keys`` for depths 0..3. A deeper
+    node of a chain gets the same splits unless its part of the block needs one more tile per
+    split. Here the last split takes that extra tile.
+    """
+    lo, hi = unit_keys(start, 0, window)
+    per = _split_width(lo, hi, splits)
+    hi = start + 16
+    first = cutlass.min(lo + split * per, hi)
+    return first, cutlass.select_(split == splits - 1, hi, cutlass.min(first + per, hi))
 
 
 @cute.jit
@@ -667,19 +689,43 @@ def _store_fragment(frag, tile, tid):
 
 
 @cute.jit
+def _fold_scores(scores, kb, c, visible, position, maximum, total, out):
+    """Mask the tile of keys from ``kb``, fold it into the statistics and return its probabilities."""
+    probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
+    for h in cutlass.range_constexpr(2):
+        logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
+        for n in cutlass.range_constexpr(SPLIT_TILE // 8):
+            for j in cutlass.range_constexpr(2):
+                key = kb + 8 * n + 2 * c + j
+                x = scores[n][2 * h + j] * (LOG2E * HEAD_DIM**-0.5)
+                logits[j, n] = x if (key >= visible) & (key <= position) else -Float32.inf
+        softmax_row(logits, h, maximum, total, out, probs)
+    return probs
+
+
+@cute.jit
 def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end, smem,
                  partial, sync: cutlass.Constexpr, registers: cutlass.Constexpr = False,
-                 causal_v: cutlass.Constexpr = False):  # fmt: skip
+                 causal_v: cutlass.Constexpr = False, paths=None):  # fmt: skip
     """Publish this CTA's partial states of keys ``[first, end)`` into ``partial``.
 
     ``partial`` is (PARTIAL_ROW, GROUP, UNIT_TOKENS) FP32. ``smem`` holds
     KV_STAGE_FLOATS. Every compute warp enters; an empty chunk publishes empty states.
     ``registers`` stages BF16 through registers instead of cp.async, as NVFP4 always does.
+
+    With a tree's ``paths`` (``DraftSelector.tree``), keys count along a query's own history
+    (``tree_split_keys``): the committed prefix, then its ancestors by depth, wherever their rows
+    lie in the block. The four queries share the prefix tiles as in a chain. The tiles from the
+    block's first key on stage every node's row, and each lane looks up the rows of its own
+    query's keys there. BF16 through cp.async only.
     """
     g, c = me.lane // 4, me.lane % 4
     local, dims = me.warp % UNIT_TOKENS, me.warp // UNIT_TOKENS * UNIT_DIMS
     token = UNIT_TOKENS * part + local
-    position = start + token
+    if cutlass.const_expr(paths is None):
+        position = start + token
+    else:
+        position = start + paths[token, 16]
     visible = cutlass.max(Int32(0), window_first(position, window))
     row = q[token, None]
     head = kv * GROUP + g
@@ -719,6 +765,12 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
     maximum.fill(EMPTY_MAX)
     total.fill(0.0)
     out.fill(0.0)
+    if cutlass.const_expr(paths is not None):
+        # The loop below takes the tiles that hold only committed keys.
+        assert not (staged_in_regs or causal_v)
+        last = end
+        prefix = cutlass.max(cutlass.min(end, start) - first, Int32(0))
+        end = first + prefix // SPLIT_TILE * SPLIT_TILE
     tiles = (end - first + SPLIT_TILE - 1) // SPLIT_TILE
     if cutlass.const_expr(staged_in_regs):  # noqa: SIM102
         # Stage tile 0 up front. Then iteration i stages tile i + 1, keeping
@@ -758,15 +810,7 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
                 if staged < end:
                     _store_fragment(kf, k_next, me.tid)
                     _fetch(vc, staged, end, vf, me.tid)
-            probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
-            for h in cutlass.range_constexpr(2):
-                logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
-                for n in cutlass.range_constexpr(SPLIT_TILE // 8):
-                    for j in cutlass.range_constexpr(2):
-                        key = kb + 8 * n + 2 * c + j
-                        x = scores[n][2 * h + j] * (LOG2E * HEAD_DIM**-0.5)
-                        logits[j, n] = x if (key >= visible) & (key <= position) else -Float32.inf
-                softmax_row(logits, h, maximum, total, out, probs)
+            probs = _fold_scores(scores, kb, c, visible, position, maximum, total, out)
             values_tile = cute.make_tensor((slot + tile_elems).align(16), layout)
             if cutlass.const_expr(causal_v):
                 # The four queries share a tile but not a causal boundary. A
@@ -782,6 +826,33 @@ def attend_split(me: Local, q, keys, values, start, window, kv, part, first, end
     if cutlass.const_expr(not staged_in_regs):
         cute.arch.cp_async_wait_group(0)
     sync()
+    if cutlass.const_expr(paths is not None):  # noqa: SIM102
+        if end < last:
+            # The ring holds the block's 16 rows and the up to 31 before them in their tile.
+            staged = cutlass.min(end, start)
+            # Loaded here because the loop above has no register to carry it: spills there
+            # cost a GB300 step 0.7 ms at 128K keys.
+            ancestor = paths[token, me.lane % 16]
+            for j in cutlass.range_constexpr(KV_STAGES):
+                _stage_tile(kc, vc, ring, layout, staged, start + 16, j, me.tid)
+            cute.arch.cp_async_wait_group(0)
+            sync()
+            ring_rows = cute.make_layout(
+                (8, CHUNKS, (SPLIT_TILE, KV_STAGES)), stride=(1, 8, (HEAD_DIM, 2 * tile_elems))
+            )
+            keys_ring = cute.make_tensor(ring.align(16), ring_rows)
+            values_ring = cute.make_tensor((ring + tile_elems).align(16), ring_rows)
+            for kb in cutlass.range(end, last, SPLIT_TILE, unroll=1):
+                tile_rows = []
+                for n in cutlass.range_constexpr(SPLIT_TILE // 16):
+                    # Past its own depth a query's path repeats the root, never a sibling:
+                    # zero probabilities would not hide a sibling's NaN.
+                    key = kb + 16 * n + me.lane % 16
+                    tile_rows.append(_cache_row(key, start, ancestor) - staged)
+                scores = tile_scores(qa, keys_ring, me.lane, tile_rows)
+                probs = _fold_scores(scores, kb, c, visible, position, maximum, total, out)
+                tile_accumulate(probs, values_ring, out, me.lane, dims, rows=tile_rows)
+            sync()
     for h in cutlass.range_constexpr(2):
         dst = partial[None, g + 8 * h, local]
         for n in cutlass.range_constexpr(UNIT_DIMS // 8):

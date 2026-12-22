@@ -213,6 +213,9 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     tree = [op for op in ops if isinstance(op, (TargetKernel, layer.LayerKernel)) and op.tree]
     assert {recipe(op) for op in tree} == {"", "44444555"}
     assert all(not op.independent and op.kv != NVFP4 for op in tree)
+    split = {(recipe(op), op.ctas) for op in tree if isinstance(op, TargetKernel) and op.full}
+    grids = {(factors, ctas) for factors in ("", "44444555") for ctas in (148, 136)}
+    assert split == (grids if sm100 else set())
     assert any(isinstance(op, WinnerKernel) for op in ops)
     assert any(isinstance(op, DenseKeys) for op in ops)
     assert {(op.draft, op.source) for op in ops if isinstance(op, BlockKernel)} == {

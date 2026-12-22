@@ -99,12 +99,17 @@ def ring_tiles(ring, layout, tile, stages: cutlass.Constexpr):
 
 
 @cute.jit
-def tile_matrix(tile, row, col, lane, trans: cutlass.Constexpr, last=None):
-    """Four 8x8 quadrants of a 16x16 matrix, top/bottom of the left then right half."""
-    r = row + lane % 16
+def tile_matrix(tile, row, col, lane, trans: cutlass.Constexpr, last=None, rows=None):
+    """Four 8x8 quadrants of a 16x16 matrix, top/bottom of the left then right half.
+
+    ``rows`` replaces the 16 consecutive tile rows from ``row``, a multiple of 16: element
+    ``row // 16`` is the tile row that this lane, one of the two sharing ``lane % 16``, reads.
+    """
+    r = row + lane % 16 if cutlass.const_expr(rows is None) else rows[row // 16]
     c = col // 8 + lane // 16
     if cutlass.const_expr(last is not None):
         r = cutlass.min(r, last)
+    if cutlass.const_expr(last is not None or rows is not None):
         return ldmatrix_x4(tile[None, c ^ (r & 7), r], trans)
     return ldmatrix_x4(tile[None, c ^ (lane & 7), r], trans)
 
@@ -125,14 +130,17 @@ def query_words(row_g, row_g8, lane):
 
 
 @cute.jit
-def tile_scores(q, keys, lane):
-    """Raw fp32 scores of the warp's 16 rows against a staged key tile: [strip][4]."""
-    tile = keys.shape[2]
+def tile_scores(q, keys, lane, rows=None):
+    """Raw fp32 scores of the warp's 16 rows against a staged key tile: [strip][4].
+
+    With ``rows`` (``tile_matrix``), against those rows of ``keys``, 16 per element.
+    """
+    tile = keys.shape[2] if cutlass.const_expr(rows is None) else 16 * len(rows)
     scores = [[Float32(0.0)] * 4 for _ in range(tile // 8)]
     for k in cutlass.range_constexpr(HEAD_DIM // 16):
         a = [q[k][j] for j in range(4)]
         for n in cutlass.range_constexpr(tile // 16):
-            b = tile_matrix(keys, 16 * n, 16 * k, lane, False)
+            b = tile_matrix(keys, 16 * n, 16 * k, lane, False, rows=rows)
             for j in cutlass.range_constexpr(2):
                 scores[2 * n + j] = mma_bf16(scores[2 * n + j], a, (b[j], b[j + 2]))
     return scores
@@ -171,15 +179,16 @@ def softmax_row(logits, h: cutlass.Constexpr, maximum, total, out, probs,
 
 
 @cute.jit
-def tile_accumulate(probs, values, out, lane, col=0, last=None):
+def tile_accumulate(probs, values, out, lane, col=0, last=None, rows=None):
     """Add probabilities (A registers) times a staged value tile to the fp32 outputs.
 
     ``out`` (value columns // 8, 4) holds the value columns from ``col``, a multiple of 16.
+    ``rows`` selects tile rows as in ``tile_scores``.
     """
-    for k in cutlass.range_constexpr(values.shape[2] // 16):
+    for k in cutlass.range_constexpr(probs.shape[0]):
         a = [probs[k, j] for j in range(4)]
         for n in cutlass.range_constexpr(out.shape[0] // 2):
-            b = tile_matrix(values, 16 * k, col + 16 * n, lane, True, last)
+            b = tile_matrix(values, 16 * k, col + 16 * n, lane, True, last, rows)
             for j in cutlass.range_constexpr(2):
                 acc = [out[2 * n + j, e] for e in range(4)]
                 acc = mma_bf16(acc, a, (b[2 * j], b[2 * j + 1]))
