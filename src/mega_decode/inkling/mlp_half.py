@@ -402,7 +402,10 @@ class MlpHalf:
         scores = cute.make_rmem_tensor((n,), Float32)
         for i in cutlass.range_constexpr(n):
             scores[i] = Float32(1.0) / (Float32(1.0) + cute.math.exp(-logits[i]))
-            keys[i] = scores[i] + p.router_bias[n * lane + i]
+            key = scores[i] + p.router_bias[n * lane + i]
+            # Rank NaN first, as torch.topk does. Unordered keys would let every lane pick its
+            # own expert and write past the routing buffer.
+            keys[i] = cutlass.select_(key != key, Float32.inf, key)  # noqa: PLR0124
         taken = Int32(0)  # bit i: expert n*lane + i is in the top k
         for _ in cutlass.range(k, unroll=1):
             best, index = keys[0], n * lane

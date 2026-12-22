@@ -187,8 +187,7 @@ def rotate_half(norm, cos, sin, lane):
     for j in cutlass.range_constexpr(4):
         local = Float32(frag[j])
         other = cute.arch.shuffle_sync_bfly(local, offset=16)
-        # Keep both BF16 rounds: vector math can contract into an FMA, and
-        # the integer bf16_round shortcut maps some NaNs to signed zero.
+        # Keep both BF16 rounds: vector math can contract into an FMA.
         partner = cutlass.select_(lane < 16, -other, other)
         direct = BFloat16(f32_op("mul.rn", local, Float32(c[j])))
         cross = BFloat16(f32_op("mul.rn", partner, Float32(s[j])))

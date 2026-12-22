@@ -197,8 +197,7 @@ def test_commit_kv_replay(
             assert_bf16_accuracy(keys[i, slots], eager_k, precise_k)
             assert_bf16_accuracy(values[i, slots], eager_v, precise_v)
 
-        # A rejection poisons only that slot's suffix. Check both writes by
-        # sentinel: K's integer BF16 rounding can turn NaNs into signed zeros.
+        # A rejection poisons only that slot's suffix.
         accepted = row % tokens <= row // tokens
         live = slots[accepted]
         before = keys[:, live], values[:, live]
@@ -209,8 +208,7 @@ def test_commit_kv_replay(
         graph.replay()
         for kv, expected in zip((keys, values), before, strict=True):
             assert torch.equal(kv[:, live], expected)
-            assert not kv[:, rejected].isinf().any()
-        assert values[:, rejected].isnan().all()
+            assert kv[:, rejected].isnan().all()
         if sequences is not None:
             for kv in (backing.k, backing.v):
                 assert kv[:, [0, -1]].isinf().all()

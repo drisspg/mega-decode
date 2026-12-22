@@ -48,9 +48,11 @@ def inline_asm(result_types: list, operands: list, body: str, constraints: str, 
 @cute.jit
 def bf16_round(x):
     """Round to the nearest bf16 (ties to even), kept in fp32. Integer ops instead of F2F: the
-    conversion is quarter-rate and the norms round every element."""
+    conversion is quarter-rate and the norms round every element. Every NaN becomes 0x7FFF0000:
+    the integer rounding alone would carry some payloads into signed zero or infinity."""
     bits = as_bits(x)
-    return as_float((bits + 0x7FFF + ((bits >> 16) & 1)) & Int32(-65536))
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) & Int32(-65536)
+    return as_float(cutlass.select_(x != x, Int32(0x7FFF0000), rounded))  # noqa: PLR0124
 
 
 @cute.jit
