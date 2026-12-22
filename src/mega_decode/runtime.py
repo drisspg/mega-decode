@@ -179,10 +179,12 @@ def profile(
         if max_len is None:
             max_len = 32768 if spark else 524288
         model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
-        # Pi's automatic scheduler and draft shortlists need the MTP backend.
+        # Measured faster than MTP for one request. Pi's automatic scheduler and draft
+        # shortlists need the MTP backend.
         prefer_dflash = (
             backend is None
-            and spark
+            and hw is not None
+            and (spark or hw.b200_class)
             and checkpoint is None
             and precision != "bf16"
             and not auto_batch

@@ -677,6 +677,22 @@ def test_qwen4_spark_defaults(launch, fake_gpu, monkeypatch, args, backend):
     assert options.sampling.temperature > 0
 
 
+@pytest.mark.parametrize(
+    "capability, sms, args, backend",
+    [
+        ((10, 0), 148, ["chat"], "dflash2"),
+        ((10, 3), 152, ["serve"], "dflash2"),
+        ((10, 3), 152, ["pi"], "megakernel-spec"),
+        ((10, 3), 152, ["--precision", "bf16", "chat"], "megakernel-spec"),
+        ((10, 0), 132, ["chat"], "megakernel-spec"),
+    ],
+)
+def test_qwen4_datacenter_defaults(launch, gpus, monkeypatch, capability, sms, args, backend):
+    gpus({0: capability}, sms=sms)
+    monkeypatch.setattr(qwen4_chat, "download_assistant", lambda: None)
+    assert launch(["--model", "qwen4", *args])[2].backend == backend
+
+
 def missing_assistant():
     raise LocalEntryNotFoundError("offline [and not cached]")
 

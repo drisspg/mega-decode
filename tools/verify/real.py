@@ -84,7 +84,7 @@ RealModel = Literal[
     "qwen4", "qwen4-dflash2", "inkling", "glimmer", "glimmer-nvfp4", "glimmer-nvfp4-kv"
 ]
 MODELS: dict[RealModel, list[str]] = {
-    # Name MTP, which Pi's automatic batching drafts with: a Spark's default is DFlash-2.
+    # Name MTP, which Pi's automatic batching drafts with: the solo default is DFlash-2.
     "qwen4": ["--model", "qwen4", "--backend", "megakernel-spec"],
     "qwen4-dflash2": ["--model", "qwen4", "--backend", "dflash2"],
     "inkling": ["--model", "inkling"],
