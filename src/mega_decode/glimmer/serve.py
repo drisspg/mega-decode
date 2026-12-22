@@ -30,6 +30,11 @@ START, MESSAGE, EOM = "<|start|>", "<|message|>", "<|eom|>"
 TEXT_FIELDS = {"self": "reasoning_content", "commentary": "content", "user": "content"}
 
 
+# What the template's esc rewrites, as in "< |", to keep caller text from forming control tokens.
+# Quoting keeps the text exact instead, so the model can copy it into an edit.
+REWRITTEN = re.compile(r"<\||<image>|<video>")
+
+
 def functions(tools: list[dict] | None) -> list[dict]:
     """Fill the fields Glimmer's template serializes even for a parameterless function."""
     result = []
@@ -43,6 +48,14 @@ def functions(tools: list[dict] | None) -> list[dict]:
             raise TypeError("function parameters must be a JSON schema object")
         result.append(fn)
     return result
+
+
+def joined(message: dict) -> dict:
+    """Join text parts first: a control tag could span two of them."""
+    content = message.get("content")
+    if not isinstance(content, list):
+        return message
+    return {**message, "content": "".join(part.get("text", "") for part in content)}
 
 
 def render(
@@ -65,9 +78,10 @@ def render(
             raise ValueError("Glimmer supports text messages only")
     return serve.template_ids(
         tokenizer,
-        messages,
+        serve.quote([joined(message) for message in messages], REWRITTEN),
         prefix,
-        tools=functions(tools) or None,
+        quoted=True,
+        tools=serve.quote(functions(tools), REWRITTEN) or None,
         reasoning_effort=effort,
         current_date=CURRENT_DATE,
         add_generation_prompt=generation_prompt,
@@ -95,7 +109,9 @@ def attribute(value: str) -> str:
 
 
 def tool_call(recipient: str, body: str, parameters: dict) -> dict | None:
-    """Accept only a complete invocation addressed to the named tool."""
+    """Accept only a complete invocation addressed to the named tool, which declares its
+    ``parameters`` schema."""
+    schemas = parameters.get("properties", {})
     invoke = INVOKE.match(body)
     if not invoke or attribute(invoke[1]) != recipient:
         return None
@@ -104,13 +120,8 @@ def tool_call(recipient: str, body: str, parameters: dict) -> dict | None:
     while parameter := PARAMETER.match(body, pos):
         key, value = parameter.groups()
         key = attribute(key)
-        schema = parameters.get(key)
-        if not isinstance(schema, dict) or schema.get("type") != "string":
-            try:
-                value = json.loads(value)
-            except json.JSONDecodeError:
-                pass  # Unquoted strings and invalid arguments stay as written.
-        arguments[key] = value
+        # The template writes strings bare. Invalid arguments stay as written.
+        arguments[key] = serve.typed(value, schemas.get(key), parameters)
         pos = parameter.end()
     if not END.fullmatch(body, pos):
         return None
@@ -138,7 +149,7 @@ class ReplyParser(serve.StreamingReply):
             properties = fn["parameters"].get("properties", {})
             if not isinstance(properties, dict):
                 raise TypeError("function parameter properties must be an object")
-            self.parameters[fn["name"]] = properties
+            self.parameters[fn["name"]] = fn["parameters"]
         self.consumed = 0
         self.recipient: str | None = None  # None while reading the header
         self.buffer = StringIO()
@@ -231,6 +242,7 @@ def session_views(
 
 class GlimmerServer(serve.Server):
     turn_end = "<|eot|>"
+    quoted = True
 
     def session_tensors(self, length: int) -> Iterator[torch.Tensor]:
         model = self.chat.model

@@ -23,7 +23,13 @@ from mega_decode.glimmer.serve import GlimmerServer
 from mega_decode.inkling.serve import Server as InklingServer
 from mega_decode.megakernel.chat import Chat, Reply, Sampling, SpecBackend
 from mega_decode.megakernel.scheduler import Scheduler
-from mega_decode.megakernel.serve import EchoedReply, make_app, retain_echo, template_messages
+from mega_decode.megakernel.serve import (
+    EchoedReply,
+    make_app,
+    retain_echo,
+    template_messages,
+    typed,
+)
 from mega_decode.qwen4.serve import Qwen4Server
 
 
@@ -1000,3 +1006,45 @@ def test_qwen_literal_tag_prefix_at_end_of_stream():
     for chunks in replies:
         assert "".join(c["choices"][0]["delta"]["content"] for c in chunks[:-2]) == "The sign is <"
         assert chunks[-2]["choices"][0]["finish_reason"] == "stop"
+
+
+@pytest.mark.parametrize(
+    ("schema", "text", "value"),
+    [
+        ({"type": "string"}, "90210", "90210"),
+        ({"type": ["string", "null"]}, "90210", "90210"),
+        ({"type": ["string", "null"]}, "null", None),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, '{"a": 1}', '{"a": 1}'),
+        ({"enum": ["1", "2"]}, "1", "1"),
+        ({"$ref": "#/$defs/Zip"}, "90210", "90210"),
+        ({"allOf": [{"$ref": "#/$defs/Zip"}], "default": "1"}, "90210", "90210"),
+        ({"type": ["string", "integer"]}, "90210", 90210),
+        ({"type": ["string", "number"]}, "3", 3),
+        ({"type": ["string", "integer"]}, "true", "true"),
+        ({"type": "integer"}, "10", 10),
+        ({"type": "integer"}, "ten", "ten"),
+        ({"anyOf": [{"type": "string"}, {"type": "array"}]}, "[1]", [1]),
+        ({"$ref": "#/$defs/Loop"}, "1", 1),
+        ({"type": "string"}, "9" * 5000, "9" * 5000),
+        ({"type": ["string", "integer"]}, "9" * 5000, "9" * 5000),
+        ({"type": ["string", "array"]}, "[" * 200_000, "[" * 200_000),
+        ({"type": ["string", "number"]}, "NaN", "NaN"),
+        ({"type": ["string", "number"]}, "1e400", "1e400"),
+        ({"type": ["string", "number"], "enum": ["1", "2"]}, "1", "1"),
+        ({"type": "string", "$ref": "#/$defs/Digits"}, "90210", "90210"),
+        ({"enum": ["90210", 0]}, "90210", "90210"),
+        ({"enum": ["90210", 0]}, "0", 0),
+        ({"anyOf": [{"const": "90210"}, {"const": 0}]}, "90210", "90210"),
+        ({"enum": ["a", 1]}, "true", True),
+        ({"type": "string"}, '"quoted"', '"quoted"'),
+        ({}, "10", 10),
+        ({"allOf": [{"type": "number"}, {"type": "integer"}]}, "3", 3),
+    ],
+)
+def test_argument_types_follow_the_tool_schema(schema, text, value):
+    digits = {"pattern": "[0-9]+"}
+    root = {
+        "$defs": {"Zip": {"type": "string"}, "Digits": digits, "Loop": {"$ref": "#/$defs/Loop"}}
+    }
+    parsed = typed(text, schema, root)
+    assert parsed == value and type(parsed) is type(value)

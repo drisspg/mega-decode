@@ -52,13 +52,6 @@ PARAMETER = re.compile(r"\s*<parameter=([^\n]*?)>\r?\n((?s:.*?))\r?\n</parameter
 END_FUNCTION = re.compile(r"\s*</function>\s*")
 
 
-def is_text(schema: object) -> bool:
-    """Whether a parameter's value is the text the model wrote: the template writes strings
-    bare and other values as JSON, so only the tool's schema tells ``"10"`` from ``10``.
-    Parameters the schema gives no type stay text."""
-    return not isinstance(schema, dict) or schema.get("type", "string") == "string"
-
-
 def parameter_schemas(function: dict) -> dict:
     """A declared function's parameter schemas by name. ``parameters`` and its ``properties`` must
     each be an object, null or absent: anything else raises ``TypeError``, which the server
@@ -70,13 +63,6 @@ def parameter_schemas(function: dict) -> dict:
     if not isinstance(schemas, dict):
         raise TypeError(f"tool {function['name']!r}: parameters and properties must be objects")
     return schemas
-
-
-def typed(text: str) -> object:
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        return text  # the tool's validation reports it to the model
 
 
 class ReplyTextDecoder:
@@ -126,7 +112,9 @@ class ReplyParser(serve.StreamingReply):
             raise ValueError("the tokenizer needs one control token for each reply tag")
         self.part = "reasoning_content" if thinking else "content"
         functions = [tool.get("function", tool) for tool in tools]
-        self.parameters = {f["name"]: parameter_schemas(f) for f in functions}
+        self.parameters = {
+            f["name"]: (parameter_schemas(f), f.get("parameters")) for f in functions
+        }
         self.consumed = 0
         self.parts = {"reasoning_content": StringIO(), "content": StringIO()}
         self.started: set[str] = set()
@@ -213,11 +201,14 @@ class ReplyParser(serve.StreamingReply):
         function = FUNCTION.match(text)
         if function is None:
             return None
-        schemas = self.parameters.get(function[1], {})
+        schemas, root = self.parameters.get(function[1], ({}, {}))
         arguments, pos = {}, function.end()
         while parameter := PARAMETER.match(text, pos):
             key, value = parameter.groups()
-            arguments[key] = value if is_text(schemas.get(key)) else typed(value)
+            schema = schemas.get(key)
+            # A parameter with no stated type stays text.
+            stated = isinstance(schema, dict) and not serve.CONSTRAINTS.isdisjoint(schema)
+            arguments[key] = serve.typed(value, schema, root) if stated else value
             pos = parameter.end()
         return (function[1], arguments) if END_FUNCTION.fullmatch(text, pos) else None
 
