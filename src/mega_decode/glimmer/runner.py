@@ -5,7 +5,13 @@ Linear caches let a rejected suffix be overwritten from the next anchor. The lay
 
 import torch
 
-from mega_decode.megakernel.sampling import GREEDY, Sampling
+from mega_decode.megakernel.sampling import (
+    GREEDY,
+    Sampling,
+    probabilities,
+    sampling_region,
+    tiled_categorical,
+)
 from mega_decode.megakernel.spec import SpecStep
 
 from . import heads, modelopt, prefill, ref
@@ -103,7 +109,7 @@ class GlimmerStep(SpecStep):
         sampling: Sampling = GREEDY,
     ) -> None:
         assert pos.dtype == torch.int32, "GlimmerStep requires an int32 position"
-        if self.tree is not None and sampling.temperature <= 0 and not self.target.layers.split:
+        if self.tree is not None and not self.target.layers.split:
             return self.tree(token, pos, out, sampling)
         head = self.target.greedy
         if head is None or sampling.temperature > 0:
@@ -123,8 +129,13 @@ class GlimmerStep(SpecStep):
         self.drafter.commit(features, positions, last=last)
 
 
+def draw_rows(logits: torch.Tensor, sampling: Sampling) -> torch.Tensor:
+    # One race over the vocabulary per row costs too much for 16 rows.
+    return tiled_categorical(probabilities(logits, *sampling))
+
+
 class GlimmerTreeStep:
-    """Solo greedy step sharing a chain's weights and linear caches.
+    """Solo step sharing a chain's weights and linear caches.
 
     All 15 masks still denoise together. Only the selector, target attention
     and commit need to understand branches. Like GlimmerStep, reserve a full
@@ -165,15 +176,19 @@ class GlimmerTreeStep:
         out: torch.Tensor,
         sampling: Sampling = GREEDY,
     ) -> None:
-        if sampling.temperature > 0:
-            raise ValueError("Tree verification only supports greedy decoding")
         positions = pos.reshape(1) + self.offsets
         start = positions[:1]
         h = self.drafter._hidden(token, start)
         drafts, paths = self.head.tree(h, token)
         ids = torch.cat((token.reshape(1), drafts))
         logits, features = self.target(ids, start, _paths=paths)
+        # The tree is fixed before these draws, so following one independent target draw
+        # per node samples exactly the target's distribution. No draft q is needed.
+        if sampling.temperature > 0:
+            verified = sampling_region(draw_rows, logits, sampling)(logits, sampling)
+        else:
+            verified = logits.argmax(-1)
         # Each feature projection is row-local. Keep physical node order
         # through both matmuls and redirect only the final KV stores.
-        state = paths, drafts, logits.argmax(-1), token, pos, out
+        state = paths, drafts, verified, token, pos, out
         self.commit(self.drafter.context(features), positions, _tree=state)

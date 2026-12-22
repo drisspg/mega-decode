@@ -1,4 +1,4 @@
-"""Glimmer-1.5: greedy chain vs. best-first tree at the same 16-row budget.
+"""Glimmer-1.5: chain vs. best-first tree, greedy or sampled, at the same 16-row budget.
 
 Run with the target and assistant cached and a GPU reserved. Prefill and capture
 are untimed. Fixed-position graphs reset the same anchor and position on device;
@@ -21,6 +21,7 @@ from mega_decode.megakernel.bench_support import (
     provenance,
     wall_seconds,
 )
+from mega_decode.megakernel.chat import sample
 from mega_decode.runtime import profile
 
 # Temperature 1.5 was chosen on the first six prompts in a chain-trace replay.
@@ -116,7 +117,7 @@ CASES = (
 )
 
 
-def fixed(model, steps, ids):
+def fixed(model, steps, ids, sampling):
     anchor = model.prefill(ids, 0).argmax().reshape(1)
     token = torch.empty_like(anchor)
     pos = token.new_empty(1, dtype=torch.int32)
@@ -125,7 +126,7 @@ def fixed(model, steps, ids):
     def replay(step):
         token.copy_(anchor)
         pos.fill_(len(ids) - 1)
-        step(token, pos, out)
+        step(token, pos, out, sampling)
 
     graphs = {
         name: capture(lambda step=step: replay(step), 1, device=model.device)
@@ -139,6 +140,8 @@ def fixed(model, steps, ids):
         count, *words = out.tolist()
         assert 1 <= count <= 16
         assert pos.item() == len(ids) - 1 + count and token.item() == words[count - 1]
+        if sampling.temperature > 0:
+            continue
         block = anchor.new_zeros(16)
         block[0] = anchor[0]
         block[1:count] = out[1:count]
@@ -157,12 +160,12 @@ def fixed(model, steps, ids):
         )
 
 
-def live(model, steps, prompts, rounds, cap):
+def live(model, steps, prompts, rounds, cap, sampling):
     token = model.prefill(prompts[0][-1], 0).argmax().reshape(1)
     pos = token.new_full((1,), len(prompts[0][-1]) - 1, dtype=torch.int32)
     out = token.new_empty(17)
     graphs = {
-        name: capture(lambda step=step: step(token, pos, out), 1, device=model.device)
+        name: capture(lambda step=step: step(token, pos, out, sampling), 1, device=model.device)
         for name, step in steps.items()
     }
 
@@ -180,13 +183,14 @@ def live(model, steps, prompts, rounds, cap):
                     break
         return counts
 
+    torch.manual_seed(719)  # The timed replays above drew a varying number of samples.
     totals = {}
     for r in range(rounds):
         for i, (split, case, ids) in enumerate(prompts):
             results = {}
             order = list(graphs) if (r + i) % 2 == 0 else list(reversed(graphs))
             for name in order:
-                token.copy_(model.prefill(ids, 0).argmax())
+                token.copy_(sample(model.prefill(ids, 0).reshape(1, -1), sampling))
                 pos.fill_(len(ids) - 1)
                 tokens = [token.item()]
                 counts, seconds = wall_seconds(
@@ -215,7 +219,7 @@ def live(model, steps, prompts, rounds, cap):
                     round(seconds, 4),
                     flush=True,
                 )
-            if results["chain"] != results["tree"]:
+            if sampling.temperature <= 0 and results["chain"] != results["tree"]:
                 n = next(
                     i
                     for i, pair in enumerate(zip(results["chain"], results["tree"], strict=True))
@@ -235,11 +239,12 @@ def live(model, steps, prompts, rounds, cap):
             if n
             else "no decoded tokens",
         )
-    print("PASS identical greedy tokens across", rounds * len(prompts), "pairs")
+    if sampling.temperature <= 0:
+        print("PASS identical greedy tokens across", rounds * len(prompts), "pairs")
 
 
 @torch.no_grad()
-def main(rounds: int = 2, cap: int = 512, precision: str = "nvfp4"):
+def main(rounds: int = 2, cap: int = 512, precision: str = "nvfp4", temperature: float = 0.0):
     if rounds < 1 or not 2 <= cap <= 2048:
         raise typer.BadParameter("Need positive rounds and 2..2048 tokens")
     if precision not in ("bf16", "nvfp4"):
@@ -249,7 +254,7 @@ def main(rounds: int = 2, cap: int = 512, precision: str = "nvfp4"):
         "glimmer",
         precision=precision,
         kv_cache="bf16",
-        temperature=0,
+        temperature=temperature,
         verify_tokens=16,
         max_len=4096,
     )
@@ -261,6 +266,7 @@ def main(rounds: int = 2, cap: int = 512, precision: str = "nvfp4"):
                     "rounds": rounds,
                     "cap": cap,
                     "precision": precision,
+                    "temperature": temperature,
                     "revisions": [chat.NVFP4_REVISION, chat.NVFP4_ASSISTANT_REVISION]
                     if precision == "nvfp4"
                     else [chat.REVISION, chat.ASSISTANT_REVISION],
@@ -283,10 +289,13 @@ def main(rounds: int = 2, cap: int = 512, precision: str = "nvfp4"):
             assert len(ids) + cap + 16 <= model.max_len
             prompts.append((split, case, ids))
     short = prompts[0][-1]
-    fixed(model, steps, short)
+    sampling = config.settings.sampling
+    fixed(model, steps, short, sampling)
     # Repeated text is only for isolating the cost of reading a long history.
-    fixed(model, steps, (short * (3072 // len(short) + 1))[:3072])
-    live(model, steps, prompts, rounds, cap)
+    fixed(model, steps, (short * (3072 // len(short) + 1))[:3072], sampling)
+    # The fixed graphs replay for a wall-clock time, so sampling leaves the RNG anywhere.
+    torch.manual_seed(719)
+    live(model, steps, prompts, rounds, cap, sampling)
 
 
 if __name__ == "__main__":

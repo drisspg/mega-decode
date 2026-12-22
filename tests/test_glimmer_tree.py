@@ -13,6 +13,7 @@ from mega_decode.glimmer.runner import GlimmerTreeStep
 from mega_decode.megakernel.bench_support import capture
 from mega_decode.megakernel.chat import ChatOptions
 from mega_decode.megakernel.device import current_device
+from mega_decode.megakernel.sampling import Sampling, probabilities
 
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_commit_kv import single_head  # noqa: F401
@@ -183,8 +184,6 @@ def test_tree_step(checkpoint):  # noqa: F811
     token = model.prefill(ids, 0).argmax().reshape(1)
     pos = token.new_full((1,), len(ids) - 1, dtype=torch.int32)
     out = token.new_empty(17)
-    with pytest.raises(ValueError, match="greedy"):
-        step(token, pos, out, options.sampling._replace(temperature=1.0))
     decode(token, pos, out)
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     with torch.cuda.graph(graph):
@@ -221,3 +220,65 @@ def test_tree_step(checkpoint):  # noqa: F811
         model.drafter.kv(model.drafter.context(features), positions)
         for actual, expected in zip(planes, committed, strict=True):
             assert torch.equal(actual[:, rows], expected)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("sampling", [Sampling(0.03), Sampling(0.05, top_k=12, top_p=0.9)])
+def test_tree_samples_the_target_distribution(checkpoint, sampling, monkeypatch):  # noqa: F811
+    """The first two tokens after a prompt follow the target's exact joint distribution,
+    whether the second came from an accepted branch or from the next step."""
+    assistant = checkpoint / "assistant"
+    config = DFlash2Config.from_pretrained(assistant)
+    save_dflash2_checkpoint(assistant, replace(config, selector_top_k=16))
+    options = ChatOptions("megakernel-spec", max_len=128, verify_tokens=16, tree=True)
+    model = chat.load_chat_model(checkpoint, options, device=current_device())
+    decode = model.backend.decode
+    ids = list(range(29))
+    anchor = model.prefill(ids, 0).argmax().reshape(1)
+    token, start = anchor.clone(), anchor.new_full((1,), len(ids) - 1, dtype=torch.int32)
+    pos, out = start.clone(), anchor.new_empty(17)
+
+    block = anchor.new_zeros(16)
+    block[0] = anchor[0]
+    joint = []
+    for first in range(256):
+        block[1] = first
+        logits, _ = model.target(block, start + 1)
+        p = probabilities(logits[:2], *sampling).double()
+        joint.append(p[0, first] * p[1])
+    joint = torch.stack(joint).flatten().cpu()
+
+    # The random drafter seldom guesses well. Give the root and its likeliest child the
+    # target's own likely successors, so that many draws follow a branch.
+    first = joint.view(256, 256).sum(1).topk(7).indices
+    second = joint.view(256, 256)[first[0]].topk(8).indices
+    drafts = torch.cat((first, second)).to(anchor.device)
+    paths = paths_for(*([0, i] for i in range(1, 8)), *([0, 1, i] for i in range(8, 16)))
+    paths = paths.to(anchor.device)
+    monkeypatch.setattr(decode.tree.head, "tree", lambda h, anchor: (drafts, paths))
+
+    torch.manual_seed(11)
+    captured = capture(lambda: decode(token, pos, out, sampling), 1, device=token.device)
+    draws, observed, accepted = 20_000, torch.zeros(256 * 256, dtype=torch.double), 0
+    for _ in range(draws):
+        token.copy_(anchor)
+        pos.copy_(start)
+        words = []
+        while len(words) < 2:
+            captured.graph.replay()
+            count, *block_words = out.tolist()
+            words += block_words[:count]
+            accepted += len(words) == count and count > 1
+        observed[words[0] * 256 + words[1]] += 1
+    assert accepted > draws // 20  # Otherwise no branch was exercised.
+
+    expected = joint * draws
+    assert observed[joint == 0].sum() == 0
+    common = expected >= 8
+    observed = torch.cat((observed[common], observed[~common].sum().reshape(1)))
+    expected = torch.cat((expected[common], expected[~common].sum().reshape(1)))
+    keep = expected > 0
+    chi2 = ((observed - expected)[keep] ** 2 / expected[keep]).sum().item()
+    freedom = int(keep.sum()) - 1
+    assert freedom > 20
+    assert abs(chi2 - freedom) < 4 * (2 * freedom) ** 0.5

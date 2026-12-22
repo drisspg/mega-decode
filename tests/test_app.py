@@ -63,8 +63,9 @@ def sm100_host(fake_gpu):
 def test_glimmer_tree_default(gpus, capability, sms, tree):
     gpus({0: capability}, sms=sms)
     for precision in (None, "bf16", "nvfp4"):
-        assert profile("glimmer", precision=precision, temperature=0).settings.tree == tree
-        assert not profile("glimmer", precision=precision).settings.tree
+        for temperature in (None, 0):
+            config = profile("glimmer", precision=precision, temperature=temperature)
+            assert config.settings.tree == tree
     greedy = {"precision": "nvfp4", "temperature": 0}
     assert not profile("glimmer", **greedy, verify_tokens=8).settings.tree
     assert not profile(

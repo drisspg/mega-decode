@@ -215,7 +215,7 @@ class ChatOptions:
     show_thinking: bool = False  # Inkling terminal display only; does not change generation
     # auto, bf16 or nvfp4 (Glimmer's full-attention layers, in a checkpoint trained for it)
     kv_cache: str = "bf16"
-    tree: bool = False  # Glimmer solo greedy, before the long-prefix split
+    tree: bool = False  # Glimmer solo, before the long-prefix split
 
 
 def quiet_libraries():
