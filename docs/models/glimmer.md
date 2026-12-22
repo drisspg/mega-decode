@@ -75,7 +75,7 @@ After the final RMSNorm, the 15 draft rows go through the shared `lm_head` and t
 
 | GPU | `lm_head` | Route |
 | --- | --- | --- |
-| B200-class | NVFP4 | [`VocabHead.topk`](../../src/mega_decode/glimmer/head_sm100.py) keeps the best 16 raw scores of each CTA's strip of the vocabulary instead of writing logits, then one cooperative [`DraftSelector`](../../src/mega_decode/glimmer/draft_selector.py) launch merges the strips, scores the 16 × 16 transitions of every row and walks them. A solo greedy proposal is those two launches. Up to four batch slots share one pass over `lm_head`; more slots take one pass each. |
+| B200-class | NVFP4 | [`VocabHead.topk`](../../src/mega_decode/glimmer/head_sm100.py) keeps the best 16 raw scores of each CTA's strip of the vocabulary instead of writing logits, then one cooperative [`DraftSelector`](../../src/mega_decode/megakernel/draft_selector.py) launch merges the strips, scores the 16 × 16 transitions of every row and walks them. A solo greedy proposal is those two launches. Up to four batch slots share one pass over `lm_head`; more slots take one pass each. |
 | B200-class | BF16 | Dense `F.linear` logits, PyTorch `topk(16)`, then the same `DraftSelector` launch on a single list |
 | GB10 (chain), smaller SM100 or SM103 parts, a selector that is not top-16, tiny test configurations | Any | Dense logits and the PyTorch and Triton `CandidateSelector` |
 | CPU | Any | `ReferenceDFlash` |

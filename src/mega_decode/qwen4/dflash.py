@@ -1,4 +1,4 @@
-"""RadixArk's BF16 DFlash-2 assistant for Qwen4, in capturable PyTorch.
+"""RadixArk's BF16 DFlash-2 assistant for Qwen4: capturable PyTorch, fused on B200-class GPUs.
 
 Each layer attends to the same projected target features (with its own K/V weights)
 and a causal prefix of the anchor and seven masks. Only target rows enter the rolling cache.
@@ -60,7 +60,7 @@ class Layer:
         return k, F.linear(x, self.v).view_as(k)
 
 
-class DFlash:
+class ReferenceDFlash:
     """Denoise one block at the unfed anchor, then walk the selector greedily."""
 
     def __init__(self, weights: ref.Qwen4Weights, num_drafts: int):
@@ -221,3 +221,66 @@ class DFlash:
     ) -> tuple[torch.Tensor, None]:
         """Fixed proposals: the verifier draws from the target, not a draft distribution."""
         return self.propose(anchor, pos), None
+
+
+class DFlash(ReferenceDFlash):
+    """``ReferenceDFlash`` with one launch per proposal's denoiser, verified block's commit and
+    selection where ``dflash_kernel.supported`` takes the assistant. The LM head stays a dense
+    projection: at BF16 it already runs at memory bandwidth."""
+
+    def __init__(self, weights: ref.Qwen4Weights, num_drafts: int):
+        super().__init__(weights, num_drafts)
+        self.stack = self.select = None
+        if self.k.device.type != "cuda":
+            return
+        from mega_decode.megakernel import draft_selector, topk
+        from mega_decode.qwen4 import dflash_kernel
+
+        if not (
+            dflash_kernel.supported(self.layers, self.fc, self.k)
+            and topk.supports_dense(len(self.lm_head))
+            and self.selector.top_k == topk.TOP_K
+            and self.selector.hidden_projection.shape[0] % 16 == 0
+        ):
+            return
+        self.stack = dflash_kernel.Stack(
+            self.layers,
+            self.fc,
+            self.hidden_norm,
+            self.norm,
+            self.embed,
+            self.masks,
+            (self.k, self.v),
+            self.inv_freq,
+            EPS,
+        )
+        self.layers = self.stack.layers
+        self.select = draft_selector.DraftSelector(self.selector)
+        self.shortlist = topk.dense_topk
+        self.shortlist_kernel = topk.dense_topk_kernel(self.k.device)
+
+    def kernels(self) -> list[tuple]:
+        if self.stack is None:
+            return []
+        selector = self.select.kernels(sampling=False)
+        return [*self.stack.kernels(), self.shortlist_kernel, *selector]
+
+    def commit(
+        self, features: torch.Tensor, positions: torch.Tensor, last: torch.Tensor | None = None
+    ) -> None:
+        if self.stack is None or len(positions) > BLOCK:
+            return super().commit(features, positions, last)
+        self.stack.commit(features, positions)
+
+    def denoise(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        if self.stack is None:
+            return super().denoise(anchor, pos)
+        return self.stack.denoise(anchor, pos)[: self.num_drafts]
+
+    @torch.no_grad()
+    def propose(self, anchor: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        if self.stack is None:
+            return super().propose(anchor, pos)
+        h = self.denoise(anchor, pos)
+        shortlist = self.shortlist(F.linear(h, self.lm_head))
+        return self.select.propose(h, shortlist, anchor.reshape(1), trusted=True)

@@ -171,6 +171,7 @@ class SplitProbe(WarpSpecialized):
             draft_sm100.merge_split(
                 me.lane, partials[None, me.warp, token, None, kv], splits,
                 cute.local_tile(out[token, None], (HEAD_DIM,), (head,)),
+                draft_sm100.SPLITS,
             )  # fmt: skip
 
     @cute.kernel

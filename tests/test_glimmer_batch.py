@@ -927,7 +927,7 @@ def test_fused_head_replays_the_dense_selector_per_slot(tmp_path, quantized_head
         drafter.propose(anchors, positions, GREEDY)
     graph.instantiate()
     names = _graph_names(graph)
-    assert sum("glimmer_draft_selector_greedy" in name for name in names) == 1
+    assert sum("draft_selector_greedy" in name for name in names) == 1
     # 18 or 45 draft rows: the head's 32-row kernel, or two waves of its 64-row one.
     sms = hardware(device).sms
     head = f"{sms}_n32" if steps == 7 else f"{min(2 * sms, 320)}_n64"

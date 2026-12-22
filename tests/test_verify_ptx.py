@@ -8,7 +8,6 @@ import torch
 from mega_decode.glimmer import layer
 from mega_decode.glimmer.block import BlockKernel
 from mega_decode.glimmer.commit_kv import CommitKVKernel
-from mega_decode.glimmer.draft_selector import SelectorKernel
 from mega_decode.glimmer.draft_sm100 import ContextKernel, DraftKernel
 from mega_decode.glimmer.draft_sm100_quant import W4DraftKernel
 from mega_decode.glimmer.draft_sm100_tmem import BatchDraftKernel
@@ -22,6 +21,7 @@ from mega_decode.inkling.head_kernel import InklingHeadKernel, compile_head_kern
 from mega_decode.inkling.multi_tc_kernel import InklingMultiTcVisitKernel
 from mega_decode.inkling.visit_kernel import InklingVisitKernel
 from mega_decode.megakernel.constants import SMEM_BYTES
+from mega_decode.megakernel.draft_selector import SelectorKernel
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.qwen4.tma_mlp import TmaMlpKernel
 from mega_decode.qwen4.visit_kernel import IndexedVisitKernel

@@ -41,13 +41,6 @@ from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 
 from mega_decode.glimmer import layer_attention, layer_norm, layer_quant
 from mega_decode.glimmer.dims import H
-from mega_decode.glimmer.layer_sync import (
-    COHORT_SIZE,
-    COUNTER_STRIDE,
-    arrive_group,
-    wait_for_group,
-    writer_groups,
-)
 from mega_decode.glimmer.packing import packed_shape
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.attention import window_first
@@ -63,6 +56,13 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.device import B200_SMS
 from mega_decode.megakernel.formats import BF16, NVFP4
+from mega_decode.megakernel.grid_sync import (
+    COHORT_SIZE,
+    COUNTER_STRIDE,
+    arrive_group,
+    wait_for_group,
+    writer_groups,
+)
 from mega_decode.megakernel.kv_quant import prefetch_nvfp4_row
 from mega_decode.megakernel.regmath import swiglu
 from mega_decode.megakernel.tc_mma import token_mma

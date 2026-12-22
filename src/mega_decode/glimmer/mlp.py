@@ -38,7 +38,6 @@ from mega_decode.glimmer import layer_norm, layer_quant, modelopt
 from mega_decode.glimmer.dflash import DFlash2Weights
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.layer_params import ProjectionParams
-from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.megakernel.constants import (
     BOX,
     COMPUTE_THREADS,
@@ -52,6 +51,7 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.formats import NVFP4 as NVFP4_FMT
+from mega_decode.megakernel.grid_sync import grid_sync
 from mega_decode.megakernel.multi_gemv import (
     dense_tile,
     finish,

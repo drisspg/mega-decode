@@ -19,15 +19,16 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Float64, Int32, Int64, cute
 from cutlass._mlir.dialects import llvm
 
-from mega_decode.glimmer.head_sm100 import MAX_LISTS, TOP_K, T, draft_key, warp_top16
-from mega_decode.glimmer.layer_sync import grid_sync
-from mega_decode.megakernel.constants import STRICT_CHECKS
-from mega_decode.megakernel.device import hardware
-from mega_decode.megakernel.dflash import CandidateSelector
-from mega_decode.megakernel.multi_gemv import mma_unit
-from mega_decode.megakernel.regmath import as_bits, group_reduce, load_vec, load_words16
-from mega_decode.megakernel.sampling import Sampling
+from .constants import STRICT_CHECKS
+from .device import hardware
+from .dflash import CandidateSelector
+from .grid_sync import grid_sync
+from .multi_gemv import mma_unit
+from .regmath import as_bits, group_reduce, load_vec, load_words16
+from .sampling import Sampling
+from .topk import MAX_LISTS, TOP_K, draft_key, warp_top16
 
+T = 16  # The most rows of one block, its anchor included.
 WARPS = 8
 THREADS = WARPS * 32
 TREE_TEMPERATURE = 1.5
@@ -85,8 +86,8 @@ class SelectorKernel(WarpSpecialized):
 
     def get_name(self) -> str:
         if self.tree:
-            return "glimmer_draft_selector_tree"
-        return "glimmer_draft_selector_" + ("sample" if self.sampling else "greedy")
+            return "draft_selector_tree"
+        return "draft_selector_" + ("sample" if self.sampling else "greedy")
 
     @cute.jit
     def merge(self, partials, ids, unary, row, vocab, me):
@@ -438,8 +439,9 @@ class DraftSelector:
             SelectorKernel.get_or_build(sampling, **STRICT_CHECKS) for sampling in (False, True)
         )
 
-    def kernels(self) -> list[tuple]:
-        return [(compile_selector, op, self.arch) for op in self.ops]
+    def kernels(self, *, sampling: bool = True) -> list[tuple]:
+        """The greedy launch and, unless the caller never samples drafts, the sampled one."""
+        return [(compile_selector, op, self.arch) for op in self.ops[: 1 + sampling]]
 
     def tree_kernel(self) -> tuple:
         op = SelectorKernel.get_or_build(False, tree=True, **STRICT_CHECKS)
@@ -466,6 +468,7 @@ class DraftSelector:
         sampling: tuple[torch.Tensor, torch.Tensor, float] | None = None,
         *,
         paths: torch.Tensor | None = None,
+        trusted: bool = False,
     ) -> torch.Tensor:
         ids, scores = partials
         assert h.ndim in (2, 3) and h.shape[-1] == self.hidden and 1 <= h.shape[-2] < T
@@ -482,7 +485,7 @@ class DraftSelector:
         assert anchor.dtype == torch.int64 and anchor.numel() == batch
         assert all(t.device == self.device and t.is_contiguous() for t in (ids, scores, anchor, h))
         with torch.cuda.device(self.device):
-            if not torch.cuda.is_current_stream_capturing():
+            if not trusted and not torch.cuda.is_current_stream_capturing():
                 if not all(0 <= word < self.vocab for word in anchor.view(-1).tolist()):
                     raise ValueError("anchor outside selector vocabulary")
                 lo, hi = torch.aminmax(ids)
@@ -524,9 +527,16 @@ class DraftSelector:
         return self._run(h, partials, anchor, paths=paths), paths
 
     def propose(
-        self, h: torch.Tensor, partials: tuple[torch.Tensor, torch.Tensor], anchor: torch.Tensor
+        self,
+        h: torch.Tensor,
+        partials: tuple[torch.Tensor, torch.Tensor],
+        anchor: torch.Tensor,
+        *,
+        trusted: bool = False,
     ) -> torch.Tensor:
-        return self._run(h, partials, anchor)
+        """``trusted`` IDs, from a kernel's own vocabulary scan, skip the range check, which
+        waits for the GPU."""
+        return self._run(h, partials, anchor, trusted=trusted)
 
     def sample(
         self,

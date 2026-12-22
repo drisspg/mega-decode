@@ -190,7 +190,7 @@ def test_tree_step(checkpoint):  # noqa: F811
         decode(token, pos, out)
     graph.instantiate()
     names = _graph_names(graph)
-    assert sum("glimmer_draft_selector_tree" in name for name in names) == 1
+    assert sum("draft_selector_tree" in name for name in names) == 1
     assert sum(step.target.layers.op.get_name() in name for name in names) == 4
     assert sum(step.commit.op.get_name() in name for name in names) == 1
 

@@ -46,13 +46,12 @@ from mega_decode.glimmer.modelopt import NVFP4, VOCAB
 from mega_decode.megakernel.constants import EVICT_FIRST, STRICT_CHECKS
 from mega_decode.megakernel.device import B200_SMS, hardware
 from mega_decode.megakernel.quant_gemv import nvfp4_k64
-from mega_decode.megakernel.regmath import as_bits, load_frag
+from mega_decode.megakernel.regmath import load_frag
 from mega_decode.megakernel.ring import tma_atom, tma_partition
 from mega_decode.megakernel.tc_mma import token_mma
+from mega_decode.megakernel.topk import MAX_LISTS, TOP_K, draft_key, warp_top16
 
 M, T, K = 128, 16, 128
-TOP_K = 16
-MAX_LISTS = 320
 DECODE_GROUPS = [range(i, i + 4) for i in (8, 12, 16, 20)]
 TILES = (VOCAB + M - 1) // M
 STEPS = H // K
@@ -84,32 +83,6 @@ class Params:
     scale: cute.Tensor
     keys: cute.Tensor
     out: cute.Tensor | tuple
-
-
-@cute.jit
-def draft_key(value: BFloat16, offset: Int32) -> Int32:
-    """Raw BF16 descending, then offset ascending. NaNs win and signed zeros tie."""
-    bits = as_bits(Float32(value)) >> 16
-    mag = bits & 0x7FFF
-    ordered = cutlass.select_(bits < 0, -mag, mag)
-    ordered = cutlass.select_(mag > 0x7F80, Int32(0x7FFF), ordered)
-    return (ordered << 16) | (0xFFFF - offset)
-
-
-@cute.jit
-def warp_top16(keys: cute.Tensor, lane: Int32) -> Int32:
-    """Return the lane-th largest key in lanes 0..15, consuming the warp's keys."""
-    selected = Int32(-2147483648)
-    for rank in cutlass.range(TOP_K, unroll=1):
-        best = keys[0]
-        for i in cutlass.range_constexpr(1, cute.size(keys)):
-            best = cutlass.max(best, keys[i])
-        winner = cute.arch.warp_redux_sync(best, "max")
-        selected = cutlass.select_(rank == lane, winner, selected)
-        # The low halves are unique, so this discards exactly one word even on ties.
-        for i in cutlass.range_constexpr(cute.size(keys)):
-            keys[i] = cutlass.select_(keys[i] == winner, Int32(-2147483648), keys[i])
-    return selected
 
 
 class HeadKernel(WarpSpecialized):

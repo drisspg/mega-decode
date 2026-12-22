@@ -8,7 +8,6 @@ from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import (
     commit_kv,
-    draft_selector,
     head_sm100,
     layer,
     mlp,
@@ -21,6 +20,7 @@ from mega_decode.glimmer import (
 )
 from mega_decode.glimmer.batch import DecodeBatch
 from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
+from mega_decode.megakernel import draft_selector
 from mega_decode.megakernel.device import Hardware
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import planes

@@ -27,7 +27,7 @@ from mega_decode.inkling import ref as inkling_ref
 from mega_decode.inkling.draft import DSparkMegakernel
 from mega_decode.inkling.head_kernel import InklingHeadKernel
 from mega_decode.inkling.spec import BLOCK_TOKENS
-from mega_decode.megakernel.constants import MMA_N
+from mega_decode.megakernel.constants import MMA_N, STRICT_CHECKS
 from mega_decode.megakernel.formats import BF16, MXFP8, NVFP4
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import geometry, mtp, ple_kernel, visit_kernel
@@ -156,6 +156,21 @@ def to_meta(value):
     return value
 
 
+def qwen4_dflash(arch: str) -> Iterator[tuple]:
+    """The released assistant's launches; its selectors are Glimmer's."""
+    try:
+        from mega_decode.megakernel import topk
+        from mega_decode.qwen4 import dflash, dflash_kernel
+    except ImportError:  # Before the fused assistant.
+        return
+    layers = 5
+    denoise = dflash_kernel.DenoiseKernel.get_or_build(layers, dflash.EPS, **STRICT_CHECKS)
+    yield dflash_kernel.compile_denoise, denoise, arch
+    commit = dflash_kernel.CommitKernel.get_or_build(layers, dflash.EPS, **STRICT_CHECKS)
+    yield dflash_kernel.compile_commit, commit, arch
+    yield topk.compile_dense_topk, topk.DenseTopK.get_or_build(**STRICT_CHECKS), arch
+
+
 def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
     sm100 = arch in ("sm_100a", "sm_103a")
     c = qwen4_ref.Qwen4Config(layer_types=(qwen4_ref.LINEAR, qwen4_ref.INDEXED), ple_layers=(0,))
@@ -211,6 +226,7 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                         yield (*call[:-1], False) if len(call) == 4 else call[:2]
         if sm100:
             yield from qwen4_chat.Megakernel(dense, cache, layer_mode="staged").kernels()
+            yield from qwen4_dflash(arch)
         else:
             # GB10's runner only admits halves. Exercise the portable components directly.
             for name, stage in KERNEL_STAGES.items():
@@ -255,7 +271,10 @@ def glimmer_assistant(*, quantized: bool) -> "dflash.DFlash2Weights":
 
 
 def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
-    from mega_decode.glimmer.draft_selector import DraftSelector
+    try:
+        from mega_decode.megakernel.draft_selector import DraftSelector
+    except ModuleNotFoundError:  # Older --revision trees keep the selector with Glimmer.
+        from mega_decode.glimmer.draft_selector import DraftSelector
 
     c = glimmer_ref.MuseGlimmerTextConfig()
     assistant = glimmer_assistant(quantized=False)
@@ -392,7 +411,6 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
 
 def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
     from mega_decode.glimmer import prefill, prefill_gemm, prefill_kv, prefill_rows
-    from mega_decode.megakernel.constants import STRICT_CHECKS
     from tests.test_glimmer_layer import _nvfp4_matrix
 
     # Probe rows independently of the runtime hardware and shape checks.

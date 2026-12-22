@@ -40,7 +40,6 @@ from mega_decode.glimmer import (
 )
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.layer_params import PortableParams
-from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.glimmer.target_sm100 import META_RECIPE, SPLIT_MIN_KEYS, TargetKernel
 from mega_decode.glimmer.target_sm100_quant import BatchW4Target, W4OnlyTarget, W4Target
 from mega_decode.megakernel.code_prefetch import compile_with_prefetch
@@ -57,6 +56,7 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.device import Hardware, hardware, refuse_capture
 from mega_decode.megakernel.formats import BF16, KV_BLOCK, NVFP4
+from mega_decode.megakernel.grid_sync import grid_sync
 from mega_decode.megakernel.kv_cache import KVStore, planes
 from mega_decode.megakernel.multi_gemv import dense_tile
 from mega_decode.megakernel.ring import (

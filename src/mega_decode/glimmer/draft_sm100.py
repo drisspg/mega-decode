@@ -35,15 +35,12 @@ from attn_gym.warpdrive import (
 )
 from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Int32, cute
-from cutlass.cute.nvgpu import cpasync
 
 from mega_decode.glimmer import draft_conv, layer_attention, layer_norm
 from mega_decode.glimmer.dims import H
 from mega_decode.glimmer.layer_params import LayerParams, ProjectionParams
-from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 from mega_decode.megakernel.attention import (
     EMPTY_MAX,
-    lane_scales,
     symmetric_window,
     window_before,
 )
@@ -57,18 +54,20 @@ from mega_decode.megakernel.constants import (
     TILE_K,
 )
 from mega_decode.megakernel.flash_tile import (
+    PARTIAL_ROW,
     fetch_rows,
+    fold_tile,
+    merge_split,
     query_words,
     ring_tiles,
-    softmax_row,
+    store_partial,
     store_rows,
-    tile_accumulate,
     tile_layout,
-    tile_scores,
 )
+from mega_decode.megakernel.grid_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 from mega_decode.megakernel.multi_gemv import lane_units, mma_bf16, mma_unit
 from mega_decode.megakernel.regmath import group_sum, load_frag, load_words16, swiglu
-from mega_decode.megakernel.ring import box_layout, load_tiles, tma_partition
+from mega_decode.megakernel.ring import load_tiles, panel_atom, panel_layout, partition_panels
 
 TOKENS, M, NQ, NKV = 16, 19968, 32, 8
 GROUP, STRIPE = NQ // NKV, HEAD_DIM // 4
@@ -81,27 +80,6 @@ DB_SHAPE = (2, ROWS, MMA_N, QUARTERS, 2)  # FP32 projection exchange, reused by 
 # Matrix indices after the three Q/K/V projections in the layer ABI.
 OUTPUT, GATE, UP, DOWN = range(3, 7)
 CONV_ROWS = draft_conv.width(H)
-
-
-def _stage_layout(tile, stages: int | None = None):
-    shape = tile if stages is None else (*tile, stages)
-    physical = cute.make_ordered_layout(shape, order=(1, 0, 2, 3)[: len(shape)])
-    return cute.make_composed_layout(box_layout().inner, 0, physical)
-
-
-def _tile_atom(src: cute.Tensor, tile) -> tuple:
-    # Split K into 64 contiguous columns and a box index. One TMA loads all four
-    # quarters and zero-fills partial rows without crossing a matrix boundary.
-    view = cute.flatten(cute.logical_divide(src, (None, BOX)))
-    return cpasync.make_tiled_tma_atom(
-        cpasync.CopyBulkTensorTileG2SOp(), view, _stage_layout(tile), tile
-    )
-
-
-@cute.jit
-def _partition(atoms, sources, smem, tile: cutlass.Constexpr):
-    parts = [tma_partition(a, smem, src, tile) for a, src in zip(atoms, sources)]
-    return tuple(src[None, None, 0, None] for _, src in parts), StageView(parts[0][0], axis=1)
 
 
 @cute.jit
@@ -329,7 +307,6 @@ STAGED = SPLIT_TILE * HEAD_DIM // 8 // COMPUTE_THREADS  # 16-byte chunks per thr
 assert STAGED * COMPUTE_THREADS == SPLIT_TILE * HEAD_DIM // 8, "every tile row must be staged"
 ROW_TOKENS = 16 // GROUP  # Tokens per warp: 16 MMA rows of GROUP heads each.
 SPLIT_DIMS = HEAD_DIM // 2
-PARTIAL_ROW = layer_attention.PARTIAL_ROW
 PARTIAL_WIDTH = PARTIAL_ROW * NQ * SPLITS * 2  # BF16 columns of TOKENS scratch rows.
 assert COMPUTE_WARPS == TOKENS // ROW_TOKENS * (HEAD_DIM // SPLIT_DIMS)
 assert KV_STAGES * 2 * SPLIT_TILE * HEAD_DIM * 2 <= 4 * math.prod(DB_SHAPE)
@@ -416,49 +393,12 @@ def attend_split(me: Local, q, keys, values, start, window, kv, first, end, smem
         if i >= 0:
             keys_tile, values_tile = ring_tiles(ring, layout, i, KV_STAGES)
             kb = first + i * SPLIT_TILE
-            scores = tile_scores(qa, keys_tile, me.lane)
-            probs = cute.make_rmem_tensor((SPLIT_TILE // 16, 4), Int32)
-            for h in cutlass.range_constexpr(2):
-                lo, hi = windows[h]
-                logits = cute.make_rmem_tensor((2, SPLIT_TILE // 8), Float32)
-                for n in cutlass.range_constexpr(SPLIT_TILE // 8):
-                    for j in cutlass.range_constexpr(2):
-                        key = kb + 8 * n + 2 * c + j
-                        x = scores[n][2 * h + j] * (LOG2E * HEAD_DIM**-0.5)
-                        logits[j, n] = x if (key >= lo) & (key < hi) else -Float32.inf
-                softmax_row(logits, h, maximum, total, out, probs)
-            tile_accumulate(probs, values_tile, out, me.lane, dims)
+            fold_tile(
+                qa, keys_tile, values_tile, kb, windows, maximum, total, out, me.lane, c, dims
+            )
     for h in cutlass.range_constexpr(2):
         dst = partial[None, g % GROUP, tokens[h]]
-        for n in cutlass.range_constexpr(SPLIT_DIMS // 8):
-            pair = cute.make_rmem_tensor((2,), Float32)
-            pair[0], pair[1] = out[n, 2 * h], out[n, 2 * h + 1]
-            cute.autovec_copy(pair, cute.local_tile(dst, (2,), ((dims + 8 * n) // 2 + c,)))
-        if (c == 0) & (dims == 0):
-            dst[HEAD_DIM], dst[HEAD_DIM + 1] = maximum[h], total[h]
-
-
-@cute.jit
-def merge_split(lane, rows, splits, out, limit: cutlass.Constexpr = SPLITS):
-    """Merge one (token, head) row's split states in a warp and store it in BF16.
-
-    ``rows`` is (PARTIAL_ROW, limit) FP32 and ``out`` the head's HEAD_DIM outputs.
-    """
-    # Issue every split's loads, clamped to the last split, before the first shuffle.
-    vecs = [load_frag(rows[None, cutlass.min(Int32(s), splits - 1)], 4 * lane, 4)
-            for s in range(limit)]  # fmt: skip
-    mine = rows[None, cutlass.min(lane, splits - 1)]
-    m = cutlass.select_(lane < splits, mine[HEAD_DIM], Float32(EMPTY_MAX))
-    den = cutlass.select_(lane < splits, mine[HEAD_DIM + 1], Float32(0))
-    scale, den = lane_scales(m, den)
-    merged = cute.make_rmem_tensor((4,), Float32)
-    merged.fill(0.0)
-    for s in cutlass.range_constexpr(limit):
-        weight = cutlass.select_(s < splits, cute.arch.shuffle_sync(scale, offset=s), Float32(0))
-        for e in cutlass.range_constexpr(4):
-            merged[e] = merged[e] + vecs[s][e] * weight
-    dst = cute.local_tile(out, (4,), (lane,))
-    dst.store((merged.load() * (1.0 / den)).to(BFloat16))
+        store_partial(dst, h, maximum, total, out, c, dims)
 
 
 class DraftAttention:
@@ -641,6 +581,7 @@ class DraftAttention:
                 merge_split(
                     me.lane, partials[None, me.warp, token, None, kv], splits,
                     cute.local_tile(out[token, None], (HEAD_DIM,), (kv * GROUP + me.warp,)),
+                    SPLITS,
                 )  # fmt: skip
 
     @cute.jit
@@ -817,13 +758,13 @@ class DraftKernel(DraftAttention, _Tiles48):
     def kernel(self, atoms, sources, b_atoms, b_sources, args):
         self.begin_roles(
             layouts={
-                "WS": _stage_layout(TILE, self.w.n),
+                "WS": panel_layout(TILE, self.w.n),
                 "DB": cute.make_layout(DB_SHAPE),
-                "B": _stage_layout(B_TILE, self.b.n),
+                "B": panel_layout(B_TILE, self.b.n),
             }
         )
-        tiles, dest = _partition(atoms, sources, self.buffer("WS"), TILE)
-        b_tiles, b_dest = _partition(b_atoms, b_sources, self.buffer("B"), B_TILE)
+        tiles, dest = partition_panels(atoms, sources, self.buffer("WS"), TILE)
+        b_tiles, b_dest = partition_panels(b_atoms, b_sources, self.buffer("B"), B_TILE)
         self.run_roles(DraftParams(atoms, tiles, dest, *args, b_atoms, b_tiles, b_dest))
 
     @cute.jit
@@ -846,9 +787,9 @@ class DraftKernel(DraftAttention, _Tiles48):
         stream: cuda.CUstream,
     ):
         matrices, convs = weights
-        parts = [_tile_atom(w, TILE) for w in matrices + convs]
+        parts = [panel_atom(w, TILE) for w in matrices + convs]
         # Normalized and convolved inputs, attention output and SwiGLU activations.
-        b_parts = [_tile_atom(scratch[i], B_TILE) for i in (0, 1, 5, 6)]
+        b_parts = [panel_atom(scratch[i], B_TILE) for i in (0, 1, 5, 6)]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(a for a, _ in parts),
@@ -893,11 +834,11 @@ class ContextKernel(_Tiles48):
     def kernel(self, atoms, sources, args):
         self.begin_roles(
             layouts={
-                "WS": _stage_layout(TILE, self.w.n),
+                "WS": panel_layout(TILE, self.w.n),
                 "DB": cute.make_layout((2, ROWS, MMA_N, QUARTERS, 1)),
             }
         )
-        tiles, dest = _partition(atoms, sources, self.buffer("WS"), TILE)
+        tiles, dest = partition_panels(atoms, sources, self.buffer("WS"), TILE)
         self.run_roles(ProjectionParams(atoms, tiles, dest, *args))
 
     @role(warps=range(WARPS), regs=152)
@@ -917,7 +858,7 @@ class ContextKernel(_Tiles48):
     def __call__(
         self, weights: tuple, x: cute.Tensor, outputs: tuple, ctas: Int32, stream: cuda.CUstream
     ):
-        parts = [_tile_atom(w, TILE) for w in weights]
+        parts = [panel_atom(w, TILE) for w in weights]
         self.kernel.set_name_prefix(self.get_name())
         self.kernel(
             tuple(a for a, _ in parts),

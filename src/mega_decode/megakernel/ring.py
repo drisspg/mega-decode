@@ -119,6 +119,23 @@ def box_layout(stages: int | None = None, *, dtype=BFloat16):
     return cute.make_composed_layout(cute.make_swizzle(3, 4, 3), 0, layout)
 
 
+def panel_layout(tile: tuple[int, int, int], stages: int | None = None) -> cute.Layout:
+    """Swizzled (row, BOX column, box) stage of BF16 tiles that one TMA fills."""
+    shape = tile if stages is None else (*tile, stages)
+    physical = cute.make_ordered_layout(shape, order=(1, 0, 2, 3)[: len(shape)])
+    return cute.make_composed_layout(box_layout().inner, 0, physical)
+
+
+def panel_atom(src: cute.Tensor, tile: tuple[int, int, int]) -> tuple:
+    """TMA ``(atom, tensor)`` loading whole ``panel_layout`` stages of a BF16 matrix."""
+    # Split K into BOX contiguous columns and a box index. One TMA loads all the
+    # boxes and zero-fills partial rows without crossing a matrix boundary.
+    view = cute.flatten(cute.logical_divide(src, (None, BOX)))
+    return cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), view, panel_layout(tile), tile
+    )
+
+
 def swizzled_atom(src, dtype=BFloat16) -> tuple:
     """TMA ``(atom, tensor)`` loading tiles of ``src`` into ``box_layout`` boxes."""
     smem = box_layout(dtype=dtype)
@@ -131,6 +148,13 @@ def tma_partition(atom, smem, gtensor, box: tuple[int, ...]) -> tuple:
     rank = len(box)
     tiles = cute.local_tile(gtensor, box, (None,) * rank)
     return tma_partition_tiles(atom, smem, tiles, rank)
+
+
+@cute.jit
+def partition_panels(atoms, sources, smem, tile: cutlass.Constexpr):
+    """Each matrix's (TMA, row tile, K stage) tiles, and the stages they share."""
+    parts = [tma_partition(a, smem, src, tile) for a, src in zip(atoms, sources)]
+    return tuple(src[None, None, 0, None] for _, src in parts), StageView(parts[0][0], axis=1)
 
 
 class WeightRingPlan(Ring):

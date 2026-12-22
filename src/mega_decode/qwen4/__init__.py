@@ -7,6 +7,8 @@
 - ``mtp``: the checkpoint's multi-token predictor; ``spec``: the greedy verification oracle;
   ``block``, ``tma_*``, ``mtp_kernel`` and ``mtp_repair``: the speculative block target,
   single-token MTP head and repair of its cache after verification;
+- ``dflash``: the external DFlash-2 assistant in PyTorch, and ``dflash_kernel``: its denoiser and
+  context commit on B200-class GPUs;
 - one-token stage kernels, stream-ordered launches each: ``head_kernel`` (``RowGemv``, the
   row-tile GEMV the stages share, and the LM head), ``mixer_kernel`` (embedding and
   hyper-connection mixers), ``gdn_kernel`` and ``gdn_state_kernel`` (Gated DeltaNet

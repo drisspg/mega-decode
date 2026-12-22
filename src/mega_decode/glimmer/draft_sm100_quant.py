@@ -57,7 +57,6 @@ from mega_decode.glimmer.draft_sm100_tmem import (
     VALUE,
     TmemDraft,
 )
-from mega_decode.glimmer.layer_sync import COUNTER_STRIDE, join_groups
 from mega_decode.glimmer.target_sm100 import (
     DOWN_K,
     DOWN_STEPS,
@@ -78,6 +77,7 @@ from mega_decode.glimmer.target_sm100_quant import (
     code_layout,
 )
 from mega_decode.megakernel.constants import COMPUTE_WARPS, EVICT_FIRST
+from mega_decode.megakernel.grid_sync import COUNTER_STRIDE, join_groups
 from mega_decode.megakernel.regmath import swiglu
 from mega_decode.megakernel.ring import tma_atom
 from mega_decode.megakernel.tc_mma import token_mma

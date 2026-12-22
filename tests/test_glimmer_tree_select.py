@@ -6,9 +6,9 @@ import pytest
 import torch
 
 from mega_decode.glimmer.dims import H
-from mega_decode.glimmer.draft_selector import DraftSelector
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.dflash import CandidateSelector
+from mega_decode.megakernel.draft_selector import DraftSelector
 
 from .test_glimmer_layer import _graph_names
 

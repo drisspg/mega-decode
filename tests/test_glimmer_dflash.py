@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from safetensors.torch import save_file
 
-from mega_decode.glimmer import commit_kv, draft_selector, head_sm100, mlp, modelopt, ref
+from mega_decode.glimmer import commit_kv, head_sm100, mlp, modelopt, ref
 from mega_decode.glimmer.dflash import (
     DFlash,
     DFlash2Config,
@@ -803,6 +803,8 @@ def test_fused_head_replays_the_dense_selector(tmp_path, record_compiles, quanti
     assert draft.head is not None and (draft.vocab is not None) == quantized_head
     listed = set(draft.kernels())
     assert set(draft.head.kernels()) <= listed
+    from mega_decode.megakernel import draft_selector  # Absent from older verify ptx snapshots.
+
     compiled = record_compiles(head_sm100, draft_selector)
     selector, config = draft.weights.candidate_selector, draft.config
     sampling = Sampling(0.8)
@@ -855,7 +857,7 @@ def test_fused_head_replays_the_dense_selector(tmp_path, record_compiles, quanti
         graph.instantiate()
         names = _graph_names(graph)
         mode = "sample" if sampled else "greedy"
-        assert f"glimmer_draft_selector_{mode}" in names[-1]
+        assert f"draft_selector_{mode}" in names[-1]
         assert sum("selector" in name for name in names) == 1
         if quantized_head:
             assert "rms_norm" in names[-tail - 1]

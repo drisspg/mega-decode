@@ -9,8 +9,8 @@ from attn_gym.warpdrive import Local, NamedBarrier, WarpSpecialized, role
 from attn_gym.warpdrive.cache import compile_tvm_ffi, make_fake_compact_tensor
 from cutlass import Int32, cute
 
-from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS
+from mega_decode.megakernel.grid_sync import COHORT_SIZE, COUNTER_STRIDE, grid_sync, join_groups
 
 CTAS = 48
 ROUNDS = 17

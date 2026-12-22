@@ -9,16 +9,20 @@ import torch
 from safetensors.torch import save_file
 
 from mega_decode.glimmer.dflash import DFlash2Config, dflash2_weights_from_state_dict
+from mega_decode.megakernel import draft_selector, topk
 from mega_decode.megakernel.bench_support import capture
 from mega_decode.megakernel.chat import Chat
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.history import Histories
 from mega_decode.megakernel.sampling import Sampling
 from mega_decode.megakernel.spec import greedy_host_loop
-from mega_decode.qwen4 import chat, dflash, ref
+from mega_decode.qwen4 import chat, dflash, dflash_kernel, ref
 from mega_decode.qwen4.serve import session_views
+from tools.verify.ptx_cases import qwen4_dflash
+from tools.verify.ptx_worker import cute_ptx
 
 from .test_glimmer_dflash import make_dflash2_state, oracle_dflash2
+from .test_glimmer_draft_selector import check_walk
 from .test_glimmer_ref import assert_bf16_accuracy
 
 TINY = DFlash2Config(
@@ -38,6 +42,22 @@ TINY = DFlash2Config(
 )
 
 
+# The released geometry, which B200-class GPUs run in fused kernels. The last vocabulary strip
+# of the shortlist is short.
+FUSED = replace(
+    TINY,
+    hidden_size=2048,
+    intermediate_size=6144,
+    num_hidden_layers=2,
+    layer_types=None,  # Derived from the depth again.
+    num_attention_heads=16,
+    num_key_value_heads=2,
+    head_dim=128,
+    vocab_size=2072,
+    selector_rank=256,
+)
+
+
 def assistant(tmp_path, monkeypatch, config):
     metadata = config.to_dict()
     metadata.update(
@@ -53,11 +73,29 @@ def checkpoint(tmp_path, monkeypatch, seed_cpu):
     return assistant(tmp_path, monkeypatch, TINY)
 
 
-def target(device: torch.device | str = "cpu") -> ref.Qwen4Weights:
-    config = ref.Qwen4Config(hidden_size=16, vocab_size=64)
+@pytest.fixture
+def fused(requires_b200, tmp_path, monkeypatch, seed_cpu):
+    """The fused geometry's checkpoint state, and its target on the GPU."""
+    file, state = assistant(tmp_path, monkeypatch, FUSED)
+    save_file(state, file)
+    return state, target(current_device(), FUSED)
+
+
+def target(device: torch.device | str = "cpu", assistant=TINY) -> ref.Qwen4Weights:
+    config = ref.Qwen4Config(hidden_size=assistant.hidden_size, vocab_size=assistant.vocab_size)
     # Only the shared embedding and head are needed, not the 40 decoder layers.
     weights = ref.random_weights(replace(config, layer_types=()), device=device)
     return replace(weights, config=config)
+
+
+@pytest.mark.parametrize("arch", ["sm_100a", "sm_103a"])
+def test_offline_ptx(arch):
+    """The released assistant's launches, for both B200-class architectures."""
+    for call in qwen4_dflash(arch):
+        op = call[1]
+        ptx = cute_ptx(op.get_name(), call)
+        assert f".target {arch}".encode() in ptx
+        assert b".entry " in ptx and op.get_name().encode() in ptx
 
 
 @pytest.mark.parametrize("num_drafts", [0, 8, True])
@@ -117,9 +155,15 @@ def test_proposal_matches_causal_fp64_oracle(checkpoint):
     assert torch.equal(draft.propose(anchor, position), expected)
 
 
-def test_causal_window_and_rewind(checkpoint):
+@pytest.mark.parametrize("config", [TINY, FUSED], ids=["torch", "fused"])
+def test_causal_window_and_rewind(request, tmp_path, monkeypatch, seed_cpu, config):
     """Uniform attention counts the anchor and preceding masks in separate channels."""
-    file, state = checkpoint
+    device = torch.device("cpu")
+    if config is FUSED:
+        request.getfixturevalue("requires_b200")
+        config, device = replace(config, num_hidden_layers=1, layer_types=None), current_device()
+    h, dim = config.hidden_size, config.head_dim
+    file, state = assistant(tmp_path, monkeypatch, config)
     for name, tensor in state.items():
         tensor.zero_()
         if "norm.weight" in name:
@@ -134,48 +178,56 @@ def test_causal_window_and_rewind(checkpoint):
     ):
         state[f"{name}.weight"].fill_diagonal_(1)
     save_file(state, file)
-    weights = target()
+    weights = target(device, config)
     weights.embed.zero_()
     weights.embed[1, 0] = weights.embed[63, 1] = 1
     # Read the second query head, which shares V but has no embedding residual.
     weights.lm_head.zero_()
-    weights.lm_head[5, 8], weights.lm_head[6, 9], weights.lm_head[7, 10] = 2.5, 1, 10
+    for token, scale in enumerate((2.5, 1, 10)):
+        weights.lm_head[5 + token, dim + token] = scale
     draft = dflash.DFlash(weights, 7)
-    anchor = torch.tensor([1])
+    assert (draft.stack is not None) == (h == FUSED.hidden_size)
+    anchor = torch.tensor([1], device=device)
     for plane in draft.session_tensors():
         plane.fill_(torch.nan)
     # One anchor beats one or two masks, not three. No future masks may participate.
     expected = [5, 5, 6, 6, 6, 6, 6]
-    assert draft.propose(anchor, torch.tensor([0])).tolist() == expected
+    assert draft.propose(anchor, anchor.new_tensor([0])).tolist() == expected
 
     pos = 4200
-    features = torch.zeros(2100, 80, dtype=torch.bfloat16)
+    features = torch.zeros(2100, 5 * h, device=device, dtype=torch.bfloat16)
     # Oldest visible row for mask 1; outside mask 2's 2048-token window.
     features[-2046, 2] = 1
-    draft.prefill_commit(features, torch.arange(pos - len(features), pos))
+    positions = torch.arange(pos - len(features), pos, device=device)
+    draft.prefill_commit(features, positions)
     # Overrun by 32 and rewind. Poison past the real prefix must not leak in.
-    draft.commit(
-        torch.full_like(features[:32], torch.nan),
-        torch.arange(pos, pos + 32),
-        last=torch.tensor([0]),
-    )
-    ids, probs = draft.sample(anchor, torch.tensor([pos]), Sampling(0.7))
+    for start in range(pos, pos + 32, 8):
+        rows = torch.arange(start, start + 8, device=device)
+        draft.commit(torch.full_like(features[:8], torch.nan), rows, last=anchor.new_tensor([0]))
+    ids, probs = draft.sample(anchor, anchor.new_tensor([pos]), Sampling(0.7))
     assert probs is None
     assert ids.tolist() == [7, *expected[1:]]
     short = dflash.DFlash(weights, 1)
-    short.prefill_commit(features, torch.arange(pos - len(features), pos))
-    assert torch.equal(short.propose(anchor, torch.tensor([pos])), ids[:1])
+    short.prefill_commit(features, positions)
+    assert torch.equal(short.propose(anchor, anchor.new_tensor([pos])), ids[:1])
 
 
-def test_replay_commit_and_propose(requires_cuda, checkpoint):
-    file, state = checkpoint
+@pytest.mark.parametrize("config", [TINY, FUSED], ids=["torch", "fused"])
+def test_replay_commit_and_propose(
+    request, requires_cuda, tmp_path, monkeypatch, seed_cpu, record_compiles, config
+):
+    if config is FUSED:
+        request.getfixturevalue("requires_b200")
+    file, state = assistant(tmp_path, monkeypatch, config)
     save_file(state, file)
     device = current_device()
-    weights = target(device)
+    weights = target(device, config)
     draft, eager = (dflash.DFlash(weights, 7) for _ in range(2))
+    kernels = set(draft.kernels())
+    compiled = record_compiles(dflash_kernel, draft_selector, topk)
     anchor = torch.tensor([1], device=device)
     rows = torch.arange(8, device=device)
-    features = torch.zeros(8, 80, device=device, dtype=torch.bfloat16)
+    features = torch.zeros(8, 5 * config.hidden_size, device=device, dtype=torch.bfloat16)
     last = torch.tensor([0], device=device)
     generator = torch.Generator(device=device).manual_seed(0)
 
@@ -198,6 +250,85 @@ def test_replay_commit_and_propose(requires_cuda, checkpoint):
             draft.session_tensors(), eager.session_tensors(), strict=True
         ):
             assert torch.equal(actual[:, :pos], reference[:, :pos])
+    assert compiled == kernels
+
+
+@pytest.mark.parametrize("pos", [0, 5, 700, 2047, 4170])
+def test_fused_block_matches_causal_fp64_oracle(fused, pos):
+    """Every mask row, from the first position to a wrapped ring, over NaNs in unused slots."""
+    state, weights = fused
+    device = weights.embed.device
+    draft = dflash.DFlash(weights, 7)
+    assert draft.stack is not None
+    for plane in draft.session_tensors():
+        plane.fill_(torch.nan)
+    generator = torch.Generator(device=device).manual_seed(pos)
+    features = torch.empty(pos, 5 * FUSED.hidden_size, device=device, dtype=torch.bfloat16)
+    features.normal_(generator=generator)
+    rows = torch.arange(pos, device=device)
+    # A prefill chunk, then verified blocks of every length.
+    split = max(0, pos - 36)
+    if split:
+        draft.prefill_commit(features[:split], rows[:split])
+    for length in range(1, 9):
+        block = slice(split, min(split + length, pos))
+        if block.start < block.stop:
+            draft.commit(features[block], rows[block])
+        split = block.stop
+    oracle = dflash2_weights_from_state_dict(FUSED, {k: v.to(device) for k, v in state.items()})
+    anchor, position = torch.tensor([1], device=device), torch.tensor([pos], device=device)
+    args = oracle, weights, anchor, pos, features, 8
+    precise, _, _ = oracle_dflash2(*args, causal=True)
+    eager, _, _ = oracle_dflash2(*args, causal=True, dtype=torch.bfloat16)
+    hidden = draft.denoise(anchor, position)
+    assert_bf16_accuracy(hidden, eager, precise)
+    logits = torch.nn.functional.linear(hidden, weights.lm_head)
+    drafts = draft.propose(anchor, position)
+    check_walk(draft.selector, hidden, logits, anchor, drafts, ties_by_id=True)
+
+
+@pytest.mark.parametrize("length", range(1, 9))
+def test_fused_commit_matches_torch(fused, length):
+    """A block across the ring's end writes its own slots only, at the reference's values."""
+    _, weights = fused
+    check_commit(weights, length)
+
+
+def test_fused_commit_writes_all_five_layers(requires_b200, tmp_path, monkeypatch, seed_cpu):
+    """The released depth has more K/V units than CTAs, so some CTAs take a second one."""
+    config = replace(FUSED, num_hidden_layers=5, layer_types=None)
+    file, state = assistant(tmp_path, monkeypatch, config)
+    save_file(state, file)
+    check_commit(target(current_device(), config), 8)
+
+
+def check_commit(weights, length):
+    device = weights.embed.device
+    draft, reference = dflash.DFlash(weights, 7), dflash.ReferenceDFlash(weights, 7)
+    features = torch.randn(length, 5 * FUSED.hidden_size, device=device).bfloat16()
+    rows = torch.arange(3 * 2080 - 4, 3 * 2080 - 4 + length, device=device)
+    for d in (draft, reference):
+        for plane in d.session_tensors():
+            plane.fill_(torch.nan)
+        d.commit(features, rows)
+    for actual, expected in zip(draft.session_tensors(), reference.session_tensors(), strict=True):
+        assert torch.equal(actual.isnan(), expected.isnan())
+        actual, expected = (t[:, rows % 2080].float() for t in (actual, expected))
+        error = (actual - expected).norm(dim=-1) / expected.norm(dim=-1)
+        assert error.max() < torch.finfo(torch.bfloat16).eps, error.max()
+
+
+@pytest.mark.parametrize("vocab", [16, 1024, 2072])
+def test_dense_shortlist_orders_ties_by_id(requires_b200, vocab):
+    """Each strip's top 16 by score, equal scores by the lower ID, whatever the last's length."""
+    generator = torch.Generator(device="cuda").manual_seed(vocab)
+    logits = torch.randint(-6, 7, (7, vocab), device="cuda", generator=generator).bfloat16()
+    ids, scores = topk.dense_topk(logits)
+    for strip, start in enumerate(range(0, vocab, topk.STRIP)):
+        words = logits[:, start : start + topk.STRIP]
+        order = words.float().sort(dim=-1, descending=True, stable=True).indices[:, :16]
+        assert torch.equal(ids[:, strip].long().sort(-1).values, (order + start).sort(-1).values)
+        assert torch.equal(scores[:, strip], logits.gather(1, ids[:, strip].long()))
 
 
 @pytest.mark.parametrize("passes", [1, 2])

@@ -10,7 +10,6 @@ from transformers import MuseGlimmerTextConfig, MuseGlimmerTextModel
 
 from mega_decode.glimmer import layer_attention, modelopt, ref, runner
 from mega_decode.glimmer.layer import _lookahead, compile_layer
-from mega_decode.glimmer.layer_sync import COHORT_SIZE, COUNTER_STRIDE
 from mega_decode.glimmer.target_sm100 import (
     ATTENTION_TASKS,
     DOWN_K,
@@ -31,6 +30,7 @@ from mega_decode.glimmer.target_sm100_quant import CODES, SCALES, W4OnlyTarget, 
 from mega_decode.megakernel._prefetch_cubin import _TAB_PREFIX
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM
 from mega_decode.megakernel.formats import BF16, NVFP4
+from mega_decode.megakernel.grid_sync import COHORT_SIZE, COUNTER_STRIDE
 from mega_decode.megakernel.kv_cache import quantize_nvfp4_kv
 from mega_decode.megakernel.spec import greedy_prefix
 

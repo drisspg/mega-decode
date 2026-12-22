@@ -19,11 +19,13 @@ from cutlass import BFloat16, Float32, Int32, cute
 from cutlass.cute.nvgpu.cpasync import CopyG2SOp
 
 from .act_quant import pack_bf16x2
-from .constants import HEAD_DIM
+from .attention import EMPTY_MAX, lane_scales
+from .constants import HEAD_DIM, LOG2E
 from .multi_gemv import ldmatrix_x4, mma_bf16
 from .regmath import group_reduce, group_sum, load_frag
 
 CHUNKS = HEAD_DIM // 8  # 16-byte chunks per row
+PARTIAL_ROW = HEAD_DIM + 4  # Numerator, max, denominator; 16-byte aligned rows.
 
 
 def tile_layout(rows: int) -> cute.Layout:
@@ -194,3 +196,60 @@ def tile_accumulate(probs, values, out, lane, col=0, last=None, rows=None):
                 acc = mma_bf16(acc, a, (b[2 * j], b[2 * j + 1]))
                 for e in cutlass.range_constexpr(4):
                     out[2 * n + j, e] = acc[e]
+
+
+@cute.jit
+def fold_tile(qa, keys, values, first, windows, maximum, total, out, lane, c, dims):
+    """Fold a staged tile of the keys from ``first`` into the warp's softmax states.
+
+    Row ``g + 8 h`` sees the keys of the half-open range ``windows[h]``. ``out`` holds the head
+    dims from ``dims``. Rows past the last valid key must replicate a finite one. ``c`` is
+    ``lane % 4``, computed once outside the caller's loop over tiles.
+    """
+    strips = keys.shape[2] // 8
+    scores = tile_scores(qa, keys, lane)
+    probs = cute.make_rmem_tensor((strips // 2, 4), Int32)
+    for h in cutlass.range_constexpr(2):
+        lo, hi = windows[h]
+        logits = cute.make_rmem_tensor((2, strips), Float32)
+        for n in cutlass.range_constexpr(strips):
+            for j in cutlass.range_constexpr(2):
+                key = first + 8 * n + 2 * c + j
+                x = scores[n][2 * h + j] * (LOG2E * HEAD_DIM**-0.5)
+                logits[j, n] = x if (key >= lo) & (key < hi) else -Float32.inf
+        softmax_row(logits, h, maximum, total, out, probs)
+    tile_accumulate(probs, values, out, lane, dims)
+
+
+@cute.jit
+def store_partial(dst, h: cutlass.Constexpr, maximum, total, out, c, dims):
+    """Publish the state of row ``g + 8 h`` in ``dst`` (PARTIAL_ROW fp32), for ``merge_split``."""
+    for n in cutlass.range_constexpr(out.shape[0]):
+        pair = cute.make_rmem_tensor((2,), Float32)
+        pair[0], pair[1] = out[n, 2 * h], out[n, 2 * h + 1]
+        cute.autovec_copy(pair, cute.local_tile(dst, (2,), ((dims + 8 * n) // 2 + c,)))
+    if (c == 0) & (dims == 0):
+        dst[HEAD_DIM], dst[HEAD_DIM + 1] = maximum[h], total[h]
+
+
+@cute.jit
+def merge_split(lane, rows, splits, out, limit: cutlass.Constexpr):
+    """Merge one (token, head) row's split states in a warp and store it in BF16.
+
+    ``rows`` is (PARTIAL_ROW, limit) FP32 and ``out`` the head's HEAD_DIM outputs.
+    """
+    # Issue every split's loads, clamped to the last split, before the first shuffle.
+    vecs = [load_frag(rows[None, cutlass.min(Int32(s), splits - 1)], 4 * lane, 4)
+            for s in range(limit)]  # fmt: skip
+    mine = rows[None, cutlass.min(lane, splits - 1)]
+    m = cutlass.select_(lane < splits, mine[HEAD_DIM], Float32(EMPTY_MAX))
+    den = cutlass.select_(lane < splits, mine[HEAD_DIM + 1], Float32(0))
+    scale, den = lane_scales(m, den)
+    merged = cute.make_rmem_tensor((4,), Float32)
+    merged.fill(0.0)
+    for s in cutlass.range_constexpr(limit):
+        weight = cutlass.select_(s < splits, cute.arch.shuffle_sync(scale, offset=s), Float32(0))
+        for e in cutlass.range_constexpr(4):
+            merged[e] = merged[e] + vecs[s][e] * weight
+    dst = cute.local_tile(out, (4,), (lane,))
+    dst.store((merged.load() * (1.0 / den)).to(BFloat16))

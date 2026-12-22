@@ -1,4 +1,4 @@
-"""Grid barriers for Glimmer compute warps, excluding the weight producer.
+"""Grid barriers of a cooperative launch's compute warps, excluding the weight producer.
 
 The single-counter barrier uses CUDA's cooperative_groups/details/sync.h scheme with
 named barriers in place of whole-block barriers. Each CTA adds one except CTA 0,

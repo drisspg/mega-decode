@@ -568,7 +568,7 @@ class DraftHead:
         vocab: "VocabHead | None",
         shape: tuple[int, ...],
     ):
-        from .draft_selector import DraftSelector
+        from mega_decode.megakernel.draft_selector import DraftSelector
 
         words = len(lm_head.weight if isinstance(lm_head, NVFP4) else lm_head)
         if words != len(selector.successor_codebook):

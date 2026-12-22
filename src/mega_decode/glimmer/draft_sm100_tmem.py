@@ -53,7 +53,6 @@ from mega_decode.glimmer.draft_sm100 import (
     DraftAttention,
     edges,
 )
-from mega_decode.glimmer.layer_sync import join_groups
 from mega_decode.glimmer.target_sm100 import (
     ACC_NAMES,
     MLP_CTAS,
@@ -65,6 +64,7 @@ from mega_decode.glimmer.target_sm100 import (
     TargetKernel,
 )
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, EVICT_FIRST
+from mega_decode.megakernel.grid_sync import join_groups
 from mega_decode.megakernel.tc_mma import token_mma
 
 # Retain the target helpers' Gate=5 and Down=7. The attention delta projection

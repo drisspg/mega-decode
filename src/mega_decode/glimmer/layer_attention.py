@@ -18,7 +18,6 @@ from attn_gym.warpdrive import Local
 from cutlass import BFloat16, Boolean, Float32, Int32, cute
 
 from mega_decode.glimmer import layer_quant
-from mega_decode.glimmer.layer_sync import COUNTER_STRIDE
 from mega_decode.megakernel.act_quant import pack_bf16x2
 from mega_decode.megakernel.attention import (
     EMPTY_MAX,
@@ -31,6 +30,7 @@ from mega_decode.megakernel.attention import (
 from mega_decode.megakernel.constants import COMPUTE_THREADS, COMPUTE_WARPS, HEAD_DIM, LOG2E
 from mega_decode.megakernel.flash_tile import (
     CHUNKS,
+    PARTIAL_ROW,
     fetch_rows,
     query_words,
     ring_tiles,
@@ -42,6 +42,7 @@ from mega_decode.megakernel.flash_tile import (
     tile_scores,
 )
 from mega_decode.megakernel.formats import KV_BLOCK
+from mega_decode.megakernel.grid_sync import COUNTER_STRIDE
 from mega_decode.megakernel.kv_quant import (
     code_words,
     fetch_nvfp4_rows,
@@ -606,7 +607,6 @@ KV_STAGES = 2
 KV_STAGE_FLOATS = KV_STAGES * SPLIT_TILE * HEAD_DIM  # BF16 K and V tiles of every stage.
 MAX_SPLITS = 32  # One lane holds each split's state in the merge.
 MERGE_BATCH = 4  # Split rows in flight per merging lane.
-PARTIAL_ROW = HEAD_DIM + 4  # Numerator, max, denominator; 16-byte aligned rows.
 PARTIAL_FLOATS = UNIT_TOKENS * GROUP * PARTIAL_ROW  # One split CTA's partials.
 
 

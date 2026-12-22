@@ -360,7 +360,7 @@ class DFlashSpec(BlockSpec):
             drafter,
             max_replay_steps=1,
             compile_accept=True,
-            kernel_sources=(block.kernels, self.expert_kernels),
+            kernel_sources=(block.kernels, drafter.kernels, self.expert_kernels),
             weights=weights,
             cache=cache,
             width=width,
