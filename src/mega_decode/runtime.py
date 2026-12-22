@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import ClassVar, Literal
+from typing import ClassVar
 
 import torch
 import typer
@@ -23,17 +23,13 @@ from .megakernel.device import available_hardware, current_device
 from .megakernel.dynamic import DynamicPool, draft_capacity
 from .megakernel.paging import current_pool
 from .megakernel.scheduler import AUTO_WIDTH, Scheduler
+from .options import Backend, KVCache, Model, Precision
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
 from .qwen4.serve import MODEL as QWEN4_MODEL
 from .qwen4.serve import Qwen4Server
 
 PACKED_OOM = "Not enough free memory for a packed Glimmer batch with its draft"
-
-Model = Literal["inkling", "qwen4", "glimmer"]
-Backend = Literal["megakernel", "megakernel-spec", "spark"]
-Precision = Literal["fp8", "bf16", "nvfp4"]
-KVCache = Literal["auto", "bf16", "nvfp4"]
 
 
 @dataclass(frozen=True)

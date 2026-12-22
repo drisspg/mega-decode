@@ -14,21 +14,69 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext, redirect_stderr
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 import uvicorn
+from typer._click.exceptions import NoArgsIsHelpError, NoSuchOption, UsageError
+from typer.core import TyperCommand, TyperGroup
 
-from .inkling.chat import parse_effort
-from .megakernel.dynamic import dynamic_kv
-from .megakernel.paging import paged_kv
-from .megakernel.serve import make_app
-from .runtime import Backend, KVCache, Model, Precision, Profile, profile
+from .options import Backend, KVCache, Model, Precision
 
-app = typer.Typer(no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__)
+# Importing PyTorch and the models takes seconds. Commands do it once their options are valid.
+if TYPE_CHECKING:
+    from .runtime import Profile
+
+
+@contextmanager
+def help_on_error(ctx: typer.Context) -> Iterator[None]:
+    """Answer a mistyped command line with the command's whole help, then the error."""
+    try:
+        yield
+    except NoArgsIsHelpError:
+        raise
+    except UsageError as error:
+        # A command's own errors, such as options that conflict, keep the short form.
+        if error.ctx not in (None, ctx):
+            raise
+        message = error.format_message()
+        if isinstance(error, NoSuchOption) and ctx.parent is not None:
+            name = error.option_name
+            if any(name in p.opts + p.secondary_opts for p in ctx.parent.command.params):
+                message = f"{name} goes before {ctx.info_name!r}, not after it."
+        typer.echo(f"{ctx.get_help()}\n\nError: {message}", err=True)
+        raise typer.Exit(2) from None
+
+
+class Group(TyperGroup):
+    def parse_args(self, ctx, args):
+        with help_on_error(ctx):
+            return super().parse_args(ctx, args)
+
+    def invoke(self, ctx):
+        with help_on_error(ctx):  # a missing or unknown command
+            return super().invoke(ctx)
+
+
+class Command(TyperCommand):
+    def parse_args(self, ctx, args):
+        with help_on_error(ctx):
+            return super().parse_args(ctx, args)
+
+    def format_epilog(self, ctx, formatter):
+        formatter.write_paragraph()
+        formatter.write_text(
+            "--model, --precision, --temperature and other model options go before the command: "
+            "mega-decode --model glimmer --precision nvfp4 pi. "
+            "List them with mega-decode --help."
+        )
+
+
+app = typer.Typer(
+    cls=Group, no_args_is_help=True, add_completion=False, rich_markup_mode=None, help=__doc__
+)
 HERE = Path(__file__).parent
 
 PagedKV = Annotated[
@@ -142,25 +190,30 @@ def configure(
         ),
     ] = "auto",
 ):
-    ctx.obj = partial(
-        profile,
-        model,
-        checkpoint,
-        temperature,
-        backend,
-        draft_vocab,
-        precision=precision,
-        top_k=top_k,
-        top_p=top_p,
-        loops=loops,
-        parallel_prefill=parallel_prefill,
-        adapter=adapter,
-        reasoning_effort=reasoning_effort,
-        kv_cache=kv_cache,
-    )
+    def select(**options) -> "Profile":
+        from .runtime import profile
+
+        return profile(
+            model,
+            checkpoint,
+            temperature,
+            backend,
+            draft_vocab,
+            precision=precision,
+            top_k=top_k,
+            top_p=top_p,
+            loops=loops,
+            parallel_prefill=parallel_prefill,
+            adapter=adapter,
+            reasoning_effort=reasoning_effort,
+            kv_cache=kv_cache,
+            **options,
+        )
+
+    ctx.obj = select
 
 
-@app.command()
+@app.command(cls=Command)
 def generate(
     ctx: typer.Context,
     prompt: str,
@@ -180,7 +233,7 @@ def generate(
     selected.generate(prompt, max_tokens)
 
 
-@app.command()
+@app.command(cls=Command)
 def chat(
     ctx: typer.Context,
     max_tokens: Annotated[
@@ -204,8 +257,10 @@ def chat(
 
 @contextmanager
 def endpoint(
-    selected: Profile, port: int, sessions: int | None = 1, paged: bool | None = None
+    selected: "Profile", port: int, sessions: int | None = 1, paged: bool | None = None
 ) -> Iterator[tuple[socket.socket, uvicorn.Server]]:
+    from .megakernel import dynamic, paging, serve
+
     batch = selected.batch_size is not None
     auto = not batch and sessions is None and selected.settings.backend == "megakernel-spec"
     if paged is None:
@@ -214,7 +269,7 @@ def endpoint(
         raise typer.BadParameter("--batch-size cannot use multiple --sessions")
     if paged and sessions == 1 and not batch:
         raise typer.BadParameter("--paged-kv needs multiple sessions; use --sessions 2 or more")
-    allocate = dynamic_kv if batch or auto else paged_kv
+    allocate = dynamic.dynamic_kv if batch or auto else paging.paged_kv
     with allocate(selected.device) if paged else nullcontext():
         if batch or auto:
             server, scheduler = selected.batch_server()
@@ -225,14 +280,14 @@ def endpoint(
         closing(scheduler) if scheduler is not None else nullcontext(),
         socket.create_server(("127.0.0.1", port)) as listener,
     ):
-        api = make_app(server, sessions if scheduler is None else 1, scheduler=scheduler)
+        api = serve.make_app(server, sessions if scheduler is None else 1, scheduler=scheduler)
         config = uvicorn.Config(
             api, ws="none", log_config=None, access_log=False, proxy_headers=False
         )
         yield listener, uvicorn.Server(config)
 
 
-@app.command()
+@app.command(cls=Command)
 def serve(
     ctx: typer.Context,
     port: int = typer.Option(8765, min=0, max=65535, help="0 picks a free port."),
@@ -253,7 +308,7 @@ def serve(
         httpd.run(sockets=[listener])
 
 
-def pi_config(selected: Profile, port: int) -> tuple[dict, str]:
+def pi_config(selected: "Profile", port: int) -> tuple[dict, str]:
     """The temporary models.json and Pi thinking level for this server's launch settings."""
     providers = json.loads((HERE / "models.json").read_text())["providers"]
     provider = providers[selected.provider]
@@ -265,6 +320,8 @@ def pi_config(selected: Profile, port: int) -> tuple[dict, str]:
     level = "high" if selected.settings.thinking else "off"
     effort = selected.settings.reasoning_effort
     if effort is not None:
+        from .inkling.chat import parse_effort
+
         # Pi only selects named levels. Use its existing map when possible; bind a slot for
         # Inkling's max and numeric efforts so the client sends the exact requested value.
         levels = model["thinkingLevelMap"]
@@ -451,7 +508,7 @@ async def serve_pi(
         await serving
 
 
-@app.command()
+@app.command(cls=Command)
 def pi(
     ctx: typer.Context,
     prompt: Annotated[str | None, typer.Argument()] = None,

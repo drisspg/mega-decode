@@ -2,6 +2,8 @@ import json
 import os
 import re
 import socket
+import subprocess
+import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from typer.testing import CliRunner
 from mega_decode import cli
 from mega_decode.inkling import chat, ref
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.serve import make_app
 from mega_decode.qwen4 import block, head_kernel, mtp, mtp_kernel, prefill
 from mega_decode.qwen4 import chat as qwen4_chat
 from mega_decode.qwen4 import ref as qwen4_ref
@@ -640,7 +643,7 @@ def launch(tmp_path, monkeypatch, sm100_host):
 
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path / "isolated-launch-pi"))
     monkeypatch.setattr(driver, "load_chat", load)
-    monkeypatch.setattr(cli, "dynamic_kv", nullcontext)
+    monkeypatch.setattr("mega_decode.megakernel.dynamic.dynamic_kv", nullcontext)
     monkeypatch.setattr(cli, "pi_command", lambda: ["pi"])
 
     def invoke(args):
@@ -1259,9 +1262,7 @@ def test_public_commands_use_and_display_loaded_sampling(
     @contextmanager
     def endpoint(selected, port, sessions, paged):
         assert sessions == 2 and not paged
-        handler = cli.make_app(
-            selected.server(selected.load(), selected.settings.sampling), sessions
-        )
+        handler = make_app(selected.server(selected.load(), selected.settings.sampling), sessions)
         chunks = []
 
         def request(sockets):
@@ -1344,3 +1345,40 @@ def test_cli_rejects_before_downloading_weights(fake_gpu, tmp_path, monkeypatch,
     result = CliRunner().invoke(cli.app, [*args, "generate", "Hi"])
     assert result.exit_code == 2, (result.output, result.exception)
     assert message in result.output
+
+
+@pytest.mark.parametrize(
+    "args, shown, error",
+    [
+        (["--model", "glimmer", "pi", "--bogus"], "--no-tools", "No such option: --bogus"),
+        (["--bogus", "pi"], "--precision", "No such option: --bogus"),
+        (["--model", "nope", "pi"], "--precision", "'nope' is not one of"),
+        (["pi", "--max-len", "many"], "--no-tools", "Invalid value for '--max-len'"),
+        (["generate"], "--max-tokens", "Missing argument"),
+        (["generate", "--max-tokens"], "--max-tokens", "requires an argument"),
+        (["--model", "qwen4"], "--precision", "Missing command"),
+        (["generat"], "--precision", "No such command 'generat'"),
+        (["pi", "--precision", "nvfp4"], "--no-tools", "--precision goes before 'pi'"),
+    ],
+)
+def test_usage_error_shows_help_then_the_error(args, shown, error):
+    result = CliRunner().invoke(cli.app, args)
+    assert result.exit_code == 2
+    options, _, message = result.stderr.rpartition("Error: ")
+    assert "Options:" in options and shown in options
+    assert error in message
+
+
+@pytest.mark.parametrize("args", [["pi", "--bogus"], ["pi", "--help"], ["--help"]])
+def test_parsing_does_not_import_torch(args):
+    code = (
+        "import sys\nfrom mega_decode.cli import app\n"
+        "try: app(sys.argv[1:])\n"
+        "finally: assert 'torch' not in sys.modules, 'imported torch'\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code, *args], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == (2 if "--bogus" in args else 0), result.stderr
+    assert "Options:" in result.stdout + result.stderr
+    assert "imported torch" not in result.stderr

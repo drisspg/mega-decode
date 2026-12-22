@@ -397,7 +397,7 @@ requires-dist = [
     { name = "torch", specifier = "==2.16.0" },
     { name = "transformers", specifier = "==5.24.1" },
     { name = "triton", specifier = "==3.9.0" },
-    { name = "typer", specifier = ">=0.20" },
+    { name = "typer", specifier = ">=0.29.3" },
     { name = "uvicorn", specifier = ">=0.35" },
 ]
 

@@ -12,6 +12,7 @@ from mega_decode import cli, runtime
 from mega_decode.glimmer import batch as glimmer_batch
 from mega_decode.inkling import batch as inkling_batch
 from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.dynamic import dynamic_kv
 from mega_decode.qwen4 import batch as qwen4_batch
 
 
@@ -94,7 +95,7 @@ def test_batch_launch(
     monkeypatch.setattr(driver, "load_chat", load)
     monkeypatch.setattr(family, "DecodeBatch", batch)
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
-    monkeypatch.setattr(cli, "make_app", handler)
+    monkeypatch.setattr("mega_decode.megakernel.serve.make_app", handler)
     bound = []
 
     async def serve(httpd, sockets):
@@ -325,7 +326,7 @@ def test_speculative_capture_releases_allocations_before_retry(
     selected = runtime.profile("qwen4")
     pool = Mock(spec=runtime.DynamicPool)
     monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
-    with cli.dynamic_kv(selected.device) if paged else nullcontext():
+    with dynamic_kv(selected.device) if paged else nullcontext():
         selected.batch_server()
     assert scheduler.call_args.args[0] == (2 if paged else 3)
     # Without a pair graph, two agents decode on the 3-wide one. Past the widest graph,
@@ -356,7 +357,7 @@ def test_paged_qwen_keeps_worker_histories_resumable(fake_gpu, monkeypatch, budg
     pool = Mock(spec=runtime.DynamicPool)
     monkeypatch.setattr("mega_decode.megakernel.dynamic.DynamicPool", lambda _: pool)
     selected = runtime.profile("qwen4")
-    with cli.dynamic_kv(selected.device):
+    with dynamic_kv(selected.device):
         plan = selected.auto_plan(SimpleNamespace(nbytes=100), SimpleNamespace(nbytes=10), budget)
     assert plan == (width, selected.settings.max_len, drafts)
 
@@ -401,7 +402,7 @@ def test_batch_paging_policy(monkeypatch, fake_gpu, width, paged, enabled):
         return object(), scheduler
 
     monkeypatch.setattr(runtime.Profile, "batch_server", capture)
-    monkeypatch.setattr(cli, "make_app", Mock())
+    monkeypatch.setattr("mega_decode.megakernel.serve.make_app", Mock())
     with cli.endpoint(selected, 0, sessions=None, paged=paged):
         assert runtime.current_pool.get() is None
     scheduler.close.assert_called_once_with()
@@ -413,7 +414,7 @@ def test_default_endpoint_stays_serial(monkeypatch):
     monkeypatch.setattr(runtime.Profile, "load", Mock(return_value=server.chat))
     monkeypatch.setattr(type(selected), "server", Mock(return_value=server))
     make_app = Mock()
-    monkeypatch.setattr(cli, "make_app", make_app)
+    monkeypatch.setattr("mega_decode.megakernel.serve.make_app", make_app)
     with cli.endpoint(selected, 0):
         make_app.assert_called_once_with(server, 1, scheduler=None)
 
