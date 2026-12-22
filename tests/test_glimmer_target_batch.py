@@ -159,6 +159,9 @@ def test_spark_split_dispatch(monkeypatch):
             short, split = solo.mixed_ops[1], solo.split_ops[1]
             assert (split.factors, split.kv) == (short.factors, short.kv) and split.kv == kv
             assert {op for _, op, _ in solo.kernels()} == {*solo.mixed_ops, *solo.split_ops}
+        tree = stack(blocks, tree=True)
+        assert tree.split_from == 8192
+        assert [(op.tree, op.split_ctas) for op in tree.split_ops] == [(True, 0), (True, 48)]
         for fallback in (
             stack(blocks, capacity=8207),
             stack(blocks, sms=47),
@@ -167,7 +170,7 @@ def test_spark_split_dispatch(monkeypatch):
             stack(blocks, tokens=1),  # plain decode
             stack(blocks, tokens=1, arch=(10, 3), sms=152),
             stack(blocks, slots=1),
-            stack(blocks, tree=True),
+            stack(blocks, tree=True, kv=NVFP4),
         ):
             assert fallback.split_from is None and not fallback.split_ops
 
@@ -274,13 +277,14 @@ class SparkGrid(Hardware):
     gb10, tcgen05 = True, False
 
 
-@pytest.mark.usefixtures("seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory")
-@pytest.mark.parametrize("weight_format", ["bf16", "w4a4", "fp8-w4"])
-@torch.no_grad()
-def test_spark_split_attention_replay(weight_format, requires_sm100_or_sm121, monkeypatch):
-    """The unsplit and split graphs both match HF at any start, and append the same K/V."""
+@pytest.fixture
+def spark_grid(requires_sm100_or_sm121, monkeypatch):
+    torch.manual_seed(0)
     hw = SparkGrid(requires_sm100_or_sm121.capability, 48, 101376)
     monkeypatch.setattr(layer, "hardware", lambda device: hw)
+
+
+def spark_model(weight_format):
     c = config("sliding_attention", "full_attention")
     with torch.device("cuda"):
         hf = MuseGlimmerTextModel._from_config(
@@ -291,6 +295,15 @@ def test_spark_split_attention_replay(weight_format, requires_sm100_or_sm121, mo
         "w4a4": lambda: w4a4_weights(hf),
         "fp8-w4": lambda: mixed_weights(hf, "mixed"),
     }[weight_format]()
+    return c, hf, weights
+
+
+@pytest.mark.usefixtures("fp32_bf16_matmul_reductions", "release_cuda_memory")
+@pytest.mark.parametrize("weight_format", ["bf16", "w4a4", "fp8-w4"])
+@torch.no_grad()
+def test_spark_split_attention_replay(weight_format, spark_grid):
+    """The unsplit and split graphs both match HF at any start, and append the same K/V."""
+    c, hf, weights = spark_model(weight_format)
     cache = ref.Cache.empty(c, 8224, device="cuda")
     stack = layer.Layers(c, weights.layers, cache, 16, TAPS)
     assert stack.split_from == 8192 and stack.split_ops[1].split_ctas == stack.ctas == 48
@@ -355,11 +368,9 @@ def test_spark_split_attention_replay(weight_format, requires_sm100_or_sm121, mo
 
 
 @torch.no_grad()
-def test_spark_split_nvfp4_kv_replay(seed_torch, requires_sm100_or_sm121, monkeypatch):
+def test_spark_split_nvfp4_kv_replay(spark_grid):
     """An NVFP4 cache only changes how the split stages its tiles: the output equals the BF16
     split's over the decoded rows, bit for bit."""
-    hw = SparkGrid(requires_sm100_or_sm121.capability, 48, 101376)
-    monkeypatch.setattr(layer, "hardware", lambda device: hw)
     c = config("full_attention")
     norm = torch.ones(c.hidden_size, device="cuda", dtype=torch.bfloat16)
     cache = ref.Cache.empty(c, 8224, device="cuda", kv=NVFP4)

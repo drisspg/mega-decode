@@ -31,7 +31,7 @@ and finishes with one verify block so a retry can recover the same logits. Backe
   on the multi-token decoder (``megakernel.InklingDecoder.decode_block``, quantized experts as
   ``megakernel``) and the drafter's launches (``draft.DSparkMegakernel``); its prefill runs the
   verify block over the prompt by default, with the rounding of a ``k``-token forward.
-  Up to ``draft.GREEDY_DRAFT_MAX_TEMPERATURE`` the fused head's greedy drafts are matched
+  Up to temperature 1.0 on Spark or 1.2 elsewhere the fused head's greedy drafts are matched
   against the target's own draws; higher temperatures use the torch Markov head and rejection
   sampling. Both sample the target's distribution on the device.
   ``ChatOptions.parallel_prefill`` opts into parallel PyTorch prefill, which can change rounding.

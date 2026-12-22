@@ -310,24 +310,23 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                 calls = target.kernels() + draft.kernels()
                 if tokens == 16 and hasattr(runner, "GlimmerTreeStep"):
                     # Solo tree verification uses the ordinary BF16 KV layout,
-                    # not the batch attention kernel. Only the B200 targets split its keys.
+                    # not the batch attention kernel.
                     yield DraftSelector(assistant.candidate_selector).tree_kernel()
                     for model in (assistant, glimmer_assistant(quantized=True)):
                         yield from runner.CommitKV(model, draft.cache, 16, target=cache).kernels()
-                    for fn, op, gpu_arch in target.layers.kernels():
-                        mixed = (
-                            layer._mixed_target(c, layer.META_RECIPE)
-                            if packed
-                            else op.with_settings(packing=layer.META_RECIPE)
-                        )
-                        for variant in (op, mixed):
-                            tree = variant.with_settings(tree=True)
-                            if not packed:
-                                yield fn, tree, gpu_arch
-                                continue
-                            for grid in (tree, tree.compact()):
-                                yield fn, grid, gpu_arch
-                                yield fn, grid.with_settings(full=True), gpu_arch
+                    if not packed:
+                        long_cache = glimmer_ref.Cache.empty(c, 16384, device=META)
+                        stack = layer.Layers(c, weights.layers, long_cache, tokens, tree=True)
+                        for fn, tree, gpu_arch in stack.kernels():
+                            yield fn, tree, gpu_arch
+                            yield fn, tree.with_settings(packing=layer.META_RECIPE), gpu_arch
+                    else:
+                        for fn, op, gpu_arch in target.layers.kernels():
+                            for variant in (op, layer._mixed_target(c, layer.META_RECIPE)):
+                                tree = variant.with_settings(tree=True)
+                                for grid in (tree, tree.compact()):
+                                    yield fn, grid, gpu_arch
+                                    yield fn, grid.with_settings(full=True), gpu_arch
             if packed:
                 yield from DraftSelector(assistant.candidate_selector).kernels()
                 # Older --revision snapshots have only a solo fixed-grid target.

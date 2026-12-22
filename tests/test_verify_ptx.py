@@ -216,6 +216,8 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
     split = {(recipe(op), op.ctas) for op in tree if isinstance(op, TargetKernel) and op.full}
     grids = {(factors, ctas) for factors in ("", "44444555") for ctas in (148, 136)}
     assert split == (grids if sm100 else set())
+    spark = {(recipe(op), op.split_ctas) for op in tree if isinstance(op, layer.LayerKernel)}
+    assert spark == (set() if sm100 else {(r, n) for r in ("", "44444555") for n in (0, 48)})
     assert any(isinstance(op, WinnerKernel) for op in ops)
     assert any(isinstance(op, DenseKeys) for op in ops)
     assert {(op.draft, op.source) for op in ops if isinstance(op, BlockKernel)} == {

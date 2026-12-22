@@ -194,7 +194,7 @@ def test_tree_step(checkpoint):  # noqa: F811
     assert sum(step.target.layers.op.get_name() in name for name in names) == 4
     assert sum(step.commit.op.get_name() in name for name in names) == 1
 
-    # Without a split tree, as on GB10, a long-prefix graph falls back to the
+    # Without room for a split tree, a long-prefix graph falls back to the
     # chain. Replay it directly after a tree commit.
     model.use_long(True)
     chain = capture(lambda: decode(token, pos, out), 1, device=token.device)

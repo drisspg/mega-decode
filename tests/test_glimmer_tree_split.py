@@ -1,5 +1,4 @@
-"""Tree verification whose full-attention layers split the keys over many CTAs, on the B200
-target's real geometry: the split chain is the reference."""
+"""Split tree verification on Spark and B200, with the split chain as reference."""
 
 from dataclasses import replace
 from math import ceil
@@ -17,7 +16,7 @@ from mega_decode.megakernel.sampling import GREEDY, Sampling
 from .test_glimmer_batch_lifecycle import FORMATS, VOCAB, chat_options, models  # noqa: F401
 from .test_glimmer_layer import _graph_names
 from .test_glimmer_ref import assert_bf16_accuracy
-from .test_glimmer_target_batch import WINDOW
+from .test_glimmer_target_batch import WINDOW, spark_grid, spark_model  # noqa: F401
 from .test_glimmer_target_sm100 import oracle, reject_full_grid
 from .test_glimmer_tree import paths_for
 
@@ -29,10 +28,10 @@ DEEP = [[0, *range(2, 16)], [0, 1]]
 STAR = [[0, node] for node in range(1, 16)]
 
 
-def tiles_per_split(start: int, depth: int) -> int:
+def tiles_per_split(start: int, depth: int, splits: int) -> int:
     """What the chain's split of the keys gives the four-token unit of row ``depth``."""
     keys = start + depth // UNIT_TOKENS * UNIT_TOKENS + UNIT_TOKENS
-    return ceil(ceil(keys / SPLIT_TILE) / SPLITS)
+    return ceil(ceil(keys / SPLIT_TILE) / splits)
 
 
 # Block starts and the trees to check there. The first block starts just before the switch, so
@@ -65,7 +64,6 @@ def test_split_tree_matches_split_chains(models, fmt, oversized, monkeypatch):  
     assert tree.split_from == chain.split_from == SPLIT_MIN_KEYS
     ids = torch.randint(3, config.vocab_size - 1, (16,), device=models.device)
     x = ref.rms_norm(weights.embed[ids], config.rms_norm_eps)
-    rows = x.clone()
     pos = torch.zeros(1, device=models.device, dtype=torch.long)
     paths = paths_for(*LINEAR).to(models.device)
     with monkeypatch.context() as patch:
@@ -77,25 +75,56 @@ def test_split_tree_matches_split_chains(models, fmt, oversized, monkeypatch):  
             reject_full_grid(chain, patch)
         chain(x.clone(), pos)
     assert tree.ctas == chain.ctas == (136 if oversized else 148)
+    _, hf = models.recipe(fmt)
+    check_branches(tree, chain, weights, hf, cache, ids, pos, paths, STARTS, SPLITS)
+
+
+@pytest.mark.parametrize("weight_format", ["bf16", "w4a4"])
+@torch.no_grad()
+def test_spark_split_tree(weight_format, spark_grid):  # noqa: F811
+    c, hf, weights = spark_model(weight_format)
+    cache = ref.Cache.empty(c, 8448, device="cuda")
+    tree = layer.Layers(c, weights.layers, cache, 16, (0, 1), tree=True)
+    chain = layer.Layers(c, weights.layers, cache, 16, (0, 1))
+    ids = torch.randint(3, c.vocab_size - 1, (16,), device="cuda")
+    pos = torch.zeros(1, device="cuda", dtype=torch.long)
+    paths = paths_for(*LINEAR).cuda()
+    # With six 32-key ranges, the block at 8,245 straddles a multiple of 192.
+    starts = {
+        0: [LINEAR],
+        37: [BRANCHES],
+        8192: [LINEAR, STAR],
+        8213: [BRANCHES, DEEP],
+        8245: [LINEAR, BRANCHES],
+    }
+    check_branches(tree, chain, weights, hf, cache, ids, pos, paths, starts, 6)
+
+
+def check_branches(tree, chain, weights, hf, cache, ids, pos, paths, starts, splits):
     tree.split = chain.split = True
+    x = ref.rms_norm(weights.embed[ids], weights.config.rms_norm_eps)
+    rows = x.clone()
     graph, actual = record(lambda: tree(x.clone(), pos, _paths=paths))
     linear, expected = record(lambda: chain(rows.clone(), pos))
     names = [n for n in _graph_names(graph) if "glimmer_layer_target" in n]
-    assert [("_tree" in n, "_full" in n) for n in names] == [(True, False), (True, True)]
+    suffix = "_full" if splits == SPLITS else "_spark_split"
+    assert [("_tree" in n, suffix in n) for n in names] == [(True, False), (True, True)]
 
+    # Only the B200 split kernel switches back to unsplit at short prefixes.
+    threshold = SPLIT_MIN_KEYS if splits == SPLITS else 0
     seen = {True: 0, False: 0}
-    for start, trees in STARTS.items():
+    for start, trees in starts.items():
         for plane in (cache.k, cache.v):
             plane[:, :start].normal_()
             # The sliding layer must not read keys that left every window.
-            plane[0, : start + 1 - WINDOW] = torch.nan
+            plane[0, : max(0, start + 1 - WINDOW)] = torch.nan
         pos.fill_(start)
         for branches in trees:
             paths.copy_(paths_for(*branches))
             cache.k[:, start:] = cache.v[:, start:] = torch.nan
             tree.scratch[-1].fill_(torch.nan)
             graph.replay()
-            assert tree.scratch[-1].isnan().all() == (start < SPLIT_MIN_KEYS)
+            assert tree.scratch[-1].isnan().all() == (start < threshold)
             result = actual.clone()
             stored = [plane[:, start : start + 16].clone() for plane in (cache.k, cache.v)]
             for branch in branches:
@@ -104,8 +133,8 @@ def test_split_tree_matches_split_chains(models, fmt, oversized, monkeypatch):  
                 linear.replay()
                 # Depths only grow along a branch, and so do the chain's tiles per split.
                 same = sum(
-                    start < SPLIT_MIN_KEYS
-                    or tiles_per_split(start, d) == tiles_per_split(start, 0)
+                    start < threshold
+                    or tiles_per_split(start, d, splits) == tiles_per_split(start, 0, splits)
                     for d in range(len(branch))
                 )
                 seen[True] += same
@@ -116,10 +145,9 @@ def test_split_tree_matches_split_chains(models, fmt, oversized, monkeypatch):  
                 for packed, plane in zip(stored, (cache.k, cache.v), strict=True):
                     assert torch.equal(packed[:, branch], plane[:, start : start + len(branch)])
             if branches == LINEAR:
-                _, hf = models.recipe(fmt)
                 twin = ref.Cache(cache.k.clone(), cache.v.clone())
                 high, _, _ = oracle(hf, x, twin, start)
-                _, low = ref.ReferenceTarget(weights, twin, 16, taps)(ids, pos)
+                _, low = ref.ReferenceTarget(weights, twin, 16, (0, 1))(ids, pos)
                 assert_bf16_accuracy(result, low, high.flip(1))
 
         # A rejected sibling's NaN must not reach a branch through a zero probability.

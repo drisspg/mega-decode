@@ -159,8 +159,7 @@ class GlimmerTreeStep:
         ]
 
     def select(self, split: bool) -> bool:
-        """Launch the target's split or unsplit stack from now on. False without that stack:
-        GB10 splits only a chain's keys."""
+        """Launch the target's split or unsplit stack from now on. False without that stack."""
         layers = self.target.layers
         if split and not layers.split_ops:
             return False

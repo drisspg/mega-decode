@@ -5,8 +5,8 @@ are untimed. Fixed-position graphs reset the same anchor and position on device;
 live graphs advance freely and include the host's per-block token readback.
 
 By default the prompts are short and full attention stays unsplit. ``--context N`` instead puts
-about N tokens of the Python standard library before each question; from 4,096 tokens both arms
-split the keys of full attention, as chat does.
+about N tokens of the Python standard library before each question. Both arms split full
+attention from 4,096 cached tokens on B200-class GPUs and 8,192 on Spark, as chat does.
 """
 
 import json

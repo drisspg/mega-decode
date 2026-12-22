@@ -24,7 +24,7 @@ from mega_decode.inkling.dspark import (
 )
 from mega_decode.inkling.ref import InklingConfig, rms_norm
 from mega_decode.megakernel import sampling
-from mega_decode.megakernel.device import capture_graph
+from mega_decode.megakernel.device import capture_graph, hardware
 
 from .inkling_tiny import assert_relative_rms_within
 
@@ -209,7 +209,9 @@ def test_moderate_temperatures_take_the_fused_heads_greedy_drafts(weights):
     expected = kernels.propose(anchor, pos).clone()
     drafts, q = kernels.sample(anchor, pos, sampling.Sampling(1.0, 16, 0.7))
     assert q is None and torch.equal(drafts, expected)
-    drafts, q = kernels.sample(anchor, pos, sampling.Sampling(1.5))
+    _, q = kernels.sample(anchor, pos, sampling.Sampling(1.2))
+    assert (q is not None) == hardware(anchor.device).gb10
+    _, q = kernels.sample(anchor, pos, sampling.Sampling(1.5))
     assert q.shape == (3, VOCAB)
 
 

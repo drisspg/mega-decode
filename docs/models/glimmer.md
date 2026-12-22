@@ -88,7 +88,7 @@ After the final RMSNorm, the 15 draft rows go through the shared `lm_head` and t
 
 ### Tree verification
 
-[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for solo decode, greedy or sampled, with the built-in BF16 and NVFP4 pairs on DGX Spark and B200-class GPUs, including GB300. Batched steps, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. On B200-class GPUs the tree covers every length and [splits its keys](#split-attention-in-a-tree) from 4,096 cached tokens. On DGX Spark either pair moves from the tree to the chain when a block starts at 8,192 cached tokens, where [split attention](#hardware-coverage) takes over. The step takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5, whatever the sampling temperature. The budget is 15 nodes total, not 15 per branch.
+[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for solo decode, greedy or sampled, with the built-in BF16 and NVFP4 pairs on DGX Spark and B200-class GPUs, including GB300. Batched steps, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. Both GPU families keep the tree at every length. The target [splits its keys](#split-attention-in-a-tree) when a block starts at or beyond 8,192 cached tokens on DGX Spark or 4,096 on B200-class GPUs. The step takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5, whatever the sampling temperature. The budget is 15 nodes total, not 15 per branch.
 
 Each target layer uses depth for RoPE and the sliding window, and gathers just the query's ancestors after the committed prefix. The existing assistant KV commit finds the matching path, packs the target rows in place and writes only the accepted assistant rows. The path ends with one bonus prediction. There is no host tree walk or standalone packing kernel. The tree uses dense target logits. The chain keeps its packed greedy head on B200.
 
@@ -100,7 +100,7 @@ Run [the comparison](../../examples/bench_glimmer_tree.py) on a reserved GPU wit
 uv run --locked python examples/bench_glimmer_tree.py --rounds 2 --cap 512
 ```
 
-By default the prompts are short, so neither arm splits its keys. `--context 8000` puts about that many tokens of source code before each of eight other questions, from the Python standard library, and splits both arms; repeat it for more lengths.
+By default the prompts are short, so neither arm splits its keys. `--context 8192` puts about that many tokens of source code before each of eight other questions, from the Python standard library, and splits both arms; repeat it for more lengths.
 
 The script times fixed-position replays separately from prompt-to-prompt generation. It checks exact output IDs at temperature 0 (past the split it reports where they differ), pools accepted drafts over full steps (excluding bonuses), and counts only returned decode tokens for throughput. Prefill and its first prediction are excluded.
 
@@ -124,13 +124,13 @@ At temperature 1 on the same GB300, 16 rounds of the nine prompts gave each arm 
 | NVFP4 | 2.90 / 3.35 | 5.69 / 5.77 | 680 / 749 | +10.1% (+6.6 to +13.8) |
 | BF16 | 3.02 / 3.51 | 9.82 / 10.04 | 406 / 445 | +9.6% (+6.4 to +13.0) |
 
-Sampled trees have not been measured on DGX Spark or B200.
+On DGX Spark with NVFP4 weights, `--temperature 1 --context 8192 --rounds 1 --cap 128` gave 30.1 tokens/s for the chain and 35.2 for the tree (+16.9%, 95% bootstrap interval +7.3% to +26.8%). Across eight source-code questions, both arms emitted 1,016 decode tokens. The tree took 315 steps instead of 368 at about 92 ms per step in either arm. On the nine short prompts (`--rounds 2 --cap 128`), the difference was inconclusive: 45.6 versus 47.6 tokens/s (+4.5%, interval −6.0% to +15.3%). Host compilation ran concurrently. Sampled trees have not been measured on B200.
 
 #### Split attention in a tree
 
-Past 4,096 cached tokens, full-attention layers divide the keys over 136 CTAs in [17 ranges](#meta-nvfp4-checkpoint). All 16 nodes see the same committed prefix, so its 32-key tiles run through the chain's own loop. The one or two tiles from the block's first key on differ per query. A CTA that owns one stages all 16 block rows, and each lane looks up its query's ancestors there. Sliding layers keep the unsplit tree attention.
+Full-attention layers divide the keys over 48 CTAs in six ranges on Spark or 136 CTAs in [17 ranges](#meta-nvfp4-checkpoint) on B200-class GPUs. All 16 nodes see the same committed prefix, so its 32-key tiles run through the chain's own loop. The one or two tiles from the block's first key on differ per query. A CTA that owns one stages all 16 block rows, and each lane looks up its query's ancestors there. Sliding layers keep the unsplit tree attention.
 
-**Exactness:** a branch's hidden rows equal the split chain's for the same linear history, bit for bit, with one exception. A chain sizes the ranges separately for each group of four rows, but a tree uses the first group's size for every node. When a block straddles a multiple of 544 keys (17 ranges of 32), the chain's later rows use one more tile per range, so tree nodes at depth 4 or more can round differently. The root and depths 1 to 3 always match. The [tests](../../tests/test_glimmer_tree_split.py) check those later rows against the FP64 oracle. The commit moves K and V without changing them, so wherever the hidden rows match, the committed target and assistant rows equal the linear verifier's. After a later row rounds differently, so can its K and V in the following layers.
+**Exactness:** a branch's hidden rows equal the split chain's for the same linear history, bit for bit, with one exception. A chain sizes the ranges separately for each group of four rows, but a tree uses the first group's size for every node. When a block straddles a multiple of 192 keys on Spark or 544 on B200-class GPUs (32 keys per tile), the chain's later rows use one more tile per range, so tree nodes at depth 4 or more can round differently. The root and depths 1 to 3 always match. The [tests](../../tests/test_glimmer_tree_split.py) check those later rows against the FP64 oracle. The commit moves K and V without changing them, so wherever the hidden rows match, the committed target and assistant rows equal the linear verifier's. After a later row rounds differently, so can its K and V in the following layers.
 
 On GB300 (sm_103a, 152 SMs), one GPU per weight pair and with compile jobs using the host's CPU during many runs, each arm decoded up to 512 tokens after eight prompts of about 8,170, 32,170 and 128,170 tokens. Each prompt is a different stretch of the Python 3.12 standard library followed by a question about it, at low reasoning effort. Both arms split their keys and share each prompt's prefill, and their order alternates:
 
@@ -256,7 +256,7 @@ In a local A/B harness (not included in the repository) against `d0fb764`, these
 
 On a 48-SM Spark, solo verification at width 16 switches at 8,192 cached tokens, whatever the weight formats and with a BF16 or NVFP4 KV cache. Each full-attention layer divides the keys into six ranges and merges their FP32 softmax states in the same launch. Sliding layers, batches and other widths keep their existing reductions.
 
-Only NVFP4 weights with BF16 KV have run this split on a GB10. BF16 weights and NVFP4 KV were compiled for `sm_121a` and run on a GB300 (SM103, 152 SMs) with the Spark schedule forced. Their speed and best threshold on a GB10 have not been measured.
+The full-model GB10 measurements use NVFP4 weights with BF16 KV. [Small GPU tests](../../tests/test_glimmer_target_batch.py) also exercise BF16 weights and NVFP4 KV on GB10. Their speed and best threshold on a GB10 have not been measured.
 
 In a local GB10 comparison on top of `c98b1a9`, with NVFP4 weights and BF16 KV, enabling the split reduced median verification time from 97.79 to 94.15 ms at 8,192 cached tokens and from 126.76 to 99.14 ms at 65,536. Each replay reset the input token and position for one prefilled code prompt and timed a whole sampled DFlash step (temperature 1, no filtering), including the draft and cache updates. These are medians of seven interleaved rounds of five graph replays per variant, not generated tokens per second.
 

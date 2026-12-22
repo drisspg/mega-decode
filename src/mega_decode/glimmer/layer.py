@@ -144,7 +144,7 @@ class LayerKernel(WarpSpecialized):
             self.split_parts = self.rows // layer_attention.UNIT_TOKENS
             self.split_units = nkv * self.split_parts
             self.splits = split_ctas // self.split_units
-            assert not (draft or independent or tree) and nq == nkv * layer_attention.GROUP
+            assert not (draft or independent) and nq == nkv * layer_attention.GROUP
             assert self.splits * self.split_units == split_ctas
             assert 0 < self.splits <= layer_attention.MAX_SPLITS
             self.db_floats = layer_attention.KV_STAGE_FLOATS
@@ -306,8 +306,14 @@ class LayerKernel(WarpSpecialized):
         cta = cute.arch.block_idx()[0]
         unit, split = cta % units, cta // units
         kv, part = unit // parts, unit % parts
-        start = Int32(p.pos[0])
-        first, end = layer_attention.split_keys(start, part, p.window, split, Int32(splits))
+        if cutlass.const_expr(self.tree):
+            pos, paths = p.pos
+            start = Int32(pos[0])
+            first, end = layer_attention.tree_split_keys(start, p.window, split, Int32(splits))
+        else:
+            paths = None
+            start = Int32(p.pos[0])
+            first, end = layer_attention.split_keys(start, part, p.window, split, Int32(splits))
         layer_attention.attend_split(
             me,
             q,
@@ -322,7 +328,8 @@ class LayerKernel(WarpSpecialized):
             db,
             partials[None, None, None, split, unit],
             self.sync.sync,
-            causal_v=True,
+            causal_v=not self.tree,
+            paths=paths,
         )
         grid_sync(p.state, self.sync, me.tid)
         # On GB10, 512 rows on 384 warps: the first 128 warps own a second row.
@@ -803,9 +810,9 @@ class Layers:
 
     Eligible solo B200 and Spark targets build a second stack, ``split_ops``,
     when the cache can reach ``split_from``. Its full-attention layers use the
-    variant that splits keys over many CTAs. A tree has one only on B200 and
-    over BF16 KV. Setting ``split`` launches them (graphs keep the setting they
-    captured). Both stacks are correct at any position; the split code slows a
+    variant that splits keys over many CTAs. Tree splits require BF16 KV.
+    Setting ``split`` launches them (graphs keep the setting they captured).
+    Both stacks are correct at any position; the split code slows a
     layer even when untaken, so callers set ``split`` from ``split_from``, the
     block start where it pays off. In a batch, each full layer makes the
     decision on-device per slot.
@@ -1008,18 +1015,18 @@ class Layers:
             not draft
             and not independent
             and full
+            and (not tree or NVFP4 not in kvs)
             and cache.max_len - tokens >= self.op.split_min_keys
         ):
             ops = self.mixed_ops or (self.op,) * len(layers)
             split = {}
             if isinstance(self.op, TargetKernel):
-                # Tree splits gather BF16 rows only (layer_attention.attend_split).
-                if NVFP4 not in kvs or (recipes and not tree):
+                if NVFP4 not in kvs or recipes:
                     split = {
                         (packing, kv): _mixed_target(config, packing, full=True, kv=kv, tree=tree)
                         for packing, kv in {settings[i] for i in full}
                     }
-            elif not tree and (grid := _split_grid(hw, nq, nkv, tokens)):
+            elif grid := _split_grid(hw, nq, nkv, tokens):
                 split = {settings[i]: ops[i].with_settings(split_ctas=grid) for i in full}
             if split:
                 # Give a uniform stack per-layer ops too, so kernels() lists both

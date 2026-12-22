@@ -96,6 +96,9 @@ class DSparkMegakernel:
         self.num_drafts = c.checked_drafts(num_drafts)
         hw = hardware(device)
         self.gpu_arch = hw.gpu_arch
+        # On Spark, sampled solo drafts won all eight paired prompts at 1.2
+        # (+11% pooled decode throughput), but the result at 1.0 was inconclusive.
+        self.greedy_until = 1.0 if hw.gb10 else GREEDY_DRAFT_MAX_TEMPERATURE
         self.weights, self.config = weights, c
         self.taps = len(c.target_visits)
         layers = weights.layers
@@ -319,7 +322,7 @@ class DSparkMegakernel:
         pos: torch.Tensor,
         sampling: Sampling,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if sampling.temperature <= GREEDY_DRAFT_MAX_TEMPERATURE:
+        if sampling.temperature <= self.greedy_until:
             return self.propose(anchor, pos), None
         # The fused greedy head returns only argmaxes. Reuse the backbone's mask states
         # (already stripped of the anchor) with the torch head for rejection sampling.
