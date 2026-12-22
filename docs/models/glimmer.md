@@ -88,7 +88,7 @@ After the final RMSNorm, the 15 draft rows go through the shared `lm_head` and t
 
 ### Greedy tree verification
 
-[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for short, solo greedy decode (`--temperature 0`) with the built-in NVFP4 pair on DGX Spark and B200. Sampling, batched steps, long-prefix split attention, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. It takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5; **the target stays greedy**. The budget is 15 nodes total, not 15 per branch.
+[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for short, solo greedy decode (`--temperature 0`) with the built-in BF16 and NVFP4 pairs on DGX Spark and B200-class GPUs, including GB300. Sampling, batched steps, long-prefix split attention, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. The BF16 pair has no split path on DGX Spark, so it keeps the tree at every length. The step takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5; **the target stays greedy**. The budget is 15 nodes total, not 15 per branch.
 
 Each target layer uses depth for RoPE and the sliding window, and gathers just the query's ancestors after the committed prefix. The existing assistant KV commit finds the matching path, packs the target rows in place and writes only the accepted assistant rows. The path ends with one bonus prediction. There is no host tree walk or standalone packing kernel. The tree uses unsplit target attention and dense target logits. The chain keeps its packed greedy head on B200. Neither arm uses long-context split attention in this benchmark.
 
@@ -103,6 +103,17 @@ The script times fixed-position replays separately from prompt-to-prompt generat
 On one DGX Spark (GB10) with NVFP4 weights, nine 512-token generations matched the chain token for token in both run orders. The tree averaged 3.73 accepted drafts per step vs. 2.87 and decoded at 56.4 vs. 46.0 tokens/s. Six prompts were used to tune the ranking temperature. On the other three, throughput was 64.6 vs. 52.4 tokens/s. This measures short, solo greedy decode, not prefill or serving.
 
 On one Modal B200 with the same NVFP4 pair, the tree took 971 steps instead of 1,210 per round. Accepted drafts per step rose from 2.84 to 3.77. Decode throughput rose from 658 to 811 tokens/s (779 to 954 on the held-out prompts), with identical output IDs in all 18 comparisons.
+
+On one GB300 (sm_103a, 152 SMs) the tree matched the chain in all 18 comparisons for each pair:
+
+| Weights | Accepted drafts per step, chain / tree | ms per step, chain / tree | Decode tokens/s, chain / tree | Held-out tokens/s, chain / tree |
+| --- | ---: | ---: | ---: | ---: |
+| NVFP4 | 3.33 / 4.23 | 5.47 / 5.59 | 784 / 925 | 1,056 / 1,175 |
+| BF16 | 3.15 / 4.12 | 9.58 / 9.86 | 429 / 514 | 479 / 563 |
+
+The BF16 pair has not been measured on DGX Spark or B200.
+
+**Long contexts:** a generation that crosses into split attention can pick another token: the tree and the chain cross at different block starts, and the split and unsplit reductions round differently. On the same GB300, 4 of 12 generations that started near position 3,890 and crossed 4,096 differed between tree and chain. With split attention off all 12 were identical, and the chain differed from itself in 6 of 12 when the switch moved by five positions. That points to the switch rather than the tree.
 
 ## BF16 Decode vs. Prefill
 
@@ -221,7 +232,7 @@ SM100 (B200, GB200) was checked only by compiling and assembling the PTX offline
 uv run --locked python -m mega_decode.glimmer.bench
 ```
 
-The [benchmark](../../src/mega_decode/glimmer/bench.py) loads the BF16 checkpoints on a B200-class GPU and times one batch-1 greedy step with 16-token verification (draft, verify, accept, and cache updates) as a CUDA-graph replay at each prefix: its 159-token rendered prompt, then by default 2,048, 8,192 and 16,384 tokens of it repeated. It prefills each prefix, checks the committed tokens against a host loop, and prints the median step time in ms over 8 rounds of 7 replays. `--context N` (repeatable) replaces the repeated prefixes, and `--rounds`, `--iters` and `--seed` set the timing rounds, replays per round and seed; run it on an idle, reserved GPU.
+The [benchmark](../../src/mega_decode/glimmer/bench.py) loads the BF16 checkpoints on a B200-class GPU, turns the draft tree off and times one batch-1 greedy step with 16-token verification (draft, verify, accept, and cache updates) as a CUDA-graph replay at each prefix: its 159-token rendered prompt, then by default 2,048, 8,192 and 16,384 tokens of it repeated. It prefills each prefix, checks the committed tokens against a host loop, and prints the median step time in ms over 8 rounds of 7 replays. `--context N` (repeatable) replaces the repeated prefixes, and `--rounds`, `--iters` and `--seed` set the timing rounds, replays per round and seed; run it on an idle, reserved GPU.
 
 It also prints a "useful BF16 TB/s" figure: matrix bytes — including repeated uses of the vocabulary head and assistant K/V weights — divided by the step time. This is not a DRAM counter, a per-token rate, or a performance guarantee. No result of this benchmark is recorded for Glimmer 1.5.
 

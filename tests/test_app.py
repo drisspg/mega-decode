@@ -51,12 +51,21 @@ def sm100_host(fake_gpu):
     fake_gpu((10, 0))
 
 
-def test_glimmer_tree_default(fake_gpu):
-    fake_gpu((12, 1))
+@pytest.mark.parametrize(
+    ("capability", "sms", "tree"),
+    [
+        ((12, 1), 48, True),
+        ((10, 0), 148, True),
+        ((10, 3), 152, True),
+        ((10, 0), 132, False),
+    ],
+)
+def test_glimmer_tree_default(gpus, capability, sms, tree):
+    gpus({0: capability}, sms=sms)
+    for precision in (None, "bf16", "nvfp4"):
+        assert profile("glimmer", precision=precision, temperature=0).settings.tree == tree
+        assert not profile("glimmer", precision=precision).settings.tree
     greedy = {"precision": "nvfp4", "temperature": 0}
-    assert profile("glimmer", **greedy).settings.tree
-    assert not profile("glimmer", precision="nvfp4").settings.tree
-    assert not profile("glimmer", temperature=0).settings.tree
     assert not profile("glimmer", **greedy, verify_tokens=8).settings.tree
     assert not profile(
         "glimmer", **greedy, backend="megakernel-spec", batch_size=2, verify_tokens=16

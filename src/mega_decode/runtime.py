@@ -437,13 +437,12 @@ def profile(
             tree=(
                 checkpoint is None
                 and batch_size is None
-                and precision == "nvfp4"
                 and selected == "megakernel-spec"
                 and verify_tokens == glimmer_chat.BLOCK
                 and sampling.temperature <= 0
                 and kv_cache != "nvfp4"
                 and hw is not None
-                and (hw.gb10 or (hw.capability == (10, 0) and hw.b200_class))
+                and (hw.gb10 or hw.b200_class)
             ),
         )
         check_precision(checkpoint, precision, ("bf16", "nvfp4"), "glimmer")

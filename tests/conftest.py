@@ -170,7 +170,9 @@ def gpus(monkeypatch, isolated_hardware):
 
     from mega_decode.qwen4.prefill import gdn_target
 
-    def install(capabilities: dict[int, tuple[int, int]], current: int = 0) -> None:
+    def install(
+        capabilities: dict[int, tuple[int, int]], current: int = 0, *, sms: int = 1
+    ) -> None:
         _indexed_hardware.cache_clear()
         gdn_target.cache_clear()
 
@@ -186,7 +188,7 @@ def gpus(monkeypatch, isolated_hardware):
                 major=major,
                 minor=minor,
                 name="GPU",
-                multi_processor_count=1,
+                multi_processor_count=sms,
                 shared_memory_per_block_optin=101376 if major == 12 else 232448,
             )
 

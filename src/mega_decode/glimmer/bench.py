@@ -1,4 +1,4 @@
-"""Time one greedy Glimmer T16 verification step at each fixed prefix on an idle GPU."""
+"""Time one greedy Glimmer T16 chain verification step at each fixed prefix on an idle GPU."""
 
 import json
 from pathlib import Path
@@ -49,6 +49,9 @@ def main(
     model = profile("glimmer", temperature=0, verify_tokens=16).load().model
     ids = model.prompt_ids([{"role": "user", "content": "Write a prime sieve in Python."}])
     step = model.backend.decode
+    step.tree = (
+        None  # Time the chain at every prefix; examples/bench_glimmer_tree.py times the tree.
+    )
     assert isinstance(step.target.layers.op, TargetKernel) and step.target.fast_head
     assert len(step.target.layers.layers) == 52 and len(step.drafter.weights.layers) == 5
     assert step.drafter.head is not None  # One selector launch, as in every B200 chat.
