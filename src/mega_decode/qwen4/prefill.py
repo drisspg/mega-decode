@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope, get_compile_target
 
 from mega_decode.megakernel.device import hardware
-from mega_decode.qwen4 import fast, prefill_attention, prefill_gdn, prefill_moe, ref
+from mega_decode.qwen4 import dflash, fast, prefill_attention, prefill_gdn, prefill_moe, ref
 
 # Bound the routed activations (eight rows per token) independently of the KV capacity.
 CHUNK = 16384
@@ -95,24 +95,29 @@ def prefill_prompt(
     *,
     kernels: ref.Kernels = KERNELS,
     chunk_size: int | None = None,
+    taps: tuple[int, ...] = (),
 ) -> torch.Tensor:
     """Feed the uncached suffix and score its last row, with batched bf16 rounding on all
     backends. The prefix through ``start - 1`` must be live (or ``start == 0``). Each chunk
     stores only its tip GDN state: decode can discard a replay and resume at that tip, not
-    rewind to arbitrary rows inside a prefilled chunk. MTP, when present, sees every row.
+    rewind to arbitrary rows inside a prefilled chunk. MTP needs every row's final HC
+    streams. DFlash2 needs taps only for the suffix still in its ring at the next proposal.
     """
     end = start + len(ids)
     if not 0 <= start < end <= cache.max_len:
         raise ValueError(
             f"empty or out-of-bounds prefill [{start}, {end}) for capacity {cache.max_len}"
         )
+    keep_from = end - dflash.CAPACITY if taps else start
     with compile_scope(weights, kernels):
         tokens = torch.tensor(ids, device=weights.embed.device)
         for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
             end = start + chunk.numel()
             rows = torch.arange(start, end, device=tokens.device)
-            h = ref.hidden_states(weights, chunk, rows, start, cache, kernels)
-            if commit is not None:
-                commit(h, rows)
+            keep = end - max(start, keep_from)
+            capture = ref.HCTaps(weights, keep, taps) if taps and keep > 0 else None
+            h = ref.hidden_states(weights, chunk, rows, start, cache, kernels, capture)
+            if commit is not None and keep > 0:
+                commit(h if capture is None else capture.values, rows[-keep:])
             start = end
     return ref.project_logits(weights, h[-1:])[0]

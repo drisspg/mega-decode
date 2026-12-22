@@ -80,9 +80,12 @@ CELSIUS_ANSWER = re.compile(
 )
 LISTENING = re.compile(rb"Listening on http://127\.0\.0\.1:(\d+)/")
 # Each --model choice's mega-decode startup options.
-RealModel = Literal["qwen4", "inkling", "glimmer", "glimmer-nvfp4", "glimmer-nvfp4-kv"]
+RealModel = Literal[
+    "qwen4", "qwen4-dflash2", "inkling", "glimmer", "glimmer-nvfp4", "glimmer-nvfp4-kv"
+]
 MODELS: dict[RealModel, list[str]] = {
     "qwen4": ["--model", "qwen4"],
+    "qwen4-dflash2": ["--model", "qwen4", "--backend", "dflash2"],
     "inkling": ["--model", "inkling"],
     # At high effort and temperature 0, Glimmer 1.5 copies FIRST's 600 integers into its
     # reasoning and runs out of tokens. At low effort it answers in about 150.

@@ -1334,7 +1334,38 @@ class Kernels:
 REFERENCE = Kernels()
 
 
-def decoder_layer(weights, layer: int, cache, h, positions, start, cos, sin, kernels: Kernels):
+class HCTaps:
+    """DFlash2's concatenated BF16 features in checkpoint order.
+
+    Tap i (zero-based) takes the input to layer i+1's attention: the mean of
+    normalized, gated streams. Prefill may need only the last few rows.
+    """
+
+    def __init__(self, weights: Qwen4Weights, rows: int, taps: tuple[int, ...]):
+        c = weights.config
+        if len(set(taps)) != len(taps) or not all(0 <= i < c.num_layers - 1 for i in taps):
+            raise ValueError(f"expected distinct non-final tap layers, got {taps}")
+        self.values = weights.embed.new_empty((rows, len(taps) * c.hidden_size))
+        self.slots = dict(zip(taps, self.values.split(c.hidden_size, dim=1), strict=True))
+
+    def save(self, layer: int, mixed: torch.Tensor) -> None:
+        slot = self.slots.get(layer - 1)
+        if slot is not None:
+            slot.copy_(mixed[-len(slot) :])
+
+
+def decoder_layer(
+    weights,
+    layer: int,
+    cache,
+    h,
+    positions,
+    start,
+    cos,
+    sin,
+    kernels: Kernels,
+    taps: HCTaps | None = None,
+):
     config, w = weights.config, weights.layers[layer]
     slot = config.slot(layer)
     if w.ple is not None:
@@ -1342,6 +1373,8 @@ def decoder_layer(weights, layer: int, cache, h, positions, start, cos, sin, ker
             config, w.ple, cache, config.ple_layers.index(layer), h, positions, start
         )
     x, weights_out = kernels.hyper_connection(config, w.attn_hc, h)
+    if taps is not None:
+        taps.save(layer, x)
     if isinstance(w.mixer, LinearAttention):
         out = kernels.linear_attention(config, w.mixer, cache, slot, x, positions, start)
     else:
@@ -1360,13 +1393,14 @@ def hidden_states(
     start: int | None,
     cache: Qwen4Cache,
     kernels: Kernels,
+    taps: HCTaps | None = None,
 ) -> torch.Tensor:
     """Feed consecutive token IDs and return their final HC streams, before the LM head."""
     cache.tokens[positions] = tokens
     cos, sin = rope_cos_sin(weights.config, positions)
     h = F.embedding(tokens, weights.embed).repeat(1, weights.config.hc_count)
     for layer in range(weights.config.num_layers):
-        h = decoder_layer(weights, layer, cache, h, positions, start, cos, sin, kernels)
+        h = decoder_layer(weights, layer, cache, h, positions, start, cos, sin, kernels, taps)
     return h
 
 

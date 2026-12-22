@@ -13,6 +13,7 @@ from mega_decode.glimmer.dflash import DFlash2Config, DFlash2Weights
 from mega_decode.glimmer.draft_sm100_quant import W4DraftKernel
 from mega_decode.glimmer.target_sm100_quant import CODES, SCALES
 from mega_decode.megakernel.constants import SMEM_BYTES, SMEM_HEADROOM, STRICT_CHECKS
+from mega_decode.megakernel.dflash import grouped_conv_ref
 
 from .test_glimmer_dflash import dequant_nvfp4, make_dflash2_state
 from .test_glimmer_draft_layer import check_replay, precise_block
@@ -122,7 +123,7 @@ def test_projection_phases_match_exact_nvfp4():
     # The scratch keeps the MLP's inputs: its normalized residual and delta row.
     check_projection(delta, conv.kernel_projection, norm)
     split = delta.view(TOKENS, 2, 2, -1)
-    prepared = dflash.grouped_conv_ref(norm, conv.base_kernel[0], split[:, 0], TOKENS, 16)
+    prepared = grouped_conv_ref(norm, conv.base_kernel[0], split[:, 0], TOKENS, 16)
     gate, up = (
         F.linear(prepared.double(), exact_weight(w)).float().bfloat16().float()
         for w in (block.gate_proj, block.up_proj)

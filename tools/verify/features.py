@@ -130,6 +130,14 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_glimmer_chat.py::test_launch_options_reach_the_chat_model",
         "tests/test_app.py::test_pi_serves_only_its_own_endpoint",
     ),
+    "qwen4 --backend dflash2": (
+        "tests/test_app.py::test_qwen4_generate_selects_profile",
+        "tests/test_qwen4_chat.py::test_cli_rejects_qwen4_options_before_loading",
+        "tests/test_qwen4_dflash.py::test_causal_window_and_rewind",
+        "tests/test_qwen4_dflash.py::test_proposal_matches_causal_fp64_oracle",
+        "tests/test_qwen4_taps.py::test_block_copies_mixed_scratch_before_reuse",
+        "tests/test_qwen4_taps.py::test_prefill_commits_taps_in_checkpoint_order_across_chunks",
+    ),
     "qwen4 --draft-vocab": (
         "tests/test_app.py::test_bad_draft_ids_are_cli_errors_before_any_hub_access",
         "tests/test_app.py::test_qwen4_generate_selects_profile",

@@ -41,6 +41,7 @@ from mega_decode.megakernel.messages import (
     template_ids,
     typed,
 )
+from mega_decode.qwen4.dflash import DFlash
 
 if TYPE_CHECKING:
     from mega_decode.qwen4 import mtp, ref
@@ -186,7 +187,7 @@ class ReplyParser(IncrementalReply):
 
 
 def session_views(
-    cache: "ref.Qwen4Cache", context: "mtp.MTPDrafter | None", length: int
+    cache: "ref.Qwen4Cache", context: "mtp.MTPDrafter | DFlash | None", length: int
 ) -> Iterator[torch.Tensor]:
     """Resume at a committed prefix tip, never inside a prefill chunk. Target views come first."""
 
@@ -203,7 +204,9 @@ def session_views(
     # Continuation reads only the predecessor; the other ring slots support rewind.
     yield cache.state[:, (length - 1) % cache.state.shape[1]]
     yield from attention(cache)
-    if context is not None:
+    if isinstance(context, DFlash):
+        yield from context.session_tensors()
+    elif context is not None:
         yield context.features[(length - 1) % context.features.shape[0]]
         yield from attention(context.cache)
 

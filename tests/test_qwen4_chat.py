@@ -204,6 +204,7 @@ def test_mtp_drafter_scores_and_samples_only_its_draft_vocabulary(monkeypatch):
         (["--backend", "torch", "--verify-tokens", "2"], (10, 0), "applies to speculative"),
         (["--backend", "megakernel-spec", "--verify-tokens", "5"], (10, 0), "must be in 2 .. 4"),
         (["--backend", "megakernel-spec"], (9, 0), "SM100"),
+        (["--backend", "dflash2", "--verify-tokens", "5"], (10, 0), "2, 3, 4 or 8"),
         (["--backend", "spec-torch", "--verify-tokens", "1"], (10, 0), "must be in 2 .. 4"),
         (["--backend", "spec-torch"], (8, 0), "SM90-SM110"),
         (

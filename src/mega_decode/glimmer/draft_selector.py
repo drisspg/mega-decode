@@ -19,11 +19,11 @@ from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Float32, Float64, Int32, Int64, cute
 from cutlass._mlir.dialects import llvm
 
-from mega_decode.glimmer.dflash import CandidateSelector
 from mega_decode.glimmer.head_sm100 import MAX_LISTS, TOP_K, T, draft_key, warp_top16
 from mega_decode.glimmer.layer_sync import grid_sync
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.dflash import CandidateSelector
 from mega_decode.megakernel.multi_gemv import mma_unit
 from mega_decode.megakernel.regmath import as_bits, group_reduce, load_vec, load_words16
 from mega_decode.megakernel.sampling import Sampling

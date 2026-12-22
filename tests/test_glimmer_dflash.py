@@ -13,7 +13,6 @@ from safetensors.torch import save_file
 
 from mega_decode.glimmer import commit_kv, draft_selector, head_sm100, mlp, modelopt, ref
 from mega_decode.glimmer.dflash import (
-    CandidateSelector,
     DFlash,
     DFlash2Config,
     DFlash2Weights,
@@ -21,11 +20,11 @@ from mega_decode.glimmer.dflash import (
     ReferenceDFlash,
     dflash2_weights_from_state_dict,
     grouped_conv,
-    grouped_conv_ref,
     load_dflash2_weights,
 )
 from mega_decode.megakernel.bench_support import capture
 from mega_decode.megakernel.device import hardware
+from mega_decode.megakernel.dflash import CandidateSelector, grouped_conv_ref
 from mega_decode.megakernel.sampling import GREEDY, Sampling, probabilities
 from mega_decode.megakernel.spec import SamplingDrafter, SpecStep, rejection_sample
 
@@ -182,6 +181,7 @@ def oracle_dflash2(
     tokens: int,
     *,
     dtype: torch.dtype = torch.float64,
+    causal: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Independent pure-PyTorch DFlash-2 oracle (FP64 or BF16) returning (h_draft, logits, drafts)."""
     c = weights.config
@@ -239,8 +239,8 @@ def oracle_dflash2(
 
     nq, nkv, d = c.num_attention_heads, c.num_key_value_heads, c.head_dim
     groups = nq // nkv
-    dist = (noise_positions[:, None] - all_positions[None, :]).abs()
-    mask = dist <= c.sliding_window
+    dist = noise_positions[:, None] - all_positions[None, :]
+    mask = (dist >= 0) & (dist < c.sliding_window) if causal else dist.abs() <= c.sliding_window
 
     for layer in weights.layers:
         x = norm(r, layer.input_layernorm)

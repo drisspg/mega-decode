@@ -15,9 +15,10 @@ and the developer backends use token-batched prefill. Decode backends:
   one MTP draft/verify/accept step per graph replay. ``--draft-vocab`` restricts MTP to a JSON array of IDs;
   verification always uses the full vocabulary. Like ``spec-torch``, its greedy decisions
   are in block-forward rounding;
+- ``dflash2``: RadixArk parallel proposals, checked against greedy or sampled target tokens;
 - ``reference``: eager oracle steps (a host sync per step).
 
-Both pinned checkpoints sample by default. Both speculative backends use rejection sampling
+Both pinned checkpoints sample by default. The MTP backends use rejection sampling
 with the filtered draft and target distributions; ``--temperature 0`` selects greedy decode.
 
     python -m mega_decode.qwen4.chat --backend reference --prompt Hi
@@ -42,7 +43,7 @@ from mega_decode.megakernel.device import (
 )
 from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
 from mega_decode.megakernel.paging import current_pool
-from mega_decode.qwen4 import fast, geometry, mtp, prefill, ref, spec
+from mega_decode.qwen4 import dflash, fast, geometry, mtp, prefill, ref, spec
 from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
 
 
@@ -50,7 +51,7 @@ class Reference:
     """Eager reference decode with batched BF16 prefill (GDN state saved at chunk tips)."""
 
     capturable = False
-    prefill_context: mtp.MTPDrafter | None = None
+    prefill_context: mtp.MTPDrafter | dflash.DFlash | None = None
 
     def __init__(self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache):
         self.weights, self.cache = weights, cache
@@ -71,17 +72,16 @@ class Reference:
     def batched_prefill(self, ids: list[int], start: int) -> torch.Tensor:
         context = self.prefill_context
         commit = context.prefill_commit if context is not None else None
-        if self.gb10:
-            return prefill.prefill_prompt(
-                self.weights,
-                self.cache,
-                ids,
-                start,
-                commit,
-                kernels=prefill.SPARK_KERNELS,
-                chunk_size=prefill.SPARK_CHUNK,
-            )
-        return prefill.prefill_prompt(self.weights, self.cache, ids, start, commit)
+        return prefill.prefill_prompt(
+            self.weights,
+            self.cache,
+            ids,
+            start,
+            commit,
+            kernels=prefill.SPARK_KERNELS if self.gb10 else prefill.KERNELS,
+            chunk_size=prefill.SPARK_CHUNK if self.gb10 else prefill.CHUNK,
+            taps=dflash.TAPS if isinstance(context, dflash.DFlash) else (),
+        )
 
     prefill = batched_prefill
 
@@ -216,11 +216,19 @@ class Megakernel(StepPrefill):
         return self.runner.step(token, pos)
 
 
-class MegakernelSpec(SpecBackend, StepPrefill):
+class BlockSpec(SpecBackend, StepPrefill):
+    BATCH_PREFILL_MIN_TOKENS = 96
+
+    def _prompt_step(self) -> torch.Tensor:
+        logits, features = self.target(self.prompt_tokens, self.prompt_pos)
+        self.drafter.commit(features, (self.prompt_pos + self.target.offsets).long())
+        return logits
+
+
+class MegakernelSpec(BlockSpec):
     """Capture draft, block verify and device acceptance together; stream after every step."""
 
     default_verify_tokens = 3  # Two drafts repay the sequential MTP head on the chat workload.
-    BATCH_PREFILL_MIN_TOKENS = 96
 
     def __init__(
         self,
@@ -258,13 +266,52 @@ class MegakernelSpec(SpecBackend, StepPrefill):
             scratch=target.epoch_scratch(),
         ).reserve_steps
 
-    def _prompt_step(self) -> torch.Tensor:
-        logits, features = self.target(self.prompt_tokens, self.prompt_pos)
-        self.drafter.commit(features, (self.prompt_pos + self.target.offsets).long())
-        return logits
+
+class DFlashSpec(BlockSpec):
+    """One RadixArk proposal and one or two target passes per replay."""
+
+    default_verify_tokens = 4
+
+    @classmethod
+    def verify_tokens(cls, value: int | None) -> int:
+        width = cls.default_verify_tokens if value is None else value
+        if type(width) is not int or width not in (2, 3, 4, 8):
+            raise ValueError(f"DFlash2 verify tokens must be 2, 3, 4 or 8, got {width}")
+        return width
+
+    def __init__(
+        self, weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, tokens_per_step: int | None
+    ):
+        from mega_decode.megakernel.launch import LaunchEpochs
+        from mega_decode.qwen4.block import BlockTarget, DoubleBlock
+
+        width = self.verify_tokens(tokens_per_step)
+        drafter = dflash.DFlash(weights, width - 1)
+        block = BlockTarget(
+            weights, cache, min(width, geometry.MAX_VERIFY_TOKENS), taps=dflash.TAPS
+        )
+        target = DoubleBlock(block) if width > block.tokens else block
+        super().__init__(
+            target,
+            drafter,
+            max_replay_steps=1,
+            compile_accept=True,
+            kernel_sources=(block.kernels, self.expert_kernels),
+            weights=weights,
+            cache=cache,
+            width=width,
+        )
+        self.prefill_context = drafter
+        self.passes = width // block.tokens
+        self.epochs = LaunchEpochs(
+            (), 1, generations=block.generations, scratch=block.epoch_scratch()
+        )
+
+    def reserve_steps(self, steps: int) -> None:
+        self.epochs.reserve_steps(steps * self.passes)
 
 
-SPEC_BACKENDS = {"spec-torch": SpecTorch, "megakernel-spec": MegakernelSpec}
+SPEC_BACKENDS = {"spec-torch": SpecTorch, "megakernel-spec": MegakernelSpec, "dflash2": DFlashSpec}
 BACKENDS = {
     **SPEC_BACKENDS,
     "reference": Reference,
@@ -387,7 +434,7 @@ def check_options(
     elif verify_tokens is not None:
         raise typer.BadParameter("--verify-tokens applies to speculative backends only")
     group = ref.Qwen4Config.index_group
-    if backend in {"megakernel", "megakernel-spec", "visit", "staged"}:
+    if backend in {"megakernel", "megakernel-spec", "dflash2", "visit", "staged"}:
         try:
             geometry.check_capacity(max_len, group)
             geometry.check_device(device)
@@ -428,6 +475,7 @@ class Qwen4ChatModel:
         self.tokenizer = AutoTokenizer.from_pretrained(ref.tokenizer_dir(checkpoint))
         if options.backend not in {
             "spark",
+            "dflash2",
             "megakernel",
             "megakernel-spec",
             "visit",
@@ -443,7 +491,9 @@ class Qwen4ChatModel:
         self.max_len, self.thinking = options.max_len, options.thinking
         cache = ref.Qwen4Cache.empty(config, self.max_len, device=self.device)
         mark_append_only(cache.kv_planes)
-        if options.backend in SPEC_BACKENDS:
+        if options.backend == "dflash2":
+            self.backend = DFlashSpec(weights, cache, options.verify_tokens)
+        elif options.backend in SPEC_BACKENDS:
             draft_options = (
                 {"draft_token_ids": options.draft_token_ids}
                 if options.draft_token_ids is not None

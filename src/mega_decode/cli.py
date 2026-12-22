@@ -90,7 +90,7 @@ MaxLen = Annotated[int | None, typer.Option(help="Cache capacity in tokens.")]
 VerifyTokens = Annotated[
     int | None,
     typer.Option(
-        help="Speculative width including the anchor: Inkling 2/4/8; Qwen4 2/3/4; Glimmer 2–16."
+        help="Speculative width including the anchor: Inkling 2/4/8; Qwen4 2/3/4 (also 8 for dflash2); Glimmer 2–16."
     ),
 ]
 Thinking = Annotated[
@@ -140,7 +140,7 @@ def configure(
         Backend | None,
         typer.Option(
             help="Use megakernel for target-only decode; otherwise speculate when available. "
-            "On GB10, spark selects Qwen4 PyTorch decode."
+            "Qwen4: dflash2 selects RadixArk; spark selects PyTorch decode on GB10."
         ),
     ] = None,
     draft_vocab: Annotated[

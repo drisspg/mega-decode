@@ -737,6 +737,7 @@ def test_glimmer_nvfp4_reaches_every_command(launch, command):
 
 REAL_CHECKPOINTS = {
     "qwen4": "Qwen/Qwen4-35B-A3B-FP8",
+    "qwen4-dflash2": "Qwen/Qwen4-35B-A3B-FP8",
     "inkling": ref.MODEL,
     "glimmer": "meta-models/Muse-Glimmer-1.5-30B",
     "glimmer-nvfp4": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
@@ -751,6 +752,8 @@ def test_real_serves_each_model_it_offers(launch, model):
     _, checkpoint, options = launch(args)
     assert REAL_CHECKPOINTS.keys() == set(get_args(real.RealModel)) == real.MODELS.keys()
     assert checkpoint == REAL_CHECKPOINTS[model]
+    if model.startswith("qwen4"):
+        assert options.backend == ("dflash2" if model == "qwen4-dflash2" else "megakernel-spec")
     if model.startswith("glimmer"):
         assert options.kv_cache == ("nvfp4" if model == "glimmer-nvfp4-kv" else "auto")
 
@@ -1162,7 +1165,7 @@ def test_shortlist_must_fit_local_checkpoint_vocab(tmp_path, monkeypatch):
     assert "--draft-vocab" in result.output and "[0, 12)" in result.output
 
 
-@pytest.mark.parametrize("backend", [None, "megakernel-spec", "megakernel"])
+@pytest.mark.parametrize("backend", [None, "megakernel-spec", "megakernel", "dflash2"])
 def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backend):
     # Replace only the GPU/chat load. Exercise CLI parsing and the real streaming turn.
     (tmp_path / "config.json").write_text(json.dumps({"vocab_size": 3}))
@@ -1179,6 +1182,7 @@ def test_qwen4_generate_selects_profile(tmp_path, monkeypatch, sm100_host, backe
     expected = {
         None: driver.Sampling(0.65, 4, 0.75),
         "megakernel-spec": driver.Sampling(),
+        "dflash2": driver.Sampling(),
         "megakernel": driver.Sampling(0.7),
     }[backend]
 

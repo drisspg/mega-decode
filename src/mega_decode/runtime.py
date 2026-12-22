@@ -216,8 +216,8 @@ def profile(
             raise typer.BadParameter(f"{name} applies only to --model qwen4")
     if model == "inkling" and precision is not None:
         raise typer.BadParameter("--precision applies only to --model qwen4 or glimmer")
-    if backend == "spark":
-        raise typer.BadParameter("--backend spark applies only to --model qwen4")
+    if backend in ("spark", "dflash2"):
+        raise typer.BadParameter(f"--backend {backend} applies only to --model qwen4")
     sampling = driver.check_sampling(
         driver.Sampling(
             1.0 if temperature is None else temperature,

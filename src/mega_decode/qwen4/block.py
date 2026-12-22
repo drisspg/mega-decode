@@ -2,8 +2,8 @@
 
 The target owns one set of per-kind scratch buffers, shared by that kind's stream-ordered
 launches. Only the T input tokens vary, not tensor sizes or schedules. Its outputs are the
-block's fp32 logits and the raw four-stream final residual the MTP drafter consumes. The
-returned features may alias runner storage: consume them before running another block.
+block's fp32 logits and either MTP's raw final streams or DFlash2's concatenated HC taps.
+Features may alias runner storage: consume them before running another block.
 """
 
 import torch
@@ -53,6 +53,7 @@ class BlockTarget:
         tokens: int,
         *,
         sequences: int | None = None,
+        taps: tuple[int, ...] = (),
     ):
         capacity = cache.tokens.size(0) if cache.tokens.ndim == 2 else 1
         if sequences is None:
@@ -68,6 +69,7 @@ class BlockTarget:
         c, device = weights.config, weights.embed.device
         spec.check_rewind(c, self.steps - 1)
         self.weights, self.cache, self.tokens = weights, cache, tokens
+        self.taps = ref.HCTaps(weights, tokens, taps) if taps else None
         self.offsets = torch.arange(self.steps, device=device, dtype=torch.int32)
         self.other = weights.embed.new_empty((tokens, c.hc_size))
         # Each invocation gets fresh cross-CTA tags even when the caller rewinds positions.
@@ -115,7 +117,7 @@ class BlockTarget:
     def __call__(
         self, tokens: torch.Tensor, pos: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Feed the verify block, returning target logits and the drafter's HC streams."""
+        """Feed the verify block, returning target logits and the drafter's features."""
         if tokens.shape != (self.tokens,):
             raise ValueError(f"expected {self.tokens} tokens, got shape {tokens.shape}")
         weights, cache = self.weights, self.cache
@@ -129,7 +131,8 @@ class BlockTarget:
             positions = coords.flatten()
         h = F.embedding(tokens, weights.embed).repeat(1, weights.config.hc_count)
         h = self.layers(h, start, positions)
-        return block_logits(weights, h), h
+        features = h if self.taps is None else self.taps.values
+        return block_logits(weights, h), features
 
     def layers(
         self, h: torch.Tensor, start: torch.Tensor, positions: torch.Tensor
@@ -160,5 +163,28 @@ class BlockTarget:
                 other,
                 generation_slot=self.slots[2 * i],
             )
+            if self.taps is not None:
+                # The next half of this kind reuses the same mixer scratch.
+                self.taps.save(i, stage.shell.buffers["mixed"])
             self.mlp(layer.mlp_hc, layer.moe, other, h, generation_slot=self.slots[2 * i + 1])
         return h
+
+
+class DoubleBlock:
+    """Verify eight consecutive inputs using the same four-row GDN kernel twice."""
+
+    def __init__(self, block: BlockTarget):
+        self.block = block
+        self.tokens = 2 * block.tokens
+        self.offsets = torch.arange(self.tokens, device=block.offsets.device, dtype=torch.int32)
+        spec.check_rewind(block.weights.config, self.tokens - 1)
+
+    def __call__(
+        self, tokens: torch.Tensor, pos: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        first, second = tokens.chunk(2)
+        logits, taps = self.block(first, pos)
+        # The second pass reuses the first pass's tap workspace.
+        saved = taps.clone()
+        tail, features = self.block(second, pos + self.block.tokens)
+        return torch.cat((logits, tail)), torch.cat((saved, features))

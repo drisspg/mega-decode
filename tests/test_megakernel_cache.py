@@ -83,6 +83,12 @@ def test_transitive_model_edit_changes_compile_key(tmp_path: Path):
         with unrelated.open("a") as source:
             source.write("\n# Unrelated presentation change.\n")
     assert namespaces() == before
+    # The Glimmer context projection imports the shared DFlash-2 weight layout, not the target.
+    with (package / "megakernel/dflash.py").open("a") as helper:
+        helper.write("\n# New revision of the shared assistant weights.\n")
+    after_dflash = namespaces()
+    assert after_dflash[:3] == before[:3] and after_dflash[3] != before[3]
+    before = after_dflash
     # Inkling and Glimmer both patch instruction prefetch tables in native objects.
     with (package / "megakernel/_prefetch_cubin.py").open("a") as patcher:
         patcher.write("\n# New revision of the native export format.\n")

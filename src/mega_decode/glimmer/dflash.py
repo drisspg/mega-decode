@@ -19,7 +19,13 @@ import triton
 import triton.language as tl
 
 from mega_decode.megakernel.device import available_hardware
-from mega_decode.megakernel.sampling import Sampling, categorical
+from mega_decode.megakernel.dflash import (
+    CandidateSelector,
+    DFlashGroupedConv,
+    bf16,
+    grouped_conv_ref,
+)
+from mega_decode.megakernel.sampling import Sampling
 
 from . import modelopt, ref
 from .dflash_config import DFlash2Config
@@ -56,32 +62,6 @@ def _is_nvfp4_assistant(metadata: dict[str, Any]) -> bool:
     ):
         return True
     raise ValueError(f"unsupported DFlash-2 quantization_config: {q}")
-
-
-def grouped_conv_ref(
-    u: torch.Tensor,
-    base: torch.Tensor,
-    delta: torch.Tensor,
-    block_size: int,
-    group_size: int,
-) -> torch.Tensor:
-    """Reference causal within-block grouped dynamic depthwise conv (FP32 compute, BF16 store)."""
-    n, h = u.shape
-    if n % block_size or h % group_size:
-        raise ValueError(
-            f"grouped_conv requires N ({n}) % block_size ({block_size}) == 0 and "
-            f"H ({h}) % group_size ({group_size}) == 0"
-        )
-    m = h // group_size
-    b = n // block_size
-    u_f = u.float().view(b, block_size, m, group_size)
-    base_f = base.float().view(2, m, group_size)
-    delta_f = delta.float().reshape(b, block_size, 2, m, 1)
-    a0 = base_f[0] + delta_f[:, :, 0]
-    a1 = base_f[1] + delta_f[:, :, 1]
-    out = a0 * u_f
-    out[:, 1:] = out[:, 1:] + a1[:, 1:] * u_f[:, :-1]
-    return out.reshape(n, h).to(u.dtype)
 
 
 @triton.jit
@@ -157,27 +137,8 @@ def grouped_conv(
     return out
 
 
-@dataclass(frozen=True)
-class DFlashGroupedConv:
-    """Input/output dynamic grouped depthwise convolution wrapping a sublayer."""
-
-    base_kernel: torch.Tensor  # BF16 [2, 2, H]
-    kernel_projection: torch.Tensor  # BF16 [2 * 2 * (H // G), H]
-    group_size: int
-    block_size: int
-
-    def prepare(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        n, h = x.shape
-        groups = h // self.group_size
-        delta = F.linear(x, self.kernel_projection).view(n, 2, 2, groups)
-        delta_in = delta[:, 0]
-        delta_out = delta[:, 1]
-        return grouped_conv(
-            x, self.base_kernel[0], delta_in, self.block_size, self.group_size
-        ), delta_out
-
-    def finish(self, y: torch.Tensor, delta_out: torch.Tensor) -> torch.Tensor:
-        return grouped_conv(y, self.base_kernel[1], delta_out, self.block_size, self.group_size)
+class TritonGroupedConv(DFlashGroupedConv):
+    _conv = staticmethod(grouped_conv)
 
 
 @triton.jit(do_not_specialize=["num_drafts"])
@@ -220,140 +181,43 @@ def _selector_walk(
         prev = idx
 
 
-def _walk_cpu(
-    scores: torch.Tensor,
-    candidate_ids: torch.Tensor,
-    *,
-    inv_temp: float | None = None,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    b, num_drafts, k, _ = scores.shape
-    out_ids = candidate_ids.new_empty((b, num_drafts))
-    out_probs = scores.new_empty((b, num_drafts, k)) if inv_temp is not None else None
-    prev = torch.zeros(b, dtype=torch.long, device=scores.device)
-    batch_idx = torch.arange(b, device=scores.device)
-    for e in range(num_drafts):
-        row = scores[batch_idx, e, prev]
-        if inv_temp is not None:
-            probs = (row * inv_temp).softmax(dim=-1)
-            out_probs[:, e] = probs
-            idx = categorical(probs)
-        else:
-            idx = row.argmax(dim=-1)
-        out_ids[:, e] = candidate_ids[batch_idx, e, idx]
-        prev = idx
-    return out_ids, out_probs
-
-
-@dataclass(frozen=True)
-class CandidateSelector:
-    """Low-rank bilinear successor scorer over top-k LM-head candidates."""
-
-    hidden_projection: torch.Tensor  # BF16 [rank, H]
-    predecessor_codebook: torch.Tensor  # BF16 [V, rank]
-    successor_codebook: torch.Tensor  # BF16 [V, rank]
-    top_k: int
-
-    def scores(
-        self, h_draft: torch.Tensor, logits: torch.Tensor, anchor_id: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(scores [..., E, K, K], candidate_ids [..., E, K])`` in FP32 / int64."""
-        k = min(self.top_k, logits.shape[-1])
-        unary_logits, candidate_ids = logits.float().topk(k, dim=-1)
-        return self.pair_scores(h_draft, unary_logits, candidate_ids, anchor_id), candidate_ids
-
-    def pair_scores(
-        self,
-        h_draft: torch.Tensor,
-        unary_logits: torch.Tensor,
-        candidate_ids: torch.Tensor,
-        anchor_id: torch.Tensor,
-    ) -> torch.Tensor:
-        """Score every predecessor candidate (the anchor in row zero) against every successor.
-
-        ``topk`` leaves the order of tied candidates unspecified, and the fused head lists
-        them by ascending ID: pass its candidates to compare walks position by position.
-        """
-        k = candidate_ids.shape[-1]
-        u = F.linear(h_draft, self.hidden_projection).float()
-        batch_shape = candidate_ids.shape[:-2]
-        anchor_row = anchor_id.reshape(*batch_shape, 1, 1).expand(*batch_shape, 1, k)
-        pred_ids = torch.cat((anchor_row, candidate_ids[..., :-1, :]), dim=-2)
-        a_pred = F.embedding(pred_ids, self.predecessor_codebook).float()
-        b_cand = F.embedding(candidate_ids, self.successor_codebook).float()
-        bilinear = torch.matmul(a_pred * u.unsqueeze(-2), b_cand.transpose(-1, -2))
-        return unary_logits.unsqueeze(-2) + bilinear
-
-    def _walk(
+class TritonCandidateSelector(CandidateSelector):
+    def _walk_batched(
         self,
         scores: torch.Tensor,
         candidate_ids: torch.Tensor,
         *,
         inv_temp: float | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        unbatched = scores.ndim == 3
-        if unbatched:
-            scores = scores.unsqueeze(0)
-            candidate_ids = candidate_ids.unsqueeze(0)
-        scores = scores.contiguous()
-        candidate_ids = candidate_ids.contiguous()
+        if not scores.is_cuda:
+            return super()._walk_batched(scores, candidate_ids, inv_temp=inv_temp)
         b, num_drafts, k, _ = scores.shape
-        if scores.is_cuda:
-            out_ids = candidate_ids.new_empty((b, num_drafts))
-            sampling = inv_temp is not None
-            if sampling:
-                noise = torch.empty((b, num_drafts, k), device=scores.device, dtype=torch.float64)
-                noise.exponential_()
-                out_probs = scores.new_empty((b, num_drafts, k))
-            else:
-                noise = out_probs = scores  # Unused when SAMPLING is False.
-            bk = triton.next_power_of_2(k)
-            with torch.cuda.device(scores.device):
-                _selector_walk[(b,)](
-                    scores,
-                    candidate_ids,
-                    noise,
-                    out_ids,
-                    out_probs,
-                    num_drafts,
-                    inv_temp or 0.0,
-                    k,
-                    bk,
-                    sampling,
-                    enable_fp_fusion=False,
-                )
-            if not sampling:
-                out_probs = None
+        out_ids = candidate_ids.new_empty((b, num_drafts))
+        sampling = inv_temp is not None
+        if sampling:
+            noise = torch.empty((b, num_drafts, k), device=scores.device, dtype=torch.float64)
+            noise.exponential_()
+            out_probs = scores.new_empty((b, num_drafts, k))
         else:
-            out_ids, out_probs = _walk_cpu(scores, candidate_ids, inv_temp=inv_temp)
-        if unbatched:
-            out_ids = out_ids.squeeze(0)
-            if out_probs is not None:
-                out_probs = out_probs.squeeze(0)
+            noise = out_probs = scores  # Unused when SAMPLING is False.
+        bk = triton.next_power_of_2(k)
+        with torch.cuda.device(scores.device):
+            _selector_walk[(b,)](
+                scores,
+                candidate_ids,
+                noise,
+                out_ids,
+                out_probs,
+                num_drafts,
+                inv_temp or 0.0,
+                k,
+                bk,
+                sampling,
+                enable_fp_fusion=False,
+            )
+        if not sampling:
+            out_probs = None
         return out_ids, out_probs
-
-    def propose(
-        self, h_draft: torch.Tensor, logits: torch.Tensor, anchor_id: torch.Tensor
-    ) -> torch.Tensor:
-        """Greedy sequential walk returning int64 ``[..., E]`` draft token IDs."""
-        scores, candidate_ids = self.scores(h_draft, logits, anchor_id)
-        drafts, _ = self._walk(scores, candidate_ids)
-        return drafts
-
-    def sample(
-        self,
-        h_draft: torch.Tensor,
-        logits: torch.Tensor,
-        anchor_id: torch.Tensor,
-        sampling: Sampling,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sampled sequential walk returning ``(drafts [..., E], q [..., E, V])``."""
-        scores, candidate_ids = self.scores(h_draft, logits, anchor_id)
-        inv_temp = 1.0 / max(sampling.temperature, 1e-5)
-        drafts, probs = self._walk(scores, candidate_ids, inv_temp=inv_temp)
-        assert probs is not None
-        q = logits.new_zeros(logits.shape, dtype=torch.float32)
-        q.scatter_(-1, candidate_ids, probs)
-        return drafts, q
 
 
 @dataclass(frozen=True)
@@ -397,20 +261,10 @@ def dflash2_weights_from_state_dict(
     kv_dim = config.num_key_value_heads * config.head_dim
     d = config.head_dim
     taps = len(config.target_layer_ids)
-    conv_groups = h // config.conv_group_size
-    conv_proj_rows = 2 * config.conv_kernel_size * conv_groups
-
-    def bf16(key: str, *shape: int) -> torch.Tensor:
-        tensor = state.get(key)
-        if tensor is None or tensor.dtype != torch.bfloat16 or tensor.shape != shape:
-            raise ValueError(f"{key}: expected BF16 {shape}")
-        if not tensor.is_contiguous():
-            raise ValueError(f"{key}: expected contiguous checkpoint storage")
-        return tensor
 
     def projection(name: str, rows: int, cols: int) -> modelopt.Projection:
         if not quantized:
-            return bf16(f"{name}.weight", rows, cols)
+            return bf16(state, f"{name}.weight", rows, cols)
         if cols % 16:
             raise ValueError(f"{name}: NVFP4 requires group-16 aligned input width")
         w = state.get(f"{name}.weight")
@@ -427,9 +281,10 @@ def dflash2_weights_from_state_dict(
         return NVFP4(w, s, s2)
 
     def conv(prefix: str) -> DFlashGroupedConv:
-        return DFlashGroupedConv(
-            base_kernel=bf16(f"{prefix}.base_kernel", 2, config.conv_kernel_size, h),
-            kernel_projection=bf16(f"{prefix}.kernel_projection.weight", conv_proj_rows, h),
+        return TritonGroupedConv.from_state_dict(
+            state,
+            prefix,
+            hidden_size=h,
             group_size=config.conv_group_size,
             block_size=config.block_size,
         )
@@ -437,10 +292,10 @@ def dflash2_weights_from_state_dict(
     def layer(i: int) -> DFlash2Layer:
         p = f"layers.{i}."
         return DFlash2Layer(
-            input_layernorm=bf16(f"{p}input_layernorm.weight", h),
-            post_attention_layernorm=bf16(f"{p}post_attention_layernorm.weight", h),
-            q_norm=bf16(f"{p}self_attn.q_norm.weight", d),
-            k_norm=bf16(f"{p}self_attn.k_norm.weight", d),
+            input_layernorm=bf16(state, f"{p}input_layernorm.weight", h),
+            post_attention_layernorm=bf16(state, f"{p}post_attention_layernorm.weight", h),
+            q_norm=bf16(state, f"{p}self_attn.q_norm.weight", d),
+            k_norm=bf16(state, f"{p}self_attn.k_norm.weight", d),
             q_proj=projection(f"{p}self_attn.q_proj", q_dim, h),
             k_proj=projection(f"{p}self_attn.k_proj", kv_dim, h),
             v_proj=projection(f"{p}self_attn.v_proj", kv_dim, h),
@@ -452,24 +307,19 @@ def dflash2_weights_from_state_dict(
             mlp_conv=conv(f"{p}mlp_conv"),
         )
 
-    hidden_norm = bf16("hidden_norm.weight", h)
-    selector = CandidateSelector(
-        hidden_projection=bf16(
-            "candidate_selector.hidden_projection.weight", config.selector_rank, h
-        ),
-        predecessor_codebook=bf16(
-            "candidate_selector.predecessor_codebook", config.vocab_size, config.selector_rank
-        ),
-        successor_codebook=bf16(
-            "candidate_selector.successor_codebook", config.vocab_size, config.selector_rank
-        ),
+    hidden_norm = bf16(state, "hidden_norm.weight", h)
+    selector = TritonCandidateSelector.from_state_dict(
+        state,
+        hidden_size=h,
+        vocab_size=config.vocab_size,
+        rank=config.selector_rank,
         top_k=config.selector_top_k,
     )
     return DFlash2Weights(
         config=config,
         fc=projection("fc", h, taps * h),
         hidden_norm=hidden_norm,
-        norm=bf16("norm.weight", h),
+        norm=bf16(state, "norm.weight", h),
         layers=tuple(layer(i) for i in range(config.num_hidden_layers)),
         candidate_selector=selector,
         inv_freq=ref.inverse_frequency(config, hidden_norm.device),

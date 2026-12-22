@@ -11,6 +11,7 @@ uv run --locked mega-decode --model qwen4 generate 'Explain speculative decoding
 uv run --locked mega-decode --model qwen4 --precision bf16 generate 'Explain speculative decoding in two sentences.'
 uv run --locked mega-decode --model qwen4 --backend megakernel generate 'Explain a CUDA graph.'
 uv run --locked mega-decode --model qwen4 pi --no-tools 'What is the capital of France?'
+uv run --locked mega-decode --model qwen4 --backend dflash2 --temperature 0 generate --verify-tokens 4 'Write a merge sort in Python.'
 uv run --locked mega-decode --model qwen4 serve
 ```
 
@@ -19,6 +20,7 @@ uv run --locked mega-decode --model qwen4 serve
 - **Sampling:** Both Hub checkpoints default to temperature `1.0`, top-k `20`, and top-p `0.95`. Local checkpoints read `generation_config.json` and fall back to greedy if the file is missing or sampling is off. Sampling can help avoid [repetitive greedy replies](../../examples/reproduce_qwen4_greedy_loop.py).
 - **Thinking mode:** Pass `--thinking` after the command to enable reasoning. Pi starts at `high`; pass `pi --no-thinking` to disable it.
 - **MTP verification & cache:** The checkpoint's [multi-token predictor](../../src/mega_decode/qwen4/mtp_kernel.py) supports verification widths `2`, `3` (default), and `4`. Cache capacity must be a multiple of 4 because the attention index groups tokens in fours.
+- **DFlash-2 (opt-in):** `--backend dflash2` loads the [pinned RadixArk assistant](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8) instead of MTP. It proposes a single chain using a 2,048-token sliding window. Verification includes the anchor: widths `2`, `3` and `4` (default) use one target pass; `8` uses two four-row passes. At positive temperature, the verifier samples from the filtered target and accepts matching proposals. Single-request decode only; no `--batch-size` or `--draft-vocab`.
 - **DGX Spark:** Pass `--backend spark` to select single-token PyTorch decode instead of Warpdrive.
 - **Mixed GPUs:** Decode kernels target the selected GPU. Until Attention Gym accepts a compile target for its GDN prefill kernels, Qwen4 also requires CuTeDSL's default to match that GPU. If it differs, set `CUTE_DSL_ARCH` to `sm_100a`, `sm_103a` or `sm_121a` for the selected GPU before starting the process.
 
