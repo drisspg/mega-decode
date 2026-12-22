@@ -200,11 +200,17 @@ def test_replay_commit_and_propose(requires_cuda, checkpoint):
             assert torch.equal(actual[:, :pos], reference[:, :pos])
 
 
+@pytest.mark.parametrize("passes", [1, 2])
 @torch.no_grad()
 def test_wide_verifier_replays_after_rejection(
-    requires_qwen4_gpu, tmp_path, monkeypatch, seed_cpu
+    requires_qwen4_gpu, gpu_hardware, tmp_path, monkeypatch, seed_cpu, passes
 ):
-    """Compare both passes to a host committing only the accepted prefix, across a GDN wrap."""
+    """Compare to a host committing only the accepted prefix, across a GDN wrap."""
+    if not gpu_hardware.b200_class:
+        if passes == 1:
+            pytest.skip("needs a B200-class GPU")
+    elif passes == 2:  # what a smaller GPU selects
+        monkeypatch.setattr(chat, "hardware", lambda _: replace(gpu_hardware, sms=132))
     device = current_device()
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8, vocab_size=2)
     weights = ref.random_weights(cfg, seed=17, device=device)
@@ -223,7 +229,10 @@ def test_wide_verifier_replays_after_rejection(
     cache = ref.Qwen4Cache.empty(cfg, 96, device=device)
     backend = chat.DFlashSpec(weights, cache, 8)
     draft = backend.drafter
-    conversation = Chat(SimpleNamespace(max_len=cache.max_len, backend=backend, device=device))
+    model = SimpleNamespace(
+        max_len=cache.max_len, backend=backend, device=device, prefill=backend.prefill, stops=set()
+    )
+    conversation = Chat(model)
     prompt = [0, 1] * 15 + [0]
     propose = draft.propose
 
@@ -272,15 +281,34 @@ def test_wide_verifier_replays_after_rejection(
         for plane in draft.session_tensors():
             assert plane[:, : len(prompt)].isfinite().all()
         conversation.pos.fill_(len(prompt) - 1)
-        # One remaining target pass cannot fit a width-eight replay. Reset before pass one.
-        backend.epochs.remaining = 1
+        # Force a reset before the replay. Each target pass must lease exactly one bank.
+        backend.epochs.remaining = passes - 1
         tokens = [token.item()]
         for i, accepted in enumerate(expected.accepted):
             run(len(prompt) + len(tokens) - 1)
             if i == 0:
                 phases = 2 * cfg.num_layers
-                assert backend.epochs.generations.tolist() == list(range(2 * phases, 3 * phases))
+                start = passes * phases
+                assert backend.epochs.generations.tolist() == list(range(start, start + phases))
+                assert backend.epochs.remaining == backend.epochs.capacity - passes
             count, *out = rows[0].tolist()
             assert count == accepted + 1
             tokens.extend(out[:count])
         assert tokens[:36] == expected.tokens
+
+    # Stop on prefill's token with a full replay in flight, then replace its first rows.
+    # Reusing the prefix must give the same recurrence and tokens as feeding the edit fresh.
+    model.stops.update((0, 1))
+    stopped = conversation.generate(prompt, 1, Sampling(), lambda *_: None)
+    assert stopped.stopped and not stopped.tokens and conversation.cached == prompt
+    model.stops.clear()
+    edited = prompt + [1, 1, 0]
+    resumed = conversation.generate(edited, 10, Sampling(), lambda *_: None)
+    assert resumed.prompt_tokens == 3
+    end = conversation.pos.item()
+    state = cache.state[:, end % ref.STATE_RING].clone()
+    conversation.restart()
+    conversation.prefill(prompt)  # Match prefill chunk boundaries, without the discarded replay.
+    fresh = conversation.generate(edited, 10, Sampling(), lambda *_: None)
+    assert fresh.tokens == resumed.tokens and conversation.pos.item() == end
+    assert torch.equal(cache.state[:, end % ref.STATE_RING], state)

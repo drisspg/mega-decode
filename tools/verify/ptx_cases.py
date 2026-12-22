@@ -188,6 +188,9 @@ def qwen4(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
             if hasattr(cache, "slot"):
                 from mega_decode.qwen4.block import BlockTarget
 
+                # DFlash-2 on B200-class GPUs can fill the tile with a single history.
+                if sm100 and 8 in getattr(geometry, "SOLO_BLOCK_ROWS", ()):
+                    yield from BlockTarget(weights, cache, 8).kernels()
                 for width in (2, 3, 4):
                     slots = qwen4_ref.Qwen4Cache.empty(c, length, device=META, sequences=width)
                     # Older revisions only supported one verification block across two slots.

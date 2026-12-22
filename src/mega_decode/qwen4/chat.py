@@ -340,7 +340,7 @@ class DFlashSpec(BlockSpec):
     @classmethod
     def verify_tokens(cls, value: int | None) -> int:
         width = cls.default_verify_tokens if value is None else value
-        if type(width) is not int or width not in (2, 3, 4, 8):
+        if type(width) is not int or width not in geometry.SOLO_BLOCK_ROWS:
             raise ValueError(f"DFlash2 verify tokens must be 2, 3, 4 or 8, got {width}")
         return width
 
@@ -352,10 +352,9 @@ class DFlashSpec(BlockSpec):
 
         width = self.verify_tokens(tokens_per_step)
         drafter = dflash.DFlash(weights, width - 1)
-        block = BlockTarget(
-            weights, cache, min(width, geometry.MAX_VERIFY_TOKENS), taps=dflash.TAPS
-        )
-        target = DoubleBlock(block) if width > block.tokens else block
+        split = width == 8 and not hardware(weights.embed.device).b200_class
+        block = BlockTarget(weights, cache, width // 2 if split else width, taps=dflash.TAPS)
+        target = DoubleBlock(block) if split else block
         super().__init__(
             target,
             drafter,

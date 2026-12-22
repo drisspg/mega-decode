@@ -6,17 +6,19 @@ import pytest
 import torch
 
 from mega_decode.megakernel.device import capture_graph, current_device
+from mega_decode.megakernel.launch import tagged_values
 from mega_decode.qwen4 import ref
 from mega_decode.qwen4.tma_gdn import BlockGdnHalf
 
 from .test_qwen4_block_gdn import CONFIG, check_rows, fp32_weights, reference
+from .test_qwen4_gdn_state import oracle as state_oracle
 
 pytestmark = pytest.mark.usefixtures(
     "requires_qwen4_gpu", "release_cuda_memory", "fp32_bf16_matmul_reductions"
 )
 
 
-@pytest.mark.parametrize("tokens,checked", [(2, True), (3, False), (4, False)])
+@pytest.mark.parametrize("tokens,checked", [(2, True), (3, False), (4, False), (8, False)])
 @torch.inference_mode()
 def test_two_layers_share_tma_workspace_across_rewind(tokens, checked):
     torch.manual_seed(0)
@@ -57,6 +59,43 @@ def test_two_layers_share_tma_workspace_across_rewind(tokens, checked):
             rows = (out, conv[idx % ref.CONV_RING], state[idx % ref.STATE_RING])
             for actual, eager, promoted in zip(rows, low, high):
                 check_rows(actual, eager, promoted)
+
+
+@torch.inference_mode()
+def test_wide_recurrence_matches_fp64_through_ring_wrap(requires_b200):
+    device = current_device()
+    layer = ref.random_weights(CONFIG, seed=501, device=device).layers[0]
+    w = layer.mixer
+    half = BlockGdnHalf(CONFIG, 8, device=device)
+    cache = ref.Qwen4Cache.empty(CONFIG, 40, device=device)
+    rng = torch.Generator(device=device).manual_seed(84)
+    conv, state = cache.conv[0], cache.state[0]
+    conv.normal_(generator=rng)
+    state.normal_(generator=rng)
+    h = w.qkv.new_empty(8, CONFIG.hc_size).normal_(generator=rng)
+    start = ref.CONV_RING - 1
+    pos = torch.tensor([start], device=device, dtype=torch.int32)
+    half(layer.attn_hc, w, conv, state, h, pos, torch.empty_like(h))
+
+    # Isolate the recurrence from projection and convolution rounding. All inputs below
+    # are BF16, including the rounded sigmoid gate; the state itself stays FP32.
+    def rows(name):
+        return tagged_values(half.shell.buffers[name]).view(8, -1).bfloat16()
+
+    qkv, a, b = rows("qkv"), rows("aa"), rows("bb")
+    eager = state[(start - 1) % ref.STATE_RING]
+    precise = eager.double()
+    for i in range(8):
+        _, updated = state_oracle(w, qkv[i], a[i], b[i], eager)
+        eager = updated[0]
+        _, key, value = qkv[i].double().split((2048, 2048, 4096))
+        key = ref.l2norm(key.view(16, 128)).repeat_interleave(2, dim=0)
+        decay = -w.A_log.double().exp() * torch.nn.functional.softplus(a[i].double() + w.dt_bias)
+        precise = precise * decay.exp()[:, None, None]
+        delta = value.view(32, 128) - (precise * key[:, :, None]).sum(1)
+        precise += key[:, :, None] * (delta * b[i].sigmoid().double()[:, None])[:, None, :]
+        actual = state[(start + i) % ref.STATE_RING]
+        check_rows(actual, eager, precise)
 
 
 @pytest.mark.parametrize(

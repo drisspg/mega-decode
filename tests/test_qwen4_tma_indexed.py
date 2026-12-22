@@ -17,7 +17,7 @@ pytestmark = pytest.mark.usefixtures(
 )
 
 
-@pytest.mark.parametrize("tokens,checked", [(2, True), (3, False), (4, False)])
+@pytest.mark.parametrize("tokens,checked", [(2, True), (3, False), (4, False), (8, False)])
 @torch.inference_mode()
 def test_two_layers_rewind_across_attention_split(tokens, checked):
     torch.manual_seed(0)

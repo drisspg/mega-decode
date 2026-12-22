@@ -12,8 +12,9 @@ from mega_decode.megakernel.constants import MMA_N, TILE_K
 from mega_decode.megakernel.device import available_hardware
 from mega_decode.qwen4 import ref
 
-MAX_VERIFY_TOKENS = 4
+MAX_VERIFY_TOKENS = 4  # MTP and unpanelled mixers. DFlash-2 can fill the entire MMA tile.
 MAX_BLOCK_ROWS = MMA_N
+SOLO_BLOCK_ROWS = (2, 3, 4, MAX_BLOCK_ROWS)
 MAX_ROUTED_PAIRS = 32  # Single-warp fast path; larger unions use expert masks.
 
 
@@ -29,9 +30,9 @@ def block_steps(tokens: int, sequences: int) -> int:
     if type(sequences) is not int or sequences <= 0 or tokens % sequences:
         raise ValueError("sequences must evenly divide the block rows")
     steps = tokens // sequences
-    if sequences == 1:
-        check_verify_tokens(steps)
-    elif steps > 2:
+    if sequences == 1 and steps not in SOLO_BLOCK_ROWS:
+        raise ValueError(f"solo block rows must be one of {SOLO_BLOCK_ROWS}, got {steps}")
+    if sequences > 1 and steps > 2:
         raise ValueError("batched GDN convolution supports one or two steps per sequence")
     return steps
 

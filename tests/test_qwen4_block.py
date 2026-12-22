@@ -1,13 +1,15 @@
 """Block target integration: T-row logits, raw MTP features and overwrite after rejection."""
 
 import sys
-from dataclasses import replace
+from dataclasses import fields, replace
 
 import pytest
 import torch
 
+from mega_decode.megakernel.bench_support import capture
+from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import fp8_experts, geometry, ref
-from mega_decode.qwen4.block import BlockTarget
+from mega_decode.qwen4.block import BlockTarget, DoubleBlock
 
 from .qwen4_tiny import compare_logits, fp8_layer, fp32_copy
 
@@ -84,3 +86,38 @@ def test_block_matches_t_token_oracle_and_replays_after_rejection(tokens, packed
     graph.replay()
     torch.testing.assert_close(logits, eager_logits, rtol=0, atol=0)
     torch.testing.assert_close(hidden, eager_h, rtol=0, atol=0)
+
+
+@torch.inference_mode()
+def test_wide_fp8_target_matches_two_passes_after_rewind(requires_b200):
+    device = current_device()
+    cfg = ref.KERNEL_TEST_CONFIG
+    weights = ref.random_weights(cfg, seed=24, device=device)
+    weights = replace(weights, layers=tuple(map(fp8_layer, weights.layers)))
+    capacity = cfg.index_budget + 12
+    live, expected = (ref.Qwen4Cache.empty(cfg, capacity, device=device) for _ in range(2))
+    wide = BlockTarget(weights, live, 8, taps=(0, 2))
+    split = DoubleBlock(BlockTarget(weights, expected, 4, taps=(0, 2)))
+    ids = torch.arange(8, device=device)
+    pos = torch.zeros(1, dtype=torch.int32, device=device)
+    graph = capture(lambda: wide(ids, pos), reps=1, device=device)
+    rng = torch.Generator(device=device).manual_seed(17)
+    # Cross both rings and the last dense attention split, then overwrite rejected rows
+    # inside a newly pooled group and finish exactly at capacity.
+    first = cfg.index_budget - 1
+    for field in fields(live):
+        plane = getattr(live, field.name)
+        if plane.is_floating_point():
+            plane.normal_(generator=rng)
+        getattr(expected, field.name).copy_(plane)
+    for start in (first, first + 1, capacity - 8, first + 2, first + 3):
+        pos.fill_(start)
+        ids.add_(13)
+        graph.graph.replay()
+        logits, taps = graph.output
+        baseline, features = split(ids, pos)
+        torch.testing.assert_close(logits, baseline, atol=0, rtol=0)
+        torch.testing.assert_close(taps, features, atol=0, rtol=0)
+        for field in fields(live):
+            name = field.name
+            assert torch.equal(getattr(live, name), getattr(expected, name)), name

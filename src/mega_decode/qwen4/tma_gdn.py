@@ -19,6 +19,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, cute
 from mega_decode.megakernel.constants import (
     BACKOFF_NS,
     COMPUTE_THREADS,
+    COMPUTE_WARPS,
     MMA_N,
     ROWS,
     STRICT_CHECKS,
@@ -157,10 +158,11 @@ class TmaGdnKernel(bc.TmaBlockKernel):
         return w, count
 
     @cute.jit
-    def prepare_head(self, p, a, head, first, me):
+    def prepare_head(self, p, a, head, first, offset: cutlass.Constexpr, me):
         """Two warps per token: one normalizes Q/K, the other prepares V and the gates."""
-        if me.warp // 2 < self.steps:
-            t = first + me.warp // 2
+        step = offset + me.warp // 2
+        if step < self.steps:
+            t = first + step
             if me.warp % 2 == 0:
                 qbase = t * CHANNELS + head // (V_HEADS // K_HEADS) * DIM
                 inputs = cute.make_rmem_tensor(2 * PER_LANE, Float32)
@@ -201,7 +203,6 @@ class TmaGdnKernel(bc.TmaBlockKernel):
                     a[t, BETA] = Float32(
                         BFloat16(1.0 / (1.0 + cute.math.exp(-inputs[2 * PER_LANE + 1])))
                     )
-        self.sync.sync()
 
     @cute.jit
     def normalize_head(self, p, a, head, first, me):
@@ -245,7 +246,10 @@ class TmaGdnKernel(bc.TmaBlockKernel):
             cute.recast_ptr(p.a.iterator, dtype=Float32),
             cute.make_layout((self.tokens, PREP_WIDTH), stride=(PREP_WIDTH, 1)),
         )
-        self.prepare_head(p, a, head, first, me)
+        # Warp pairs prepare disjoint rows. Only the recurrence needs all rows ready.
+        for offset in cutlass.range_constexpr(0, self.steps, COMPUTE_WARPS // 2):
+            self.prepare_head(p, a, head, first, offset, me)
+        self.sync.sync()
         for step in cutlass.range(self.steps, unroll=1):
             t = first + step
             q = cute.make_rmem_tensor((PER_LANE, GROUPS), Float32)
