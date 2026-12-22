@@ -86,8 +86,9 @@ class W4Target(TargetKernel):
         full: bool = False,
         kv: str = BF16,
         batch: int = 0,
+        tree: bool = False,
     ):
-        super().__init__(eps, post_eps, scale, ctas, packing, full, kv, batch)
+        super().__init__(eps, post_eps, scale, ctas, packing, full, kv, batch, tree)
         codes = self.smem_plan.buffer("Codes", BFloat16, align=1024)
         scales = self.smem_plan.buffer("Scales", Uint8, align=128)
         self.raw = Ring(

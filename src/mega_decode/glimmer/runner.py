@@ -10,7 +10,8 @@ from mega_decode.megakernel.spec import SpecStep
 
 from . import heads, modelopt, prefill, ref
 from .block import BlockIO
-from .dflash import DFlash
+from .commit_kv import CommitKV
+from .dflash import DFlash, DraftHead
 from .head_sm100 import GreedyHead, VocabHead
 from .layer import Layers
 from .modelopt import NVFP4
@@ -27,11 +28,12 @@ class Target:
         taps: tuple[int, ...] = (),
         *,
         prefill_binding: prefill.Binding | None = None,
+        tree: bool = False,
     ):
         self.weights, self.cache = weights, cache
         self.prefill_binding = prefill_binding
         self.tokens, self.taps = tokens, taps
-        self.layers = Layers(weights.config, weights.layers, cache, tokens, taps)
+        self.layers = Layers(weights.config, weights.layers, cache, tokens, taps, tree=tree)
         self.fast_head = heads.supported(
             self.layers.op.fixed_tokens, tokens, weights.lm_head
         ) and bool(weights.config.final_logit_softcapping)
@@ -60,7 +62,9 @@ class Target:
         return logits[0]
 
     @torch.no_grad()
-    def hidden(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def hidden(
+        self, ids: torch.Tensor, pos: torch.Tensor, *, _paths: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         w = self.weights
         eps = w.config.rms_norm_eps
         if self.fast_head:
@@ -68,13 +72,16 @@ class Target:
         else:
             embedding, rms_norm = modelopt.embedding, ref.rms_norm
         x = rms_norm(embedding(ids, w.embed), eps)
-        features = self.layers(x, pos.long())
+        features = self.layers(x, pos.long(), _paths=_paths)
         return rms_norm(x, eps, w.norm), features
 
     @torch.no_grad()
-    def __call__(self, ids: torch.Tensor, pos: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def __call__(
+        self, ids: torch.Tensor, pos: torch.Tensor, *, _paths: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Only GlimmerTreeStep supplies _paths, directly from DraftSelector.tree."""
         w = self.weights
-        x, features = self.hidden(ids, pos)
+        x, features = self.hidden(ids, pos, _paths=_paths)
         raw = self.vocab(x) if self.vocab is not None else ref.linear(x, w.lm_head)
         softcap = heads.softcap if self.fast_head else ref.softcap
         return softcap(raw, w.config.output_multiplier, w.config.final_logit_softcapping), features
@@ -85,6 +92,7 @@ class GlimmerStep(SpecStep):
 
     target: Target
     drafter: DFlash
+    tree: "GlimmerTreeStep | None" = None
 
     @torch.no_grad()
     def __call__(
@@ -95,6 +103,8 @@ class GlimmerStep(SpecStep):
         sampling: Sampling = GREEDY,
     ) -> None:
         assert pos.dtype == torch.int32, "GlimmerStep requires an int32 position"
+        if self.tree is not None and sampling.temperature <= 0 and not self.target.layers.split:
+            return self.tree(token, pos, out, sampling)
         head = self.target.greedy
         if head is None or sampling.temperature > 0:
             return super().__call__(token, pos, out, sampling)
@@ -111,3 +121,59 @@ class GlimmerStep(SpecStep):
             x, features = self.target.hidden(ids, positions[:1])
         last = head(x, drafts, token, pos, out)
         self.drafter.commit(features, positions, last=last)
+
+
+class GlimmerTreeStep:
+    """Solo greedy step sharing a chain's weights and linear caches.
+
+    All 15 masks still denoise together. Only the selector, target attention
+    and commit need to understand branches. Like GlimmerStep, reserve a full
+    block and feed the previous bonus at pos + 1. Never run both concurrently.
+    """
+
+    tokens_per_step = 16
+
+    def __init__(self, target: Target, drafter: DFlash):
+        if (
+            target.tokens != 16
+            or drafter.num_drafts != 15
+            or drafter.config.block_size != 16
+            or drafter.context is None
+            or target.cache.kv_format != "bf16"
+        ):
+            raise ValueError("Tree verification requires a 16-row DFlash commit and BF16 KV")
+        self.drafter = drafter
+        self.head = drafter.head or DraftHead(
+            drafter.weights.candidate_selector, drafter.lm_head, drafter.vocab, (15,)
+        )
+        self.target = Target(target.weights, target.cache, 16, drafter.taps, tree=True)
+        self.commit = CommitKV(drafter.weights, drafter.cache, 16, target=target.cache)
+        self.offsets = torch.arange(1, 17, device=target.weights.embed.device)
+
+    def kernels(self) -> list[tuple]:
+        return [
+            *self.target.layers.kernels(),
+            self.head.selector.tree_kernel(),
+            *self.commit.kernels(),
+        ]
+
+    @torch.no_grad()
+    def __call__(
+        self,
+        token: torch.Tensor,
+        pos: torch.Tensor,
+        out: torch.Tensor,
+        sampling: Sampling = GREEDY,
+    ) -> None:
+        if sampling.temperature > 0:
+            raise ValueError("Tree verification only supports greedy decoding")
+        positions = pos.reshape(1) + self.offsets
+        start = positions[:1]
+        h = self.drafter._hidden(token, start)
+        drafts, paths = self.head.tree(h, token)
+        ids = torch.cat((token.reshape(1), drafts))
+        logits, features = self.target(ids, start, _paths=paths)
+        # Each feature projection is row-local. Keep physical node order
+        # through both matmuls and redirect only the final KV stores.
+        state = paths, drafts, logits.argmax(-1), token, pos, out
+        self.commit(self.drafter.context(features), positions, _tree=state)

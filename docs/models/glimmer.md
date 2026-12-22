@@ -47,11 +47,11 @@ At the default width a step drafts 15 tokens after the current one, verifies the
 | Target: head | Final RMSNorm, then the vocabulary projection | At width 16 on a B200-class GPU (solo or up to four slots), [`VocabHead`](../../src/mega_decode/glimmer/head_sm100.py) for an NVFP4 `lm_head`; otherwise the Triton NVFP4 projection for an NVFP4 `lm_head` and a PyTorch projection for a BF16 one |
 | Commit | Two launches for the whole block | [`CommitContext`](../../src/mega_decode/glimmer/mlp.py) projects the tapped target features and normalizes them; [`CommitKV`](../../src/mega_decode/glimmer/commit_kv.py) writes K and V of all five assistant layers (and of every batch slot) |
 
-A CUDA graph replays the whole step. For solo greedy decode at width 16 with the pinned checkpoints on a B200-class GPU, [the draft entry](../../src/mega_decode/glimmer/block.py) embeds the anchor and masks and writes the block positions in one launch. The target entry embeds the anchor and drafts and applies input RMSNorm in one launch. The draft has **no** separate input RMSNorm. Each head still takes a separately normalized input.
+A CUDA graph replays the whole step. For solo greedy chain decode at width 16 with the pinned checkpoints on a B200-class GPU, [the draft entry](../../src/mega_decode/glimmer/block.py) embeds the anchor and masks and writes the block positions in one launch. The target entry embeds the anchor and drafts and applies input RMSNorm in one launch. The draft has **no** separate input RMSNorm. Each head still takes a separately normalized input.
 
-The solo greedy target uses a lookup table for the four BF16 softcap roundings. The NVFP4 head writes partial winners directly; a BF16 projection takes one extra launch to produce them. [One CTA](../../src/mega_decode/glimmer/head_sm100.py) merges the winners, accepts the matching prefix and advances the token and position. The batched NVFP4 head shares the projection across slots, then launches the same winner CTA once per slot. No Inductor graphs are needed for this step. Sampling still uses full target logits and draws noise.
+The solo greedy chain target uses a lookup table for the four BF16 softcap roundings. The NVFP4 head writes partial winners directly; a BF16 projection takes one extra launch to produce them. [One CTA](../../src/mega_decode/glimmer/head_sm100.py) merges the winners, accepts the matching prefix and advances the token and position. The batched NVFP4 head shares the projection across slots, then launches the same winner CTA once per slot. No Inductor graphs are needed for this step. Sampling still uses full target logits and draws noise.
 
-This gives 67 launches for solo NVFP4 greedy decode: 52 target layers, 5 drafter layers, 2 heads, the selector, 2 commit kernels, 2 entries, 2 final norms and the winner reduction. The [GB300 step benchmark](#step-benchmark) predates this fusion: a profiled replay then launched 73 kernels when greedy and 100 when sampling.
+This gives 67 launches for solo NVFP4 greedy chain decode: 52 target layers, 5 drafter layers, 2 heads, the selector, 2 commit kernels, 2 entries, 2 final norms and the winner reduction. The [GB300 step benchmark](#step-benchmark) predates this fusion: a profiled replay then launched 73 kernels when greedy and 100 when sampling.
 
 ### Drafter layers
 
@@ -77,7 +77,7 @@ After the final RMSNorm, the 15 draft rows go through the shared `lm_head` and t
 | --- | --- | --- |
 | B200-class | NVFP4 | [`VocabHead.topk`](../../src/mega_decode/glimmer/head_sm100.py) keeps the best 16 raw scores of each CTA's strip of the vocabulary instead of writing logits, then one cooperative [`DraftSelector`](../../src/mega_decode/glimmer/draft_selector.py) launch merges the strips, scores the 16 × 16 transitions of every row and walks them. A solo greedy proposal is those two launches. Up to four batch slots share one pass over `lm_head`; more slots take one pass each. |
 | B200-class | BF16 | Dense `F.linear` logits, PyTorch `topk(16)`, then the same `DraftSelector` launch on a single list |
-| GB10, smaller SM100 or SM103 parts, a selector that is not top-16, tiny test configurations | Any | Dense logits and the PyTorch and Triton `CandidateSelector` |
+| GB10 (chain), smaller SM100 or SM103 parts, a selector that is not top-16, tiny test configurations | Any | Dense logits and the PyTorch and Triton `CandidateSelector` |
 | CPU | Any | `ReferenceDFlash` |
 
 **Selector contract:** The `DraftSelector` kernel defines its own reduction order rather than reproducing PyTorch's. The hidden projection folds eight contiguous K splits in warp order in FP32 and rounds once to BF16; the bilinear scores accumulate in eight FP32 streams by rank modulo 8, folded in order. Neither depends on the number of rows or on the grid.
@@ -85,6 +85,24 @@ After the final RMSNorm, the 15 draft rows go through the shared `lm_head` and t
 - Against the PyTorch selector on dense logits, each greedy winner must agree whenever its lead exceeds twice a propagated score bound (4e-6 plus every BF16 midpoint the other reduction order could cross), and each sampled distribution `q` must lie within `1e-6 + bound / (2 · temperature)` of the reference softmax. A random probe through 1,024 rows on a GB300 found a largest `q` deviation of 1.46e-4 and no differing greedy or sampled draft.
 - Against itself the kernel is exact: results are bit-identical across grid sizes, repeats and a sequence processed alone or in a batch; `q` has no mass outside the 16 candidates and sums to one within 1e-5; and each sampled token is exactly the winner of racing that `q` against the step's noise, which rejection sampling relies on.
 - `q` is a persistent buffer that the launch clears and refills, so it is valid only until the next proposal.
+
+### Greedy tree verification
+
+[`GlimmerTreeStep`](../../src/mega_decode/glimmer/runner.py) is the default for short, solo greedy decode (`--temperature 0`) with the built-in NVFP4 pair on DGX Spark and B200. Sampling, batched steps, long-prefix split attention, shorter verification widths, local checkpoints and NVFP4 KV still use the chain. It takes one 16-row DFlash-2 block, a top-16 selector and BF16 KV. The assistant denoises the same 15 masks once. Its Warpdrive selector ranks branches by cumulative log probability at temperature 1.5; **the target stays greedy**. The budget is 15 nodes total, not 15 per branch.
+
+Each target layer uses depth for RoPE and the sliding window, and gathers just the query's ancestors after the committed prefix. The existing assistant KV commit finds the matching path, packs the target rows in place and writes only the accepted assistant rows. The path ends with one bonus prediction. There is no host tree walk or standalone packing kernel. The tree uses unsplit target attention and dense target logits. The chain keeps its packed greedy head on B200. Neither arm uses long-context split attention in this benchmark.
+
+Run [the comparison](../../examples/bench_glimmer_tree.py) on a reserved GPU with the pinned NVFP4 pair cached, or add `--precision bf16` for the BF16 pair:
+
+```sh
+uv run --locked python examples/bench_glimmer_tree.py --rounds 2 --cap 512
+```
+
+The script times fixed-position replays separately from prompt-to-prompt generation. It checks exact output IDs, pools accepted drafts over full steps (excluding bonuses), and counts only returned decode tokens for throughput. Prefill and its first prediction are excluded.
+
+On one DGX Spark (GB10) with NVFP4 weights, nine 512-token generations matched the chain token for token in both run orders. The tree averaged 3.73 accepted drafts per step vs. 2.87 and decoded at 56.4 vs. 46.0 tokens/s. Six prompts were used to tune the ranking temperature. On the other three, throughput was 64.6 vs. 52.4 tokens/s. This measures short, solo greedy decode, not prefill or serving.
+
+On one Modal B200 with the same NVFP4 pair, the tree took 971 steps instead of 1,210 per round. Accepted drafts per step rose from 2.84 to 3.77. Decode throughput rose from 658 to 811 tokens/s (779 to 954 on the held-out prompts), with identical output IDs in all 18 comparisons.
 
 ## BF16 Decode vs. Prefill
 
@@ -120,7 +138,7 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 pi
 uv run --locked mega-decode --model glimmer --precision nvfp4 --temperature 0 chat
 ```
 
-For solo verification or up to four slots at width 16 on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy target selection into the projection instead of writing full logits. Other widths and GPUs, including GB10 and smaller SM100 parts, use the [portable layer](../../src/mega_decode/glimmer/layer.py) on the same packed weights. Portable and B200 reductions can round differently.
+For solo chain verification or up to four slots at width 16 on a B200-class GPU, the [SM100 NVFP4 head](../../src/mega_decode/glimmer/head_sm100.py) fuses greedy target selection into the projection instead of writing full logits. Other widths and GPUs, including GB10 and smaller SM100 parts, use the [portable layer](../../src/mega_decode/glimmer/layer.py) on the same packed weights. Portable and B200 reductions can round differently.
 
 The [SM100 target schedule](../../src/mega_decode/glimmer/target_sm100.py) keeps attention, normalization and the MLP in one launch per layer:
 

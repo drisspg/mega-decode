@@ -213,7 +213,7 @@ class Params:
     scratch: tuple
     keys: cute.Tensor | tuple  # BF16, or NVFP4 (codes, scales)
     values: cute.Tensor | tuple
-    pos: cute.Tensor
+    pos: cute.Tensor | tuple
     freq: cute.Tensor
     state: cute.Tensor
     window: Int32
@@ -258,7 +258,9 @@ class TargetKernel(WarpSpecialized):
         full: bool = False,
         kv: str = BF16,
         batch: int = 0,
+        tree: bool = False,
     ):
+        self.tree = tree
         if not 0 <= batch <= 4:
             raise ValueError("Glimmer targets take batch=0 for solo or 1..4 independent slots")
         if batch and packing != (() if self.direct_stages else META_RECIPE):
@@ -373,6 +375,7 @@ class TargetKernel(WarpSpecialized):
             full=self.full,
             kv=self.kv,
             batch=self.batch,
+            tree=self.tree,
             **STRICT_CHECKS,
         )
 
@@ -380,6 +383,8 @@ class TargetKernel(WarpSpecialized):
         storage = "mixed_" + "".join(map(str, self.factors)) if self.mixed else "packed"
         if self.independent:
             storage += f"_batch_n{self.fixed_tokens}"
+        if self.tree:
+            storage += "_tree"
         full = "_full" if self.full else ""
         if self.kv != BF16:
             full += f"_kv{self.kv}"
@@ -970,7 +975,7 @@ class TargetKernel(WarpSpecialized):
         # Compute the rotation while MMA is still producing QKV. The 64 Q
         # owners prepare one head per warp; the next four append K and V.
         token = cutlass.select_(t < ATTENTION_TASKS, t // 4, (t % 2) * 8 + me.warp)
-        start = Int32(p.pos[0])
+        start, _ = layer_attention._blocks(p.keys, p.pos, T)
         # Nested: a sliding layer's kernel must not trace the split path at all.
         if cutlass.const_expr(self.full):
             if split_wide(start, p.window):
@@ -993,7 +998,8 @@ class TargetKernel(WarpSpecialized):
         rotation = cute.make_rmem_tensor((2, 2), Float32)
         if (p.rope != 0) & (t < FIRST_HELPER):
             for j in cutlass.range_constexpr(2):
-                c, s = layer_attention.rope_pair(start + token, p.freq, me.lane, j)
+                position = start + layer_attention.depth(p.pos, token)
+                c, s = layer_attention.rope_pair(position, p.freq, me.lane, j)
                 rotation[j, 0], rotation[j, 1] = c, s
         return token, start, rotation
 
@@ -1337,7 +1343,7 @@ class TargetKernel(WarpSpecialized):
         scratch: tuple,
         keys: cute.Tensor | tuple,  # BF16, or NVFP4 (codes, scales)
         values: cute.Tensor | tuple,
-        pos: cute.Tensor,
+        pos: cute.Tensor | tuple,
         freq: cute.Tensor,
         state: cute.Tensor,
         window: Int32,

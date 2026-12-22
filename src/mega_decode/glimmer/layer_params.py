@@ -16,7 +16,7 @@ class LayerParams:
     scratch: tuple
     keys: cute.Tensor | tuple  # BF16, or NVFP4 (codes, scales)
     values: cute.Tensor | tuple
-    pos: cute.Tensor
+    pos: cute.Tensor | tuple
     freq: cute.Tensor
     state: cute.Tensor
     window: Int32

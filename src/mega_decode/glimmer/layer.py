@@ -98,7 +98,9 @@ class LayerKernel(WarpSpecialized):
         kv: str = BF16,
         packed_draft: bool = False,
         spark_split: bool = False,
+        tree: bool = False,
     ):
+        self.tree = tree
         self.independent = independent
         self.kv = kv
         self.h, self.m, self.nq, self.nkv = h, m, nq, nkv
@@ -161,6 +163,8 @@ class LayerKernel(WarpSpecialized):
             kind += "_mixed_" + "".join(map(str, self.factors))
         if self.spark_split:
             kind += "_spark_split"
+        if self.tree:
+            kind += "_tree"
         if self.packed_draft:
             kind += "_packed"
         if self.kv != BF16:
@@ -512,7 +516,7 @@ class LayerKernel(WarpSpecialized):
         scratch: tuple,
         keys: cute.Tensor | tuple,  # BF16, or NVFP4 (codes, scales)
         values: cute.Tensor | tuple,
-        pos: cute.Tensor,
+        pos: cute.Tensor | tuple,
         freq: cute.Tensor,
         state: cute.Tensor,
         window: Int32,
@@ -679,6 +683,8 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     else:
         kv = (capacity, op.nkv * 128)
         pos = make_fake_compact_tensor(Int64, (1,), assumed_align=8)
+        if isinstance(op, (LayerKernel, TargetKernel)) and op.tree:
+            pos = pos, make_fake_compact_tensor(Int32, (16, 17), assumed_align=4)
 
     def bf(*shape):
         return make_fake_compact_tensor(BFloat16, shape)
@@ -794,11 +800,16 @@ class Layers:
         cache: ref.Cache,
         tokens: int,
         taps: tuple[int, ...] = (),
+        *,
+        tree: bool = False,
     ):
         draft = isinstance(config, DFlash2Config)
         h, m = config.hidden_size, config.intermediate_size
         nq, nkv = config.num_attention_heads, config.num_key_value_heads
         independent, sequences, steps = _geometry(config, cache, tokens)
+        self.tree = tree
+        if tree and (draft or independent or tokens != 16):
+            raise ValueError("Tree verification needs a solo 16-row Glimmer target")
         if len(set(taps)) != len(taps) or any(not 0 <= i < len(layers) for i in taps):
             raise ValueError("Glimmer feature taps must be distinct layer indices")
         device = planes(cache.groups[0].k)[0].device
@@ -969,7 +980,12 @@ class Layers:
             self.mixed_ops = tuple(variants.get(key, self.op) for key in settings)
             if draft:
                 self.op = self.mixed_ops[0]
-        if (
+        if tree:
+            # The split stacks stage one common causal history per four
+            # queries. Only the per-query path can gather different ancestors.
+            self.op = self.op.with_settings(tree=True)
+            self.mixed_ops = tuple(op.with_settings(tree=True) for op in self.mixed_ops)
+        elif (
             not independent
             and isinstance(self.op, TargetKernel)
             and (recipes or NVFP4 not in kvs)
@@ -1046,7 +1062,26 @@ class Layers:
         ops = dict.fromkeys(self.mixed_ops + self.split_ops or (self.op,))
         return [(compile_layer, op, self.gpu_arch) for op in ops]
 
-    def __call__(self, x: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+    def __call__(
+        self, x: torch.Tensor, pos: torch.Tensor, *, _paths: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Internal _paths must come unmodified from DraftSelector.tree.
+
+        Like pos, its contents are trusted on every replay. The final column
+        is depth 0..15; each preceding path lists increasing row IDs 0..15.
+        """
+        paths = _paths
+        if self.tree != (paths is not None):
+            raise ValueError("Only a tree verifier takes a path table, and it requires one")
+        if paths is not None:
+            if (
+                paths.shape != (16, 17)
+                or paths.dtype != torch.int32
+                or not paths.is_contiguous()
+                or paths.device != x.device
+            ):
+                raise ValueError("Expected a device-local [16, 17] int32 tree path table")
+            pos = pos, paths
         if self._admitting:
             refuse_capture(x.device, "Warm the Glimmer target eagerly before graph capture")
         features = (

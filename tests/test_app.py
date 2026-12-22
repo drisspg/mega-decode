@@ -51,6 +51,19 @@ def sm100_host(fake_gpu):
     fake_gpu((10, 0))
 
 
+def test_glimmer_tree_default(fake_gpu):
+    fake_gpu((12, 1))
+    greedy = {"precision": "nvfp4", "temperature": 0}
+    assert profile("glimmer", **greedy).settings.tree
+    assert not profile("glimmer", precision="nvfp4").settings.tree
+    assert not profile("glimmer", temperature=0).settings.tree
+    assert not profile("glimmer", **greedy, verify_tokens=8).settings.tree
+    assert not profile(
+        "glimmer", **greedy, backend="megakernel-spec", batch_size=2, verify_tokens=16
+    ).settings.tree
+    assert not profile("glimmer", **greedy, kv_cache="nvfp4").settings.tree
+
+
 def test_qwen4_without_a_gpu_reports_it_before_loading(monkeypatch):
     """Without a GPU, the current device is index-less, so the device checks name the missing
     GPU instead of failing on CUDA initialization."""

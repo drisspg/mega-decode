@@ -193,7 +193,7 @@ class GlimmerChatModel:
 
         from . import prefill, ref
         from .layer import b200_block
-        from .runner import GlimmerStep, Target
+        from .runner import GlimmerStep, GlimmerTreeStep, Target
 
         package, kv = check_checkpoint(checkpoint, options)
         assistant = checkpoint / "assistant"
@@ -232,13 +232,18 @@ class GlimmerChatModel:
                 self.drafter.taps,
                 prefill_binding=prefill.for_serving(self.weights, self.drafter.weights, kv=kv),
             )
+            tree = GlimmerTreeStep(target, self.drafter) if options.tree else None
+            sources = (target.kernels, self.drafter.kernels)
+            if tree is not None:
+                sources += (tree.kernels,)
             self.backend = driver.SpecBackend(
                 target,
                 self.drafter,
                 max_replay_steps=1,
                 step_type=GlimmerStep,
-                kernel_sources=(target.kernels, self.drafter.kernels),
+                kernel_sources=sources,
             )
+            self.backend.decode.tree = tree
         else:
             self.backend = self.target = Target(
                 self.weights,

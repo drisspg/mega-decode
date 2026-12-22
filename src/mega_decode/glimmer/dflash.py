@@ -792,6 +792,9 @@ class DraftHead:
     def propose(self, h: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
         return self.selector.propose(h, self._lists(h), anchor)
 
+    def tree(self, h: torch.Tensor, anchor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.selector.tree(h, self._lists(h), anchor)
+
     def sample(
         self, h: torch.Tensor, anchor: torch.Tensor, sampling: Sampling
     ) -> tuple[torch.Tensor, torch.Tensor]:

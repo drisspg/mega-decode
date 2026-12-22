@@ -1,11 +1,12 @@
 """Cooperative DFlash-2 selection without vocabulary logits.
 
 First merge disjoint top-16 strips and project hidden rows to BF16. After a
-join, score all 16 x 16 transitions per row. Each half-warp also decides its
-predecessor's winning successor, using the same noise for every possible
-predecessor. After the second join the serial dependency is just E shared
-memory lookups. Scatter only the chosen distributions, into q cleared by
-this launch.
+join, score all 16 x 16 transitions per row. For a chain each half-warp
+decides its predecessor's winning successor, using the same noise for every
+possible predecessor. After the second join the serial dependency is just E
+shared memory lookups. Scatter only the chosen distributions, into q cleared
+by this launch. For a tree, keep all transition costs instead and let one
+warp select the 15 highest-mass paths after the same join.
 """
 
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from mega_decode.megakernel.sampling import Sampling
 
 WARPS = 8
 THREADS = WARPS * 32
+TREE_TEMPERATURE = 1.5
 
 
 @dataclass(frozen=True)
@@ -39,22 +41,29 @@ class Params:
     weights: tuple
     scratch: tuple
     drafts: cute.Tensor
-    sampling: tuple | None
+    selection: tuple | None
 
 
 @cute.jit
-def _sample(value, inv_temp, noise):
+def _softmax_terms(scaled, tree: cutlass.Constexpr):
     # Half-warps own independent distributions. Use shuffles, not an FP32
     # redux (unsupported on GB10). Give all mass to tied non-finite maxima.
-    scaled = value * inv_temp
     nan = (as_bits(scaled) & 0x7FFFFFFF) > 0x7F800000
     scaled = cutlass.select_(nan, Float32(float("inf")), scaled)
     peak = group_reduce(cutlass.max, scaled, TOP_K)
     delta = cutlass.select_(scaled == peak, Float32(0), scaled - peak)
+    if cutlass.const_expr(tree):
+        delta *= Float32(1.0 / TREE_TEMPERATURE)
     ex = cute.math.exp2(delta * Float32(1.4426950408889634))
     total = ex
     for i in cutlass.range_constexpr(4):
         total += cute.arch.shuffle_sync_bfly(total, offset=8 >> i)
+    return delta, ex, total
+
+
+@cute.jit
+def _sample(value, inv_temp, noise):
+    _, ex, total = _softmax_terms(value * inv_temp, False)
     prob = cute.math.div(ex, total, full=True)
     denom = cutlass.max(noise, Float64(1e-300))
     race = cutlass.select_(prob > 0, Float64(prob) / denom, Float64(-1))
@@ -64,8 +73,10 @@ def _sample(value, inv_temp, noise):
 class SelectorKernel(WarpSpecialized):
     """Eight warps per CTA: one merge or a 16-rank by 8-slot projection tile."""
 
-    def __init__(self, sampling: bool):
+    def __init__(self, sampling: bool, *, tree: bool = False):
+        assert not (sampling and tree)
         self.sampling = sampling
+        self.tree = tree
         self.smem_plan = SmemPlan()
         self.smem_plan.buffer("Keys", Int32, align=16)
         self.smem_plan.buffer("Dot", Float32, align=16)
@@ -73,6 +84,8 @@ class SelectorKernel(WarpSpecialized):
         self.sync = NamedBarrier(threads=THREADS)
 
     def get_name(self) -> str:
+        if self.tree:
+            return "glimmer_draft_selector_tree"
         return "glimmer_draft_selector_" + ("sample" if self.sampling else "greedy")
 
     @cute.jit
@@ -139,7 +152,7 @@ class SelectorKernel(WarpSpecialized):
     @cute.jit
     def transition(self, p, job, lane):
         _, a, b = p.weights
-        _, u, ids, unary, winners = p.scratch
+        _, u, ids, unary, _ = p.scratch
         steps = p.drafts.shape[1]
         row = job // (TOP_K // 2)
         predecessor = job % (TOP_K // 2) * 2 + lane // TOP_K
@@ -165,8 +178,18 @@ class SelectorKernel(WarpSpecialized):
         for i in cutlass.range_constexpr(1, 8):
             total += parts[i]
         value = unary[row, col] + total
+        if cutlass.const_expr(self.tree):
+            _, costs = p.selection
+            delta, _, normalizer = _softmax_terms(value, True)
+            costs[row, predecessor, col] = cute.math.log(normalizer) - delta
+        else:
+            self.choose(p, value, row, predecessor, col)
+
+    @cute.jit
+    def choose(self, p, value, row, predecessor, col):
+        _, _, _, _, winners = p.scratch
         if cutlass.const_expr(self.sampling):
-            noise, _, inv_temp, probs = p.sampling
+            noise, _, inv_temp, probs = p.selection
             prob, race = _sample(value, inv_temp, noise[row, col])
             probs[row, predecessor, col] = prob
         else:
@@ -206,9 +229,65 @@ class SelectorKernel(WarpSpecialized):
             if col == chosen:
                 p.drafts[batch, e] = Int64(word)
             if cutlass.const_expr(self.sampling):
-                _, q, _, probs = p.sampling
+                _, q, _, probs = p.selection
                 q[row, word] = probs[row, incoming, col]
         self.sync.sync()
+
+    @cute.jit
+    def search(self, p, lane):
+        # The frontier has one edge per (parent, successor slot). Lane l
+        # owns edges 32*i + l, so each half-warp expands alternate parents.
+        _, _, ids, _, _ = p.scratch
+        paths, costs = p.selection
+        col = lane % TOP_K
+        count = T * TOP_K // 32
+        frontier = cute.make_rmem_tensor(count, Float32)
+        words = cute.make_rmem_tensor(count, Int32)
+        frontier.fill(Float32(float("inf")))
+        words.fill(Int32(0))
+        depth, pred, cost = Int32(0), Int32(0), Float32(0)
+        my_depth, my_path = Int32(0), Int64(0)
+        if lane <= T:
+            paths[0, lane] = Int32(0)
+
+        for node in cutlass.range(1, T, unroll=1):
+            # Add all children of the newest node, keeping older siblings.
+            child = ids[depth, col]
+            candidate = cost + costs[depth, pred, col]
+            best, edge, word = Float32(float("inf")), Int32(0), Int32(0)
+            for i in cutlass.range_constexpr(count):
+                index = i * 32 + lane
+                expand = index // TOP_K == node - 1
+                frontier[i] = cutlass.select_(expand, candidate, frontier[i])
+                words[i] = cutlass.select_(expand, child, words[i])
+                take = frontier[i] < best
+                best = cutlass.min(best, frontier[i])
+                edge = cutlass.select_(take, index, edge)
+                word = cutlass.select_(take, words[i], word)
+
+            # Equal costs prefer the smallest parent, then the smallest slot.
+            cost = group_reduce(cutlass.min, best, 32)
+            edge = cute.arch.warp_redux_sync(
+                cutlass.select_(best == cost, edge, Int32(T * TOP_K)), "min"
+            )
+            parent, pred = edge // TOP_K, edge % TOP_K
+            token = cute.arch.shuffle_sync(word, offset=edge % 32)
+            for i in cutlass.range_constexpr(count):
+                sibling = (i * 32 + lane) // TOP_K == parent
+                frontier[i] = cutlass.select_(
+                    sibling & (words[i] == token), Float32(float("inf")), frontier[i]
+                )
+
+            # Lane n retains node n's path: one four-bit row number per depth.
+            depth = cute.arch.shuffle_sync(my_depth, offset=parent) + 1
+            path = cute.arch.shuffle_sync(my_path, offset=parent) | (Int64(node) << (4 * depth))
+            my_depth = cutlass.select_(lane == node, depth, my_depth)
+            my_path = cutlass.select_(lane == node, path, my_path)
+            if lane < T:
+                paths[node, lane] = Int32(path >> (4 * lane)) & 15
+            if lane == T:
+                paths[node, T] = depth
+                p.drafts[0, node - 1] = Int64(token)
 
     @role(warps=range(WARPS))
     @cute.jit
@@ -229,7 +308,7 @@ class SelectorKernel(WarpSpecialized):
         for job in cutlass.range(warp, rows * (TOP_K // 2), stride, unroll=1):
             self.transition(p, job, me.lane)
         if cutlass.const_expr(self.sampling):
-            _, q, _, _ = p.sampling
+            _, q, _, _ = p.selection
             flat = cute.make_tensor(q.iterator, cute.make_layout(cute.size(q)))
             # A row occupies exactly one CTA. Overlap clearing with scoring
             # when there are at least as many idle CTAs as active ones.
@@ -239,8 +318,12 @@ class SelectorKernel(WarpSpecialized):
                 for i in cutlass.range(begin, cute.size(q), (grid - first) * THREADS, unroll=8):
                     flat[i] = Float32(0)
         grid_sync(state, self.sync, me.tid)
-        for batch in cutlass.range(cta, p.drafts.shape[0], grid, unroll=1):
-            self.walk(p, batch, me.tid)
+        if cutlass.const_expr(self.tree):
+            if warp == 0:
+                self.search(p, me.lane)
+        else:
+            for batch in cutlass.range(cta, p.drafts.shape[0], grid, unroll=1):
+                self.walk(p, batch, me.tid)
 
     @cute.kernel
     def kernel(self, args):
@@ -262,12 +345,12 @@ class SelectorKernel(WarpSpecialized):
         weights,
         scratch,
         drafts,
-        sampling,
+        selection,
         ctas: Int32,
         stream: cuda.CUstream,
     ):
         self.kernel.set_name_prefix(self.get_name())
-        self.kernel((h, partials, anchors, weights, scratch, drafts, sampling)).launch(
+        self.kernel((h, partials, anchors, weights, scratch, drafts, selection)).launch(
             **self.launch_config(grid=(ctas, 1, 1)), cooperative=True, stream=stream
         )
 
@@ -277,6 +360,17 @@ def compile_selector(op: SelectorKernel, gpu_arch: str):
     rows, batch, steps, vocab, entries = (cute.sym_int() for _ in range(5))
     h, rank = cute.sym_int(divisibility=64), cute.sym_int(divisibility=16)
     tensor = make_fake_compact_tensor
+    selection = None
+    if op.tree:
+        rows, batch, steps = T - 1, 1, T - 1
+        selection = tensor(Int32, (T, T + 1)), tensor(Float32, (rows, TOP_K, TOP_K))
+    elif op.sampling:
+        selection = (
+            tensor(Float64, (rows, TOP_K), assumed_align=8),
+            tensor(Float32, (rows, vocab), assumed_align=4),
+            Float32(1),
+            tensor(Float32, (rows, TOP_K, TOP_K)),
+        )
     return compile_tvm_ffi(
         op,
         tensor(BFloat16, (rows, h)),
@@ -298,14 +392,7 @@ def compile_selector(op: SelectorKernel, gpu_arch: str):
             tensor(Int32, (rows, TOP_K)),
         ),
         tensor(Int64, (batch, steps)),
-        (
-            tensor(Float64, (rows, TOP_K), assumed_align=8),
-            tensor(Float32, (rows, vocab), assumed_align=4),
-            Float32(1),
-            tensor(Float32, (rows, TOP_K, TOP_K)),
-        )
-        if op.sampling
-        else None,
+        selection,
         Int32(1),
         gpu_arch=gpu_arch,
     )
@@ -315,9 +402,10 @@ class DraftSelector:
     """Stream-ordered DFlash selector for one or more independent draft blocks.
 
     Partials are (int32 IDs, BF16 scores) of shape [..., E, lists, 16]. Each
-    list covers a disjoint vocabulary strip in increasing strip order. Within
-    a list, equal scores must occur in increasing ID order. All IDs and anchors
-    must index both codebooks, including inputs changed between graph replays.
+    list covers a disjoint vocabulary strip in increasing strip order. Equal
+    scores keep list order, then slot order: vocabulary order for the fused
+    head or topk's own order for a single dense list. All IDs and anchors must
+    index both codebooks, including inputs changed between graph replays.
     """
 
     def __init__(self, selector: CandidateSelector):
@@ -353,6 +441,10 @@ class DraftSelector:
     def kernels(self) -> list[tuple]:
         return [(compile_selector, op, self.arch) for op in self.ops]
 
+    def tree_kernel(self) -> tuple:
+        op = SelectorKernel.get_or_build(False, tree=True, **STRICT_CHECKS)
+        return compile_selector, op, self.arch
+
     def _workspace(self, rows: int) -> tuple[torch.Tensor, ...]:
         # Keep captured addresses alive even after a larger batch arrives.
         capacity = 1 << (rows - 1).bit_length()
@@ -371,7 +463,9 @@ class DraftSelector:
         h: torch.Tensor,
         partials: tuple[torch.Tensor, torch.Tensor],
         anchor: torch.Tensor,
-        sampling: tuple[torch.Tensor, torch.Tensor, float] | None,
+        sampling: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+        *,
+        paths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ids, scores = partials
         assert h.ndim in (2, 3) and h.shape[-1] == self.hidden and 1 <= h.shape[-2] < T
@@ -397,8 +491,13 @@ class DraftSelector:
         drafts = h.new_empty((batch, shape[-1]), dtype=torch.int64)
         u, words, unary, winners, probs = self._workspace(rows)
         scratch = self.state, u, words, unary, winners
-        args = (*sampling, probs) if sampling is not None else None
-        compile_selector(self.ops[sampling is not None], self.arch)(
+        if paths is not None:
+            compile_fn, op, arch = self.tree_kernel()
+            args = paths, probs
+        else:
+            compile_fn, op, arch = compile_selector, self.ops[sampling is not None], self.arch
+            args = (*sampling, probs) if sampling is not None else None
+        compile_fn(op, arch)(
             h.view(rows, self.hidden),
             (ids.view(rows, -1), scores.view(rows, -1)),
             anchor.view(batch),
@@ -410,10 +509,24 @@ class DraftSelector:
         )
         return drafts.view(shape)
 
+    def tree(
+        self, h: torch.Tensor, partials: tuple[torch.Tensor, torch.Tensor], anchor: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rank solo drafts by cumulative log-softmax mass at temperature 1.5.
+
+        Row 0 is the anchor; row i holds drafts[i - 1]. paths[i] lists row
+        numbers from the anchor through i, zero padded, then the depth in
+        column 16. Ties prefer earlier parents, then earlier shortlist slots.
+        """
+        if h.shape != (T - 1, self.hidden):
+            raise ValueError("tree selection requires one block of 15 draft rows")
+        paths = self.state.new_empty((T, T + 1))
+        return self._run(h, partials, anchor, paths=paths), paths
+
     def propose(
         self, h: torch.Tensor, partials: tuple[torch.Tensor, torch.Tensor], anchor: torch.Tensor
     ) -> torch.Tensor:
-        return self._run(h, partials, anchor, None)
+        return self._run(h, partials, anchor)
 
     def sample(
         self,

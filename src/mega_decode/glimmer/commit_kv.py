@@ -57,7 +57,7 @@ from mega_decode.megakernel.constants import (
 )
 from mega_decode.megakernel.device import hardware
 from mega_decode.megakernel.multi_gemv import dense_tile
-from mega_decode.megakernel.regmath import load_frag
+from mega_decode.megakernel.regmath import group_reduce, load_frag
 from mega_decode.megakernel.ring import box_layout, load_boxes
 
 MAX_TOKENS = 16
@@ -81,7 +81,7 @@ class CommitKVParams:
     scales: tuple
     norms: tuple
     x: cute.Tensor
-    positions: cute.Tensor
+    positions: cute.Tensor | tuple
     freq: cute.Tensor
     keys: cute.Tensor
     values: cute.Tensor
@@ -134,6 +134,53 @@ def _multicast_boxes(w, atom, tiles, tile, k, mask):
     return w
 
 
+@cute.jit
+def _commit_tree(state, warp, warps: cutlass.Constexpr, width: cutlass.Constexpr):
+    """Return each node's assistant destination, -1 for a rejected branch.
+
+    Every warp independently finds the same winning path. This keeps the
+    commit in one launch without a grid join or a host-visible frontier.
+    """
+    positions, paths, drafts, verified, token, pos, out, keys, values = state
+    start = Int32(positions[0])  # independent of the in-place update to pos
+    lane = cute.arch.lane_idx()
+    node = lane % MAX_TOKENS
+    depth = paths[node, MAX_TOKENS]
+    parent = paths[node, cutlass.max(0, depth - 1)]
+    match = verified[parent] == drafts[cutlass.max(0, node - 1)]
+    # A rejected edge links to itself. Doubling the walk four times takes
+    # exactly the accepted nodes to the root, including the root itself.
+    link = cutlass.select_(match, parent, node)
+    for _ in cutlass.range_constexpr(4):
+        link = cute.arch.shuffle_sync(link, offset=link)
+    # Siblings have distinct IDs and parents precede children. Thus all
+    # accepted nodes form one path and its highest index is its leaf.
+    leaf = group_reduce(cutlass.max, cutlass.select_(link == 0, node, Int32(0)), MAX_TOKENS)
+    last = paths[leaf, MAX_TOKENS]
+    source = paths[leaf, node]
+    if warp == 0:
+        if lane <= last:
+            out[1 + lane] = verified[source]
+        if lane == 0:
+            out[0] = Int64(last + 1)
+            pos[0] = start + last
+            token[0] = verified[leaf]
+
+    # One thread owns each target column, including both endpoints of
+    # every move. Increasing depths only read later rows: no scratch,
+    # atomics or inter-warp ordering needed even for overlapping moves.
+    stripes = width // 32
+    for job in cutlass.range(warp, keys.shape[0] * stripes, warps, unroll=1):
+        layer = job // stripes
+        col = (job % stripes) * 32 + lane
+        for d in cutlass.range(1, last + 1, unroll=1):
+            row = cute.arch.shuffle_sync(source, offset=d)
+            if row > d:
+                keys[layer, start + d, col] = keys[layer, start + row, col]
+                values[layer, start + d, col] = values[layer, start + row, col]
+    return cutlass.select_(link == 0, start + depth, Int32(-1))
+
+
 class CommitKVKernel(WarpSpecialized):
     """Split a head along cluster M, and its context rows along cluster N."""
 
@@ -148,7 +195,9 @@ class CommitKVKernel(WarpSpecialized):
         factor: int = 1,
         stripes: int = 1,
         blocks: int = 1,
+        tree_width: int = 0,
     ):
+        self.tree_width = tree_width
         self.h, self.nkv, self.layers = h, nkv, layers
         self.groups, self.eps, self.factor = groups, eps, factor
         self.cluster = Cluster(stripes, blocks)
@@ -168,6 +217,8 @@ class CommitKVKernel(WarpSpecialized):
     def get_name(self) -> str:
         fmt = "_nvfp4" if self.factor == 4 else ""
         split = f"_c{self.cluster.size}" if self.cluster.size > 1 else ""
+        if self.tree_width:
+            split += f"_tree{self.tree_width}"
         return (
             f"glimmer_commit_kv{fmt}_h{self.h}_l{self.layers}kv{self.nkv}"
             f"_g{self.groups}_s{self.w.n}{split}"
@@ -252,8 +303,16 @@ class CommitKVKernel(WarpSpecialized):
             base, count = z * tokens, tokens
         lane = cute.arch.lane_idx()
         norm = _select_tensor(p.norms, layer, align=16)
+        if cutlass.const_expr(self.tree_width != 0):
+            warp = (projection * self.nkv + head) * COMPUTE_WARPS + cute.arch.warp_idx()
+            dest = _commit_tree(
+                p.positions, warp, 2 * self.layers * self.nkv * COMPUTE_WARPS, self.tree_width
+            )
         for t in cutlass.range(cute.arch.warp_idx(), count, COMPUTE_WARPS, unroll=1):
-            pos = p.positions[base + t]
+            if cutlass.const_expr(self.tree_width != 0):
+                pos = Int64(cute.arch.shuffle_sync(dest, offset=t))
+            else:
+                pos = p.positions[base + t]
             if (pos >= 0) & (pos < p.keys.shape[2]):
                 slot = (base + t) // tokens if cutlass.const_expr(self.cluster.size > 1) else z
                 if projection % 2 != 0:
@@ -322,7 +381,7 @@ class CommitKVKernel(WarpSpecialized):
         weights: tuple,
         norms: tuple,
         x: cute.Tensor,
-        positions: cute.Tensor,
+        positions: cute.Tensor | tuple,
         freq: cute.Tensor,
         keys: cute.Tensor,
         values: cute.Tensor,
@@ -373,6 +432,29 @@ def compile_commit_kv(op: CommitKVKernel, gpu_arch: str):
     positions = cute.runtime.make_fake_tensor(
         Int64, (cute.sym_int(),), stride=(cute.sym_int64(),), assumed_align=8
     )
+    if op.tree_width:
+        width = op.tree_width
+
+        def target_plane():
+            return cute.runtime.make_fake_tensor(
+                BFloat16,
+                (cute.sym_int(), cute.sym_int(), width),
+                stride=(cute.sym_int64(divisibility=width), width, 1),
+                assumed_align=16,
+            )
+
+        tensor = make_fake_compact_tensor
+        positions = (
+            positions,
+            tensor(Int32, (16, 17), assumed_align=4),
+            tensor(Int64, (15,), assumed_align=8),
+            tensor(Int64, (16,), assumed_align=8),
+            tensor(Int64, (1,), assumed_align=8),
+            tensor(Int32, (1,), assumed_align=4),
+            tensor(Int64, (17,), assumed_align=8),
+            target_plane(),
+            target_plane(),
+        )
     freq = make_fake_compact_tensor(Float32, (HEAD_DIM // 2,), assumed_align=4)
     kv_stride = (
         cute.sym_int64(divisibility=rows),
@@ -409,7 +491,14 @@ def compile_commit_kv(op: CommitKVKernel, gpu_arch: str):
 class CommitKV:
     """Project ``tokens`` normalized BF16 context rows per sequence into its draft cache."""
 
-    def __init__(self, model: DFlash2Weights, cache: ref.Cache, tokens: int):
+    def __init__(
+        self,
+        model: DFlash2Weights,
+        cache: ref.Cache,
+        tokens: int,
+        *,
+        target: ref.Cache | None = None,
+    ):
         config = model.config
         self.h, self.nkv = config.hidden_size, config.num_key_value_heads
         self.layers = config.num_hidden_layers
@@ -463,11 +552,45 @@ class CommitKV:
             **STRICT_CHECKS,
         )
 
+        self.target = None
+        if target is not None:
+            if (
+                self.sequences != 1
+                or tokens != MAX_TOKENS
+                or target.kv_format != "bf16"
+                or target.k.ndim != 4
+                or target.k.shape[-1] != HEAD_DIM
+                or target.k.device != device
+                or target.max_len > cache.max_len
+            ):
+                raise ValueError("Tree commit needs a solo 16-row block and matching BF16 caches")
+            width = target.k.shape[-2] * HEAD_DIM
+            for plane in (target.k, target.v):
+                # Slot views may skip other sequences between layers, but
+                # flattening padded heads would compact a copy, not the cache.
+                if (
+                    not plane[0].is_contiguous()
+                    or plane.data_ptr() % 16
+                    or plane.stride(0) % width
+                    or plane.stride(0) < plane[0].numel()
+                ):
+                    raise ValueError("Tree commit needs compact, aligned target K/V layers")
+            self.target = target.k.flatten(2), target.v.flatten(2)
+            self.op = self.op.with_settings(tree_width=width)
+
     def kernels(self) -> list[tuple]:
         return [(compile_commit_kv, self.op, self.gpu_arch)]
 
-    def __call__(self, context: torch.Tensor, positions: torch.Tensor) -> None:
-        """Write all rows at distinct positions, skipping any outside the slot's capacity."""
+    def __call__(
+        self, context: torch.Tensor, positions: torch.Tensor, *, _tree: tuple | None = None
+    ) -> None:
+        """Commit a linear block or the greedy path through 16 tentative target rows.
+
+        Internal _tree state is (paths, drafts, verified, token, pos, out).
+        Only pass unmodified DraftSelector.tree output: paths index device
+        memory without bounds checks. Reserve 16 rows from positions[0] on
+        every replay, exactly as for the preceding target pass.
+        """
         rows = self.sequences * self.tokens
         if (
             context.shape != (rows, self.h)
@@ -484,6 +607,10 @@ class CommitKV:
             or positions.device != context.device
         ):
             raise ValueError(f"expected device int64 positions [{rows}]")
+        if (_tree is not None) != (self.target is not None):
+            raise ValueError("The target cache and tree state are required together")
+        if _tree is not None:
+            positions = (positions, *_tree, *self.target)
         compile_commit_kv(self.op, self.gpu_arch)(
             self._weights,
             self.norms,

@@ -45,6 +45,7 @@ from .test_glimmer_layer import (
 )
 from .test_glimmer_ref import assert_bf16_accuracy
 from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
+from .test_glimmer_tree import paths_for
 from .test_megakernel_code_prefetch import _check_prefetch_images, _embedded_cubin
 
 
@@ -536,6 +537,24 @@ def test_w4a4_t16_target_parity(oversized, monkeypatch):
             assert_bf16_accuracy(actual[:, rows], low[:, rows], exact)
             low[:, rows] = actual[:, rows]
             torch.testing.assert_close(actual, low, rtol=0, atol=0, equal_nan=True)
+
+    if not oversized:
+        # Both branches cross the sliding boundary at different physical rows.
+        # On SM100 the Q/K owners precompute rotations before attention.
+        tree = runner.Target(weights, cache, 16, TAPS, tree=True)
+        assert all(isinstance(op, W4OnlyTarget) for op in tree.layers.mixed_ops)
+        start = config.sliding_window - 3
+        pos.fill_(start)
+        branches = [[0, *range(i, 16, 2)] for i in (1, 2)]
+        paths = paths_for(*branches).to(ids.device)
+        _, tree_taps = tree(ids, pos, _paths=paths)
+        kv_rows = [plane[:, start : start + 16].clone() for plane in (cache.k, cache.v)]
+        for branch in branches:
+            order = branch + [0] * (16 - len(branch))
+            _, linear_taps = target(ids[order], pos)
+            assert torch.equal(tree_taps[branch], linear_taps[: len(branch)])
+            for packed, plane in zip(kv_rows, (cache.k, cache.v), strict=True):
+                assert torch.equal(packed[:, branch], plane[:, start : start + len(branch)])
 
     # Split-KV W4OnlyTarget (full=True) replay across SPLIT_MIN_KEYS.
     target.layers.split = True

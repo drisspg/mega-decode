@@ -130,7 +130,27 @@ def _head_planes(cache, kv):
 
 
 @cute.jit
+def depth(pos, row):
+    if cutlass.const_expr(isinstance(pos, tuple)):
+        return pos[1][row, 16]
+    return row
+
+
+@cute.jit
+def _cache_row(row, origin, ancestor):
+    # The low half-warp holds the query's path, indexed by logical depth. Map
+    # only the tentative suffix, before loading either K or V. A sibling's NaN
+    # must never enter the MMA, even in a lane whose probability will be zero.
+    if cutlass.const_expr(ancestor is not None):
+        node = cute.arch.shuffle_sync(ancestor, offset=(row - origin) & 15)
+        return cutlass.select_(row < origin, row, origin + node)
+    return row
+
+
+@cute.jit
 def _blocks(keys, pos, tokens):
+    if cutlass.const_expr(isinstance(pos, tuple)):
+        return Int32(pos[0][0]), tokens
     if cutlass.const_expr(cute.rank(_plane(keys)) == 3):
         return pos, tokens // _plane(keys).shape[0]
     return Int32(pos[0]), tokens
@@ -147,11 +167,12 @@ def _history(keys, values, start, token, steps):
 
 @cute.jit
 def _append_kv(me, k, v, keys, values, start, freq, weight, eps: cutlass.Constexpr,
-               rope, token, head, rotation=None, steps=None):  # fmt: skip
+               rope, token, head, rotation=None, steps=None, pos=None):  # fmt: skip
     origin, offset, kc, vc = _history(keys, values, start, token, steps)
     slot = origin + offset
+    position = origin + depth(pos, offset)
     if cutlass.const_expr(_nvfp4(kc)):
-        x = _norm_rope(k[token, None], None, head, me.lane, slot, freq, weight, eps, 1.0, rope,
+        x = _norm_rope(k[token, None], None, head, me.lane, position, freq, weight, eps, 1.0, rope,
                        rotation)  # fmt: skip
         _append_nvfp4(me.lane, x, v[token, None], kc, vc, slot, head)
     else:
@@ -160,7 +181,7 @@ def _append_kv(me, k, v, keys, values, start, freq, weight, eps: cutlass.Constex
             kc[slot, None],
             head,
             me.lane,
-            slot,
+            position,
             freq,
             weight,
             eps,
@@ -220,10 +241,25 @@ def prepare(me: Local, q, k, v, keys, values, pos, freq, q_norm, k_norm,
         t = i // nq
         row = q[t, None]
         origin, offset, _, _ = _history(keys, values, start, t, steps)
-        _norm_rope(row, row, i % nq, me.lane, origin + offset, freq, q_norm, eps, scale, rope)
+        _norm_rope(
+            row, row, i % nq, me.lane, origin + depth(pos, offset), freq, q_norm, eps, scale, rope
+        )
     for i in cutlass.range(warp, tokens * nkv, stride, unroll=1):
         _append_kv(
-            me, k, v, keys, values, start, freq, k_norm, eps, rope, i // nkv, i % nkv, steps=steps
+            me,
+            k,
+            v,
+            keys,
+            values,
+            start,
+            freq,
+            k_norm,
+            eps,
+            rope,
+            i // nkv,
+            i % nkv,
+            steps=steps,
+            pos=pos,
         )
 
 
@@ -475,10 +511,14 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
         if cutlass.const_expr(draft):
             first, end = symmetric_window(origin, offset, steps, window)
         else:
-            position = origin + offset
+            position = origin + depth(pos, offset)
             end = position + 1
             first = cutlass.max(Int32(0), window_first(position, window))
 
+        if cutlass.const_expr(isinstance(pos, tuple)):
+            ancestor = pos[1][t, me.lane % 16]
+        else:
+            ancestor = None
         if cutlass.const_expr(pair is not None):
             pair.prepare(me, sync)
         h = cutlass.min(head0 + g, stop - 1)
@@ -498,10 +538,11 @@ def attend(me: Local, q, keys, values, pos, gate, out, nq: cutlass.Constexpr,
             # would not neutralize a NaN in a rejected suffix of V.
             k, v = [], []
             for b in cutlass.range_constexpr(2):
-                k.append(_key_words(kc, cutlass.min(base + 8 * b + g, end - 1), kvh, c))
+                row = cutlass.min(base + 8 * b + g, end - 1)
+                k.append(_key_words(kc, _cache_row(row, origin, ancestor), kvh, c))
                 for e in cutlass.range_constexpr(2):
                     row = cutlass.min(base + 8 * b + 2 * c + e, end - 1)
-                    v.append(_value_frags(vc, row, kvh, g))
+                    v.append(_value_frags(vc, _cache_row(row, origin, ancestor), kvh, g))
             # Prefetch the next stripe, or four tiles ahead on the single-warp path.
             ahead = cutlass.min(end - 1, base + cutlass.max(Int32(64), step) + me.lane // 2)
             if cutlass.const_expr(_nvfp4(kc)):

@@ -204,7 +204,15 @@ def test_compile_inventory_has_the_shipped_specializations(arch, monkeypatch):
         widest = (9 if factor == 1 else 5) if sm100 else 3
         assert {op.groups for op in contexts if op.factor == factor} == set(range(1, widest + 1))
     assert any(isinstance(op, ContextKernel) for op in ops) == sm100
-    assert {op.sampling for op in ops if isinstance(op, SelectorKernel)} == {False, True}
+    assert {(op.sampling, op.tree) for op in ops if isinstance(op, SelectorKernel)} == {
+        (False, False),
+        (True, False),
+        (False, True),
+    }
+    assert {(op.factor, op.tree_width) for op in commits if op.tree_width} == {(1, 256), (4, 256)}
+    tree = [op for op in ops if isinstance(op, (TargetKernel, layer.LayerKernel)) and op.tree]
+    assert {recipe(op) for op in tree} == {"", "44444555"}
+    assert all(not op.independent and op.kv != NVFP4 for op in tree)
     assert any(isinstance(op, WinnerKernel) for op in ops)
     assert any(isinstance(op, DenseKeys) for op in ops)
     assert {(op.draft, op.source) for op in ops if isinstance(op, BlockKernel)} == {

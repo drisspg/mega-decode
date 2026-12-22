@@ -308,6 +308,23 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                     yield from capture(arch, glimmer_launches, draft, weights)
                 target = runner.Target(weights, cache, tokens, draft.taps)
                 calls = target.kernels() + draft.kernels()
+                if tokens == 16 and hasattr(runner, "GlimmerTreeStep"):
+                    # Solo tree verification uses the ordinary BF16 KV layout,
+                    # not the split-history or batch attention kernel.
+                    yield DraftSelector(assistant.candidate_selector).tree_kernel()
+                    for model in (assistant, glimmer_assistant(quantized=True)):
+                        yield from runner.CommitKV(model, draft.cache, 16, target=cache).kernels()
+                    for fn, op, gpu_arch in target.layers.kernels():
+                        mixed = (
+                            layer._mixed_target(c, layer.META_RECIPE)
+                            if packed
+                            else op.with_settings(packing=layer.META_RECIPE)
+                        )
+                        for variant in (op, mixed):
+                            tree = variant.with_settings(tree=True)
+                            yield fn, tree, gpu_arch
+                            if packed:
+                                yield fn, tree.compact(), gpu_arch
             if packed:
                 yield from DraftSelector(assistant.candidate_selector).kernels()
                 # Older --revision snapshots have only a solo fixed-grid target.
