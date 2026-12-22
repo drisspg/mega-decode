@@ -494,6 +494,10 @@ def kernels(
         "glimmer": glimmer(arch, triton),
     }
     calls = {}
+    # torch.device contexts cache the factories they cover on first use. Fill that cache before
+    # rand and randn are replaced, or later contexts in this process miss the real ones.
+    with torch.device(META):
+        torch.empty(0)
     with (
         patch.object(torch.cuda, "get_device_capability", return_value=(major, minor)),
         patch.object(torch.cuda, "get_device_properties", return_value=props),
