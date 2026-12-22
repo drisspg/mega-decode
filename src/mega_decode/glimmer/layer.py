@@ -55,7 +55,7 @@ from mega_decode.megakernel.constants import (
     STRICT_CHECKS,
     TILE_K,
 )
-from mega_decode.megakernel.device import hardware, refuse_capture
+from mega_decode.megakernel.device import Hardware, hardware, refuse_capture
 from mega_decode.megakernel.formats import BF16, KV_BLOCK, NVFP4
 from mega_decode.megakernel.kv_cache import KVStore, planes
 from mega_decode.megakernel.multi_gemv import dense_tile
@@ -65,16 +65,10 @@ from mega_decode.megakernel.ring import (
     tma_partition,
 )
 
-# GB10: one CTA per (KV head, four query tokens, key split).
-SPARK_CTAS = 48
-SPARK_PARTS = 16 // layer_attention.UNIT_TOKENS
-SPARK_UNITS = 2 * SPARK_PARTS
-SPARK_SPLITS = SPARK_CTAS // SPARK_UNITS
-SPARK_SPLIT_MIN_KEYS = 8192
-
 
 class LayerKernel(WarpSpecialized):
     fixed_tokens = None
+    split_min_keys = 8192  # Not timed below this on GB10, the only GPU that splits here.
     lookahead = 0
     scratch_align = 16
     state_words = 1
@@ -97,9 +91,11 @@ class LayerKernel(WarpSpecialized):
         independent: bool = False,
         kv: str = BF16,
         packed_draft: bool = False,
-        spark_split: bool = False,
+        split_ctas: int = 0,
         tree: bool = False,
     ):
+        """``split_ctas`` is the launch grid of a solo target that splits its keys: one CTA
+        per (KV head, UNIT_TOKENS query rows, key range). 0 keeps each task on one CTA."""
         self.tree = tree
         self.independent = independent
         self.kv = kv
@@ -142,11 +138,18 @@ class LayerKernel(WarpSpecialized):
         self.split_kv = split_kv
         self.db_floats = layer_attention.SPLIT_FLOATS if split_kv else DBUF_FLOATS
         self.widths = (h, h, *self.outputs, q, m)
-        self.spark_split = spark_split
-        if spark_split:
+        self.split_ctas = split_ctas
+        if split_ctas:
+            self.rows = groups * MMA_N
+            self.split_parts = self.rows // layer_attention.UNIT_TOKENS
+            self.split_units = nkv * self.split_parts
+            self.splits = split_ctas // self.split_units
+            assert not (draft or independent or tree) and nq == nkv * layer_attention.GROUP
+            assert self.splits * self.split_units == split_ctas
+            assert 0 < self.splits <= layer_attention.MAX_SPLITS
             self.db_floats = layer_attention.KV_STAGE_FLOATS
             # One FP32 partial per CTA, backed by the stack's BF16 scratch.
-            self.widths += (2 * SPARK_CTAS * layer_attention.PARTIAL_FLOATS // 16,)
+            self.widths += (2 * split_ctas * layer_attention.PARTIAL_FLOATS // self.rows,)
         if draft:
             self.widths += (draft_conv.width(h),)
         self.smem_plan = SmemPlan()
@@ -161,7 +164,7 @@ class LayerKernel(WarpSpecialized):
             kind += "_batch"
         if self.mixed:
             kind += "_mixed_" + "".join(map(str, self.factors))
-        if self.spark_split:
+        if self.split_ctas:
             kind += "_spark_split"
         if self.tree:
             kind += "_tree"
@@ -288,22 +291,23 @@ class LayerKernel(WarpSpecialized):
         return w
 
     @cute.jit
-    def attend_spark(self, me, p, q, gate, out, scratch, db):
+    def attend_split(self, me, p, q, gate, out, scratch, db):
+        parts, units, splits = self.split_parts, self.split_units, self.splits
         layout = cute.make_layout(
             (
                 layer_attention.PARTIAL_ROW,
                 layer_attention.GROUP,
                 layer_attention.UNIT_TOKENS,
-                SPARK_SPLITS,
-                SPARK_UNITS,
+                splits,
+                units,
             )
         )
         partials = cute.make_tensor(cute.recast_ptr(scratch.iterator, dtype=Float32), layout)
         cta = cute.arch.block_idx()[0]
-        unit, split = cta % SPARK_UNITS, cta // SPARK_UNITS
-        kv, part = unit // SPARK_PARTS, unit % SPARK_PARTS
+        unit, split = cta % units, cta // units
+        kv, part = unit // parts, unit % parts
         start = Int32(p.pos[0])
-        first, end = layer_attention.split_keys(start, part, p.window, split, Int32(SPARK_SPLITS))
+        first, end = layer_attention.split_keys(start, part, p.window, split, Int32(splits))
         layer_attention.attend_split(
             me,
             q,
@@ -321,18 +325,19 @@ class LayerKernel(WarpSpecialized):
             causal_v=True,
         )
         grid_sync(p.state, self.sync, me.tid)
-        # 512 rows on 384 warps. The first 128 warps own a second row.
+        # On GB10, 512 rows on 384 warps: the first 128 warps own a second row.
         for row in cutlass.range(
-            cta * COMPUTE_WARPS + me.warp, 16 * self.nq, SPARK_CTAS * COMPUTE_WARPS, unroll=1
+            cta * COMPUTE_WARPS + me.warp,
+            self.rows * self.nq,
+            self.split_ctas * COMPUTE_WARPS,
+            unroll=1,
         ):
             token, head = row // self.nq, row % self.nq
-            owner = (
-                head // layer_attention.GROUP * SPARK_PARTS + token // layer_attention.UNIT_TOKENS
-            )
+            owner = head // layer_attention.GROUP * parts + token // layer_attention.UNIT_TOKENS
             layer_attention.merge_splits(
                 me.lane,
                 partials[None, None, None, None, owner],
-                Int32(SPARK_SPLITS),
+                Int32(splits),
                 token,
                 head,
                 gate[token, None],
@@ -397,8 +402,8 @@ class LayerKernel(WarpSpecialized):
         with self.trace_region("grid.sync"):
             grid_sync(p.state, self.sync, tid)
         with self.trace_region("attention"):
-            if cutlass.const_expr(self.spark_split):
-                self.attend_spark(me, p, q, gate, attn, p.scratch[8], db)
+            if cutlass.const_expr(self.split_ctas):
+                self.attend_split(me, p, q, gate, attn, p.scratch[8], db)
             else:
                 layer_attention.attend(
                     me,
@@ -740,6 +745,19 @@ def compile_layer(op: WarpSpecialized, gpu_arch: str):
     )
 
 
+def _split_grid(hw: Hardware, nq: int, nkv: int, tokens: int) -> int:
+    """The grid on which a solo portable target splits its keys (``LayerKernel.split_ctas``),
+    or 0 if it never does. Neither the weight formats nor the KV format change the schedule.
+
+    Every CTA must take a key range: 8 units of 6 ranges fill GB10's 48. Other hardware
+    and widths were not timed.
+    """
+    if not hw.gb10 or tokens != 16 or nq != nkv * layer_attention.GROUP:
+        return 0
+    units = nkv * tokens // layer_attention.UNIT_TOKENS
+    return hw.sms if hw.sms % units == 0 else 0
+
+
 def row_capacity(sms: int) -> int:
     """Bound the unrolled MMA groups to the tested schedules: eight on Spark,
     or one row per SM on larger devices."""
@@ -986,37 +1004,28 @@ class Layers:
             self.op = self.op.with_settings(tree=True)
             self.mixed_ops = tuple(op.with_settings(tree=True) for op in self.mixed_ops)
         elif (
-            not independent
-            and isinstance(self.op, TargetKernel)
-            and (recipes or NVFP4 not in kvs)
-            and full
-            and cache.max_len - tokens >= SPLIT_MIN_KEYS
-        ):
-            # Give the packed stack per-layer ops so kernels() lists both stacks
-            # and a grid retry compacts both.
-            if not self.mixed_ops:
-                self.mixed_ops = (self.op,) * len(layers)
-            split = {
-                (packing, kv): _mixed_target(config, packing, full=True, kv=kv)
-                for packing, kv in {settings[i] for i in full}
-            }
-            self.split_ops = tuple(
-                split[settings[i]] if i in full else op for i, op in enumerate(self.mixed_ops)
-            )
-        elif (
-            hw.gb10
-            and hw.sms == SPARK_CTAS
+            not draft
             and not independent
-            and not draft
             and full
-            and (h, m, nq, nkv, tokens) == (6656, 19968, 32, 2, 16)
-            and cache.max_len - tokens >= SPARK_SPLIT_MIN_KEYS
-            and set(settings) == {(META_RECIPE, BF16)}
+            and cache.max_len - tokens >= self.op.split_min_keys
         ):
-            split_op = self.mixed_ops[0].with_settings(spark_split=True)
-            self.split_ops = tuple(
-                split_op if i in full else op for i, op in enumerate(self.mixed_ops)
-            )
+            ops = self.mixed_ops or (self.op,) * len(layers)
+            split = {}
+            if isinstance(self.op, TargetKernel):
+                if recipes or NVFP4 not in kvs:
+                    split = {
+                        (packing, kv): _mixed_target(config, packing, full=True, kv=kv)
+                        for packing, kv in {settings[i] for i in full}
+                    }
+            elif grid := _split_grid(hw, nq, nkv, tokens):
+                split = {settings[i]: ops[i].with_settings(split_ctas=grid) for i in full}
+            if split:
+                # Give a uniform stack per-layer ops too, so kernels() lists both
+                # stacks and a grid retry compacts both.
+                self.mixed_ops = ops
+                self.split_ops = tuple(
+                    split[settings[i]] if i in full else op for i, op in enumerate(ops)
+                )
         if self.op.fixed_tokens is not None:
             self.ctas = self.op.ctas
         elif (
@@ -1054,9 +1063,7 @@ class Layers:
     @property
     def split_from(self) -> int | None:
         """The block start from which ``split`` pays off; None without ``split_ops``."""
-        if not self.split_ops:
-            return None
-        return SPARK_SPLIT_MIN_KEYS if isinstance(self.op, LayerKernel) else SPLIT_MIN_KEYS
+        return self.op.split_min_keys if self.split_ops else None
 
     def kernels(self):
         ops = dict.fromkeys(self.mixed_ops + self.split_ops or (self.op,))

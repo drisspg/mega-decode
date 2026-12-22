@@ -28,8 +28,15 @@ from mega_decode.megakernel.sampling import GREEDY, Sampling
 
 from .test_glimmer_dflash import full_head_draft
 from .test_glimmer_layer import _graph_names, _nvfp4_matrix, capture_layer_graph
-from .test_glimmer_layer_attention import SplitProbe, compile_split_probe, split_partials
-from .test_glimmer_mixed_sm100 import w4a4_weights
+from .test_glimmer_layer_attention import (
+    SplitProbe,
+    compile_split_probe,
+    decoded,
+    nvfp4_history,
+    split_edges,
+    split_partials,
+)
+from .test_glimmer_mixed_sm100 import mixed_weights, w4a4_weights
 from .test_glimmer_ref import assert_bf16_accuracy
 from .test_glimmer_target_sm100 import TAPS, oracle, reject_full_grid
 
@@ -115,30 +122,60 @@ def empty_meta_layer(c: MuseGlimmerTextConfig) -> ref.Layer:
 
 
 def test_spark_split_dispatch(monkeypatch):
+    """On GB10 a full-attention layer splits long prefixes whatever formats store its weights
+    and K/V, even where they differ between layers."""
     c = config("sliding_attention", "full_attention")
-    block = empty_meta_layer(c)
-    other = replace(block, down_proj=replace(block.down_proj, input_scale=None))
+    meta = empty_meta_layer(c)
+    w4 = {
+        key: replace(getattr(meta, key), input_scale=None)
+        for key in ("gate_proj", "up_proj", "down_proj")
+    }
+    w4a16 = replace(meta, **w4)
+    fp8 = replace(meta, **{f: empty_fp8(getattr(meta, f)) for f in ("q", "k", "v", "gate", "o")})
+    bf16 = replace(
+        meta,
+        **{
+            field: torch.empty(n, k, dtype=torch.bfloat16)
+            for field, n, k in ref._projections(c).values()
+        },
+    )
 
-    def stack(*, sms=48, capacity=8208, kv=BF16, slots=None, tokens=16, first=block):
-        hw = Hardware((12, 1), sms, 101376)
+    def stack(blocks, *, arch=(12, 1), sms=48, capacity=8208, kv=BF16, slots=None, tokens=16,
+              tree=False):  # fmt: skip
+        hw = Hardware(arch, sms, 101376)
         monkeypatch.setattr(layer, "hardware", lambda device: hw)
         cache = ref.Cache.empty(c, capacity, device="cpu", sequences=slots, kv=kv)
-        return layer.Layers(c, (first, block), cache, tokens)
+        return layer.Layers(c, blocks, cache, tokens, tree=tree)
 
-    solo = stack()
-    assert solo.split_from == 8192
-    assert [op.spark_split for op in solo.mixed_ops] == [False, False]
-    assert [op.spark_split for op in solo.split_ops] == [False, True]
-    assert {op for _, op, _ in solo.kernels()} == set(solo.split_ops)
-    for fallback in (
-        stack(capacity=8207),
-        stack(sms=47),
-        stack(tokens=15),
-        stack(slots=1),
-        stack(kv=NVFP4),
-        stack(first=other),
-    ):
-        assert fallback.split_from is None and not fallback.split_ops
+    for blocks in ((bf16,) * 2, (meta,) * 2, (w4a16,) * 2, (fp8,) * 2, (meta, bf16), (bf16, meta)):
+        for kv in (BF16, NVFP4):
+            solo = stack(blocks, kv=kv)
+            assert solo.split_from == 8192
+            assert [op.split_ctas for op in solo.mixed_ops] == [0, 0]
+            assert [op.split_ctas for op in solo.split_ops] == [0, solo.ctas]
+            assert [op.splits for op in solo.split_ops[1:]] == [6]
+            # Only the schedule may differ between a layer's two kernels.
+            assert solo.split_ops[0] is solo.mixed_ops[0]
+            short, split = solo.mixed_ops[1], solo.split_ops[1]
+            assert (split.factors, split.kv) == (short.factors, short.kv) and split.kv == kv
+            assert {op for _, op, _ in solo.kernels()} == {*solo.mixed_ops, *solo.split_ops}
+        for fallback in (
+            stack(blocks, capacity=8207),
+            stack(blocks, sms=47),
+            stack(blocks, arch=(10, 3), sms=144),
+            stack(blocks, tokens=15),
+            stack(blocks, tokens=1),  # plain decode
+            stack(blocks, tokens=1, arch=(10, 3), sms=152),
+            stack(blocks, slots=1),
+            stack(blocks, tree=True),
+        ):
+            assert fallback.split_from is None and not fallback.split_ops
+
+
+def empty_fp8(w: modelopt.NVFP4) -> modelopt.FP8:
+    n, half = w.weight.shape
+    weight = torch.empty(n, 2 * half, dtype=torch.float8_e4m3fn)
+    return modelopt.FP8(weight, torch.ones(()), torch.ones(()))
 
 
 def test_fixed_batch_rejects_unsupported_width_or_recipe():
@@ -231,47 +268,137 @@ def w4_layer(c: MuseGlimmerTextConfig, norm: torch.Tensor) -> ref.Layer:
     return ref.Layer(norm, norm, norm, norm, **projections)
 
 
+class SparkGrid(Hardware):
+    """A GB10's grid and layer schedule, compiled for the GPU that runs the test."""
+
+    gb10, tcgen05 = True, False
+
+
+@pytest.mark.usefixtures("seed_torch", "fp32_bf16_matmul_reductions", "release_cuda_memory")
+@pytest.mark.parametrize("weight_format", ["bf16", "w4a4", "fp8-w4"])
 @torch.no_grad()
-def test_spark_split_attention_replay(requires_gb10):
-    torch.manual_seed(0)
+def test_spark_split_attention_replay(weight_format, requires_sm100_or_sm121, monkeypatch):
+    """The unsplit and split graphs both match HF at any start, and append the same K/V."""
+    hw = SparkGrid(requires_sm100_or_sm121.capability, 48, 101376)
+    monkeypatch.setattr(layer, "hardware", lambda device: hw)
+    c = config("sliding_attention", "full_attention")
+    with torch.device("cuda"):
+        hf = MuseGlimmerTextModel._from_config(
+            c, dtype=torch.bfloat16, attn_implementation="eager"
+        ).eval()
+    weights = {
+        "bf16": lambda: bf16_weights(hf)[0],
+        "w4a4": lambda: w4a4_weights(hf),
+        "fp8-w4": lambda: mixed_weights(hf, "mixed"),
+    }[weight_format]()
+    cache = ref.Cache.empty(c, 8224, device="cuda")
+    stack = layer.Layers(c, weights.layers, cache, 16, TAPS)
+    assert stack.split_from == 8192 and stack.split_ops[1].split_ctas == stack.ctas == 48
+    pos = torch.tensor([8192], device="cuda")
+    x = weights.embed.new_zeros(16, c.hidden_size)
+
+    def capture(split: bool):
+        stack.split = split
+        stack(x, pos)
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(graph):
+            taps = stack(x, pos)
+        graph.instantiate()
+        assert ["_split" in name for name in _graph_names(graph)] == [False, split]
+        return graph, taps
+
+    graphs = capture(False), capture(True)
+    probe = SplitProbe.get_or_build(6, phases=(1, 2))
+    run = compile_split_probe(probe, stack.gpu_arch)
+    partials = split_partials((probe.units, 6, probe.tokens // probe.parts, probe.nq // probe.nkv))
+    _, _, keys, values, window, _, _ = stack.layers[1]
+    _, _, q, k, v, gate, out, *_ = stack.scratch
+    expected = torch.empty_like(out)
+    for start in (8192, 8208, 8197, 8179, 37, 0):
+        ids = torch.randint(3, c.vocab_size, (16,), device="cuda")
+        embedded = ref.rms_norm(weights.embed[ids], c.rms_norm_eps)
+        pos.fill_(start)
+        for plane in (cache.k, cache.v):
+            plane.normal_()
+        # A key that a range drops or counts twice moves the output past its rounding budget.
+        edges = [i for i in split_edges(start, window, probe.parts, 6) if 0 <= i < start]
+        values[edges] *= 100
+        high, *exact = oracle(hf, embedded, cache, start)
+        _, low = ref.ReferenceTarget(weights, cache, 16, TAPS)(ids, pos)
+        block = slice(start, start + 16)
+        eager = [plane[:, block].clone() for plane in (cache.k, cache.v)]
+        appended = []
+        for graph, taps in graphs:
+            for buf in (cache.k[:, start:], cache.v[:, start:], *stack.scratch, taps):
+                buf.fill_(torch.nan)
+            x.copy_(embedded)
+            graph.replay()
+            assert_bf16_accuracy(taps, low, high)
+            for plane, rows, precise in zip((cache.k, cache.v), eager, exact, strict=True):
+                assert_bf16_accuracy(plane[:, block], rows, precise)
+                assert plane[:, start + 16 :].isnan().all()
+            appended.append([plane[:, block].clone() for plane in (cache.k, cache.v)])
+        for unsplit, split in zip(*appended, strict=True):
+            assert torch.equal(unsplit, split)
+
+        # The split graph ran last. Its merge equals the B200 split's over the same six ranges.
+        if not isinstance(weights.layers[1].o, modelopt.FP8):  # That quantizes ``out`` in place.
+            run((q, k, v, keys, values, pos, stack.freq, gate, expected, partials), 0, window)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        # The last row's K and V share a tile with rows that must not see them.
+        visible = taps.clone()
+        x.copy_(embedded)
+        x[-1].fill_(torch.nan)
+        graph.replay()
+        assert keys[start + 15].isnan().all() and values[start + 15].isnan().all()
+        assert torch.equal(taps[:-1], visible[:-1])
+
+
+@torch.no_grad()
+def test_spark_split_nvfp4_kv_replay(seed_torch, requires_sm100_or_sm121, monkeypatch):
+    """An NVFP4 cache only changes how the split stages its tiles: the output equals the BF16
+    split's over the decoded rows, bit for bit."""
+    hw = SparkGrid(requires_sm100_or_sm121.capability, 48, 101376)
+    monkeypatch.setattr(layer, "hardware", lambda device: hw)
     c = config("full_attention")
     norm = torch.ones(c.hidden_size, device="cuda", dtype=torch.bfloat16)
-    cache = ref.Cache.empty(c, 8224, device="cuda")
+    cache = ref.Cache.empty(c, 8224, device="cuda", kv=NVFP4)
     stack = layer.Layers(c, (w4_layer(c, norm),), cache, 16)
-    assert stack.split_ops[0].spark_split
+    assert stack.split_from == 8192 and stack.split_ops[0].kv == NVFP4
     stack.split = True
     _, _, keys, values, window, _, _ = stack.layers[0]
     pos = torch.tensor([8192], device="cuda")
     x = norm.new_empty(16, c.hidden_size)
-    keys.normal_()
-    values.normal_()
     stack(x.normal_(), pos)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         stack(x, pos)
-
     probe = SplitProbe.get_or_build(6, phases=(1, 2))
     run = compile_split_probe(probe, stack.gpu_arch)
     partials = split_partials((probe.units, 6, probe.tokens // probe.parts, probe.nq // probe.nkv))
     _, _, q, k, v, gate, out, *_ = stack.scratch
     expected = torch.empty_like(out)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+
     for start in (8192, 8208, 8197, 8179, 37, 0):
         pos.fill_(start)
+        for planes_ in (keys, values):
+            history = nvfp4_history(rand, (cache.max_len,), 256, [start], 16)
+            for plane, new in zip(planes_, history, strict=True):
+                plane.copy_(new)
         x.normal_()
         saved = x.clone()
-        for buf in (keys[start:], values[start:], out, expected):
-            buf.fill_(torch.nan)
         graph.replay()
-        run((q, k, v, keys, values, pos, stack.freq, gate, expected, partials), 0, window)
-        torch.testing.assert_close(out, expected, rtol=0, atol=0)
-        assert torch.isfinite(x).all()
+        assert x.isfinite().all()
+        args = (q, k, v, decoded(keys), decoded(values), pos, stack.freq, gate, expected, partials)
+        run(args, 0, window)
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
         x.copy_(saved)
         x[-1].fill_(torch.nan)
         graph.replay()
-        assert torch.isnan(values[start + 15]).any()
         assert torch.equal(out[:-1], expected[:-1])
-        x.copy_(saved)
-        graph.replay()
 
 
 @pytest.fixture

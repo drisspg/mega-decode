@@ -235,6 +235,7 @@ class TargetKernel(WarpSpecialized):
     h, m, nq, nkv = H, I, 32, 2
     draft, split_kv = False, True
     fixed_tokens = T
+    split_min_keys = SPLIT_MIN_KEYS
     lookahead = 4
     scratch_align = 16
     shapes = tuple(packed_shape(*shape) for shape in SHAPES)

@@ -360,12 +360,18 @@ def glimmer(arch: str, triton: bool) -> Iterator[tuple | TritonBuild]:
                         yield fn, grid.with_settings(full=True), gpu_arch
                 else:
                     yield fn, op.with_settings(kv=NVFP4), gpu_arch
-                    if arch == "sm_121a" and tokens == 16 and hasattr(op, "spark_split"):
-                        yield (
-                            fn,
-                            op.with_settings(packing=layer.META_RECIPE, spark_split=True),
-                            gpu_arch,
+                    if arch == "sm_121a" and tokens == 16:
+                        # Older --revision trees split only on a flag for 48 CTAs.
+                        grid = (
+                            {"split_ctas": 48}
+                            if hasattr(op, "split_ctas")
+                            else {"spark_split": True}
                         )
+                        for recipe in ("", *GLIMMER_RECIPES):
+                            split = op.with_settings(packing=tuple(map(int, recipe)), **grid)
+                            yield fn, split, gpu_arch
+                            if recipe in GLIMMER_KV_RECIPES:
+                                yield fn, split.with_settings(kv=NVFP4), gpu_arch
                 for recipe in GLIMMER_RECIPES:
                     factors = tuple(map(int, recipe))
                     stores = (BF16, NVFP4) if recipe in GLIMMER_KV_RECIPES else (BF16,)
