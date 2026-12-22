@@ -30,8 +30,72 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated
 
-import torch
 import typer
+
+from mega_decode.command_line import Command, check_arguments
+from mega_decode.options import QWEN4_BACKEND as DEFAULT_BACKEND
+from mega_decode.options import QWEN4_MODEL as MODEL
+from mega_decode.options import SUPPORTED_MODELS, Qwen4Backend
+
+app = typer.Typer(
+    add_completion=False,
+    rich_markup_mode=None,
+    help="Qwen4 developer CLI; all decode backends.",
+)
+
+
+@app.command(cls=Command)
+def main(
+    model: str = typer.Option(MODEL, help=f"the model: {SUPPORTED_MODELS}"),
+    revision: str | None = typer.Option(None, help="Hub revision for config and weights"),
+    backend: Annotated[Qwen4Backend, typer.Option(help="decode backend")] = DEFAULT_BACKEND,
+    max_len: int = typer.Option(4096, help="cache capacity (tokens)"),
+    max_new_tokens: int | None = typer.Option(
+        None, help="cap on tokens per reply; default: until a stop token or full caches"
+    ),
+    temperature: float | None = typer.Option(
+        None, min=0, help="0: greedy; otherwise sample (checkpoint default)."
+    ),
+    top_k: int | None = typer.Option(
+        None, help="Top-k filter before top-p (0: off; default: checkpoint)."
+    ),
+    top_p: float | None = typer.Option(
+        None, help="Nucleus probability (1: off; default: checkpoint)."
+    ),
+    thinking: bool = typer.Option(False, help="Qwen4 thinking mode"),
+    verify_tokens: int | None = typer.Option(None, help="verify block size (anchor + drafts)"),
+    draft_vocab: Annotated[Path | None, typer.Option(help="MTP draft IDs as a JSON array")] = None,
+    prompt: str | None = typer.Option(None, help="answer one prompt and exit"),
+):
+    driver.quiet_libraries()
+    if revision is None:
+        revision = ref.checkpoint_revision(model)
+    device = current_device()
+    options = check_options(
+        model,
+        backend,
+        max_len,
+        temperature,
+        thinking,
+        verify_tokens,
+        draft_vocab,
+        top_k=top_k,
+        top_p=top_p,
+        revision=revision,
+        device=device,
+    )
+    family = driver.family_module(model, revision=revision)
+    chat = driver.load_chat(family, model, options, device=device, revision=revision)
+    if prompt is not None:
+        driver.run_turn(chat, prompt, max_new_tokens, options.sampling)
+        return
+    driver.run_chat(chat, model, max_new_tokens, options.sampling)
+
+
+if __name__ == "__main__":
+    check_arguments(app)  # --help and mistyped options exit here, before the slow imports
+
+import torch
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
@@ -44,7 +108,7 @@ from mega_decode.megakernel.device import (
 from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
 from mega_decode.megakernel.paging import current_pool
 from mega_decode.qwen4 import dflash, fast, geometry, mtp, prefill, ref, spec
-from mega_decode.qwen4.serve import MODEL, ReplyTextDecoder
+from mega_decode.qwen4.serve import ReplyTextDecoder
 
 
 class Reference:
@@ -321,7 +385,6 @@ BACKENDS = {
     "staged": partial(Megakernel, layer_mode="staged"),
     "visit": partial(Megakernel, layer_mode="visit"),
 }
-DEFAULT_BACKEND = "megakernel-spec"
 
 
 def checkpoint_dir(
@@ -591,57 +654,6 @@ def load_chat_model(
     checkpoint: Path, options: ChatOptions, *, device: torch.device
 ) -> Qwen4ChatModel:
     return Qwen4ChatModel(checkpoint, options, device=device)
-
-
-app = typer.Typer(add_completion=False, help="Qwen4 developer CLI; all decode backends.")
-
-
-@app.command()
-def main(
-    model: str = typer.Option(MODEL, help=f"the model: {driver.SUPPORTED_MODELS}"),
-    revision: str | None = typer.Option(None, help="Hub revision for config and weights"),
-    backend: str = typer.Option(DEFAULT_BACKEND, help=f"decode backend: {', '.join(BACKENDS)}"),
-    max_len: int = typer.Option(4096, help="cache capacity (tokens)"),
-    max_new_tokens: int | None = typer.Option(
-        None, help="cap on tokens per reply; default: until a stop token or full caches"
-    ),
-    temperature: float | None = typer.Option(
-        None, min=0, help="0: greedy; otherwise sample (checkpoint default)."
-    ),
-    top_k: int | None = typer.Option(
-        None, help="Top-k filter before top-p (0: off; default: checkpoint)."
-    ),
-    top_p: float | None = typer.Option(
-        None, help="Nucleus probability (1: off; default: checkpoint)."
-    ),
-    thinking: bool = typer.Option(False, help="Qwen4 thinking mode"),
-    verify_tokens: int | None = typer.Option(None, help="verify block size (anchor + drafts)"),
-    draft_vocab: Annotated[Path | None, typer.Option(help="MTP draft IDs as a JSON array")] = None,
-    prompt: str | None = typer.Option(None, help="answer one prompt and exit"),
-):
-    driver.quiet_libraries()
-    if revision is None:
-        revision = ref.checkpoint_revision(model)
-    device = current_device()
-    options = check_options(
-        model,
-        backend,
-        max_len,
-        temperature,
-        thinking,
-        verify_tokens,
-        draft_vocab,
-        top_k=top_k,
-        top_p=top_p,
-        revision=revision,
-        device=device,
-    )
-    family = driver.family_module(model, revision=revision)
-    chat = driver.load_chat(family, model, options, device=device, revision=revision)
-    if prompt is not None:
-        driver.run_turn(chat, prompt, max_new_tokens, options.sampling)
-        return
-    driver.run_chat(chat, model, max_new_tokens, options.sampling)
 
 
 if __name__ == "__main__":

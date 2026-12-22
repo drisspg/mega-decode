@@ -29,116 +29,12 @@ from pathlib import Path
 from statistics import median_high
 from typing import Annotated
 
-import torch
 import typer
 
-from mega_decode.inkling import quant, ref
-from mega_decode.inkling.fast import decode_step
-from mega_decode.inkling.megakernel import (
-    GateArgs,
-    InklingDecoder,
-    check_block_tokens,
-)
-from mega_decode.inkling.multi_tc_kernel import (
-    InklingMultiTcVisitKernel,
-)
-from mega_decode.megakernel.bench_support import capture, provenance, time_graphs
-from mega_decode.megakernel.constants import BLOCK
-from mega_decode.megakernel.device import current_device
+from mega_decode.command_line import check_arguments
+from mega_decode.options import INKLING_MODEL
 
 
-def snapshot(value):
-    """``value`` with the message state that later launches of the step overwrite copied: a
-    ``GateArgs``' messages and message halves (``msg_kernel`` rewrites them every pass). The
-    other arguments (weights, per-visit states, caches, position) keep their contents through
-    the step."""
-    if isinstance(value, GateArgs):
-        return value._replace(mhalf=value.mhalf.clone(), messages=value.messages.clone())
-    return value
-
-
-class Recorder:
-    """A runner whose calls also append themselves to ``calls``, ready to replay with the
-    operands they read (``snapshot``)."""
-
-    def __init__(self, runner, calls: list):
-        self.runner, self.calls = runner, calls
-
-    def __call__(self, *args, **kwargs):
-        frozen = [snapshot(a) for a in args]
-        self.calls.append(
-            partial(self.runner, *frozen, **{k: snapshot(v) for k, v in kwargs.items()})
-        )
-        return self.runner(*args, **kwargs)
-
-
-def launch_kinds(decoder: InklingDecoder) -> dict[str, tuple[str, int, int]]:
-    """For each launch kind, its runner, representative call index and count per step."""
-    config = decoder.config
-    groups = {}
-    for visit, layer, p in config.visits():
-        args = (decoder.weights.layers[layer], layer, config.is_loop(layer) and p > 0)
-        op = decoder.token_runners.visit.launch_of(*args).op
-        block_op = None
-        if decoder.block_tokens is not None:
-            block_op = decoder.block_runners.visit.launch_of(*args).op
-        groups.setdefault((op, block_op), []).append(visit)
-
-    kinds = {}
-    for (op, block_op), visits in groups.items():
-        first = visits[0]
-        attention = "full" if op.full else "sliding"
-        messages = " + messages" if op.messages else ""
-        formats = f"W={op.experts_format} A={op.activation_format}"
-        kind = f"visit {first}: {attention}{messages}, {formats}"
-        if block_op is not None:
-            engine = "tcgen05" if isinstance(block_op, InklingMultiTcVisitKernel) else "mma.sync"
-            kind += f", block={engine}"
-        kinds[kind] = ("visit", first, len(visits))
-    if config.num_passes > 1:
-        kinds["messages"] = ("msg", 0, config.num_passes - 1)
-    kinds["head"] = ("head", 0, 1)
-    return kinds
-
-
-def record_calls(decoder: InklingDecoder, tokens, pos, cache, block=False) -> dict[str, list]:
-    """Every launch of one ``decoder`` step of ``tokens`` (``block``: a ``decode_block`` step),
-    by runner (``visit``, ``msg``, ``head``), ready to replay."""
-    runners = decoder.block_runners if block else decoder.token_runners
-    calls = {name: [] for name in ("visit", "msg", "head")}
-    recorders = {
-        name: Recorder(runner, calls[name])
-        for name in calls
-        if (runner := getattr(runners, name)) is not None
-    }
-    decoder.step(dataclasses.replace(runners, **recorders), tokens.reshape(-1), pos, cache)
-    expected = {
-        "visit": decoder.config.num_visits,
-        "msg": 0 if block else decoder.config.num_passes - 1,
-        "head": 1,
-    }
-    for name, count in expected.items():
-        if len(calls[name]) != count:
-            raise RuntimeError(f"expected {count} {name} launches, recorded {len(calls[name])}")
-    return calls
-
-
-def union_sizes(decoder: InklingDecoder, tokens, pos, cache) -> list[int]:
-    """The expert union's size at each visit of one ``decode_block`` step of ``tokens``
-    (eager, synchronizing after every visit)."""
-    sizes = []
-    runner = decoder.block_runners.visit
-
-    def visit(*args, **kwargs):
-        out = runner(*args, **kwargs)
-        sizes.append(int(runner.union_size().item()))
-        return out
-
-    decoder.step(dataclasses.replace(decoder.block_runners, visit=visit), tokens, pos, cache)
-    return sizes
-
-
-@torch.no_grad()
 def main(
     context: Annotated[int, typer.Option(help="prefilled tokens; the decoded position")] = 1100,
     max_len: Annotated[int, typer.Option(help="cache capacity (a multiple of 64)")] = 2048,
@@ -149,7 +45,7 @@ def main(
     block_tokens: Annotated[
         int, typer.Option(help="also time decode_block steps of this many tokens (0: none)")
     ] = 8,
-    checkpoint: str = ref.MODEL,
+    checkpoint: str = INKLING_MODEL,
     json_out: Annotated[Path | None, typer.Option(help="write results, provenance")] = None,
 ):
     # Checked before the weights load: the capacity, the block size and the positions written.
@@ -275,4 +171,116 @@ def main(
 
 
 if __name__ == "__main__":
-    typer.run(main)
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+
+from mega_decode.inkling import quant, ref
+from mega_decode.inkling.fast import decode_step
+from mega_decode.inkling.megakernel import (
+    GateArgs,
+    InklingDecoder,
+    check_block_tokens,
+)
+from mega_decode.inkling.multi_tc_kernel import (
+    InklingMultiTcVisitKernel,
+)
+from mega_decode.megakernel.bench_support import capture, provenance, time_graphs
+from mega_decode.megakernel.constants import BLOCK
+from mega_decode.megakernel.device import current_device
+
+
+def snapshot(value):
+    """``value`` with the message state that later launches of the step overwrite copied: a
+    ``GateArgs``' messages and message halves (``msg_kernel`` rewrites them every pass). The
+    other arguments (weights, per-visit states, caches, position) keep their contents through
+    the step."""
+    if isinstance(value, GateArgs):
+        return value._replace(mhalf=value.mhalf.clone(), messages=value.messages.clone())
+    return value
+
+
+class Recorder:
+    """A runner whose calls also append themselves to ``calls``, ready to replay with the
+    operands they read (``snapshot``)."""
+
+    def __init__(self, runner, calls: list):
+        self.runner, self.calls = runner, calls
+
+    def __call__(self, *args, **kwargs):
+        frozen = [snapshot(a) for a in args]
+        self.calls.append(
+            partial(self.runner, *frozen, **{k: snapshot(v) for k, v in kwargs.items()})
+        )
+        return self.runner(*args, **kwargs)
+
+
+def launch_kinds(decoder: InklingDecoder) -> dict[str, tuple[str, int, int]]:
+    """For each launch kind, its runner, representative call index and count per step."""
+    config = decoder.config
+    groups = {}
+    for visit, layer, p in config.visits():
+        args = (decoder.weights.layers[layer], layer, config.is_loop(layer) and p > 0)
+        op = decoder.token_runners.visit.launch_of(*args).op
+        block_op = None
+        if decoder.block_tokens is not None:
+            block_op = decoder.block_runners.visit.launch_of(*args).op
+        groups.setdefault((op, block_op), []).append(visit)
+
+    kinds = {}
+    for (op, block_op), visits in groups.items():
+        first = visits[0]
+        attention = "full" if op.full else "sliding"
+        messages = " + messages" if op.messages else ""
+        formats = f"W={op.experts_format} A={op.activation_format}"
+        kind = f"visit {first}: {attention}{messages}, {formats}"
+        if block_op is not None:
+            engine = "tcgen05" if isinstance(block_op, InklingMultiTcVisitKernel) else "mma.sync"
+            kind += f", block={engine}"
+        kinds[kind] = ("visit", first, len(visits))
+    if config.num_passes > 1:
+        kinds["messages"] = ("msg", 0, config.num_passes - 1)
+    kinds["head"] = ("head", 0, 1)
+    return kinds
+
+
+def record_calls(decoder: InklingDecoder, tokens, pos, cache, block=False) -> dict[str, list]:
+    """Every launch of one ``decoder`` step of ``tokens`` (``block``: a ``decode_block`` step),
+    by runner (``visit``, ``msg``, ``head``), ready to replay."""
+    runners = decoder.block_runners if block else decoder.token_runners
+    calls = {name: [] for name in ("visit", "msg", "head")}
+    recorders = {
+        name: Recorder(runner, calls[name])
+        for name in calls
+        if (runner := getattr(runners, name)) is not None
+    }
+    decoder.step(dataclasses.replace(runners, **recorders), tokens.reshape(-1), pos, cache)
+    expected = {
+        "visit": decoder.config.num_visits,
+        "msg": 0 if block else decoder.config.num_passes - 1,
+        "head": 1,
+    }
+    for name, count in expected.items():
+        if len(calls[name]) != count:
+            raise RuntimeError(f"expected {count} {name} launches, recorded {len(calls[name])}")
+    return calls
+
+
+def union_sizes(decoder: InklingDecoder, tokens, pos, cache) -> list[int]:
+    """The expert union's size at each visit of one ``decode_block`` step of ``tokens``
+    (eager, synchronizing after every visit)."""
+    sizes = []
+    runner = decoder.block_runners.visit
+
+    def visit(*args, **kwargs):
+        out = runner(*args, **kwargs)
+        sizes.append(int(runner.union_size().item()))
+        return out
+
+    decoder.step(dataclasses.replace(decoder.block_runners, visit=visit), tokens, pos, cache)
+    return sizes
+
+
+if __name__ == "__main__":
+    with torch.no_grad():
+        typer.run(main)

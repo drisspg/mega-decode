@@ -51,11 +51,98 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
+import typer
+
+from mega_decode.command_line import check_arguments
+from mega_decode.options import INKLING_MODEL as MODEL
+
+
+def main(
+    max_new: int = 256,
+    efforts: str = "low,high",
+    json_out: Path | None = None,
+    checkpoint: str = MODEL,
+):
+    """Speculative greedy decode of ``PROMPTS`` (the chat template at each reasoning effort)
+    over the oracle with the shipped drafter; prints acceptance and the routed-expert union of
+    the target's 8-token verify forwards (unique experts per MLP visit) and of their first
+    ``k`` tokens (what a ``k``-token verify of the same drafts would route).
+
+        python -m mega_decode.inkling.dspark --json-out spec.json
+    """
+    from transformers import AutoTokenizer
+
+    path = checkpoint_dir(checkpoint, drafter=True)  # one snapshot for target and drafter
+    target = load_inkling_weights(path, device=current_device())
+    draft = load_dspark_weights(target, path)
+    tokenizer = AutoTokenizer.from_pretrained(path)
+    stops = stop_tokens(tokenizer)
+    unions: list[list[int]] = []  # per verify MLP visit, of its first 1 .. block tokens
+    block = draft.config.block_size
+    no_union = [[float("nan")] * block]  # no verify step (max_new 1, or a stop first): NaNs
+
+    def recording_experts(config, w, x, experts, weights):
+        if x.shape[0] == block:
+            unions.append([experts[:k].unique().numel() for k in range(1, x.shape[0] + 1)])
+        return experts_out(config, w, x, experts, weights)
+
+    kernels = Kernels(experts=recording_experts)
+    runs, results = [], {}
+    for effort in efforts.split(","):
+        for name, content in PROMPTS.items():
+            messages = [{"role": "user", "content": content}]
+            prompt = torch.tensor(
+                chat_prompt_ids(tokenizer, messages, effort), device=target.embed.device
+            )
+            max_len = spec_max_len(prompt.numel(), max_new, draft.config.block_size)
+            start = len(unions)
+            result = speculative_generate(
+                target, DSparkDrafter(draft, max_len), prompt, max_new, stops, kernels=kernels
+            )
+            results.setdefault(effort, []).append(result)
+            union = torch.tensor(unions[start:] or no_union, dtype=torch.float64, device="cpu")
+            runs.append(
+                {
+                    "prompt": name,
+                    "effort": effort,
+                    "prompt_tokens": prompt.numel(),
+                    "accepted": result.accepted,
+                    "matches": result.matches,
+                    "text": tokenizer.decode(result.tokens),
+                    "expert_union_mean": union[:, -1].mean().item(),
+                    **acceptance_summary([result], draft.config.num_drafts),
+                }
+            )
+            print(
+                f"{name:9s} {effort:4s} prompt {prompt.numel():3d} tokens {len(result.tokens):3d}"
+                f" steps {len(result.accepted):3d} tokens/step {result.tokens_per_step:.2f}"
+                f" experts/visit {union[:, -1].mean():.1f}",
+                flush=True,
+            )
+    results["all"] = [result for group in results.values() for result in group]
+    summary = {}
+    for group, members in results.items():
+        summary[group] = acceptance_summary(members, draft.config.num_drafts)
+        print(group, json.dumps(summary[group]))
+    union = torch.tensor(unions or no_union, dtype=torch.float64, device="cpu")
+    summary["expert_union"] = {
+        "mean_by_tokens": union.mean(0).tolist(),
+        "p10": union[:, -1].quantile(0.1).item(),
+        "p90": union[:, -1].quantile(0.9).item(),
+        "max": union[:, -1].max().item(),
+    }
+    print("experts per verify MLP visit", summary["expert_union"])
+    if json_out is not None:
+        json_out.write_text(json.dumps({"summary": summary, "runs": runs}, indent=1))
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
 import torch
 import torch.nn.functional as F
 
 from mega_decode.inkling.ref import (
-    MODEL,
     InklingCache,
     InklingWeights,
     Kernels,
@@ -739,86 +826,5 @@ def acceptance_summary(results: list[SpecResult], num_drafts: int) -> dict:
     }
 
 
-def main(
-    max_new: int = 256,
-    efforts: str = "low,high",
-    json_out: Path | None = None,
-    checkpoint: str = MODEL,
-):
-    """Speculative greedy decode of ``PROMPTS`` (the chat template at each reasoning effort)
-    over the oracle with the shipped drafter; prints acceptance and the routed-expert union of
-    the target's 8-token verify forwards (unique experts per MLP visit) and of their first
-    ``k`` tokens (what a ``k``-token verify of the same drafts would route).
-
-        python -m mega_decode.inkling.dspark --json-out spec.json
-    """
-    from transformers import AutoTokenizer
-
-    path = checkpoint_dir(checkpoint, drafter=True)  # one snapshot for target and drafter
-    target = load_inkling_weights(path, device=current_device())
-    draft = load_dspark_weights(target, path)
-    tokenizer = AutoTokenizer.from_pretrained(path)
-    stops = stop_tokens(tokenizer)
-    unions: list[list[int]] = []  # per verify MLP visit, of its first 1 .. block tokens
-    block = draft.config.block_size
-    no_union = [[float("nan")] * block]  # no verify step (max_new 1, or a stop first): NaNs
-
-    def recording_experts(config, w, x, experts, weights):
-        if x.shape[0] == block:
-            unions.append([experts[:k].unique().numel() for k in range(1, x.shape[0] + 1)])
-        return experts_out(config, w, x, experts, weights)
-
-    kernels = Kernels(experts=recording_experts)
-    runs, results = [], {}
-    for effort in efforts.split(","):
-        for name, content in PROMPTS.items():
-            messages = [{"role": "user", "content": content}]
-            prompt = torch.tensor(
-                chat_prompt_ids(tokenizer, messages, effort), device=target.embed.device
-            )
-            max_len = spec_max_len(prompt.numel(), max_new, draft.config.block_size)
-            start = len(unions)
-            result = speculative_generate(
-                target, DSparkDrafter(draft, max_len), prompt, max_new, stops, kernels=kernels
-            )
-            results.setdefault(effort, []).append(result)
-            union = torch.tensor(unions[start:] or no_union, dtype=torch.float64, device="cpu")
-            runs.append(
-                {
-                    "prompt": name,
-                    "effort": effort,
-                    "prompt_tokens": prompt.numel(),
-                    "accepted": result.accepted,
-                    "matches": result.matches,
-                    "text": tokenizer.decode(result.tokens),
-                    "expert_union_mean": union[:, -1].mean().item(),
-                    **acceptance_summary([result], draft.config.num_drafts),
-                }
-            )
-            print(
-                f"{name:9s} {effort:4s} prompt {prompt.numel():3d} tokens {len(result.tokens):3d}"
-                f" steps {len(result.accepted):3d} tokens/step {result.tokens_per_step:.2f}"
-                f" experts/visit {union[:, -1].mean():.1f}",
-                flush=True,
-            )
-    results["all"] = [result for group in results.values() for result in group]
-    summary = {}
-    for group, members in results.items():
-        summary[group] = acceptance_summary(members, draft.config.num_drafts)
-        print(group, json.dumps(summary[group]))
-    union = torch.tensor(unions or no_union, dtype=torch.float64, device="cpu")
-    summary["expert_union"] = {
-        "mean_by_tokens": union.mean(0).tolist(),
-        "p10": union[:, -1].quantile(0.1).item(),
-        "p90": union[:, -1].quantile(0.9).item(),
-        "max": union[:, -1].max().item(),
-    }
-    print("experts per verify MLP visit", summary["expert_union"])
-    if json_out is not None:
-        json_out.write_text(json.dumps({"summary": summary, "runs": runs}, indent=1))
-
-
 if __name__ == "__main__":
-    import typer
-
     typer.run(main)

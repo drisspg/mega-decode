@@ -13,9 +13,63 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
 
+import typer
+
+from mega_decode.command_line import check_arguments
+
+
+class Check(StrEnum):
+    confirm = "confirm"
+    replay = "replay"
+    seeds = "seeds"
+
+
+def main(
+    check: Check,
+    checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
+    json_out: Annotated[Path, typer.Option()],
+    draws: Annotated[int | None, typer.Option(min=1)] = None,
+):
+    fixture = json.loads(FIXTURE.read_text())
+    ids, anchor, _ = fixed_context(fixture["cases"][DIST_CASE])
+    policy = checkpoint_settings(checkpoint)
+    device = current_device()
+    conversation = load_chats(checkpoint, fixture, policy, plain=False, device=device)["spec"]
+    qwen_spec.check_rewind(
+        conversation.model.backend.weights.config, 1 + conversation.tokens_per_step()
+    )
+    draws = draws or (16384 if check is Check.confirm else 4096)
+    result = {
+        "provenance": sampling_provenance(
+            checkpoint,
+            policy,
+            device=device,
+            check=check.value,
+            draws=draws,
+            case=DIST_CASE,
+            prefix_tokens=len(ids),
+            anchor=anchor,
+            extra_sources=(Path(__file__),),
+        ),
+        "checkpoint": checkpoint.name,
+    }
+    run = {Check.confirm: confirmation, Check.replay: replay_check, Check.seeds: seed_cohorts}[
+        check
+    ]
+    result.update(run(conversation, ids, anchor, policy, draws))
+    json_out.write_text(json.dumps(result, indent=2) + "\n")
+    if check is Check.replay and any(
+        p["bitwise_different_rows"] or p["different_committed_steps_vs_production"]
+        for p in result["passes"].values()
+    ):
+        raise ValueError(f"Replay mismatch; see {json_out}")
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
 import numpy as np
 import torch
-import typer
 from bench_qwen4_sampling import (
     DIST_CASE,
     FIXTURE,
@@ -378,53 +432,6 @@ def seed_cohorts(
     }
 
 
-class Check(StrEnum):
-    confirm = "confirm"
-    replay = "replay"
-    seeds = "seeds"
-
-
-@torch.no_grad()
-def main(
-    check: Check,
-    checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
-    json_out: Annotated[Path, typer.Option()],
-    draws: Annotated[int | None, typer.Option(min=1)] = None,
-):
-    fixture = json.loads(FIXTURE.read_text())
-    ids, anchor, _ = fixed_context(fixture["cases"][DIST_CASE])
-    policy = checkpoint_settings(checkpoint)
-    device = current_device()
-    conversation = load_chats(checkpoint, fixture, policy, plain=False, device=device)["spec"]
-    qwen_spec.check_rewind(
-        conversation.model.backend.weights.config, 1 + conversation.tokens_per_step()
-    )
-    draws = draws or (16384 if check is Check.confirm else 4096)
-    result = {
-        "provenance": sampling_provenance(
-            checkpoint,
-            policy,
-            device=device,
-            check=check.value,
-            draws=draws,
-            case=DIST_CASE,
-            prefix_tokens=len(ids),
-            anchor=anchor,
-            extra_sources=(Path(__file__),),
-        ),
-        "checkpoint": checkpoint.name,
-    }
-    run = {Check.confirm: confirmation, Check.replay: replay_check, Check.seeds: seed_cohorts}[
-        check
-    ]
-    result.update(run(conversation, ids, anchor, policy, draws))
-    json_out.write_text(json.dumps(result, indent=2) + "\n")
-    if check is Check.replay and any(
-        p["bitwise_different_rows"] or p["different_committed_steps_vs_production"]
-        for p in result["passes"].values()
-    ):
-        raise ValueError(f"Replay mismatch; see {json_out}")
-
-
 if __name__ == "__main__":
-    typer.run(main)
+    with torch.no_grad():
+        typer.run(main)

@@ -195,7 +195,7 @@ def test_mtp_drafter_scores_and_samples_only_its_draft_vocabulary(monkeypatch):
 @pytest.mark.parametrize(
     ("args", "capability", "error"),
     [
-        (["--backend", "unknown"], (10, 0), "Qwen4 backends"),
+        (["--backend", "unknown"], (10, 0), "'unknown' is not one of"),
         (["--temperature", "-1"], (10, 0), "--temperature"),
         (["--temperature", "inf"], (10, 0), "--temperature"),
         (["--max-len", "33"], (10, 0), "multiple of 4"),

@@ -13,93 +13,9 @@ import time
 from pathlib import Path
 from typing import Annotated
 
-import torch
 import typer
-from transformers import PreTrainedTokenizerBase
 
-from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import provenance, wall_seconds
-from mega_decode.megakernel.device import current_device
-from mega_decode.qwen4 import chat, ref
-
-LENGTHS = [2048, 8192, 32768, 131072]
-CAPACITY = 524288
-NOTE = "\n\n[Editorial record: The proofreader for this extract was Mira Chen.]\n\n"
-QUESTION = "According to the editorial record, who proofread this extract? Give only the name."
-
-
-def prompts(
-    tokenizer: PreTrainedTokenizerBase, text: str, lengths: list[int]
-) -> dict[int, list[int]]:
-    """Keep the rendered chat framing and exact lengths; put the diagnostic fact halfway in."""
-    body = tokenizer.encode(text, add_special_tokens=False)
-    note = tokenizer.encode(NOTE, add_special_tokens=False)
-    marker = "<|endoftext|>"
-    marker_id = tokenizer.convert_tokens_to_ids(marker)
-    frame = tokenizer.apply_chat_template(
-        [{"role": "user", "content": f"Read this manuscript extract.\n\n{marker}\n\n{QUESTION}"}],
-        tokenize=True,
-        return_dict=False,
-        add_generation_prompt=True,
-        enable_thinking=False,
-    )
-    if frame.count(marker_id) != 1:
-        raise ValueError("expected one insertion marker in the rendered chat")
-    split = frame.index(marker_id)
-    cases = {}
-    for length in lengths:
-        span = length - len(frame) + 1 - len(note)
-        if not 0 <= span <= len(body) or length + 64 >= CAPACITY:
-            raise ValueError(f"length {length} does not fit corpus, framing or cache")
-        # Avoid front matter; different requests start in different parts of the book.
-        start = (length + 3000) % (len(body) - span + 1)
-        cut = start + span // 2
-        cases[length] = (
-            frame[:split] + body[start:cut] + note + body[cut : start + span] + frame[split + 1 :]
-        )
-        assert len(cases[length]) == length
-    return cases
-
-
-def compare_oracle(backend: chat.MegakernelSpec, ids: list[int], actual: torch.Tensor) -> dict:
-    """Recompute last-token logits with the HF-ordered eager reference (2K chunks)."""
-    # start=0 discards logical cache contents; no second 524K cache/checkpoint needed.
-    tokens = torch.tensor(ids, device=backend.weights.embed.device)
-    for start in range(0, len(ids), 2048):
-        expected = ref.forward_tokens(
-            backend.weights, tokens[start : start + 2048], start, backend.cache
-        )
-    expected = expected.cpu()
-    if not expected.isfinite().all():
-        raise ValueError("nonfinite last logits")
-    got, want = actual.topk(10).indices.tolist(), expected.topk(10).indices.tolist()
-    return {
-        "max_abs": (actual - expected).abs().max().item(),
-        "mean_abs": (actual - expected).abs().mean().item(),
-        "oracle_logits_sha256": hashlib.sha256(expected.numpy().tobytes()).hexdigest(),
-        "top1_match": actual.argmax().item() == expected.argmax().item(),
-        "top10_overlap": len(set(got) & set(want)),
-        "actual_top10_ids": got,
-        "eager_top10_ids": want,
-    }
-
-
-def continue_from_prefill(conversation: driver.Chat, logits: torch.Tensor, length: int) -> str:
-    """Greedily decode the existing caches; capturing a new graph here would overwrite them."""
-    token = logits.argmax().reshape(1)
-    conversation.pos.fill_(length - 1)
-    rows = token.new_ones((1, 1 + conversation.tokens_per_step()))
-    reply = [token.item()]
-    stops = conversation.model.stops
-    while len(reply) < 32 and not stops.intersection(reply):
-        conversation.model.backend.reserve_steps(1)
-        conversation.steps(token, rows, driver.GREEDY)
-        count, *ids = rows[0].tolist()
-        if not 1 <= count <= len(ids):
-            raise ValueError(f"invalid speculative commit count {count}")
-        reply.extend(ids[:count])
-    end = next((i for i, t in enumerate(reply[:32]) if t in stops), 32)
-    return conversation.model.tokenizer.decode(reply[:end], skip_special_tokens=True)
+from mega_decode.command_line import check_arguments
 
 
 def main(
@@ -201,6 +117,97 @@ def main(
             row["eager"] = compare_oracle(model.backend, ids, actual)
         print(f"{n}: {row}", flush=True)
         json_out.write_text(json.dumps(output, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+from transformers import PreTrainedTokenizerBase
+
+from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.bench_support import provenance, wall_seconds
+from mega_decode.megakernel.device import current_device
+from mega_decode.qwen4 import chat, ref
+
+LENGTHS = [2048, 8192, 32768, 131072]
+CAPACITY = 524288
+NOTE = "\n\n[Editorial record: The proofreader for this extract was Mira Chen.]\n\n"
+QUESTION = "According to the editorial record, who proofread this extract? Give only the name."
+
+
+def prompts(
+    tokenizer: PreTrainedTokenizerBase, text: str, lengths: list[int]
+) -> dict[int, list[int]]:
+    """Keep the rendered chat framing and exact lengths; put the diagnostic fact halfway in."""
+    body = tokenizer.encode(text, add_special_tokens=False)
+    note = tokenizer.encode(NOTE, add_special_tokens=False)
+    marker = "<|endoftext|>"
+    marker_id = tokenizer.convert_tokens_to_ids(marker)
+    frame = tokenizer.apply_chat_template(
+        [{"role": "user", "content": f"Read this manuscript extract.\n\n{marker}\n\n{QUESTION}"}],
+        tokenize=True,
+        return_dict=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
+    if frame.count(marker_id) != 1:
+        raise ValueError("expected one insertion marker in the rendered chat")
+    split = frame.index(marker_id)
+    cases = {}
+    for length in lengths:
+        span = length - len(frame) + 1 - len(note)
+        if not 0 <= span <= len(body) or length + 64 >= CAPACITY:
+            raise ValueError(f"length {length} does not fit corpus, framing or cache")
+        # Avoid front matter; different requests start in different parts of the book.
+        start = (length + 3000) % (len(body) - span + 1)
+        cut = start + span // 2
+        cases[length] = (
+            frame[:split] + body[start:cut] + note + body[cut : start + span] + frame[split + 1 :]
+        )
+        assert len(cases[length]) == length
+    return cases
+
+
+def compare_oracle(backend: chat.MegakernelSpec, ids: list[int], actual: torch.Tensor) -> dict:
+    """Recompute last-token logits with the HF-ordered eager reference (2K chunks)."""
+    # start=0 discards logical cache contents; no second 524K cache/checkpoint needed.
+    tokens = torch.tensor(ids, device=backend.weights.embed.device)
+    for start in range(0, len(ids), 2048):
+        expected = ref.forward_tokens(
+            backend.weights, tokens[start : start + 2048], start, backend.cache
+        )
+    expected = expected.cpu()
+    if not expected.isfinite().all():
+        raise ValueError("nonfinite last logits")
+    got, want = actual.topk(10).indices.tolist(), expected.topk(10).indices.tolist()
+    return {
+        "max_abs": (actual - expected).abs().max().item(),
+        "mean_abs": (actual - expected).abs().mean().item(),
+        "oracle_logits_sha256": hashlib.sha256(expected.numpy().tobytes()).hexdigest(),
+        "top1_match": actual.argmax().item() == expected.argmax().item(),
+        "top10_overlap": len(set(got) & set(want)),
+        "actual_top10_ids": got,
+        "eager_top10_ids": want,
+    }
+
+
+def continue_from_prefill(conversation: driver.Chat, logits: torch.Tensor, length: int) -> str:
+    """Greedily decode the existing caches; capturing a new graph here would overwrite them."""
+    token = logits.argmax().reshape(1)
+    conversation.pos.fill_(length - 1)
+    rows = token.new_ones((1, 1 + conversation.tokens_per_step()))
+    reply = [token.item()]
+    stops = conversation.model.stops
+    while len(reply) < 32 and not stops.intersection(reply):
+        conversation.model.backend.reserve_steps(1)
+        conversation.steps(token, rows, driver.GREEDY)
+        count, *ids = rows[0].tolist()
+        if not 1 <= count <= len(ids):
+            raise ValueError(f"invalid speculative commit count {count}")
+        reply.extend(ids[:count])
+    end = next((i for i, t in enumerate(reply[:32]) if t in stops), 32)
+    return conversation.model.tokenizer.decode(reply[:end], skip_special_tokens=True)
 
 
 if __name__ == "__main__":

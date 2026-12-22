@@ -17,8 +17,96 @@ from pathlib import Path
 from typing import Annotated
 from unittest.mock import patch
 
-import torch
 import typer
+
+from mega_decode.command_line import check_arguments
+
+
+def main(
+    output: Path,
+    length: Annotated[
+        list[int] | None, typer.Option(help="Prompt length; repeat to select sizes.")
+    ] = None,
+    rounds: Annotated[int, typer.Option(min=2)] = 3,
+    samples: Annotated[int, typer.Option(min=1, help="Timed prefills per arm per round.")] = 1,
+    profile: bool = True,
+):
+    lengths = length or LENGTHS
+    if min(lengths) <= 0 or len(set(lengths)) != len(lengths):
+        raise ValueError("expected distinct positive lengths")
+    device = current_device()
+    gpu = torch.cuda.get_device_properties(device)
+    uuid = f"GPU-{gpu.uuid}"
+    capacity = max(max(lengths), chat.CHUNK)
+    arms, base_ids = load(capacity)
+    ids = repeat(base_ids, capacity)
+    output_data = provenance(
+        {"benchmark": Path(__file__), "prefill": Path(prefill.__file__)},
+        {
+            "rounds": rounds,
+            "samples": samples,
+            "lengths": lengths,
+            "capacity": capacity,
+            "chunk": chat.CHUNK,
+            "revisions": REVISIONS,
+        },
+        device=device,
+    )
+    output_data.update(
+        uuid=uuid,
+        sms=gpu.multi_processor_count,
+        ids_sha256=digest(torch.tensor(ids, device="cpu")),
+    )
+    results = output_data["lengths"] = {}
+    for n in lengths:
+        prompt = ids[:n]
+        print(f"Warming {n} tokens", flush=True)
+        expected = {name: arm.feed(prompt).cpu() for name, arm in arms.items()}
+        if not all(t.isfinite().all() for t in expected.values()):
+            raise ValueError(f"nonfinite logits at {n}")
+        row = results[n] = {}
+        row["rounds"] = []
+        clean = []
+        for r in range(rounds):
+            times = {}
+            for name in arms if r % 2 == 0 else reversed(arms):
+                times[name] = [
+                    measure(arms[name], prompt, expected[name], uuid) for _ in range(samples)
+                ]
+            row["rounds"].append(times)
+            if any(t["co_tenants"] for runs in times.values() for t in runs):
+                print(f"Discarding {n} round {r}: another compute process observed", flush=True)
+            else:
+                clean.append(times)
+            output.write_text(json.dumps(output_data, indent=2) + "\n")
+        # The insertion order of each round's arms records whether it ran forward or reversed.
+        if len({tuple(s) for s in clean}) < 2:
+            raise RuntimeError(f"missing clean forward/reverse rounds at {n}; retry on a free GPU")
+        for name, arm in arms.items():
+            durations = [t["ms"] for s in clean for t in s[name]]
+            ms = statistics.median(durations)
+            row[name] = {
+                "ms": ms,
+                "min_ms": min(durations),
+                "max_ms": max(durations),
+                "tokens_per_s": n * 1e3 / ms,
+                "logits_sha256": digest(expected[name]),
+            }
+            print(f"{n} {name}: {ms:.2f} ms, {n * 1e3 / ms:.0f} tok/s", flush=True)
+            if profile and n in (chat.CHUNK, max(lengths)):
+                first = (n - 1) // chat.CHUNK * chat.CHUNK
+                with co_tenants(uuid) as pids:
+                    totals = profile_chunk(arm, prompt[first:], first)
+                if pids:
+                    raise RuntimeError(f"co-tenants during phase attribution: {pids}")
+                row[name].update(chunk_start=first, phase_ms=totals)
+        output.write_text(json.dumps(output_data, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
 from huggingface_hub import constants
 from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -264,87 +352,6 @@ def measure(arm: Arm, prompt: list[int], expected: torch.Tensor, uuid: str) -> d
         "peak_bytes": peak,
         "temporary_bytes": peak - resident,
     }
-
-
-def main(
-    output: Path,
-    length: Annotated[
-        list[int] | None, typer.Option(help="Prompt length; repeat to select sizes.")
-    ] = None,
-    rounds: Annotated[int, typer.Option(min=2)] = 3,
-    samples: Annotated[int, typer.Option(min=1, help="Timed prefills per arm per round.")] = 1,
-    profile: bool = True,
-):
-    lengths = length or LENGTHS
-    if min(lengths) <= 0 or len(set(lengths)) != len(lengths):
-        raise ValueError("expected distinct positive lengths")
-    device = current_device()
-    gpu = torch.cuda.get_device_properties(device)
-    uuid = f"GPU-{gpu.uuid}"
-    capacity = max(max(lengths), chat.CHUNK)
-    arms, base_ids = load(capacity)
-    ids = repeat(base_ids, capacity)
-    output_data = provenance(
-        {"benchmark": Path(__file__), "prefill": Path(prefill.__file__)},
-        {
-            "rounds": rounds,
-            "samples": samples,
-            "lengths": lengths,
-            "capacity": capacity,
-            "chunk": chat.CHUNK,
-            "revisions": REVISIONS,
-        },
-        device=device,
-    )
-    output_data.update(
-        uuid=uuid,
-        sms=gpu.multi_processor_count,
-        ids_sha256=digest(torch.tensor(ids, device="cpu")),
-    )
-    results = output_data["lengths"] = {}
-    for n in lengths:
-        prompt = ids[:n]
-        print(f"Warming {n} tokens", flush=True)
-        expected = {name: arm.feed(prompt).cpu() for name, arm in arms.items()}
-        if not all(t.isfinite().all() for t in expected.values()):
-            raise ValueError(f"nonfinite logits at {n}")
-        row = results[n] = {}
-        row["rounds"] = []
-        clean = []
-        for r in range(rounds):
-            times = {}
-            for name in arms if r % 2 == 0 else reversed(arms):
-                times[name] = [
-                    measure(arms[name], prompt, expected[name], uuid) for _ in range(samples)
-                ]
-            row["rounds"].append(times)
-            if any(t["co_tenants"] for runs in times.values() for t in runs):
-                print(f"Discarding {n} round {r}: another compute process observed", flush=True)
-            else:
-                clean.append(times)
-            output.write_text(json.dumps(output_data, indent=2) + "\n")
-        # The insertion order of each round's arms records whether it ran forward or reversed.
-        if len({tuple(s) for s in clean}) < 2:
-            raise RuntimeError(f"missing clean forward/reverse rounds at {n}; retry on a free GPU")
-        for name, arm in arms.items():
-            durations = [t["ms"] for s in clean for t in s[name]]
-            ms = statistics.median(durations)
-            row[name] = {
-                "ms": ms,
-                "min_ms": min(durations),
-                "max_ms": max(durations),
-                "tokens_per_s": n * 1e3 / ms,
-                "logits_sha256": digest(expected[name]),
-            }
-            print(f"{n} {name}: {ms:.2f} ms, {n * 1e3 / ms:.0f} tok/s", flush=True)
-            if profile and n in (chat.CHUNK, max(lengths)):
-                first = (n - 1) // chat.CHUNK * chat.CHUNK
-                with co_tenants(uuid) as pids:
-                    totals = profile_chunk(arm, prompt[first:], first)
-                if pids:
-                    raise RuntimeError(f"co-tenants during phase attribution: {pids}")
-                row[name].update(chunk_start=first, phase_ms=totals)
-        output.write_text(json.dumps(output_data, indent=2) + "\n")
 
 
 if __name__ == "__main__":

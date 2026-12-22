@@ -4,26 +4,20 @@ import hashlib
 import json
 import statistics
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-import torch
 import typer
-from bench_qwen4_prefill import CAPACITY, prompts
 
-from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import provenance, wall_seconds
-from mega_decode.megakernel.device import current_device, hardware
-from mega_decode.qwen4 import chat
+from mega_decode.command_line import check_arguments
+from mega_decode.options import QWEN4_BACKEND
 
 
 def main(
     checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
     corpus: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
     json_out: Path,
-    backend: str = chat.DEFAULT_BACKEND,
+    backend: Literal["megakernel", "megakernel-spec"] = QWEN4_BACKEND,
 ):
-    if backend not in {"megakernel", "megakernel-spec"}:
-        raise typer.BadParameter("choose megakernel or megakernel-spec", param_hint="--backend")
     device = current_device()
     if hardware(device).gb10:
         capacity, prefix = 16384, 3072
@@ -93,6 +87,17 @@ def main(
     json_out.write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result["median_ms"], indent=2))
 
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+from bench_qwen4_prefill import CAPACITY, prompts
+
+from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.bench_support import provenance, wall_seconds
+from mega_decode.megakernel.device import current_device, hardware
+from mega_decode.qwen4 import chat
 
 if __name__ == "__main__":
     typer.run(main)

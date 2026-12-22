@@ -4,8 +4,27 @@ import json
 from pathlib import Path
 from typing import Annotated
 
-import torch
 import typer
+
+from mega_decode.command_line import check_arguments
+
+
+def main(checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)]):
+    """Check the pinned Inkling-2-Mini checkpoint on one GB200 (no adapter)."""
+    device = current_device()
+    gpu = torch.cuda.get_device_properties(device)
+    if "GB200" not in gpu.name or gpu.multi_processor_count != 152:
+        raise ValueError(f"The fixtures were recorded on a 152-SM GB200, not {gpu.name}")
+    fixture = json.loads(FIXTURE.read_text())
+    check_forwards(checkpoint, fixture, device)
+    for width in (4, 8):
+        check_replies(checkpoint, fixture["trajectories"], width, device)
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
 
 from mega_decode.inkling import chat, quant, ref
 from mega_decode.inkling.megakernel import InklingDecoder
@@ -104,18 +123,6 @@ def check_replies(checkpoint: Path, cases: list[dict], width: int, device: torch
     print(f"Matched all T{width} greedy replies and step counts", flush=True)
 
 
-@torch.inference_mode()
-def main(checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)]):
-    """Check the pinned Inkling-2-Mini checkpoint on one GB200 (no adapter)."""
-    device = current_device()
-    gpu = torch.cuda.get_device_properties(device)
-    if "GB200" not in gpu.name or gpu.multi_processor_count != 152:
-        raise ValueError(f"The fixtures were recorded on a 152-SM GB200, not {gpu.name}")
-    fixture = json.loads(FIXTURE.read_text())
-    check_forwards(checkpoint, fixture, device)
-    for width in (4, 8):
-        check_replies(checkpoint, fixture["trajectories"], width, device)
-
-
 if __name__ == "__main__":
-    typer.run(main)
+    with torch.inference_mode():
+        typer.run(main)

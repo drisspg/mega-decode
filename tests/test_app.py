@@ -1377,6 +1377,9 @@ def test_cli_rejects_before_downloading_weights(fake_gpu, tmp_path, monkeypatch,
         (["--model", "qwen4"], "--precision", "Missing command"),
         (["generat"], "--precision", "No such command 'generat'"),
         (["pi", "--precision", "nvfp4"], "--no-tools", "--precision goes before 'pi'"),
+        (["--model", "glimmer", "--precision", "fp8", "pi"], "--kv-cache", "bf16 or nvfp4"),
+        (["--model", "glimmer", "chat", "--thinking"], "--precision", "only to --model qwen4"),
+        (["serve", "--sessions", "2", "--batch-size", "2"], "--port", "multiple --sessions"),
     ],
 )
 def test_usage_error_shows_help_then_the_error(args, shown, error):
@@ -1387,7 +1390,16 @@ def test_usage_error_shows_help_then_the_error(args, shown, error):
     assert error in message
 
 
-@pytest.mark.parametrize("args", [["pi", "--bogus"], ["pi", "--help"], ["--help"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["pi", "--bogus"],
+        ["pi", "--help"],
+        ["--help"],
+        ["--model", "glimmer", "--precision", "fp8", "pi"],
+        ["pi", "--sessions", "1", "--paged-kv"],
+    ],
+)
 def test_parsing_does_not_import_torch(args):
     code = (
         "import sys\nfrom mega_decode.cli import app\n"
@@ -1397,6 +1409,6 @@ def test_parsing_does_not_import_torch(args):
     result = subprocess.run(
         [sys.executable, "-c", code, *args], capture_output=True, text=True, check=False
     )
-    assert result.returncode == (2 if "--bogus" in args else 0), result.stderr
+    assert result.returncode == (0 if "--help" in args else 2), result.stderr
     assert "Options:" in result.stdout + result.stderr
     assert "imported torch" not in result.stderr

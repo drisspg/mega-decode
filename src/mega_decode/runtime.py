@@ -22,10 +22,9 @@ from .megakernel.device import available_hardware, current_device
 from .megakernel.dynamic import DynamicPool
 from .megakernel.paging import current_pool
 from .megakernel.scheduler import Scheduler
-from .options import Backend, KVCache, Model, Precision
+from .options import QWEN4_MODEL, Backend, KVCache, Model, Precision, check_model_options
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
-from .qwen4.serve import MODEL as QWEN4_MODEL
 from .qwen4.serve import Qwen4Server
 
 
@@ -120,18 +119,6 @@ class Glimmer(Profile):
         )
 
 
-def check_precision(
-    checkpoint: Path | None, precision: Precision | None, choices: tuple[str, ...], model: Model
-) -> None:
-    """``--precision`` picks one of ``model``'s Hub checkpoints; a local one declares its own."""
-    if precision is None:
-        return
-    if checkpoint is not None:
-        raise typer.BadParameter("--precision selects a Hub checkpoint; omit it with --checkpoint")
-    if precision not in choices:
-        raise typer.BadParameter(f"--model {model} accepts --precision {' or '.join(choices)}")
-
-
 def profile(
     model: Model,
     checkpoint: Path | None = None,
@@ -154,6 +141,20 @@ def profile(
     auto_batch: bool = False,
     kv_cache: KVCache = "auto",
 ) -> Profile:
+    check_model_options(
+        model,
+        checkpoint,
+        backend,
+        draft_vocab,
+        precision=precision,
+        thinking=thinking,
+        loops=loops,
+        parallel_prefill=parallel_prefill,
+        adapter=adapter,
+        reasoning_effort=reasoning_effort,
+        show_thinking=show_thinking,
+        kv_cache=kv_cache,
+    )
     if batch_size is not None:
         try:
             batching.batch_driver(model).check_width(batch_size)
@@ -170,28 +171,10 @@ def profile(
             raise typer.BadParameter(
                 "--batch-size requires --backend megakernel or megakernel-spec"
             )
-    if checkpoint is not None and not (checkpoint / "config.json").is_file():
-        raise typer.BadParameter(f"Missing config.json in {checkpoint}", param_hint="--checkpoint")
-    if kv_cache == "nvfp4" and model != "glimmer":
-        raise typer.BadParameter("--kv-cache nvfp4 applies only to --model glimmer")
     device = current_device()
     hw = available_hardware(device)
     spark = hw is not None and hw.gb10
-    if model != "inkling":
-        for name, value in (
-            ("--loops", loops),
-            ("--parallel-prefill", parallel_prefill),
-            ("--adapter", adapter),
-            ("--show-thinking", show_thinking or None),
-        ):
-            if value is not None:
-                raise typer.BadParameter(f"{name} applies only to --model inkling")
     if model == "qwen4":
-        if reasoning_effort is not None:
-            raise typer.BadParameter(
-                "--reasoning-effort applies only to --model inkling or glimmer"
-            )
-        check_precision(checkpoint, precision, ("fp8", "bf16"), "qwen4")
         if max_len is None:
             max_len = 32768 if spark else 524288
         model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
@@ -214,13 +197,6 @@ def profile(
         )
         return Qwen4(model_id, settings, device, batch_size)
 
-    for name, value in (("--draft-vocab", draft_vocab), ("--thinking", thinking)):
-        if value is not None:
-            raise typer.BadParameter(f"{name} applies only to --model qwen4")
-    if model == "inkling" and precision is not None:
-        raise typer.BadParameter("--precision applies only to --model qwen4 or glimmer")
-    if backend in ("spark", "dflash2"):
-        raise typer.BadParameter(f"--backend {backend} applies only to --model qwen4")
     sampling = driver.check_sampling(
         driver.Sampling(
             1.0 if temperature is None else temperature,
@@ -249,13 +225,8 @@ def profile(
                 and (hw.gb10 or hw.b200_class)
             ),
         )
-        check_precision(checkpoint, precision, ("bf16", "nvfp4"), "glimmer")
         if checkpoint is not None:
             glimmer_chat.check_checkpoint(checkpoint, settings)
-        elif kv_cache == "nvfp4" and precision != "nvfp4":
-            raise typer.BadParameter(
-                "--kv-cache nvfp4 needs --precision nvfp4 or a --checkpoint trained for it"
-            )
         glimmer_chat.check_options(settings, device=device)
         if batch_size is not None and selected == "megakernel-spec" and checkpoint is None:
             from .glimmer.batch import check_spec_width

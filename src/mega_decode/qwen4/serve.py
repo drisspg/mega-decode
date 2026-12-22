@@ -41,12 +41,13 @@ from mega_decode.megakernel.messages import (
     template_ids,
     typed,
 )
+from mega_decode.options import QWEN4_MODEL
 from mega_decode.qwen4.dflash import DFlash
 
 if TYPE_CHECKING:
     from mega_decode.qwen4 import mtp, ref
 
-MODEL = "Qwen/Qwen4-35B-A3B"
+MODEL = QWEN4_MODEL
 # OpenAI's reasoning efforts that the template (off, low, high, xhigh) does not name.
 EFFORTS = {"none": "off", "minimal": "low", "medium": "high"}
 

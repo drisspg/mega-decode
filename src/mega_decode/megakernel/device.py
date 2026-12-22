@@ -9,9 +9,7 @@ from functools import cache, cached_property
 
 import torch
 
-from .constants import SMEM_BYTES
-
-B200_SMS = 148  # Physical SM count; each family chooses its own grid.
+from .constants import B200_SMS, SMEM_BYTES
 
 
 @dataclass(frozen=True)

@@ -14,11 +14,92 @@ import random
 import sysconfig
 from pathlib import Path
 from statistics import quantiles
-from typing import Annotated
+from typing import Annotated, Literal
 from unittest.mock import patch
 
-import torch
 import typer
+
+from mega_decode.command_line import check_arguments
+
+
+def main(
+    rounds: Annotated[int, typer.Option(min=1)] = 2,
+    cap: Annotated[int, typer.Option(min=2, max=2048)] = 512,
+    precision: Literal["bf16", "nvfp4"] = "nvfp4",
+    temperature: float = 0.0,
+    context: Annotated[
+        list[int] | None,
+        typer.Option(help="tokens of source code before each question; repeatable"),
+    ] = None,
+):
+    torch.manual_seed(719)
+    config = profile(
+        "glimmer",
+        precision=precision,
+        kv_cache="bf16",
+        temperature=temperature,
+        verify_tokens=16,
+        # Room for the question, the chat template and the reply after a long document.
+        max_len=max(context) + cap + 256 if context else 4096,
+    )
+    print(
+        json.dumps(
+            provenance(
+                {"bench": Path(__file__).resolve()},
+                {
+                    "rounds": rounds,
+                    "cap": cap,
+                    "precision": precision,
+                    "temperature": temperature,
+                    "context": context,
+                    "revisions": [chat.NVFP4_REVISION, chat.NVFP4_ASSISTANT_REVISION]
+                    if precision == "nvfp4"
+                    else [chat.REVISION, chat.ASSISTANT_REVISION],
+                },
+                device=config.device,
+            )
+        )
+    )
+    model = config.load().model
+    if context and (model.long_prefix is None or min(context) < model.long_prefix):
+        raise typer.BadParameter(
+            f"needs split attention, which starts at {model.long_prefix}", param_hint="--context"
+        )
+    decode = model.backend.decode
+    steps = {
+        "chain": GlimmerStep(decode.target, decode.drafter),
+        "tree": decode.tree or GlimmerTreeStep(decode.target, decode.drafter),
+    }
+    sampling = config.settings.sampling
+    with patch.object(serve, "CURRENT_DATE", "2026-12-21"):
+        if context:
+            model.effort = "low"
+            if not steps["tree"].select(True):
+                raise typer.BadParameter("this GPU's tree has no split", param_hint="--context")
+            steps["chain"].target.layers.split = True
+            for length in context:
+                prompts = long_prompts(model, length)
+                print("context", length, "prompt tokens", [len(ids) for *_, ids in prompts])
+                fixed(model, steps, prompts[0][-1], sampling)
+                live(model, steps, prompts, rounds, cap, sampling)
+            return
+        prompts = []
+        for split, case, effort, text in CASES:
+            model.effort = effort
+            ids = model.prompt_ids([{"role": "user", "content": text}])
+            assert len(ids) + cap + 16 <= model.max_len
+            prompts.append((split, case, ids))
+    short = prompts[0][-1]
+    fixed(model, steps, short, sampling)
+    # Repeated text is only for isolating the cost of reading a long history.
+    fixed(model, steps, (short * (3072 // len(short) + 1))[:3072], sampling)
+    live(model, steps, prompts, rounds, cap, sampling)
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
 
 from mega_decode.glimmer import chat, serve
 from mega_decode.glimmer.runner import GlimmerStep, GlimmerTreeStep
@@ -333,84 +414,6 @@ def speedup(turns, draws: int = 10_000) -> tuple[float, float, float]:
     return gain(cases), cuts[0], cuts[-1]
 
 
-@torch.no_grad()
-def main(
-    rounds: int = 2,
-    cap: int = 512,
-    precision: str = "nvfp4",
-    temperature: float = 0.0,
-    context: Annotated[
-        list[int] | None,
-        typer.Option(help="tokens of source code before each question; repeatable"),
-    ] = None,
-):
-    if rounds < 1 or not 2 <= cap <= 2048:
-        raise typer.BadParameter("Need positive rounds and 2..2048 tokens")
-    if precision not in ("bf16", "nvfp4"):
-        raise typer.BadParameter("Choose bf16 or nvfp4", param_hint="--precision")
-    torch.manual_seed(719)
-    config = profile(
-        "glimmer",
-        precision=precision,
-        kv_cache="bf16",
-        temperature=temperature,
-        verify_tokens=16,
-        # Room for the question, the chat template and the reply after a long document.
-        max_len=max(context) + cap + 256 if context else 4096,
-    )
-    print(
-        json.dumps(
-            provenance(
-                {"bench": Path(__file__).resolve()},
-                {
-                    "rounds": rounds,
-                    "cap": cap,
-                    "precision": precision,
-                    "temperature": temperature,
-                    "context": context,
-                    "revisions": [chat.NVFP4_REVISION, chat.NVFP4_ASSISTANT_REVISION]
-                    if precision == "nvfp4"
-                    else [chat.REVISION, chat.ASSISTANT_REVISION],
-                },
-                device=config.device,
-            )
-        )
-    )
-    model = config.load().model
-    if context and (model.long_prefix is None or min(context) < model.long_prefix):
-        raise typer.BadParameter(
-            f"needs split attention, which starts at {model.long_prefix}", param_hint="--context"
-        )
-    decode = model.backend.decode
-    steps = {
-        "chain": GlimmerStep(decode.target, decode.drafter),
-        "tree": decode.tree or GlimmerTreeStep(decode.target, decode.drafter),
-    }
-    sampling = config.settings.sampling
-    with patch.object(serve, "CURRENT_DATE", "2026-12-21"):
-        if context:
-            model.effort = "low"
-            if not steps["tree"].select(True):
-                raise typer.BadParameter("this GPU's tree has no split", param_hint="--context")
-            steps["chain"].target.layers.split = True
-            for length in context:
-                prompts = long_prompts(model, length)
-                print("context", length, "prompt tokens", [len(ids) for *_, ids in prompts])
-                fixed(model, steps, prompts[0][-1], sampling)
-                live(model, steps, prompts, rounds, cap, sampling)
-            return
-        prompts = []
-        for split, case, effort, text in CASES:
-            model.effort = effort
-            ids = model.prompt_ids([{"role": "user", "content": text}])
-            assert len(ids) + cap + 16 <= model.max_len
-            prompts.append((split, case, ids))
-    short = prompts[0][-1]
-    fixed(model, steps, short, sampling)
-    # Repeated text is only for isolating the cost of reading a long history.
-    fixed(model, steps, (short * (3072 // len(short) + 1))[:3072], sampling)
-    live(model, steps, prompts, rounds, cap, sampling)
-
-
 if __name__ == "__main__":
-    typer.run(main)
+    with torch.no_grad():
+        typer.run(main)

@@ -5,55 +5,9 @@ import json
 import subprocess
 from pathlib import Path
 
-import torch
 import typer
 
-from examples.bench_glimmer_prefill import REVISIONS, Arm, load, repeat
-from mega_decode.glimmer import chat, prefill
-from mega_decode.megakernel.bench_support import digest
-from mega_decode.megakernel.device import current_device
-
-FIXTURE = Path(__file__).with_name("glimmer_prefill_gb300.json")
-CHUNKS = (
-    (17,),
-    (1024,),
-    (1025,),
-    (1039,),
-    (1040,),
-    (1041,),
-    (1217,),
-    (2047,),
-    (2048,),
-    (1024, 1024),
-    (1, 2048),
-    (2048, 1),
-    (2048, 15),
-)
-
-
-def replay(arm: Arm, ids: list[int], chunks: tuple[int, ...]) -> dict[str, str]:
-    length = sum(chunks)
-    views = {
-        f"{owner}/plane{i}": t
-        for owner, cache in (("target", arm.cache), ("draft", arm.draft.cache))
-        for i, t in enumerate(cache.session_views(length))
-    }
-    for plane in views.values():
-        plane.zero_()
-    taps = []
-    start = 0
-    if arm.slot.graph is None:
-        raise RuntimeError(f"expected captured Glimmer prefill for {arm.cache.kv_format} KV")
-    for size in chunks:
-        logits = arm.feed(ids[start : start + size], start)
-        # The binding reuses feature storage on the next chunk.
-        taps.append(arm.slot.binding.features[:size].clone())
-        start += size
-    return {
-        "logits": digest(logits),
-        "taps": digest(torch.cat(taps)),
-        **{name: digest(plane) for name, plane in views.items()},
-    }
+from mega_decode.command_line import check_arguments
 
 
 def main(record: bool = typer.Option(False, "--record", help="Replace the checked-in fixture.")):
@@ -127,6 +81,59 @@ def main(record: bool = typer.Option(False, "--record", help="Replace the checke
         )
     if record:
         FIXTURE.write_text(json.dumps(fixture, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+
+from examples.bench_glimmer_prefill import REVISIONS, Arm, load, repeat
+from mega_decode.glimmer import chat, prefill
+from mega_decode.megakernel.bench_support import digest
+from mega_decode.megakernel.device import current_device
+
+FIXTURE = Path(__file__).with_name("glimmer_prefill_gb300.json")
+CHUNKS = (
+    (17,),
+    (1024,),
+    (1025,),
+    (1039,),
+    (1040,),
+    (1041,),
+    (1217,),
+    (2047,),
+    (2048,),
+    (1024, 1024),
+    (1, 2048),
+    (2048, 1),
+    (2048, 15),
+)
+
+
+def replay(arm: Arm, ids: list[int], chunks: tuple[int, ...]) -> dict[str, str]:
+    length = sum(chunks)
+    views = {
+        f"{owner}/plane{i}": t
+        for owner, cache in (("target", arm.cache), ("draft", arm.draft.cache))
+        for i, t in enumerate(cache.session_views(length))
+    }
+    for plane in views.values():
+        plane.zero_()
+    taps = []
+    start = 0
+    if arm.slot.graph is None:
+        raise RuntimeError(f"expected captured Glimmer prefill for {arm.cache.kv_format} KV")
+    for size in chunks:
+        logits = arm.feed(ids[start : start + size], start)
+        # The binding reuses feature storage on the next chunk.
+        taps.append(arm.slot.binding.features[:size].clone())
+        start += size
+    return {
+        "logits": digest(logits),
+        "taps": digest(torch.cat(taps)),
+        **{name: digest(plane) for name, plane in views.items()},
+    }
 
 
 if __name__ == "__main__":

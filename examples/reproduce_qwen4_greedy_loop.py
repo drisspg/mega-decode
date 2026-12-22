@@ -9,51 +9,11 @@ from itertools import takewhile
 from pathlib import Path
 from statistics import median
 
-import torch
 import typer
 
-from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.device import current_device
-from mega_decode.qwen4 import chat, ref
-
-FIXTURE = Path(__file__).with_name("qwen4_greedy_loop.json")
+from mega_decode.command_line import check_arguments
 
 
-def tail_period(tokens: list[int]) -> int | None:
-    """Original stopping rule, checked after each speculative commit batch."""
-    for period in range(1, 33):
-        window = max(100, 8 * period)
-        if len(tokens) >= window and tokens[-window:-period] == tokens[-window + period :]:
-            return period
-    return None
-
-
-def reference_tail(
-    weights: ref.Qwen4Weights, tokens: list[int], max_len: int, period: int
-) -> list[dict]:
-    first = len(tokens) - max(16, 3 * period)
-    cache = ref.Qwen4Cache.empty(weights.config, max_len, device=weights.embed.device)
-    ids = torch.tensor(tokens, device=weights.embed.device)
-    # Feed through first - 2. Each subsequent single-token call predicts the ID at pos.
-    for start in range(0, first - 1, 128):
-        ref.forward_tokens(weights, ids[start : min(start + 128, first - 1)], start, cache)
-    rows = []
-    for pos in range(first, len(tokens)):
-        logits = ref.forward_tokens(weights, ids[pos - 1 : pos], pos - 1, cache)
-        values, indices = logits.topk(2)
-        rows.append(
-            {
-                "position": pos,
-                "generated_id": tokens[pos],
-                "top2_ids": indices.tolist(),
-                "top2_logits": values.tolist(),
-                "margin": (values[0] - values[1]).item(),
-            }
-        )
-    return rows
-
-
-@torch.no_grad()
 def main(output: Path) -> None:
     """Write the regenerated observation to OUTPUT and compare with the recorded run."""
     driver.quiet_libraries()
@@ -106,4 +66,51 @@ def main(output: Path) -> None:
 
 
 if __name__ == "__main__":
-    typer.run(main)
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+
+from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.device import current_device
+from mega_decode.qwen4 import chat, ref
+
+FIXTURE = Path(__file__).with_name("qwen4_greedy_loop.json")
+
+
+def tail_period(tokens: list[int]) -> int | None:
+    """Original stopping rule, checked after each speculative commit batch."""
+    for period in range(1, 33):
+        window = max(100, 8 * period)
+        if len(tokens) >= window and tokens[-window:-period] == tokens[-window + period :]:
+            return period
+    return None
+
+
+def reference_tail(
+    weights: ref.Qwen4Weights, tokens: list[int], max_len: int, period: int
+) -> list[dict]:
+    first = len(tokens) - max(16, 3 * period)
+    cache = ref.Qwen4Cache.empty(weights.config, max_len, device=weights.embed.device)
+    ids = torch.tensor(tokens, device=weights.embed.device)
+    # Feed through first - 2. Each subsequent single-token call predicts the ID at pos.
+    for start in range(0, first - 1, 128):
+        ref.forward_tokens(weights, ids[start : min(start + 128, first - 1)], start, cache)
+    rows = []
+    for pos in range(first, len(tokens)):
+        logits = ref.forward_tokens(weights, ids[pos - 1 : pos], pos - 1, cache)
+        values, indices = logits.topk(2)
+        rows.append(
+            {
+                "position": pos,
+                "generated_id": tokens[pos],
+                "top2_ids": indices.tolist(),
+                "top2_logits": values.tolist(),
+                "margin": (values[0] - values[1]).item(),
+            }
+        )
+    return rows
+
+
+if __name__ == "__main__":
+    with torch.no_grad():
+        typer.run(main)

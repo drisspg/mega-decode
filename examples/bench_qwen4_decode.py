@@ -14,75 +14,9 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
 
-import torch
 import typer
 
-from mega_decode.megakernel import chat as driver
-from mega_decode.megakernel.bench_support import provenance
-from mega_decode.megakernel.device import current_device
-from mega_decode.qwen4 import chat, geometry, mtp, ref
-
-FIXTURE = Path(__file__).with_name("qwen4_trajectories.json")
-
-
-@dataclass
-class PretokenizedModel(chat.Qwen4ChatModel):
-    """Use production prefill and warm-up with shared weights and pre-rendered IDs."""
-
-    backend: chat.Megakernel | chat.MegakernelSpec
-    stops: set[int]
-    max_len: int = 512
-
-    @property
-    def device(self) -> torch.device:
-        return self.backend.weights.embed.device
-
-
-def load_fixture() -> dict:
-    fixture = json.loads(FIXTURE.read_text())
-    if set(fixture["cases"]) != {
-        f"{kind}/{effort}" for kind in ("code", "prose") for effort in ("off", "high")
-    }:
-        raise ValueError(f"expected four rendered prompts in {FIXTURE}")
-    return fixture
-
-
-def measure(conversation: driver.Chat, ids: list[int], name: str) -> tuple[dict, float]:
-    ends = []
-    conversation.restart()
-    reply = conversation.generate(
-        ids, 64, driver.GREEDY, lambda tokens, elapsed: ends.append(len(tokens))
-    )
-    if reply.stopped or len(reply.tokens) != 64 or reply.prompt_tokens != len(ids):
-        raise ValueError(
-            f"{name}: expected a fresh non-stopping 64-token continuation; "
-            f"got {len(reply.tokens)} tokens, stopped={reply.stopped}, "
-            f"prefilled={reply.prompt_tokens}/{len(ids)}"
-        )
-
-    # No instrumentation inside the graph. The callbacks count visible IDs including the
-    # prefill seed. Only the final replay can overrun; its complete rows still live on device.
-    rows = conversation.decoder(driver.GREEDY)[2].tolist()
-    total = int(conversation.pos.item()) - (len(ids) - 1)
-    boundaries = [0, *(end - 1 for end in ends[:-1]), total]
-    per_replay = [b - a for a, b in pairwise(boundaries)]
-    assert sum(row[0] for row in rows) == per_replay[-1]
-    width = conversation.tokens_per_step()
-    if width == 1:
-        assert all(n == len(rows) for n in per_replay)
-        steps = [1] * total
-    else:
-        assert len(rows) == 1 and all(1 <= n <= width for n in per_replay)
-        steps = per_replay
-    committed = reply.tokens[1 : 1 + boundaries[-2]] + [t for n, *ids in rows for t in ids[:n]]
-    assert len(committed) == total and reply.tokens[1:] == committed[:63]
-    if conversation.model.stops.intersection(committed):
-        raise ValueError(f"{name}: unexpected stop token in the last replay's clipped tail")
-    return {
-        "prefill_seed": reply.tokens[0],
-        "committed_ids": committed,
-        "step_counts": steps,
-    }, reply.decode_s
+from mega_decode.command_line import check_arguments
 
 
 def main(
@@ -178,6 +112,79 @@ def main(
     print(f"Median ms/committed token: {output['median_ms_per_commit']}")
     if failures:
         raise ValueError("; ".join(sorted(failures)))
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+
+from mega_decode.megakernel import chat as driver
+from mega_decode.megakernel.bench_support import provenance
+from mega_decode.megakernel.device import current_device
+from mega_decode.qwen4 import chat, geometry, mtp, ref
+
+FIXTURE = Path(__file__).with_name("qwen4_trajectories.json")
+
+
+@dataclass
+class PretokenizedModel(chat.Qwen4ChatModel):
+    """Use production prefill and warm-up with shared weights and pre-rendered IDs."""
+
+    backend: chat.Megakernel | chat.MegakernelSpec
+    stops: set[int]
+    max_len: int = 512
+
+    @property
+    def device(self) -> torch.device:
+        return self.backend.weights.embed.device
+
+
+def load_fixture() -> dict:
+    fixture = json.loads(FIXTURE.read_text())
+    if set(fixture["cases"]) != {
+        f"{kind}/{effort}" for kind in ("code", "prose") for effort in ("off", "high")
+    }:
+        raise ValueError(f"expected four rendered prompts in {FIXTURE}")
+    return fixture
+
+
+def measure(conversation: driver.Chat, ids: list[int], name: str) -> tuple[dict, float]:
+    ends = []
+    conversation.restart()
+    reply = conversation.generate(
+        ids, 64, driver.GREEDY, lambda tokens, elapsed: ends.append(len(tokens))
+    )
+    if reply.stopped or len(reply.tokens) != 64 or reply.prompt_tokens != len(ids):
+        raise ValueError(
+            f"{name}: expected a fresh non-stopping 64-token continuation; "
+            f"got {len(reply.tokens)} tokens, stopped={reply.stopped}, "
+            f"prefilled={reply.prompt_tokens}/{len(ids)}"
+        )
+
+    # No instrumentation inside the graph. The callbacks count visible IDs including the
+    # prefill seed. Only the final replay can overrun; its complete rows still live on device.
+    rows = conversation.decoder(driver.GREEDY)[2].tolist()
+    total = int(conversation.pos.item()) - (len(ids) - 1)
+    boundaries = [0, *(end - 1 for end in ends[:-1]), total]
+    per_replay = [b - a for a, b in pairwise(boundaries)]
+    assert sum(row[0] for row in rows) == per_replay[-1]
+    width = conversation.tokens_per_step()
+    if width == 1:
+        assert all(n == len(rows) for n in per_replay)
+        steps = [1] * total
+    else:
+        assert len(rows) == 1 and all(1 <= n <= width for n in per_replay)
+        steps = per_replay
+    committed = reply.tokens[1 : 1 + boundaries[-2]] + [t for n, *ids in rows for t in ids[:n]]
+    assert len(committed) == total and reply.tokens[1:] == committed[:63]
+    if conversation.model.stops.intersection(committed):
+        raise ValueError(f"{name}: unexpected stop token in the last replay's clipped tail")
+    return {
+        "prefill_seed": reply.tokens[0],
+        "committed_ids": committed,
+        "step_counts": steps,
+    }, reply.decode_s
 
 
 if __name__ == "__main__":

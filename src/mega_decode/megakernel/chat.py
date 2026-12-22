@@ -55,6 +55,7 @@ from rich.progress import (
 )
 from rich.text import Text
 
+from ..options import SUPPORTED_MODELS
 from .device import capture_graph
 from .dynamic import Reserve
 from .sampling import GREEDY, Sampling, sample_logits
@@ -64,7 +65,6 @@ SYNC_EVERY = 8  # Target readback interval; a wider verify block runs once per r
 
 # config.json model_type -> the developer CLI's checkpoint and ChatModel loaders.
 FAMILIES = {"qwen4_moe": "mega_decode.qwen4.chat"}
-SUPPORTED_MODELS = "Qwen/Qwen4-35B-A3B as a Hub repo or a local checkpoint directory"
 
 console = Console()
 

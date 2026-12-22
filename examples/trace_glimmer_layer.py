@@ -9,8 +9,34 @@ from pathlib import Path
 from statistics import median
 from typing import Annotated, Literal
 
-import torch
 import typer
+
+from mega_decode.command_line import check_arguments
+
+
+def main(
+    output_dir: Annotated[Path, typer.Option()],
+    mode: Annotated[Literal["bench", "roles", "waits"], typer.Option()],
+    variant: Annotated[Literal["row", "packed"] | None, typer.Option()] = None,
+) -> None:
+    if mode != "bench" and variant is None:
+        raise typer.BadParameter("Select --variant for a marked launch")
+    if mode == "bench" and variant is not None:
+        raise typer.BadParameter("Bench always runs both variants")
+    device = current_device()
+    if not layer.b200_block(config(), target.T, device):
+        raise RuntimeError("This example requires a B200-class GPU (SM100 or SM103, 148+ SMs)")
+    with torch.cuda.stream(torch.cuda.Stream(device)):
+        if mode == "bench":
+            bench(output_dir, device)
+        else:
+            run_layer(variant, mode, output_dir / variant, device)
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
 from transformers import MuseGlimmerTextConfig
 
 from mega_decode.glimmer import layer, packing, ref
@@ -159,26 +185,6 @@ def run_layer(variant: str, mode: str, folder: Path, device: torch.device) -> Ca
     return captured
 
 
-@torch.no_grad()
-def main(
-    output_dir: Annotated[Path, typer.Option()],
-    mode: Annotated[Literal["bench", "roles", "waits"], typer.Option()],
-    variant: Annotated[Literal["row", "packed"] | None, typer.Option()] = None,
-) -> None:
-    if mode != "bench" and variant is None:
-        raise typer.BadParameter("Select --variant for a marked launch")
-    if mode == "bench" and variant is not None:
-        raise typer.BadParameter("Bench always runs both variants")
-    device = current_device()
-    if not layer.b200_block(config(), target.T, device):
-        raise RuntimeError("This example requires a B200-class GPU (SM100 or SM103, 148+ SMs)")
-    with torch.cuda.stream(torch.cuda.Stream(device)):
-        if mode == "bench":
-            bench(output_dir, device)
-        else:
-            run_layer(variant, mode, output_dir / variant, device)
-
-
 def bench(output_dir: Path, device: torch.device) -> None:
     """Time both variants' graphs in alternating rounds and record their provenance."""
     graphs = {}
@@ -202,4 +208,5 @@ def bench(output_dir: Path, device: torch.device) -> None:
 
 
 if __name__ == "__main__":
-    typer.run(main)
+    with torch.no_grad():
+        typer.run(main)

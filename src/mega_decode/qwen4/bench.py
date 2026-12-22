@@ -18,8 +18,87 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated
 
-import torch
 import typer
+
+from mega_decode.command_line import check_arguments
+
+
+def main(
+    checkpoint: str = "Qwen/Qwen4-35B-A3B",
+    context: Annotated[
+        list[int] | None,
+        typer.Option(help="tokens including this step; repeatable (default 1024,8192)"),
+    ] = None,
+    capacity: Annotated[
+        int | None,
+        typer.Option(
+            help="KV cache capacity in tokens (default: each context rounded to a group)"
+        ),
+    ] = None,
+    rounds: Annotated[int, typer.Option(min=1, help="interleaved rotating rounds (odd)")] = 5,
+    iters: Annotated[int, typer.Option(min=1, help="timed replays per round per backend")] = 20,
+    schedule: Annotated[
+        list[str] | None,
+        typer.Option(
+            help="Repeat to compare schedules: staged, visit, megakernel (the BF16 default set; "
+            "SM100 FP8 omits staged), halves (the default megakernel schedule "
+            "by name), or gdn-{halves,visit}/indexed-{staged,mlp,halves,visit} for two "
+            "different modes."
+        ),
+    ] = None,
+    json_out: Path | None = None,
+    timeline: Annotated[
+        bool, typer.Option(help="Include ordered CUDA node durations and signed gaps (non-torch).")
+    ] = False,
+):
+    contexts = context or [1024, 8192]
+    if not rounds % 2 or min(contexts) < 2:
+        raise typer.BadParameter("rounds must be odd; contexts must have at least two tokens")
+    try:
+        cache_capacity(max(contexts), ref.Qwen4Config.index_group, capacity)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    weights = ref.load_qwen4_weights(checkpoint, device=current_device())
+    device = weights.embed.device
+    rng = torch.Generator(device=device).manual_seed(0)
+    prompt = torch.randint(
+        weights.config.vocab_size, (max(contexts) - 1,), generator=rng, device=device
+    )
+    output = provenance(
+        {p.stem: p for p in Path(__file__).parent.glob("*.py")},
+        {
+            "checkpoint": checkpoint,
+            "contexts": contexts,
+            "capacity": capacity,
+            "rounds": rounds,
+            "schedules": schedule,
+            "timeline": timeline,
+            "iters": iters,
+            "seed": 0,
+        },
+        device=device,
+    )
+    output["results"] = []
+    for length in contexts:
+        row = benchmark_context(
+            weights,
+            prompt[: length - 1],
+            rounds,
+            iters,
+            schedule,
+            capacity=capacity,
+            timeline=timeline,
+        )
+        print(json.dumps(row), flush=True)
+        output["results"].append(row)
+    if json_out is not None:
+        json_out.write_text(json.dumps(output, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
 
 from mega_decode.megakernel.bench_support import (
     Captured,
@@ -186,78 +265,6 @@ def benchmark_context(
             name: statistics.median(times) for name, times in round_ms.items()
         },
     }
-
-
-def main(
-    checkpoint: str = "Qwen/Qwen4-35B-A3B",
-    context: Annotated[
-        list[int] | None,
-        typer.Option(help="tokens including this step; repeatable (default 1024,8192)"),
-    ] = None,
-    capacity: Annotated[
-        int | None,
-        typer.Option(
-            help="KV cache capacity in tokens (default: each context rounded to a group)"
-        ),
-    ] = None,
-    rounds: Annotated[int, typer.Option(min=1, help="interleaved rotating rounds (odd)")] = 5,
-    iters: Annotated[int, typer.Option(min=1, help="timed replays per round per backend")] = 20,
-    schedule: Annotated[
-        list[str] | None,
-        typer.Option(
-            help="Repeat to compare schedules: staged, visit, megakernel (the BF16 default set; "
-            "SM100 FP8 omits staged), halves (the default megakernel schedule "
-            "by name), or gdn-{halves,visit}/indexed-{staged,mlp,halves,visit} for two "
-            "different modes."
-        ),
-    ] = None,
-    json_out: Path | None = None,
-    timeline: Annotated[
-        bool, typer.Option(help="Include ordered CUDA node durations and signed gaps (non-torch).")
-    ] = False,
-):
-    contexts = context or [1024, 8192]
-    if not rounds % 2 or min(contexts) < 2:
-        raise typer.BadParameter("rounds must be odd; contexts must have at least two tokens")
-    try:
-        cache_capacity(max(contexts), ref.Qwen4Config.index_group, capacity)
-    except ValueError as error:
-        raise typer.BadParameter(str(error)) from error
-    weights = ref.load_qwen4_weights(checkpoint, device=current_device())
-    device = weights.embed.device
-    rng = torch.Generator(device=device).manual_seed(0)
-    prompt = torch.randint(
-        weights.config.vocab_size, (max(contexts) - 1,), generator=rng, device=device
-    )
-    output = provenance(
-        {p.stem: p for p in Path(__file__).parent.glob("*.py")},
-        {
-            "checkpoint": checkpoint,
-            "contexts": contexts,
-            "capacity": capacity,
-            "rounds": rounds,
-            "schedules": schedule,
-            "timeline": timeline,
-            "iters": iters,
-            "seed": 0,
-        },
-        device=device,
-    )
-    output["results"] = []
-    for length in contexts:
-        row = benchmark_context(
-            weights,
-            prompt[: length - 1],
-            rounds,
-            iters,
-            schedule,
-            capacity=capacity,
-            timeline=timeline,
-        )
-        print(json.dumps(row), flush=True)
-        output["results"].append(row)
-    if json_out is not None:
-        json_out.write_text(json.dumps(output, indent=2) + "\n")
 
 
 if __name__ == "__main__":

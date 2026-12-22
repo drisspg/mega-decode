@@ -17,17 +17,87 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import typer
+
+from mega_decode.command_line import Command, Group, check_arguments
+
+app = typer.Typer(cls=Group, rich_markup_mode=None)
+
+TRAJECTORIES = Path(__file__).with_name("qwen4_trajectories.json")
+
+
+@app.command(cls=Command)
+def hf(checkpoint: Path, output: Path, trajectories: Path = TRAJECTORIES):
+    model = load_hf_fp8(checkpoint, current_device())
+    logits = {}
+    for name, ids in prompts(trajectories).items():
+        x = torch.tensor([ids], device=model.device)
+        y = model(x, use_cache=True).logits[0].cpu().contiguous()
+        if not y.isfinite().all():
+            raise ValueError(f"HF produced nonfinite logits for {name}")
+        logits[name] = y
+        print(f"{name}: {len(ids)} rows, last top1={y[-1].argmax().item()}", flush=True)
+    save_file(logits, output, metadata=source_hashes(checkpoint, trajectories))
+
+
+@app.command(cls=Command)
+def compare(
+    checkpoint: Path,
+    hf_logits: Path,
+    trajectories: Path = TRAJECTORIES,
+    native_experts: bool = False,
+):
+    """Compare eager oracle (every row) and production prefill (last logits) to native HF."""
+    cases = prompts(trajectories)
+    with safe_open(hf_logits, framework="pt") as scores:
+        if scores.metadata() != source_hashes(checkpoint, trajectories):
+            raise ValueError("checkpoint or trajectory fixture differs from HF recording")
+        if set(scores.keys()) != cases.keys():
+            raise ValueError("HF logits and trajectory case names must match")
+        expected = {name: scores.get_tensor(name) for name in cases}
+    kernels = native_expert_kernels() if native_experts else None
+    weights = ref.load_qwen4_weights(checkpoint, device=current_device())
+    if not weights.fp8:
+        raise ValueError("expected an FP8 checkpoint")
+    for name, ids in cases.items():
+        group = weights.config.index_group
+        capacity = (len(ids) + group - 1) // group * group
+        tokens = torch.tensor(ids, device=weights.embed.device)
+        empty_cache = partial(ref.Qwen4Cache.empty, weights.config, capacity, device=tokens.device)
+        eager = ref.forward_tokens(
+            weights, tokens, 0, empty_cache(), all_logits=True,
+            kernels=fp8_experts.KERNELS,
+        ).cpu()  # fmt: skip
+        batch = prefill.prefill_prompt(weights, empty_cache(), ids, 0)[None].cpu()
+        target = expected[name].float()
+        if kernels is not None:
+            native = ref.forward_tokens(
+                weights, tokens, 0, empty_cache(), all_logits=True, kernels=kernels
+            )
+            torch.testing.assert_close(native.cpu(), target, atol=0, rtol=0)
+            print(f"{name}: native experts with standalone loader and oracle matched HF bitwise")
+        for mode, y, want in (("oracle", eager, target), ("prefill", batch, target[-1:])):
+            if y.shape != want.shape or not y.isfinite().all() or not want.isfinite().all():
+                raise ValueError(f"invalid {mode} comparison for {name}")
+            ref_logp, logp = want.double().log_softmax(-1), y.double().log_softmax(-1)
+            print(json.dumps({
+                "case": name, "path": mode, "rows": len(y),
+                "top1_matches": int((y.argmax(-1) == want.argmax(-1)).sum()),
+                "mean_kl_hf_to_model": (ref_logp.exp() * (ref_logp - logp)).sum(-1).mean().item(),
+                "max_abs": (y - want).abs().max().item(),
+            }), flush=True)  # fmt: skip
+
+
+if __name__ == "__main__":
+    check_arguments(app)  # --help and mistyped options exit here, before the slow imports
+
 import torch
 import torch.nn.functional as F
-import typer
 from safetensors import safe_open
 from safetensors.torch import save_file
 
 from mega_decode.megakernel.device import current_device
 from mega_decode.qwen4 import fp8_experts, prefill, ref
-
-app = typer.Typer()
-TRAJECTORIES = Path(__file__).with_name("qwen4_trajectories.json")
 
 
 def prompts(path: Path) -> dict[str, list[int]]:
@@ -96,21 +166,6 @@ def load_hf_fp8(checkpoint: Path, device: torch.device) -> torch.nn.Module:
     return model
 
 
-@app.command()
-@torch.no_grad()
-def hf(checkpoint: Path, output: Path, trajectories: Path = TRAJECTORIES):
-    model = load_hf_fp8(checkpoint, current_device())
-    logits = {}
-    for name, ids in prompts(trajectories).items():
-        x = torch.tensor([ids], device=model.device)
-        y = model(x, use_cache=True).logits[0].cpu().contiguous()
-        if not y.isfinite().all():
-            raise ValueError(f"HF produced nonfinite logits for {name}")
-        logits[name] = y
-        print(f"{name}: {len(ids)} rows, last top1={y[-1].argmax().item()}", flush=True)
-    save_file(logits, output, metadata=source_hashes(checkpoint, trajectories))
-
-
 def native_expert_kernels() -> ref.Kernels:
     """Replace only the routed projections/combine in our loaded model with native HF FP8."""
     from transformers.integrations.finegrained_fp8 import fp8_grouped_mm_experts_forward
@@ -134,54 +189,6 @@ def native_expert_kernels() -> ref.Kernels:
     return ref.Kernels(moe=moe)
 
 
-@app.command()
-@torch.no_grad()
-def compare(
-    checkpoint: Path,
-    hf_logits: Path,
-    trajectories: Path = TRAJECTORIES,
-    native_experts: bool = False,
-):
-    """Compare eager oracle (every row) and production prefill (last logits) to native HF."""
-    cases = prompts(trajectories)
-    with safe_open(hf_logits, framework="pt") as scores:
-        if scores.metadata() != source_hashes(checkpoint, trajectories):
-            raise ValueError("checkpoint or trajectory fixture differs from HF recording")
-        if set(scores.keys()) != cases.keys():
-            raise ValueError("HF logits and trajectory case names must match")
-        expected = {name: scores.get_tensor(name) for name in cases}
-    kernels = native_expert_kernels() if native_experts else None
-    weights = ref.load_qwen4_weights(checkpoint, device=current_device())
-    if not weights.fp8:
-        raise ValueError("expected an FP8 checkpoint")
-    for name, ids in cases.items():
-        group = weights.config.index_group
-        capacity = (len(ids) + group - 1) // group * group
-        tokens = torch.tensor(ids, device=weights.embed.device)
-        empty_cache = partial(ref.Qwen4Cache.empty, weights.config, capacity, device=tokens.device)
-        eager = ref.forward_tokens(
-            weights, tokens, 0, empty_cache(), all_logits=True,
-            kernels=fp8_experts.KERNELS,
-        ).cpu()  # fmt: skip
-        batch = prefill.prefill_prompt(weights, empty_cache(), ids, 0)[None].cpu()
-        target = expected[name].float()
-        if kernels is not None:
-            native = ref.forward_tokens(
-                weights, tokens, 0, empty_cache(), all_logits=True, kernels=kernels
-            )
-            torch.testing.assert_close(native.cpu(), target, atol=0, rtol=0)
-            print(f"{name}: native experts with standalone loader and oracle matched HF bitwise")
-        for mode, y, want in (("oracle", eager, target), ("prefill", batch, target[-1:])):
-            if y.shape != want.shape or not y.isfinite().all() or not want.isfinite().all():
-                raise ValueError(f"invalid {mode} comparison for {name}")
-            ref_logp, logp = want.double().log_softmax(-1), y.double().log_softmax(-1)
-            print(json.dumps({
-                "case": name, "path": mode, "rows": len(y),
-                "top1_matches": int((y.argmax(-1) == want.argmax(-1)).sum()),
-                "mean_kl_hf_to_model": (ref_logp.exp() * (ref_logp - logp)).sum(-1).mean().item(),
-                "max_abs": (y - want).abs().max().item(),
-            }), flush=True)  # fmt: skip
-
-
 if __name__ == "__main__":
-    app()
+    with torch.no_grad():
+        app()

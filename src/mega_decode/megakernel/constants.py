@@ -7,6 +7,7 @@ ROWS, TILE_K, BLOCK, HEAD_DIM = 32, 256, 64, 128
 STAGE_BYTES = ROWS * TILE_K * 2
 MAX_STAGES = 12  # cap on the default ring depth (``ring.ring_stages``)
 SMEM_BYTES = 232448  # SM100 per-block shared memory (227 KB)
+B200_SMS = 148  # Physical SM count; each family chooses its own grid.
 SMEM_HEADROOM = 1024  # for barriers and alignment
 # The compute role: COMPUTE_WARPS warps, warp w owning rows ROWS_PER_WARP * w .. of a tile.
 COMPUTE_WARPS = 8

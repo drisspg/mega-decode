@@ -23,77 +23,12 @@ from statistics import median_high
 from types import SimpleNamespace
 from typing import Annotated
 
-import torch
 import typer
 
-from mega_decode.inkling.draft import DSparkMegakernel
-from mega_decode.inkling.dspark import (
-    DSparkConfig,
-    DSparkDrafter,
-    DSparkWeights,
-    load_dspark_weights,
-    random_weights,
-)
-from mega_decode.inkling.ref import MODEL, checkpoint_dir, safetensors_device
-from mega_decode.megakernel.bench_support import (
-    benchmark_cuda_graph_stats,
-    capture,
-    provenance,
-    time_graphs,
-)
-from mega_decode.megakernel.device import current_device
-
-VOCAB, PADDED_VOCAB = 200058, 200064  # Inkling 2 Mini's LM head and embedding rows
+from mega_decode.command_line import check_arguments
+from mega_decode.options import INKLING_MODEL
 
 
-def shared_target_tensors(path: Path, device: torch.device):
-    """The target's embedding, embedding norm and (unpadded) LM head, which the drafter
-    shares, read onto ``device`` from the checkpoint directory ``path`` without loading the rest
-    of the target."""
-    from safetensors import safe_open
-
-    vocab = json.loads((path / "config.json").read_text())["text_config"]["unpadded_vocab_size"]
-    names = {
-        "embed": "embed.weight",
-        "embed_norm": "embed_norm.weight",
-        "lm_head": "unembed.weight",
-    }
-    found = {}
-    for shard in sorted(path.glob("model*.safetensors")):
-        with safe_open(str(shard), "pt", device=safetensors_device(device)) as handle:
-            keys = set(handle.keys())
-            for field, name in names.items():
-                if f"model.llm.{name}" in keys:
-                    found[field] = handle.get_tensor(f"model.llm.{name}").bfloat16()
-    found["lm_head"] = found["lm_head"][:vocab].contiguous()
-    return SimpleNamespace(**found)
-
-
-def step_bytes(weights: DSparkWeights, drafts: int) -> int:
-    """Bytes a draft step of ``drafts`` drafts reads at least once: every drafter matrix, the
-    LM head once and the fold weight once per Markov step."""
-    matrices = sum(
-        t.nbytes
-        for layer in weights.layers
-        for t in (layer.wq, layer.wk, layer.wv, layer.wk_ctx, layer.wv_ctx, layer.wo,
-                  layer.w_gate, layer.w_up, layer.w_down)
-    )  # fmt: skip
-    head = weights.lm_head.nbytes + weights.rnn_proj.nbytes
-    fold = drafts * weights.fold_weight.nbytes
-    return matrices + head + fold
-
-
-def gemv_bandwidth(device: torch.device, reps: int = 20) -> float:
-    """Bytes per second of a cuBLAS bf16 GEMV over a 1 GiB matrix on ``device`` (a graph of
-    ``reps``)."""
-    matrix = torch.randn(2**17, 4096, device=device).bfloat16()
-    vector = torch.randn(4096, 1, device=matrix.device).bfloat16()
-    captured = capture(lambda: matrix @ vector, reps, device=matrix.device)
-    seconds = benchmark_cuda_graph_stats(captured, num_iters=10).median_us * 1e-6 / reps
-    return matrix.numel() * 2 / seconds
-
-
-@torch.no_grad()
 def main(
     context: Annotated[int, typer.Option(help="anchor position (committed tokens)")] = 1100,
     commit: Annotated[int, typer.Option(help="committed rows per step (1-8)")] = 3,
@@ -101,7 +36,7 @@ def main(
     reps: int = 10,
     rounds: int = 5,
     random: Annotated[bool, typer.Option(help="random weights instead of the checkpoint")] = False,
-    checkpoint: str = MODEL,
+    checkpoint: str = INKLING_MODEL,
     json_out: Path | None = None,
 ):
     # The drafters bound commit; the committed rows must also be in the history.
@@ -174,4 +109,77 @@ def main(
 
 
 if __name__ == "__main__":
-    typer.run(main)
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+
+from mega_decode.inkling.draft import DSparkMegakernel
+from mega_decode.inkling.dspark import (
+    DSparkConfig,
+    DSparkDrafter,
+    DSparkWeights,
+    load_dspark_weights,
+    random_weights,
+)
+from mega_decode.inkling.ref import checkpoint_dir, safetensors_device
+from mega_decode.megakernel.bench_support import (
+    benchmark_cuda_graph_stats,
+    capture,
+    provenance,
+    time_graphs,
+)
+from mega_decode.megakernel.device import current_device
+
+VOCAB, PADDED_VOCAB = 200058, 200064  # Inkling 2 Mini's LM head and embedding rows
+
+
+def shared_target_tensors(path: Path, device: torch.device):
+    """The target's embedding, embedding norm and (unpadded) LM head, which the drafter
+    shares, read onto ``device`` from the checkpoint directory ``path`` without loading the rest
+    of the target."""
+    from safetensors import safe_open
+
+    vocab = json.loads((path / "config.json").read_text())["text_config"]["unpadded_vocab_size"]
+    names = {
+        "embed": "embed.weight",
+        "embed_norm": "embed_norm.weight",
+        "lm_head": "unembed.weight",
+    }
+    found = {}
+    for shard in sorted(path.glob("model*.safetensors")):
+        with safe_open(str(shard), "pt", device=safetensors_device(device)) as handle:
+            keys = set(handle.keys())
+            for field, name in names.items():
+                if f"model.llm.{name}" in keys:
+                    found[field] = handle.get_tensor(f"model.llm.{name}").bfloat16()
+    found["lm_head"] = found["lm_head"][:vocab].contiguous()
+    return SimpleNamespace(**found)
+
+
+def step_bytes(weights: DSparkWeights, drafts: int) -> int:
+    """Bytes a draft step of ``drafts`` drafts reads at least once: every drafter matrix, the
+    LM head once and the fold weight once per Markov step."""
+    matrices = sum(
+        t.nbytes
+        for layer in weights.layers
+        for t in (layer.wq, layer.wk, layer.wv, layer.wk_ctx, layer.wv_ctx, layer.wo,
+                  layer.w_gate, layer.w_up, layer.w_down)
+    )  # fmt: skip
+    head = weights.lm_head.nbytes + weights.rnn_proj.nbytes
+    fold = drafts * weights.fold_weight.nbytes
+    return matrices + head + fold
+
+
+def gemv_bandwidth(device: torch.device, reps: int = 20) -> float:
+    """Bytes per second of a cuBLAS bf16 GEMV over a 1 GiB matrix on ``device`` (a graph of
+    ``reps``)."""
+    matrix = torch.randn(2**17, 4096, device=device).bfloat16()
+    vector = torch.randn(4096, 1, device=matrix.device).bfloat16()
+    captured = capture(lambda: matrix @ vector, reps, device=matrix.device)
+    seconds = benchmark_cuda_graph_stats(captured, num_iters=10).median_us * 1e-6 / reps
+    return matrix.numel() * 2 / seconds
+
+
+if __name__ == "__main__":
+    with torch.no_grad():
+        typer.run(main)

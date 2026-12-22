@@ -12,10 +12,9 @@ from typing import TYPE_CHECKING, Annotated
 
 import typer
 import uvicorn
-from typer._click.exceptions import NoArgsIsHelpError, NoSuchOption, UsageError
-from typer.core import TyperCommand, TyperGroup
 
-from .options import Backend, KVCache, Model, Precision
+from .command_line import Command, Group, help_on_error
+from .options import Backend, KVCache, Model, Precision, check_model_options, check_sessions
 from .pi import launch_pi
 
 # Importing PyTorch and the models takes seconds. Commands do it once their options are valid.
@@ -23,41 +22,7 @@ if TYPE_CHECKING:
     from .runtime import Profile
 
 
-@contextmanager
-def help_on_error(ctx: typer.Context) -> Iterator[None]:
-    """Answer a mistyped command line with the command's whole help, then the error."""
-    try:
-        yield
-    except NoArgsIsHelpError:
-        raise
-    except UsageError as error:
-        # A command's own errors, such as options that conflict, keep the short form.
-        if error.ctx not in (None, ctx):
-            raise
-        message = error.format_message()
-        if isinstance(error, NoSuchOption) and ctx.parent is not None:
-            name = error.option_name
-            if any(name in p.opts + p.secondary_opts for p in ctx.parent.command.params):
-                message = f"{name} goes before {ctx.info_name!r}, not after it."
-        typer.echo(f"{ctx.get_help()}\n\nError: {message}", err=True)
-        raise typer.Exit(2) from None
-
-
-class Group(TyperGroup):
-    def parse_args(self, ctx, args):
-        with help_on_error(ctx):
-            return super().parse_args(ctx, args)
-
-    def invoke(self, ctx):
-        with help_on_error(ctx):  # a missing or unknown command
-            return super().invoke(ctx)
-
-
-class Command(TyperCommand):
-    def parse_args(self, ctx, args):
-        with help_on_error(ctx):
-            return super().parse_args(ctx, args)
-
+class ModelCommand(Command):
     def format_epilog(self, ctx, formatter):
         formatter.write_paragraph()
         formatter.write_text(
@@ -183,29 +148,32 @@ def configure(
     ] = "auto",
 ):
     def select(**options) -> "Profile":
+        selection = {
+            "model": model,
+            "checkpoint": checkpoint,
+            "backend": backend,
+            "draft_vocab": draft_vocab,
+            "precision": precision,
+            "loops": loops,
+            "parallel_prefill": parallel_prefill,
+            "adapter": adapter,
+            "reasoning_effort": reasoning_effort,
+            "kv_cache": kv_cache,
+        }
+        with help_on_error(ctx):
+            check_model_options(
+                **selection,
+                thinking=options.get("thinking"),
+                show_thinking=options.get("show_thinking", False),
+            )
         from .runtime import profile
 
-        return profile(
-            model,
-            checkpoint,
-            temperature,
-            backend,
-            draft_vocab,
-            precision=precision,
-            top_k=top_k,
-            top_p=top_p,
-            loops=loops,
-            parallel_prefill=parallel_prefill,
-            adapter=adapter,
-            reasoning_effort=reasoning_effort,
-            kv_cache=kv_cache,
-            **options,
-        )
+        return profile(**selection, temperature=temperature, top_k=top_k, top_p=top_p, **options)
 
     ctx.obj = select
 
 
-@app.command(cls=Command)
+@app.command(cls=ModelCommand)
 def generate(
     ctx: typer.Context,
     prompt: str,
@@ -225,7 +193,7 @@ def generate(
     selected.generate(prompt, max_tokens)
 
 
-@app.command(cls=Command)
+@app.command(cls=ModelCommand)
 def chat(
     ctx: typer.Context,
     max_tokens: Annotated[
@@ -257,10 +225,6 @@ def endpoint(
     auto = not batch and sessions is None and selected.settings.backend == "megakernel-spec"
     if paged is None:
         paged = auto
-    if batch and sessions not in (None, 1):
-        raise typer.BadParameter("--batch-size cannot use multiple --sessions")
-    if paged and sessions == 1 and not batch:
-        raise typer.BadParameter("--paged-kv needs multiple sessions; use --sessions 2 or more")
     allocate = dynamic.dynamic_kv if batch or auto else paging.paged_kv
     with allocate(selected.device) if paged else nullcontext():
         if batch or auto:
@@ -279,7 +243,7 @@ def endpoint(
         yield listener, uvicorn.Server(config)
 
 
-@app.command(cls=Command)
+@app.command(cls=ModelCommand)
 def serve(
     ctx: typer.Context,
     port: int = typer.Option(8765, min=0, max=65535, help="0 picks a free port."),
@@ -291,6 +255,8 @@ def serve(
     batch_size: BatchSize = None,
 ):
     """Serve on loopback. Requests cannot override the startup sampling options."""
+    with help_on_error(ctx):
+        check_sessions(batch_size, sessions, paged)
     selected = ctx.obj(
         max_len=max_len, verify_tokens=verify_tokens, thinking=thinking, batch_size=batch_size
     )
@@ -300,7 +266,7 @@ def serve(
         httpd.run(sockets=[listener])
 
 
-@app.command(cls=Command)
+@app.command(cls=ModelCommand)
 def pi(
     ctx: typer.Context,
     prompt: Annotated[str | None, typer.Argument()] = None,
@@ -325,6 +291,8 @@ def pi(
     batch_size: BatchSize = None,
 ):
     """Start Pi here, or answer one prompt in print mode, using the startup sampling options."""
+    with help_on_error(ctx):
+        check_sessions(batch_size, sessions, paged)
     params = ctx.parent.params
     if thinking is None and params["model"] == "qwen4":
         thinking = True

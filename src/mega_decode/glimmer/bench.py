@@ -5,27 +5,11 @@ from pathlib import Path
 from statistics import median
 from typing import Annotated
 
-import torch
 import typer
 
-from mega_decode.glimmer.chat import BLOCK, DEFAULT_MAX_LEN
-from mega_decode.glimmer.target_sm100 import TargetKernel
-from mega_decode.megakernel.bench_support import (
-    benchmark_cuda_graph_stats,
-    capture,
-    provenance,
-    settle,
-)
-from mega_decode.megakernel.sampling import GREEDY
-from mega_decode.runtime import profile
-
-# Official BF16 checkpoints: one pass over 52 target and 5 draft layers, the shared
-# LM head twice, the tap projection and the draft K/V projections again at commit.
-# DFlash-2 adds two convolution projections per layer and the selector's hidden projection.
-MATRIX_BYTES = 60_954_902_528 + 2 * 6656 * (5 * 2 * 1664 + 256)
+from mega_decode.command_line import check_arguments
 
 
-@torch.no_grad()
 def main(
     context: Annotated[
         list[int] | None,
@@ -122,4 +106,27 @@ def main(
 
 
 if __name__ == "__main__":
-    typer.run(main)
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
+import torch
+
+from mega_decode.glimmer.chat import BLOCK, DEFAULT_MAX_LEN
+from mega_decode.glimmer.target_sm100 import TargetKernel
+from mega_decode.megakernel.bench_support import (
+    benchmark_cuda_graph_stats,
+    capture,
+    provenance,
+    settle,
+)
+from mega_decode.megakernel.sampling import GREEDY
+from mega_decode.runtime import profile
+
+# Official BF16 checkpoints: one pass over 52 target and 5 draft layers, the shared
+# LM head twice, the tap projection and the draft K/V projections again at commit.
+# DFlash-2 adds two convolution projections per layer and the selector's hidden projection.
+MATRIX_BYTES = 60_954_902_528 + 2 * 6656 * (5 * 2 * 1664 + 256)
+
+
+if __name__ == "__main__":
+    with torch.no_grad():
+        typer.run(main)

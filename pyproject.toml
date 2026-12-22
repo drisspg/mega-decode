@@ -53,3 +53,10 @@ faulthandler_exit_on_timeout = true
 
 [tool.ruff]
 line-length = 99
+
+[tool.ruff.lint.per-file-ignores]
+# These check their arguments before importing PyTorch: see mega_decode.command_line.
+"examples/*.py" = ["E402"]
+"src/mega_decode/*/*bench.py" = ["E402"]
+"src/mega_decode/inkling/{dspark,schedule_trace}.py" = ["E402"]
+"src/mega_decode/qwen4/chat.py" = ["E402"]

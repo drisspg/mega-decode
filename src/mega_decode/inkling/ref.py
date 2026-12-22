@@ -76,6 +76,7 @@ from mega_decode.megakernel.device import indexed
 from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.formats import NVFP4
 from mega_decode.megakernel.paging import kv_pair
+from mega_decode.options import INKLING_MODEL as MODEL
 
 # Ring length of the convolution input history. Larger than the 3 earlier positions a kernel-4
 # convolution reads plus the decode steps a CUDA graph may run past a stop token (chat's
@@ -361,7 +362,6 @@ class InklingCache:
 
 # Checkpoint loading -------------------------------------------------------------------------
 
-MODEL = "thinkingmachines/Inkling-2-Mini"
 # A LoRA of MODEL's attention trained with RL for pi at reasoning effort high.
 PI_ADAPTER = "harness-hub/Inkling-2-Mini-pi-adapted"
 # The Hub revisions our evidence used; another repo downloads its default branch.

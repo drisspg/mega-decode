@@ -4,11 +4,44 @@ GPU timestamps locate launches; the kernel signatures and config's execution ord
 visits. No weights, GPU execution, or CPU-to-GPU timing alignment are needed.
 """
 
-import argparse
 import json
 import re
 from collections import deque
 from pathlib import Path
+from typing import Annotated
+
+import typer
+
+from mega_decode.command_line import Command, check_arguments
+
+app = typer.Typer(add_completion=False, rich_markup_mode=None)
+
+
+@app.command(cls=Command, help=__doc__)
+def main(
+    input: Path,
+    output: Path,
+    config: Annotated[
+        Path | None, typer.Option(help="checkpoint config.json (default: Inkling 2 Mini)")
+    ] = None,
+    emitted_tokens: Annotated[
+        int | None, typer.Option(help="observed output count from this replay")
+    ] = None,
+) -> None:
+    if input.resolve() == output.resolve():
+        raise typer.BadParameter("choose an output distinct from the original trace")
+    model = InklingConfig.from_hf(json.loads(config.read_text())) if config else InklingConfig()
+    try:
+        result = annotate_round(
+            json.loads(input.read_text()), model, emitted_tokens=emitted_tokens
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    output.write_text(json.dumps(result))
+
+
+if __name__ == "__main__":
+    check_arguments(app)  # --help and mistyped options exit here, before the slow imports
 
 from mega_decode.inkling.ref import InklingConfig
 
@@ -176,32 +209,5 @@ def annotate_round(
     return {**trace, "traceEvents": events + added}
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument(
-        "--config", type=Path, help="checkpoint config.json (default: Inkling 2 Mini)"
-    )
-    parser.add_argument(
-        "--emitted-tokens", type=int, help="observed output count from this replay"
-    )
-    args = parser.parse_args()
-    if args.input.resolve() == args.output.resolve():
-        parser.error("choose an output distinct from the original trace")
-    config = (
-        InklingConfig.from_hf(json.loads(args.config.read_text()))
-        if args.config
-        else InklingConfig()
-    )
-    try:
-        result = annotate_round(
-            json.loads(args.input.read_text()), config, emitted_tokens=args.emitted_tokens
-        )
-    except ValueError as exc:
-        parser.error(str(exc))
-    args.output.write_text(json.dumps(result))
-
-
 if __name__ == "__main__":
-    main()
+    app()

@@ -18,9 +18,54 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Annotated
 
+import typer
+
+from mega_decode.command_line import check_arguments
+
+
+def main(
+    checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
+    json_out: Annotated[Path, typer.Option()],
+    rounds: Annotated[int, typer.Option(min=1)] = 5,
+    draws: Annotated[int, typer.Option(min=1)] = 4096,
+):
+    fixture = json.loads(FIXTURE.read_text())
+    cases = fixture["cases"]
+    assert set(cases) == {
+        f"{kind}/{effort}" for kind in ("code", "prose") for effort in ("off", "high")
+    }
+    settings = checkpoint_settings(checkpoint)
+    device = current_device()
+    chats = load_chats(checkpoint, fixture, settings, plain=True, device=device)
+    result = sampling_provenance(
+        checkpoint, settings, device=device, base_seed=SEED, rounds=rounds, draws=draws
+    )
+    result["timing"] = timing(chats, cases, settings, rounds)
+    json_out.write_text(json.dumps(result, indent=2) + "\n")
+    result["distribution"] = distribution(chats, cases[DIST_CASE], settings, draws)
+    json_out.write_text(json.dumps(result, indent=2) + "\n")
+    print(
+        json.dumps(
+            {k: v for k, v in result["distribution"].items() if k.endswith(("_p", "variation"))}
+        )
+    )
+    dist = result["distribution"]
+    matched = dist["plain_sampler_on_block_vs_spec"]
+    gates = [
+        *dist["goodness_of_fit_p"].values(),
+        matched["equal_distributions_p"],
+        matched["plain_sampler_goodness_of_fit_p"],
+        *(row["goodness_of_fit_p"] for row in dist["conditional_second_token"].values()),
+    ]
+    if min(gates) < 0.001:
+        raise ValueError(f"A matched-target sampling check failed (p < 0.001): {gates}")
+
+
+if __name__ == "__main__":
+    check_arguments(main)  # --help and mistyped options exit here, before the slow imports
+
 import numpy as np
 import torch
-import typer
 from bench_qwen4_decode import FIXTURE, PretokenizedModel
 
 from mega_decode.megakernel import chat as driver
@@ -465,44 +510,6 @@ def sampling_provenance(
     return result
 
 
-@torch.no_grad()
-def main(
-    checkpoint: Annotated[Path, typer.Argument(exists=True, file_okay=False)],
-    json_out: Annotated[Path, typer.Option()],
-    rounds: Annotated[int, typer.Option(min=1)] = 5,
-    draws: Annotated[int, typer.Option(min=1)] = 4096,
-):
-    fixture = json.loads(FIXTURE.read_text())
-    cases = fixture["cases"]
-    assert set(cases) == {
-        f"{kind}/{effort}" for kind in ("code", "prose") for effort in ("off", "high")
-    }
-    settings = checkpoint_settings(checkpoint)
-    device = current_device()
-    chats = load_chats(checkpoint, fixture, settings, plain=True, device=device)
-    result = sampling_provenance(
-        checkpoint, settings, device=device, base_seed=SEED, rounds=rounds, draws=draws
-    )
-    result["timing"] = timing(chats, cases, settings, rounds)
-    json_out.write_text(json.dumps(result, indent=2) + "\n")
-    result["distribution"] = distribution(chats, cases[DIST_CASE], settings, draws)
-    json_out.write_text(json.dumps(result, indent=2) + "\n")
-    print(
-        json.dumps(
-            {k: v for k, v in result["distribution"].items() if k.endswith(("_p", "variation"))}
-        )
-    )
-    dist = result["distribution"]
-    matched = dist["plain_sampler_on_block_vs_spec"]
-    gates = [
-        *dist["goodness_of_fit_p"].values(),
-        matched["equal_distributions_p"],
-        matched["plain_sampler_goodness_of_fit_p"],
-        *(row["goodness_of_fit_p"] for row in dist["conditional_second_token"].values()),
-    ]
-    if min(gates) < 0.001:
-        raise ValueError(f"A matched-target sampling check failed (p < 0.001): {gates}")
-
-
 if __name__ == "__main__":
-    typer.run(main)
+    with torch.no_grad():
+        typer.run(main)
