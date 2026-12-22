@@ -8,11 +8,12 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
+from unittest.mock import Mock
 
 import pytest
 import torch
 import typer
-from huggingface_hub.errors import RemoteEntryNotFoundError
+from huggingface_hub.errors import LocalEntryNotFoundError, RemoteEntryNotFoundError
 from transformers import AutoTokenizer
 from typer.testing import CliRunner
 
@@ -223,6 +224,7 @@ def test_qwen4_spark_profile(fake_gpu, monkeypatch, tmp_path):
 def test_qwen4_profile_is_greedy_for_missing_policy_or_explicit_zero(
     fake_gpu, monkeypatch, capability
 ):
+    monkeypatch.setattr(qwen4_chat, "download_assistant", lambda: None)
     fake_gpu(capability)
 
     def missing(repo, filename, *, revision):
@@ -667,11 +669,54 @@ def test_qwen4_precision_reaches_every_command(launch, command):
         (["--precision", "bf16", "chat"], "megakernel-spec"),
     ],
 )
-def test_qwen4_spark_defaults(launch, fake_gpu, args, backend):
+def test_qwen4_spark_defaults(launch, fake_gpu, monkeypatch, args, backend):
     fake_gpu((12, 1))
+    monkeypatch.setattr(qwen4_chat, "download_assistant", lambda: None)
     _, _, options = launch(["--model", "qwen4", *args])
     assert options.backend == backend
     assert options.sampling.temperature > 0
+
+
+def missing_assistant():
+    raise LocalEntryNotFoundError("offline [and not cached]")
+
+
+def test_qwen4_partly_downloaded_assistant_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(qwen4_ref, "checkpoint_dir", lambda *_, **__: tmp_path)
+    (tmp_path / "config.json").write_text("{}")
+    with pytest.raises(LocalEntryNotFoundError, match="no model.safetensors"):
+        qwen4_chat.download_assistant()
+    (tmp_path / "model.safetensors").touch()
+    assert qwen4_chat.download_assistant() == tmp_path
+
+
+def test_qwen4_spark_checks_options_before_downloading(fake_gpu, monkeypatch):
+    fake_gpu((12, 1))
+    monkeypatch.setattr(qwen4_chat, "download_assistant", lambda: pytest.fail("downloaded"))
+    with pytest.raises(typer.BadParameter, match="2, 3, 4 or 8"):
+        profile("qwen4", verify_tokens=5)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [LocalEntryNotFoundError("offline [and not cached]"), ConnectionError("reset [by peer]")],
+)
+def test_qwen4_spark_falls_back_to_mtp_without_the_assistant(launch, fake_gpu, monkeypatch, error):
+    fake_gpu((12, 1))
+    monkeypatch.setattr(qwen4_chat, "download_assistant", Mock(side_effect=error))
+    warnings = []
+    monkeypatch.setattr(driver.console, "print", lambda text, **_: warnings.append(text))
+    _, _, options = launch(["--model", "qwen4", "chat"])
+    assert options.backend == "megakernel-spec"
+    assert "DFlash-2" in warnings[0] and str(error) in warnings[0]
+
+
+def test_qwen4_requested_assistant_is_fetched_before_the_target(monkeypatch):
+    monkeypatch.setattr(qwen4_chat, "download_assistant", missing_assistant)
+    monkeypatch.setattr(qwen4_ref, "checkpoint_dir", lambda *_, **__: pytest.fail("target first"))
+    options = SimpleNamespace(backend="dflash2")
+    with pytest.raises(LocalEntryNotFoundError):
+        qwen4_chat.checkpoint_dir(qwen4_ref.FP8_MODEL, options=options)
 
 
 def test_qwen4_spark_local_snapshot_keeps_mtp(launch, fake_gpu, tmp_path):

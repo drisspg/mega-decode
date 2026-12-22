@@ -3,6 +3,7 @@
 import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import ClassVar
 
@@ -178,13 +179,18 @@ def profile(
         if max_len is None:
             max_len = 32768 if spark else 524288
         model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
-        if backend is None:
-            # Pi's automatic scheduler and draft shortlists need the MTP backend.
-            solo_fp8 = spark and model_id == qwen4_ref.FP8_MODEL and not auto_batch
-            backend = "dflash2" if solo_fp8 and draft_vocab is None else qwen4_chat.DEFAULT_BACKEND
-        settings = qwen4_chat.check_options(
+        # Pi's automatic scheduler and draft shortlists need the MTP backend.
+        prefer_dflash = (
+            backend is None
+            and spark
+            and checkpoint is None
+            and precision != "bf16"
+            and not auto_batch
+            and draft_vocab is None
+        )
+        check_options = partial(
+            qwen4_chat.check_options,
             model_id,
-            backend=backend,
             max_len=max_len,
             temperature=temperature,
             top_k=top_k,
@@ -195,6 +201,20 @@ def profile(
             revision=qwen4_ref.checkpoint_revision(model_id),
             device=device,
         )
+        settings = check_options(
+            backend="dflash2" if prefer_dflash else backend or qwen4_chat.DEFAULT_BACKEND
+        )
+        if prefer_dflash:
+            try:
+                qwen4_chat.download_assistant()
+            # This only fetches files, so any failure (offline, Hub, network, disk) can fall back.
+            except Exception as error:  # noqa: BLE001
+                driver.console.print(
+                    f"DFlash-2 is unavailable, so falling back to MTP: {error!r}",
+                    style="yellow",
+                    markup=False,
+                )
+                settings = check_options(backend=qwen4_chat.DEFAULT_BACKEND)
         return Qwen4(model_id, settings, device, batch_size)
 
     sampling = driver.check_sampling(

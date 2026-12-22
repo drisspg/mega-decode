@@ -96,6 +96,7 @@ if __name__ == "__main__":
     check_arguments(app)  # --help and mistyped options exit here, before the slow imports
 
 import torch
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.chat import SYNC_EVERY, ChatOptions
@@ -394,8 +395,21 @@ def checkpoint_dir(
     options: ChatOptions,
     revision: str | None = None,
 ) -> Path:
-    # All Qwen4 backends use the same checkpoint files.
+    # All Qwen4 backends use the same checkpoint files. DFlash-2's assistant is a second repo:
+    # fetch it now, not after loading the target.
+    if options.backend == "dflash2":
+        download_assistant()
     return ref.checkpoint_dir(path_or_repo, tqdm_class, revision=revision)
+
+
+def download_assistant() -> Path:
+    """DFlash-2's local directory. Raises ``LocalEntryNotFoundError`` when files are missing: offline,
+    the Hub client can return an interrupted download as it is."""
+    folder = driver.download(dflash.MODEL, partial(ref.checkpoint_dir, revision=dflash.REVISION))
+    for name in ("config.json", "model.safetensors"):
+        if not (folder / name).is_file():
+            raise LocalEntryNotFoundError(f"{dflash.MODEL} is only partly downloaded: no {name}")
+    return folder
 
 
 def read_draft_vocab(path: Path, model: str, revision: str) -> tuple[int, ...]:

@@ -205,7 +205,6 @@ def test_wide_verifier_replays_after_rejection(
     requires_qwen4_gpu, tmp_path, monkeypatch, seed_cpu
 ):
     """Compare both passes to a host committing only the accepted prefix, across a GDN wrap."""
-    # A two-token vocabulary gives an untrained assistant a chance to reach the second half.
     device = current_device()
     cfg = replace(ref.KERNEL_TEST_CONFIG, num_experts=8, vocab_size=2)
     weights = ref.random_weights(cfg, seed=17, device=device)
@@ -225,23 +224,39 @@ def test_wide_verifier_replays_after_rejection(
     backend = chat.DFlashSpec(weights, cache, 8)
     draft = backend.drafter
     conversation = Chat(SimpleNamespace(max_len=cache.max_len, backend=backend, device=device))
-    # Top-p 0.5 on two tokens is a single winner, including ties. Check both accept paths.
-    decoders = [conversation.decoder(policy) for policy in (Sampling(), Sampling(1.0, 1, 0.5))]
     prompt = [0, 1] * 15 + [0]
+    propose = draft.propose
 
     def verify(tokens, pos):
         backend.reserve_steps(1)
         logits, features = backend.target(tokens, conversation.pos.new_tensor([pos]))
         return logits.argmax(-1), features
 
-    expected = greedy_host_loop(
-        backend.batched_prefill(prompt, 0),
-        len(prompt),
-        36,
-        propose=lambda anchor, p: draft.propose(anchor, conversation.pos.new_tensor([p])),
-        verify=verify,
-        commit=draft.commit,
-    )
+    def host_loop():
+        return greedy_host_loop(
+            backend.batched_prefill(prompt, 0),
+            len(prompt),
+            36,
+            propose=lambda anchor, p: draft.propose(anchor, conversation.pos.new_tensor([p])),
+            verify=verify,
+            commit=draft.commit,
+        )
+
+    # An untrained assistant rarely reaches the second half. Script the first draft from the
+    # target's own reply and spoil the next, then leave the rest to the assistant.
+    script = torch.tensor([*prompt, *host_loop().tokens, *[0] * 8], device=device)
+    spoiled = len(prompt) + 8
+    ahead = torch.arange(1, 8, device=device)
+
+    def scripted(anchor, pos):
+        reply = script[(pos + ahead).clamp(max=len(script) - 1)]
+        reply = torch.where(pos < spoiled, reply, 1 - reply)
+        return torch.where(pos <= spoiled, reply, propose(anchor, pos))
+
+    monkeypatch.setattr(draft, "propose", scripted)
+    # Top-p 0.5 on two tokens is a single winner, including ties. Check both accept paths.
+    decoders = [conversation.decoder(policy) for policy in (Sampling(), Sampling(1.0, 1, 0.5))]
+    expected = host_loop()
     assert min(expected.accepted) < 4 <= max(expected.accepted), expected.accepted
 
     def views(length):
