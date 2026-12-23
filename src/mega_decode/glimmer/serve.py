@@ -115,12 +115,17 @@ def attribute(value: str) -> str:
     return ATTRIBUTE_ESCAPE.sub(lambda escape: ATTRIBUTE_ESCAPES[escape[0]], value)
 
 
-def tool_call(recipient: str, body: str, parameters: dict) -> dict | None:
+def tool_call(
+    recipient: str, body: str, parameters: dict, aliases: dict[str, str] | None = None
+) -> dict | None:
     """Accept only a complete invocation addressed to the named tool, which declares its
-    ``parameters`` schema."""
+    ``parameters`` schema. ``aliases`` maps other spellings to tool names."""
     schemas = parameters.get("properties", {})
     invoke = INVOKE.match(body)
-    if not invoke or attribute(invoke[1]) != recipient:
+    if not invoke:
+        return None
+    name = attribute(invoke[1])
+    if (aliases or {}).get(name, name) != recipient:
         return None
     pos = invoke.end()
     arguments = {}
@@ -154,6 +159,10 @@ class ReplyParser(IncrementalReply):
             if not isinstance(properties, dict):
                 raise TypeError("function parameter properties must be an object")
             self.parameters[fn["name"]] = fn["parameters"]
+        # The template documents calls as ``tool_name.function_name``, and before a conversation's
+        # first call Glimmer often fills in both halves of a plain name: ``bash.bash``.
+        doubled = {f"{name}.{name}": name for name in self.parameters}
+        self.aliases = {k: v for k, v in doubled.items() if k not in self.parameters}
         self.recipient: str | None = None  # None while reading the header
         self.buffer = StringIO()
         self.content_separator = ""  # divides this message's content from an earlier one's
@@ -191,11 +200,12 @@ class ReplyParser(IncrementalReply):
             self.buffer = StringIO()
             if tag == MESSAGE:
                 header = text.strip().removeprefix("assistant ")
-                self.recipient = header.removeprefix("to=") if header.startswith("to=") else "user"
+                name = header.removeprefix("to=") if header.startswith("to=") else "user"
+                self.recipient = self.aliases.get(name, name)
                 self.content_separator = "\n\n" if "content" in self.started else ""
                 return None
             if recipient in self.parameters and (
-                call := tool_call(recipient, text, self.parameters[recipient])
+                call := tool_call(recipient, text, self.parameters[recipient], self.aliases)
             ):
                 return self.call_delta(call)
             field = "content"  # A malformed or incomplete call is text, not an action.

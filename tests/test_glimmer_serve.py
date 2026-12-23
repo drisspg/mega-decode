@@ -139,6 +139,47 @@ def test_undeclared_tool_is_text(tiny, tools):
     assert "tool_calls" not in parser.message
 
 
+def named(name: str, body: str = READ) -> str:
+    return body.replace('name="read"', f'name="{name}"')
+
+
+def tools_named(*names: str) -> list[dict]:
+    return [{"type": "function", "function": {"name": n, "parameters": None}} for n in names]
+
+
+@pytest.mark.parametrize(
+    ("declared", "recipient", "invoked", "called"),
+    [
+        (["read"], "read", "read.read", "read"),
+        (["read"], "read.read", "read.read", "read"),
+        (["read"], "read.read", "read", "read"),
+        (["read", "read.read"], "read.read", "read.read", "read.read"),
+        (["read", "read.read"], "read", "read.read", None),
+        (["read.read"], "read", "read", None),
+        (["read", "bash"], "read", "read.bash", None),
+        (["read", "bash"], "read", "bash.bash", None),
+        (["read"], "read", "read.exec", None),
+        (["read"], "read", "read.read.read", None),
+        (["bash"], "read.read", "read.read", None),
+        (["a.b"], "a.b", "a.b.a.b", "a.b"),
+    ],
+)
+def test_a_doubled_tool_name_means_the_tool_unless_it_is_declared(
+    tiny, declared, recipient, invoked, called
+):
+    """The model can fill in both halves of the template's tool_name.function_name example. Every
+    stride splits the name across stream chunks, and any other name stays the exact text."""
+    body = named(invoked)
+    tokens = tiny.encode(f" to={recipient}<|message|>{body}")
+    for stride in (1, 5, len(tokens)):
+        message = streamed_message(serve.ReplyParser(tiny, tools_named(*declared)), tokens, stride)
+        if called:
+            [call] = message["tool_calls"]
+            assert call["function"]["name"] == called and not message.get("content")
+        else:
+            assert message["content"] == body and "tool_calls" not in message
+
+
 def endpoint(tokenizer, reply: str) -> serve.GlimmerServer:
     scripted = ScriptedChat(tokenizer.encode(reply, add_special_tokens=False))
     scripted.model.tokenizer = tokenizer
@@ -415,6 +456,27 @@ def test_loopback_tool_result_reuses_only_unchanged_generated_history(tokenizer,
             '<|eot|><|start|>tool read<|message|><tool_output name="read">\nfile contents\n'
             "</tool_output><|eot|><|start|>assistant"
         )
+
+
+def test_a_doubled_name_is_echoed_as_the_declared_one_and_resumes(tokenizer):
+    """The client sends back the declared name, which the prompt renders, and the server still
+    recognizes the turn it generated."""
+    server = endpoint(tokenizer, f" to=read<|message|>{named('read.read')}")
+    with listening(server) as port:
+        chunks = stream(port, MESSAGES, tools=TOOLS)
+        [call] = chunks[-3]["choices"][0]["delta"]["tool_calls"]
+        assert call["function"]["name"] == "read"
+        result = {"role": "tool", "tool_call_id": call["id"], "content": "file contents"}
+        echoed = {"role": "assistant", "content": None, "tool_calls": [call]}
+        history = [*MESSAGES, echoed, result]
+        rendered = tokenizer.decode(
+            serve.prompt_ids(tokenizer, history, "high", TOOLS), skip_special_tokens=False
+        )
+        assert '<atem:invoke name="read">' in rendered and "read.read" not in rendered
+        usage = chunks[-1]["usage"]
+        follow = stream(port, history, tools=TOOLS)[-1]["usage"]
+    turn = usage["prompt_tokens"] + usage["completion_tokens"]
+    assert follow["prompt_tokens_details"]["cached_tokens"] == turn
 
 
 @pytest.mark.parametrize("chunk", [chat.CHUNK, 4])
