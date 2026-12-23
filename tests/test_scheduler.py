@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext
+from functools import partial
 from threading import Barrier, Event, current_thread
 from types import SimpleNamespace
 from weakref import ref
@@ -1088,3 +1089,133 @@ def test_shrink_moves_live_state_without_reactivating_a_draft():
         assert state[:2, 0].tolist() == [3, 2]
         assert pair.tokens.tolist() == [13, 12]
         assert pair.positions.tolist() == [23, 22]
+
+
+def encoding(log: list, *pieces, fail: Exception | None = None):
+    """Encoders that log the suffix they are asked about, then each piece as it runs."""
+
+    def run(piece):
+        log.append(piece)
+        if fail:
+            raise fail
+
+    def encoders(suffix):
+        log.append(suffix)
+        return [partial(run, piece) for piece in pieces]
+
+    return encoders
+
+
+def test_streams_decode_between_images_and_the_anchor_is_a_vocabulary_token():
+    """A chunk can end inside an image, whose rows have negative IDs."""
+    log = []
+    ready = Event()
+
+    class Chunked(FakeBatch):
+        prefill_chunk = 3
+
+        def prefill(self, index, ids, start=0):
+            log.append((start, ids))
+            return super().prefill(index, ids)
+
+        def advance(self):
+            assert min(self.tokens) >= 0
+            log.append(self.positions.tolist())
+            super().advance()
+
+    prompt = [8, -1, -2, -3, -4, 6]
+    with closing(Scheduler(Chunked(), set(), sampling.GREEDY)) as scheduler:
+        first = scheduler.submit([1], 6, lambda *_: None, on_prefill=lambda: ready.wait(5))
+        encoders = encoding(log, "a", "b")
+        second = scheduler.submit(prompt, 1, lambda *_: None, encoders=encoders)
+        ready.set()
+    assert first.result().tokens == [1, 2, 3, 4, 5, 6] and second.result().tokens == [6]
+    assert log[:10] == [
+        (0, [1]),
+        [1, 0],
+        prompt,
+        [2, 0],
+        "a",
+        [3, 0],
+        "b",
+        (0, [8, -1, -2]),
+        [4, 3],
+        (3, [-3, -4, 6]),
+    ]
+
+
+@pytest.mark.parametrize("solo", [False, True])
+@pytest.mark.parametrize(
+    "error, message",
+    [
+        (ValueError("bad"), "could not encode an image: bad"),
+        (torch.OutOfMemoryError("CUDA"), "not enough free GPU memory"),
+    ],
+)
+def test_a_failed_image_ends_only_its_own_request(solo, error, message):
+    batch = None if solo else FakeBatch()
+    prefills = []
+
+    def generate(ids, cap, policy, on_token, *, on_prefill):
+        prefills.append(ids)
+        on_token([4], 0.1)
+        return Reply([4], len(ids), 0.1, 0.1, True)
+
+    chat = SimpleNamespace(
+        model=SimpleNamespace(device=torch.device("cpu")), cached=[], generate=generate
+    )
+    with closing(
+        Scheduler(batch, set(), sampling.GREEDY, solo=chat if solo else None)
+    ) as scheduler:
+        bad = scheduler.submit([1, 2], 3, lambda *_: None, encoders=encoding([], 0, fail=error))
+        assert message in bad.result(timeout=5).error
+        assert scheduler.submit([4], 1, lambda *_: None).result(timeout=5).tokens == [4]
+    assert ([ids for _, ids in batch.prefills] if batch else prefills) == [[4]]
+
+
+def test_a_client_that_leaves_stops_the_remaining_images():
+    log, gone = [], Event()
+    batch = FakeBatch()
+
+    def encoders(suffix):
+        return [lambda: (log.append("a"), gone.set()), lambda: log.append("b")]
+
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        cut = scheduler.submit([1], 3, lambda *_: None, disconnected=gone, encoders=encoders)
+        assert cut.result(timeout=5).tokens == []
+    assert log == ["a"] and not batch.prefills
+
+
+def test_an_image_that_does_not_fit_releases_saved_histories():
+    batch = StatefulBatch()
+    attempts = []
+
+    def encode():
+        attempts.append(len(scheduler.histories.saved))
+        if attempts[-1]:
+            raise torch.OutOfMemoryError
+
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        for prompt in ([1, 2], [3, 4]):
+            scheduler.submit(prompt, 2, lambda *_: None).result(timeout=5)
+        reply = scheduler.submit([5, 6], 1, lambda *_: None, encoders=lambda _: [encode])
+        assert reply.result(timeout=5).tokens == [6]
+    assert attempts == [2, 1, 0]
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_an_image_resumes_only_under_its_own_ids(same):
+    batch = StatefulBatch()
+    log = []
+    first = [1, -1, -2, -3, 7]
+    with closing(Scheduler(batch, set(), sampling.GREEDY)) as scheduler:
+        out = scheduler.submit(first, 3, lambda *_: None).result(timeout=5).tokens
+        scheduler.submit([20], 1, lambda *_: None).result(timeout=5)  # another conversation
+        image = first[1:4] if same else [-9, -10, -11]
+        prompt = [1, *image, 7, *out, 5]
+        reply = scheduler.submit(prompt, 1, lambda *_: None, encoders=encoding(log))
+        cached = len(prompt) - reply.result(timeout=5).prompt_tokens
+    assert cached == (len(first) + 2 if same else 0)
+    assert log == [prompt[cached:]]  # nothing cached is encoded again
+    index = batch.prefills[-1][0]
+    assert batch.cache[index, : len(prompt)].tolist() == prompt

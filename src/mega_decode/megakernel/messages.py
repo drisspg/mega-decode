@@ -9,6 +9,7 @@ import math
 import re
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from functools import lru_cache
 from io import StringIO
 
@@ -86,6 +87,16 @@ def typed(text: str, schema: object, root: dict) -> object:
     if not isinstance(value, str) and accepts(schema, value, root):
         return value
     return text if accepts(schema, text, root) else value
+
+
+def content_parts(messages: list[dict]) -> Iterator[dict]:
+    """Every part of the messages whose content is a list, in prompt order."""
+    for message in messages:
+        content = message.get("content")
+        for part in content if isinstance(content, list) else ():
+            if not isinstance(part, dict):
+                raise TypeError("each content part must be an object")
+            yield part
 
 
 def template_messages(messages: list[dict]) -> list[dict]:

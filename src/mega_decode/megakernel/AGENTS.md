@@ -33,6 +33,14 @@ For a new family, follow the [model-port skill](../../../.agents/skills/adding-m
 - A kernel takes an NVFP4 layer as `(codes, scales)` byte planes, a tuple that specializes the compile and its name, so the BF16 kernel's PTX stays unchanged: check that with `tools.verify ptx`. The planes must be contiguous, codes 16-byte and scales 8-byte aligned. Append quantizes the BF16 row that the BF16 kernel would store, so attention over the planes can be compared bitwise with the BF16 kernel on the decoded cache. Stage split-KV tiles through registers (`kv_quant.fetch_nvfp4_rows`, `store_dequant_rows`), not cp.async.
 - Allocate every cache plane with `paging.kv_alloc(shape, dtype, device, axis=...)`, and scale planes zeroed: an uninitialized E4M3 byte can be NaN, which masking does not remove. A pool region records its dtype, a view pages only with that dtype, and detached pages restore only into a view of the same dtype and shape. A tensor whose rows are not whole 2 MiB pages stays fully backed; small planes hit that at more capacities than BF16 rows. A shared checkpoint (`Histories.park(shared=True)`) shares the first two pooled views only, so further planes are copied.
 
+## Images
+
+- Cache reuse compares token IDs and nothing else, so an input that is not a token needs IDs that name its content. Each image row has a negative ID of its own, tied to a digest of the image's bytes (`glimmer.vision.Images`). Resume, saved histories, forks, page sharing and handoffs then need no image code. An ID may be forgotten but never reused for other bytes.
+- Decode graphs and embeddings take vocabulary tokens only: clamp a prompt ID before feeding it as an anchor, as `Scheduler._prefill` does, and give image rows their features before the first layer.
+- A family with images overrides `Server.open_images` (HTTP thread: check the request, raise `ValueError` for a 400), `encoders` (GPU thread: one call per image that the uncached suffix needs) and `reserve` (bytes the first image needs, which batch slots and saved histories leave free). The default `open_images` refuses images, because a template can render one as a bare placeholder.
+- Encoders run before their prompt's prefill through `scheduler.encode_all`. Other streams decode between images, a client that leaves stops the rest, and a failure ends that request alone, with `Reply.error` set.
+- A prefill chunk with image rows launches the kernels its graph recorded, uncaptured. Text chunks replay the graph, so text costs nothing extra.
+
 ## Chat and speculation
 
 - A family whose `session_tensors` hold all its decode state sets `DecodeBatch.decode_handoff` to feed the last emitted token (the anchor) through the batch graph. Prefilling that token alone rounds its K/V differently in Glimmer. Inkling keeps the prefill to refresh DSpark's `f_rnn`.

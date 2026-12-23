@@ -7,7 +7,7 @@
 Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU** (such as B200 or GB200). The fused kernels use hardware features specific to these GPUs, and even the reference backends require CUDA.
 
 - All three families also accept **SM103** (GB300) and use the SM100 schedules with an `sm_103a` compile target. Glimmer 1.5 ran on GB300 and, with NVFP4, on GB10. SM100 coverage is offline only ([hardware coverage](models/glimmer.md#hardware-coverage)). For Inkling and Qwen4, the GPU tests exercise this dispatch on GB300.
-- All three models support text and tool calls, not images or video.
+- All three models support text and tool calls. Glimmer also takes [images](#images) through `pi` and `serve`. None takes video.
 - A model loads on the GPU current at launch, so pick one with `CUDA_VISIBLE_DEVICES`. On mixed hosts, check [Qwen4's GDN prefill target](models/qwen4.md#options--behavior).
 - Weights, KV cache, and workspace must fit in GPU memory together. Use `--max-len` to save memory when you don't need the full default context.
 
@@ -80,6 +80,33 @@ uv run --project /path/to/mega-decode --locked mega-decode --model glimmer pi
 - The launcher starts its own model server on a fresh loopback port and runs Pi with your default Pi config (`PI_CODING_AGENT_DIR` or `~/.pi/agent`) in a temporary overlay — keeping mutable files like `settings.json` isolated from your real config, clamping oversized compaction reserves to the server's cache, disabling `codemode` by default (pass `--codemode` to keep it), replacing `models.json` for the local server, and loading the `tok_s.ts` latency and decode-speed extension. No separate `serve` process is needed.
 - Interactive sessions and `serve.log` live under `$XDG_STATE_HOME/mega-decode` (default `~/.local/state/mega-decode`).
 - Exit Pi to release the GPU (an in-flight prefill may need to finish first).
+
+## Images
+
+Glimmer 1.5 reads screenshots, photos and other pictures. In Pi, paste or attach one, or ask Pi to open an image file. To attach a file to a one-shot prompt, write `@` before its path:
+
+```bash
+uv run --locked mega-decode --model glimmer --precision nvfp4 pi @screenshot.png 'What is the order total?'
+```
+
+Over HTTP, put an `image_url` part with a base64 data URL anywhere in a message's `content` list:
+
+```bash
+uv run --locked mega-decode --model glimmer --precision nvfp4 serve
+```
+
+```bash
+printf '{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,%s"}},{"type":"text","text":"What does this show?"}]}]}' "$(base64 -w0 screenshot.png)" |
+  curl -N http://127.0.0.1:8765/v1/chat/completions -H 'Content-Type: application/json' -d @-
+```
+
+- **Formats:** PNG, JPEG, WebP and GIF. An animation counts as its first frame. A photo is turned upright by its EXIF orientation, and transparency becomes white.
+- **Size:** An image uses one token per 28 × 28 pixels, up to 4,096. The server scales down larger images, so a 4K screenshot takes 4,080 tokens. Pi first shrinks images to at most 2,000 pixels a side.
+- **Limits:** 64 million pixels per image, 128 images per request and 256 MiB per request body. A longer body gets a 413. A malformed or oversized image, a remote `http(s)` URL or a part of another type gets a 400 that says why.
+- **History:** Send every image again with the rest of the conversation. An unchanged image is matched by its bytes and reuses the cache as text does. A changed one never reuses the old image's cache.
+- **Memory and speed:** The first image loads the vision tower. [Glimmer's guide](models/glimmer.md#images) has the measurements.
+
+Inkling and Qwen4 answer a request with an image with a 400.
 
 ## Streaming HTTP Server
 

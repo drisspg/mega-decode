@@ -46,7 +46,7 @@ uv run --project /path/to/mega-decode --locked mega-decode --model glimmer --pre
 | [Muse Glimmer 1.5 30B](docs/models/glimmer.md) | `uv run --locked mega-decode --model glimmer --precision nvfp4 chat` | DFlash-2 |
 | [Qwen4-35B-A3B](docs/models/qwen4.md) | `uv run --locked mega-decode --model qwen4 chat` | DFlash-2 (solo FP8 on Spark and B200-class GPUs) or MTP |
 
-All three support text and tool calls. Glimmer defaults to BF16 if you omit `--precision nvfp4`. Qwen4 defaults to FP8.
+All three support text and tool calls. Glimmer also [reads images](docs/usage.md#images). It defaults to BF16 if you omit `--precision nvfp4`. Qwen4 defaults to FP8.
 
 ## Other ways to run
 

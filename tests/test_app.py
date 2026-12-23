@@ -310,7 +310,7 @@ def test_local_profiles(tmp_path, files, backend):
         pytest.param(
             ["--reasoning-effort", "0.25"],
             ["--max-len", "4096", "--no-tools"],
-            "-Hi",
+            ["-Hi"],
             "inkling/inkling-2-mini",
             "high",
             "0.25",
@@ -330,7 +330,7 @@ def test_local_profiles(tmp_path, files, backend):
         pytest.param(
             ["--model", "qwen4"],
             ["--sessions", "2"],
-            "Hi",
+            ["@shot.png", "Hi"],
             "qwen4/qwen4-35b-a3b",
             "high",
             "high",
@@ -340,7 +340,7 @@ def test_local_profiles(tmp_path, files, backend):
         pytest.param(
             ["--model", "qwen4"],
             ["--no-thinking", "--codemode", "--no-paged-kv"],
-            "Hi",
+            ["Hi"],
             "qwen4/qwen4-35b-a3b",
             "off",
             "off",
@@ -450,7 +450,7 @@ sys.exit(0 if "--print" in sys.argv else 7)
     monkeypatch.setattr(cli, "endpoint", endpoint)
     arguments = [*args, "pi", *options]
     if prompt is not None:
-        arguments.extend(["--", prompt])
+        arguments.extend(["--", *prompt])
     result = CliRunner().invoke(cli.app, arguments)
     assert result.exit_code == (7 if prompt is None else 0), (result.output, result.exception)
     summary = "session: 1 turn, 10 tokens in 0.50 s (20 tok/s)"
@@ -477,7 +477,7 @@ sys.exit(0 if "--print" in sys.argv else 7)
     if prompt is None:
         assert "--no-session" not in argv and "--print" not in argv
     else:
-        assert argv[-4:] == ["--no-session", "--print", "--", prompt]
+        assert argv[argv.index("--no-session") :] == ["--no-session", "--print", "--", *prompt]
     extension = Path(argv[argv.index("-e") + 1])
     assert extension.name == "tok_s.ts" and extension.is_file()
     assert argv[argv.index("--model") + 1] == model
@@ -1054,6 +1054,21 @@ def test_local_glimmer_1_0_or_capacity_is_a_usage_error_before_loading(
 def test_glimmer_pi_named_effort(sm100_host, effort):
     _, level = pi.pi_config(profile("glimmer", reasoning_effort=effort), 8765)
     assert level == effort
+
+
+def test_pi_offers_images_only_with_a_usable_tower(sm100_host, monkeypatch, tmp_path):
+    def offered(*args, **options) -> bool:
+        selected = profile(*args, **options)
+        config, _ = pi.pi_config(selected, 8765)
+        (entry,) = config["providers"][selected.provider]["models"]
+        return "image" in entry.get("input", ["text"])  # Pi's own default
+
+    assert offered("glimmer") and offered("glimmer", precision="nvfp4")
+    assert not offered("inkling") and not offered("qwen4")
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
+    assert not offered("glimmer", checkpoint=tmp_path)
+    monkeypatch.setattr("mega_decode.glimmer.vision.unsupported", lambda _: None)
+    assert offered("glimmer", checkpoint=tmp_path)
 
 
 def test_glimmer_local_target_only(launch, tmp_path):

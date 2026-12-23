@@ -376,6 +376,7 @@ class Reply:
     prefill_s: float
     decode_s: float
     stopped: bool  # ended at a stop token, not at max_new_tokens or by the caller
+    error: str | None = None  # why an image could not be encoded, which ends only this request
 
 
 def extends(ids: list[int], cached: list[int]) -> bool:

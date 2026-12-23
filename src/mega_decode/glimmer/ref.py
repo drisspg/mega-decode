@@ -24,6 +24,7 @@ from transformers import MuseGlimmerTextConfig
 from mega_decode.glimmer import modelopt
 from mega_decode.glimmer.dflash_config import DFlash2Config
 from mega_decode.glimmer.packing import pack_projection, packed_shape, unpack_projection
+from mega_decode.glimmer.vision import Images
 from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors_cuda
 from mega_decode.megakernel.dynamic import DynamicPool, draft_capacity, mark_append_only
 from mega_decode.megakernel.formats import BF16, KV_FORMATS, NVFP4
@@ -69,6 +70,7 @@ class Weights:
     lm_head: modelopt.Projection
     layers: tuple[Layer, ...]
     norm: torch.Tensor
+    images: Images | None = None  # what the negative IDs of a served prompt stand for
 
     @property
     def packed(self) -> bool:

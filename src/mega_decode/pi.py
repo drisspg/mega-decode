@@ -31,6 +31,8 @@ def pi_config(selected: "Profile", port: int) -> tuple[dict, str]:
     model = provider["models"][0]
     model["contextWindow"] = context
     model["maxTokens"] = min(model["maxTokens"], context)
+    if selected.images:
+        model["input"] = ["text", "image"]
     level = "high" if selected.settings.thinking else "off"
     effort = selected.settings.reasoning_effort
     if effort is not None:
@@ -221,7 +223,7 @@ async def serve_pi(
 def launch_pi(
     selected: "Profile",
     endpoint: AbstractContextManager[tuple[socket.socket, uvicorn.Server]],
-    prompt: str | None,
+    prompt: list[str] | None,
     *,
     no_tools: bool,
     codemode: bool,
@@ -255,8 +257,8 @@ def launch_pi(
         ]
         if no_tools:
             args.append("--no-tools")
-        if prompt is not None:
-            args.extend(["--no-session", "--print", "--", prompt])
+        if prompt:
+            args.extend(["--no-session", "--print", "--", *prompt])
         log_path = state / "serve.log"
         with (
             log_path.open("a", buffering=1) as log,
@@ -271,6 +273,6 @@ def launch_pi(
             finally:
                 if client.poll() is None:
                     client.terminate()
-        if prompt is None:
+        if not prompt:
             print_session_decode_summary(log_path, start_offset)
         return client.returncode

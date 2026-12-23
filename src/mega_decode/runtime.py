@@ -13,6 +13,7 @@ import typer
 from . import batching
 from .glimmer import chat as glimmer_chat
 from .glimmer import serve as glimmer_serve
+from .glimmer import vision
 from .inkling import chat as inkling_chat
 from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
@@ -44,6 +45,11 @@ class Profile(ABC):
         driver.quiet_libraries()
         return self.load_chat()
 
+    @property
+    def images(self) -> bool:
+        """Whether the server takes images."""
+        return False
+
     @abstractmethod
     def load_chat(self) -> driver.Chat: ...
 
@@ -65,13 +71,19 @@ class Profile(ABC):
             print("Preparing concurrent decode graphs...", file=sys.stderr)
             try:
                 # GB10 shares RAM with the host. Leave a quarter for scratch, prefill and the OS.
+                # The first image still needs its share after that.
                 free, _ = torch.cuda.mem_get_info(self.device)
-                batch = batches.automatic(free * 3 // 4)
+                batch = batches.automatic(max(0, free - server.reserve) * 3 // 4)
             except (UnsupportedBatch, torch.OutOfMemoryError) as error:
                 print(f"{error}; continuing serially.", file=sys.stderr)
                 batch = None
             return server, Scheduler(
-                batch, chat.model.stops, sampling, solo=chat, solo_prefix=server.session_tensors
+                batch,
+                chat.model.stops,
+                sampling,
+                solo=chat,
+                solo_prefix=server.session_tensors,
+                reserve=server.reserve,
             )
         try:
             free, _ = torch.cuda.mem_get_info(self.device)
@@ -82,7 +94,7 @@ class Profile(ABC):
             raise typer.BadParameter(
                 "Not enough free memory for these caches; reduce --batch-size or --max-len"
             )
-        return server, Scheduler(batch, chat.model.stops, sampling)
+        return server, Scheduler(batch, chat.model.stops, sampling, reserve=server.reserve)
 
 
 class Inkling(Profile):
@@ -109,6 +121,11 @@ class Qwen4(Profile):
 class Glimmer(Profile):
     provider = "glimmer"
     server = glimmer_serve.GlimmerServer
+
+    @property
+    def images(self) -> bool:
+        path = Path(self.checkpoint)  # the pinned Hub releases both have the vision tower
+        return not path.is_dir() or vision.unsupported(path) is None
 
     def load_chat(self) -> driver.Chat:
         return driver.load_chat(

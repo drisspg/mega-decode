@@ -33,6 +33,7 @@ from . import (
     prefill_rows,
     ref,
     spark_gemm,
+    vision,
 )
 from .dims import DRAFT_HEADS, MLP, NKV, NQ, D, H, K, Q
 from .prefill_config import CAPACITY, WIDE_ROWS
@@ -451,7 +452,7 @@ class Binding:
             compile_kernels(calls)
             for fn, *args in calls:
                 fn(*args)  # Parallel compilation populates disk, not process memory.
-        graph, logits = None, None
+        graph, logits, step = None, None, None
         if self.capturable:
             if cache.kv_format != self.kv:
                 raise ValueError(f"expected a {self.kv} Glimmer prefill cache")
@@ -470,7 +471,7 @@ class Binding:
         if self.meta.is_cuda:
             self.route.report()
         return Slot(
-            self, cache, draft_cache, chunk_size, graph, logits, _storage(cache, draft_cache)
+            self, cache, draft_cache, chunk_size, graph, logits, step, _storage(cache, draft_cache)
         )
 
     def _record(self, step: Callable[[ref.Kernels], torch.Tensor]) -> torch.Tensor:
@@ -564,6 +565,7 @@ class Slot:
     chunk_size: int
     graph: torch.cuda.CUDAGraph | None
     logits: torch.Tensor | None
+    step: Callable[[ref.Kernels], torch.Tensor] | None  # what the graph recorded
     storage: tuple
 
     @torch.no_grad()
@@ -600,11 +602,18 @@ class Slot:
         try:
             parts = (ids[i : i + self.chunk_size] for i in range(0, len(ids), self.chunk_size))
             for position, part in prefill_parts(parts, start, reserve):
-                host = torch.tensor(part, dtype=torch.int32, device="cpu", pin_memory=True)
+                images = vision.has_images(part)
+                tokens = vision.vocabulary_ids(part) if images else part
+                host = torch.tensor(tokens, dtype=torch.int32, device="cpu", pin_memory=True)
                 b.ids[: len(part)].copy_(host, non_blocking=True)
                 b.begin(position, len(part))
-                self.graph.replay()
-            return self.logits.clone()
+                if images:
+                    # The recorded kernels, uncaptured: only the input embedding differs.
+                    logits = self.step(b.weights.images.bind(part, b.bound))
+                else:
+                    self.graph.replay()
+                    logits = self.logits
+            return logits.clone()
         finally:
             b.submitting.release()
 
@@ -808,8 +817,13 @@ def prompt(
     _validate(cache, ids, start)
     if binding is not None and chunk_size > CAPACITY:
         raise ValueError(f"Glimmer prefill capacity is {CAPACITY} rows")
-    tokens = torch.tensor(ids, device=weights.embed.device, dtype=torch.long)
+    images = vision.has_images(ids)
+    vocabulary = vision.vocabulary_ids(ids) if images else ids
+    tokens = torch.tensor(vocabulary, device=weights.embed.device, dtype=torch.long)
     for offset, part in prefill_parts(tokens.split(chunk_size), start, reserve):
         kernels = binding.begin(offset, len(part)) if binding is not None else KERNELS
+        if images:
+            row = offset - start
+            kernels = weights.images.bind(ids[row : row + len(part)], kernels)
         logits = chunk(weights, cache, part, offset, taps, commit, kernels)
     return logits

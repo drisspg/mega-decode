@@ -10,11 +10,13 @@ import torch
 from mega_decode.glimmer import (
     batch,
     chat,
+    modelopt,
     prefill,
     prefill_gemm,
     prefill_kv,
     prefill_rows,
     ref,
+    vision,
 )
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import device
@@ -104,6 +106,46 @@ def test_slot_replays_suffixes_and_rewinds(seed_torch, record_compiles, quantize
         before = got.clone()
         slot.prefill(target, [121], start, draft_cache=assistant)
         assert torch.equal(got, before)
+
+
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "nvfp4"])
+@pytest.mark.parametrize("captured", [True, False])
+@torch.no_grad()
+def test_image_rows_run_the_recorded_kernels(
+    seed_torch, record_compiles, monkeypatch, tmp_path, quantized, captured
+):
+    """An image whose features are some tokens' normalized embeddings is, bit for bit, those
+    tokens: alone in a chunk, across chunks, between text, and after a resume inside it."""
+    weights, draft = glimmer_models(quantized)
+    gpu = weights.embed.device
+    images = vision.Images(tmp_path, gpu)
+    weights = replace(weights, images=images)
+    tokens = [i % 251 for i in range(5000)]
+    table = modelopt.embedding(torch.tensor(tokens, device=gpu), weights.embed)
+    features = ref.rms_norm(table, weights.config.rms_norm_eps).cpu()
+    ids = tokens.copy()
+    spans = [(20, 1500), (1500, 3000), (4100, 4999)]
+    opened = [vision.Image(i, b - a, None, None, features[a:b]) for i, (a, b) in enumerate(spans)]
+    for image, (a, b) in zip(opened, spans, strict=True):
+        images._live[image.number] = image
+        ids[a:b] = image.ids
+    binding = prefill.bind(weights, draft)
+    if not captured:
+        monkeypatch.setattr(prefill.Binding, "capturable", False)
+    caches = []
+    for prompt in (tokens, ids):
+        target = ref.Cache.empty(weights.config, len(ids), device=gpu)
+        assistant = ref.Cache.empty(draft.config, len(ids), device=gpu)
+        slot = binding.capture(target, assistant)
+        assert (slot.graph is not None) == captured
+        observed = record_compiles(prefill_gemm, prefill_rows, prefill_kv)
+        whole = slot.prefill(target, prompt, draft_cache=assistant)
+        views = [view.clone() for view in _planes(target, assistant)]
+        resumed = slot.prefill(target, prompt[2000:], 2000, draft_cache=assistant)
+        assert not (captured and observed)
+        caches.append([whole.view(torch.uint8), resumed.view(torch.uint8), *views])
+    for text, image in zip(*caches, strict=True):
+        assert torch.equal(text, image)
 
 
 def assert_history(got: ref.Cache, want: ref.Cache, config, start: int, end: int) -> None:
@@ -243,8 +285,8 @@ def test_load_thread_captures_solo_and_batch_once(
         checkpoint, driver.ChatOptions("megakernel", max_len=128), device=gpu
     )
     model.warm_prefill()
-    wide = batch.DecodeBatch(weights, 2, 128)
-    narrow = batch.DecodeBatch(weights, 1, 128, wider=wide)
+    wide = batch.DecodeBatch(model.weights, 2, 128)
+    narrow = batch.DecodeBatch(model.weights, 1, 128, wider=wide)
     assert narrow.prefill_slots[0] is wide.prefill_slots[0]
     a, b = wide.prefill_slots
     assert a.binding is b.binding is model.prefill_slot.binding

@@ -1,19 +1,29 @@
 """Glimmer ATEM streaming and CPU loopback with the pinned chat template."""
 
 import copy
+import gc
 import json
+import time
+import weakref
+from contextlib import closing
 from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+import torch
 from huggingface_hub import try_to_load_from_cache
 from tokenizers import pre_tokenizers, processors
 from transformers import AutoTokenizer
 
-from mega_decode.glimmer import chat, serve
+from mega_decode.glimmer import chat, serve, vision
+from mega_decode.megakernel import serve as serving
+from mega_decode.megakernel.scheduler import Scheduler
 from mega_decode.megakernel.serve import make_app
 
 from .chat_support import byte_tokenizer
+from .image_support import gradient, image_part
 from .test_megakernel_serve import (
     ScriptedChat,
     disconnect_on_done,
@@ -185,6 +195,7 @@ def endpoint(tokenizer, reply: str) -> serve.GlimmerServer:
     scripted.model.tokenizer = tokenizer
     scripted.model.stops = {tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|eot|>")}
     scripted.model.effort = "high"
+    scripted.model.weights = SimpleNamespace(images=None)
     return serve.GlimmerServer(scripted)
 
 
@@ -526,3 +537,183 @@ def test_invalid_request_rejected_before_prefill(tokenizer):
             with request(port, MESSAGES, tools=tools) as response:
                 assert response.status == 400 and error in response.read()
     assert not server.chat.model.prefills
+
+
+def with_images(server: serve.GlimmerServer, tmp_path) -> vision.Images:
+    """Give the server a tower that returns blank features and logs each run's patches."""
+    images = vision.Images(tmp_path, torch.device("cpu"))
+
+    def get_image_features(patches, grid):
+        return SimpleNamespace(pooler_output=[torch.zeros(len(patches) // 4, 8)])
+
+    images.tower = SimpleNamespace(get_image_features=get_image_features)
+    server.chat.model.weights = SimpleNamespace(images=images)
+    return images
+
+
+def turn(*parts) -> dict:
+    """A user message of its own: opening its images replaces them in place."""
+    content = [{"type": "text", "text": p} if isinstance(p, str) else p for p in parts]
+    return copy.deepcopy({"role": "user", "content": content})
+
+
+SMALL, WIDE = image_part(gradient(28, 56)), image_part(gradient(28, 84))
+
+
+def test_each_image_takes_its_place_between_markers(tokenizer, tmp_path):
+    """Text that spells a placeholder stays text, and moving an image moves its rows."""
+    server = endpoint(tokenizer, "")
+    images = with_images(server, tmp_path)
+    spelled = "<|patch|> <image> <|image_start|>"
+    messages = [turn("One:", SMALL, spelled, WIDE, "Compare.")]
+    small, wide = server.open_images(messages)
+    assert [small.tokens, wide.tokens] == [2, 3] and images.encoded == 0
+    ids = server.prompt_ids({"messages": messages})
+    _, start, end = tokenizer.convert_tokens_to_ids(serve.IMAGE_TOKENS)
+    first, second = ids.index(small.ids[0]), ids.index(wide.ids[0])
+    assert ids[first - 1 : first + 3] == [start, *small.ids, end]
+    assert ids[second - 1 : second + 4] == [start, *wide.ids, end]
+    assert tokenizer.decode(ids[first + 3 : second - 1]) == spelled
+    assert tokenizer.decode(ids[: first - 1]).endswith("One:")
+    assert tokenizer.decode(ids[second + 4 :]).startswith("Compare.")
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_a_changed_image_reuses_nothing_after_it(tokenizer, tmp_path, role):
+    server = endpoint(tokenizer, " to=user<|message|>ok")
+    images = with_images(server, tmp_path)
+
+    def history(image):
+        if role == "user":
+            return [turn("Look:", image, "What is it?")]
+        call = {"name": "read", "arguments": '{"path":"a.png"}'}
+        return [
+            turn("Open a.png"),
+            {
+                "role": "assistant",
+                "tool_calls": [{"id": "1", "type": "function", "function": call}],
+            },
+            {"role": "tool", "tool_call_id": "1", "content": turn("a.png", image)["content"]},
+        ]
+
+    answer = {"role": "assistant", "content": "ok"}
+    with listening(server) as port:
+
+        def cached(messages):
+            usage = stream(port, messages, tools=TOOLS)[-1]["usage"]
+            return usage["prompt_tokens_details"]["cached_tokens"], usage["prompt_tokens"]
+
+        assert cached(history(SMALL))[0] == 0
+        reused, total = cached([*history(SMALL), answer, turn("Sure?")])
+        assert 0 < total - reused < 40 and images.encoded == 1
+        assert cached([*history(WIDE), answer, turn("Sure?")])[0] == 0
+        assert images.encoded == 2
+        assert cached(history(SMALL))[0] == 0
+        assert images.encoded == 2  # its K/V is gone, but not its features
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_an_image_that_cannot_be_encoded_ends_its_stream(tokenizer, tmp_path, automatic):
+    server = endpoint(tokenizer, " to=user<|message|>ok")
+    images = with_images(server, tmp_path)
+    working = images.tower
+    held = []  # what the failed request must let go of
+    encode = images.encode
+
+    def watched(image):
+        held.append(weakref.ref(image))
+        return encode(image)
+
+    def full(patches, grid):
+        partial = torch.zeros(1)
+        held.append(weakref.ref(partial))
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    images.encode = watched
+    images.tower = SimpleNamespace(get_image_features=full)
+    model = server.chat.model
+    scheduler = Scheduler(None, model.stops, server.sampling, solo=server.chat)
+    with (
+        closing(scheduler) as scheduler,
+        listening(server, scheduler=scheduler if automatic else None) as port,
+    ):
+        gc.collect()
+        gc.disable()  # the failure itself must let go, not a later collection
+        try:
+            with request(port, [turn(WIDE)]) as response:
+                assert response.status == 200
+                error = json.loads(response.read().removeprefix(b"data: "))["error"]
+                assert error["message"] == "not enough free GPU memory to encode an image"
+            assert not model.prefills
+            deadline = time.monotonic() + 5  # the response can end before its threads are done
+            while any(thing() is not None for thing in held) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert len(held) >= 2 and all(thing() is None for thing in held)
+            images.tower = working
+            assert stream(port, [turn(SMALL)])[-1]["usage"]["prompt_tokens"] > 0
+        finally:
+            gc.enable()
+    assert images.encoded == 1
+
+
+@pytest.mark.parametrize("pictures", [(SMALL, WIDE), (SMALL,)], ids=["before-last", "last"])
+@pytest.mark.parametrize("automatic", [False, True])
+def test_leaving_while_images_encode_keeps_the_last_turn(
+    tokenizer, tmp_path, monkeypatch, automatic, pictures
+):
+    server = endpoint(tokenizer, " to=user<|message|>ok")
+    images = with_images(server, tmp_path)
+    follow = [*MESSAGES, {"role": "assistant", "content": "ok"}, turn("And these?", *pictures)]
+    monkeypatch.setattr(serving, "KEEPALIVE_S", 0.01)
+    clients = []
+    monkeypatch.setattr(serving, "Event", lambda: clients.append(Event()) or clients[-1])
+    encode = images.encode
+
+    def slow(image):
+        assert clients[1].wait(5)
+        return encode(image)
+
+    def leave(chunk):
+        raise BrokenPipeError
+
+    model = server.chat.model
+    scheduler = Scheduler(None, model.stops, server.sampling, solo=server.chat)
+    with (
+        closing(scheduler) as scheduler,
+        listening(server, scheduler=scheduler if automatic else None) as port,
+    ):
+        stream(port, MESSAGES, tools=[])
+        cached = server.chat.cached.copy()
+        images.encode = slow
+        app = make_app(server, scheduler=scheduler if automatic else None)
+        post(app, leave, messages=follow, tools=[])
+        if not automatic:  # the scheduler's worker can still be encoding
+            assert images.encoded == 1 and len(model.prefills) == 1
+        usage = stream(port, follow, tools=[])[-1]["usage"]
+    assert usage["prompt_tokens_details"]["cached_tokens"] == len(cached)
+    assert images.encoded == len(pictures) and len(model.prefills) == 2
+
+
+@pytest.mark.parametrize(
+    "messages, error",
+    [
+        ([turn({"type": "image_url", "image_url": {"url": "https://x.y/a.png"}})], b"not fetched"),
+        ([turn({"type": "image_url", "image_url": {}})], b"url string"),
+        ([turn({"type": "image_url"})], b"url string"),
+        ([turn({"type": "image", "image": "a.png"})], b"does not support 'image'"),
+        ([turn({"type": "video_url", "video_url": {"url": "data:"}})], b"'video_url'"),
+        ([turn(image_part(b"not an image"))], b"unusable image"),
+        ([turn(SMALL, SMALL, SMALL)], b"up to 2 images"),
+        ([{"role": "user", "content": ["text"]}], b"must be an object"),
+    ],
+    ids=["remote", "url", "none", "local", "video", "malformed", "too-many", "bare-string"],
+)
+def test_unusable_images_are_rejected_before_prefill(
+    tokenizer, tmp_path, monkeypatch, messages, error
+):
+    monkeypatch.setattr(serve, "MAX_IMAGES", 2)
+    server = endpoint(tokenizer, "")
+    images = with_images(server, tmp_path)
+    with listening(server) as port, request(port, messages) as response:
+        assert response.status == 400 and error in response.read()
+    assert not server.chat.model.prefills and not images.encoded

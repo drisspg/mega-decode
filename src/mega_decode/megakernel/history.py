@@ -55,14 +55,18 @@ class _History:
 class Histories:
     """Byte-bounded LRU. Only immutable prompt checkpoints can be reused across slots."""
 
-    def __init__(self, device: torch.device):
+    def __init__(self, device: torch.device, reserve: int = 0):
         self.pool = current_pool.get()
         self.dynamic = self.pool if isinstance(self.pool, DynamicPool) else None
         self.saved: list[_History] = []
-        # Leave half of post-capture free memory for prefill and temporary allocations.
-        self.budget = torch.cuda.mem_get_info(device)[0] // 2 if device.type == "cuda" else 2**63
+        # Leave half of post-capture free memory for prefill and temporary allocations, besides
+        # what the caller will need later (``reserve`` bytes).
+        self.budget = 2**63
+        if device.type == "cuda":
+            self.budget = max(0, torch.cuda.mem_get_info(device)[0] - reserve) // 2
 
-    def _allocate[T](self, allocate: Callable[[], T]) -> T:
+    def allocate[T](self, allocate: Callable[[], T]) -> T:
+        """Run ``allocate``, giving up saved histories while GPU memory is short."""
         while True:
             try:
                 return allocate()
@@ -75,10 +79,10 @@ class Histories:
         if self.dynamic:
             live = list(views)
             if start and self.dynamic.sliding:
-                self._allocate(lambda: self.dynamic.ensure(live, start=start))
+                self.allocate(lambda: self.dynamic.ensure(live, start=start))
             else:
                 resize = self.dynamic.reset if reset else self.dynamic.ensure
-                self._allocate(lambda: resize(live))
+                self.allocate(lambda: resize(live))
 
     def _make_room(
         self, ids: list[int], cost: int, spans: list[PageSpan], restoring: _History | None
@@ -138,10 +142,10 @@ class Histories:
                 if shared:
                     dynamic.publish(spans)
                 else:
-                    self._allocate(lambda: dynamic.detach_many(spans, idle_tokens=64))
+                    self.allocate(lambda: dynamic.detach_many(spans, idle_tokens=64))
             # Retry only the plane under pressure. Earlier ones may already be detached.
             state = [
-                self._allocate(lambda t=t, span=span: save(t, span))
+                self.allocate(lambda t=t, span=span: save(t, span))
                 for t, span in zip(live, plans, strict=True)
             ]
         except torch.OutOfMemoryError:

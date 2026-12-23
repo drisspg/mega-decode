@@ -9,7 +9,7 @@
 | `bf16` | [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/tree/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa) (59.6 GB) | [meta-models/Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/tree/f8417c127ef82fd30337acd210ea2a89c9f9f65c) (5.5 GB) |
 | `nvfp4` | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/tree/10be8b0abc62ea899ac715f7d9ad29517b203604) (17.4 GB) | [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43) (1.9 GB) |
 
-The loader skips either target's vision tensors. With `--checkpoint DIR`, omit `--precision`: `DIR/config.json` determines the target format, and a local `DIR/assistant/` takes precedence over the Hub assistant. Otherwise a target whose quantized text projections are all NVFP4 gets the NVFP4 assistant and any other target (BF16, or with any FP8 projection) the BF16 one. Use `--backend megakernel` to run without an assistant.
+At startup the loader skips either target's vision tensors; [the first image](#images) loads them. With `--checkpoint DIR`, omit `--precision`: `DIR/config.json` determines the target format, and a local `DIR/assistant/` takes precedence over the Hub assistant. Otherwise a target whose quantized text projections are all NVFP4 gets the NVFP4 assistant and any other target (BF16, or with any FP8 projection) the BF16 one. Use `--backend megakernel` to run without an assistant.
 
 ## Local Checkpoints
 
@@ -35,6 +35,30 @@ uv run --locked mega-decode --model glimmer --precision nvfp4 serve --max-len 26
 - **Verification width:** The default is `16`; use `--verify-tokens` to pick `2` to `16`. A smaller width reduces target work, though [DFlash-2](../../src/mega_decode/glimmer/dflash.py) still processes all 16 positions. Both assistants use grouped dynamic convolutions and a low-rank candidate selector that scores each candidate in the context of its predecessor. They share the target's token embeddings and vocabulary head.
 - **KV cache:** `--kv-cache` (before the command) is `auto` (default), `bf16` or `nvfp4`. `auto` is `bf16` for now; `nvfp4` needs the NVFP4 checkpoint and stores its full-attention layers in [NVFP4](#nvfp4-kv-cache). A local checkpoint with any FP8 text projection, or no quantized text projections, cannot use `--kv-cache nvfp4` ("nvfp4 needs NVFP4 weights, and this checkpoint's text projections are fp8", or `bf16`). The pinned checkpoint's mixture of W4A16 and W4A4 is supported.
 - **Warm-up:** Startup compiles every kernel the backend lists and runs a full 2,048-token prefill chunk, a 15-token resumed suffix past the sliding window, a one-token continuation and the first-token selection (greedy argmax or sampling) before it accepts a request. Spark W4A4 also warms the 17-row Triton tile when the largest chunk uses QuACK or the wider Triton tile. On SM100 and SM103 the loading thread prepares both [FA4 variants](#prefill-attention) and records [one prefill graph per cache slot](#captured-prefill) for the pinned checkpoints. At width 16 on B200-class GPUs, the worker can replay prefill during decode compilation without touching the compiler or disk cache. Both finish before decode graph capture. The logged warm-up time then includes kernel preparation, so do not add the two times. Ctrl-C interrupts compilation but waits for any running prefill warm-up before releasing its KV pages. This can take the remainder of a full prefill warm-up. A second Ctrl-C interrupts the join and can release KV pages while the worker is still writing to them. No request compiles a Triton, FA4 or Warpdrive prefill kernel or looks one up on disk afterwards; [measured startup and first-request times](#warm-up-timings) are below. With dynamic [`--paged-kv`](../usage.md#streaming-http-server), prefill warm-up backs the startup chat's first `min(--max-len, 2064)` positions (2,048 + 15 + 1) before writing them. Batch slots are allocated afterwards and grow on demand.
+
+## Images
+
+Both pinned checkpoints take [images](../usage.md#images) in Pi and over HTTP. [`vision.py`](../../src/mega_decode/glimmer/vision.py) resizes an image as the checkpoint's processor does, and Transformers' own vision tower encodes it in BF16. The result replaces the image's placeholder embeddings in prefill. Decode, and prefill chunks without an image, run the same kernels and graphs as before.
+
+- **First image:** Startup leaves the tower on disk. The first image loads it and keeps it. Automatic batching and saved histories leave 6 GiB free for it. If memory is still short, the server drops saved histories, then ends that one request with an error.
+- **NVFP4 checkpoint:** Its tower is stored in MXFP8 and NVFP4 and expanded to BF16 once, at load. MXFP8's activation rounding is not applied.
+- **Local checkpoints:** Startup prints `Glimmer images: off` with the reason if a checkpoint has no vision tower, a quantization other than these or a different image processor. Requests with an image then get a 400, and Pi is told that the model takes text only.
+- **Cache:** The assistant drafts from the target's features, so speculation, batching, paging and resume work as for text.
+
+Against Transformers 5.24.1 with the BF16 checkpoint on GB300, nine prompts with zero to three images, from 1 × 1 to 3,840 × 2,160 pixels, had identical token IDs. Pixels were identical for all ten images compared. So were the tower's features whenever a prompt had one distinct image. With several, Transformers encodes them together, and the features differed by up to 0.017 in relative L2. The first token's logits differed by 0.005 to 0.007 with images and 0.010 without, and the top token always matched.
+
+With the NVFP4 checkpoint, features differed from BF16 by 0.25 to 0.36 in relative L2. Random noise of the same size as the tower's quantization error did the same to the BF16 tower. Logits differed by 0.04 to 0.10 with images and 0.08 without. The top token matched in seven of nine prompts.
+
+Time to the first token on one GB300 (sm_103a, 152 SMs), in ms, lower is better: medians of seven new images each after two warm-up runs, on a host with other jobs. *Prepare* covers decoding, resizing and the chat template.
+
+| Image | Tokens | Prepare | Encode | Prefill, NVFP4 / BF16 | First token, NVFP4 / BF16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 448 × 448 | 256 | 3 | 47 / 64 | 24 / 25 | 73 / 102 |
+| 1,440 × 900 | 1,632 | 20 | 73 / 72 | 39 / 69 | 132 / 161 |
+| 2,000 × 1,125 | 2,840 | 34 | 114 / 116 | 67 / 122 | 215 / 273 |
+| 3,840 × 2,160 | 4,080 | 107 | 154 / 155 | 107 / 181 | 369 / 443 |
+
+Loading the tower made the first image take 1.4 s in this benchmark and 6 s in a server that had not yet imported Transformers' model code. The tower holds 3.87 GB, and encoding the largest image needs 1.0 GB more for a moment. DGX Spark, SM100 and GPUs with little free memory have not been tested with images.
 
 ## What a Speculative Step Launches
 
@@ -369,7 +393,7 @@ GB300, synthetic inputs at the checkpoint's shapes, CUDA-graph replay medians in
 
 ### Captured prefill
 
-On SM100 and SM103, both pinned checkpoints replay **one CUDA graph per cache slot** for every nonempty prompt chunk, including a one-token resume. This removes per-layer Python dispatch, not kernel launches on the device. [Binding](../../src/mega_decode/glimmer/prefill.py) records the same [target forward](../../src/mega_decode/glimmer/ref.py) and [DFlash context commit](../../src/mega_decode/glimmer/dflash.py) that run uncaptured. Startup reports `Glimmer prefill: captured` or the reason for running uncaptured: for example missing FA4, unsupported shapes or a projection without a device-count implementation. A custom projection that needs `F.linear` at the actual row count is not silently padded.
+On SM100 and SM103, both pinned checkpoints replay **one CUDA graph per cache slot** for every nonempty prompt chunk of text, including a one-token resume. Chunks with image rows run the same kernels uncaptured. This removes per-layer Python dispatch, not kernel launches on the device. [Binding](../../src/mega_decode/glimmer/prefill.py) records the same [target forward](../../src/mega_decode/glimmer/ref.py) and [DFlash context commit](../../src/mega_decode/glimmer/dflash.py) that run uncaptured. Startup reports `Glimmer prefill: captured` or the reason for running uncaptured: for example missing FA4, unsupported shapes or a projection without a device-count implementation. A custom projection that needs `F.linear` at the actual row count is not silently padded.
 
 - The host uploads the chunk and `[start, live]`. Device operations form absolute positions, separate target and draft angles, FA4 offsets and the final row index. The graph runs at a fixed capacity of 2,048 queries. Embedding, projections, row operations and [cache appends](../../src/mega_decode/glimmer/prefill_kv.py) read the live count. An NVFP4 append decodes the prefix and the new codes into one layer's BF16 workspace without writing below `start`.
 - ATen copies whole residual planes for the taps; the draft consumes only live rows. ATen also gathers and normalizes the last live residual, applies the BF16 head or calls the Triton NVFP4 head, and softcaps the logits. Each slot returns a clone, so a later replay cannot change an earlier result. A zero-live priming launch changes no target or draft cache row; no request can submit an empty chunk.

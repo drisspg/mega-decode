@@ -269,7 +269,10 @@ def serve(
 @app.command(cls=ModelCommand)
 def pi(
     ctx: typer.Context,
-    prompt: Annotated[str | None, typer.Argument()] = None,
+    prompt: Annotated[
+        list[str] | None,
+        typer.Argument(help="Print one answer. @FILE arguments attach text files or images."),
+    ] = None,
     no_tools: bool = False,
     codemode: Annotated[
         bool,

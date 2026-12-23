@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from mega_decode import batching, cli, pi, runtime
 from mega_decode.glimmer import batch as glimmer_batch
+from mega_decode.glimmer.vision import RESERVE
 from mega_decode.inkling import batch as inkling_batch
 from mega_decode.inkling.chat import BLOCK
 from mega_decode.inkling.ref import InklingCache
@@ -86,7 +87,7 @@ def test_batch_launch(
     monkeypatch, fake_gpu, cache, tmp_path, model, family, command, width, options
 ):
     fake_gpu((10, 0))
-    weights = SimpleNamespace(packed=False)
+    weights = SimpleNamespace(packed=False, images=None)
     loaded = SimpleNamespace(stops={42}, tokenizer=None, cache=cache)
     if model == "qwen4":
         loaded.backend = SimpleNamespace(weights=weights, cache=cache)
@@ -122,7 +123,7 @@ def test_batch_launch(
     sampling = driver.Sampling(0.7, 7, 0.9)
     glimmer = {"kv": "bf16"} if model == "glimmer" else {}
     batch.assert_called_once_with(weights, width, 1024, sampling=sampling, draft=None, **glimmer)
-    scheduler.assert_called_once_with(batch.return_value, loaded.stops, sampling)
+    scheduler.assert_called_once_with(batch.return_value, loaded.stops, sampling, reserve=0)
     assert handler.call_args.args[0].chat is chat
     assert handler.call_args.kwargs["scheduler"] is scheduler.return_value
     scheduler.return_value.close.assert_called_once_with()
@@ -136,7 +137,7 @@ def resident(monkeypatch, gpus, cache):
     monkeypatch.setattr(runtime, "Scheduler", scheduler)
 
     def load(family, *, packed=False):
-        weights = SimpleNamespace(packed=packed)
+        weights = SimpleNamespace(packed=packed, images=None)
         if family == "qwen4":
             draft = SimpleNamespace(context=SimpleNamespace(cache=cache))
             backend = SimpleNamespace(weights=weights, cache=cache, drafter=draft)
@@ -206,6 +207,22 @@ def test_auto_respects_post_load_budget_before_allocating(
     assert [c.args[1] for c in calls if c.kwargs["draft"] is chat.model.backend.drafter] == drafts
     if drafts == [2]:
         assert "drafts for 2 agents; target-only for 3, 4 agents" in capsys.readouterr().err
+
+
+def test_batch_slots_leave_room_for_the_first_image(monkeypatch, resident):
+    """Automatic slots and saved histories are sized as if the tower were already loaded."""
+    chat, _, scheduler = resident("glimmer")
+    free = 20 << 30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 2 * free))
+    budgets = []
+    monkeypatch.setattr(batching.Batches, "automatic", lambda self, n: budgets.append(n))
+    images = SimpleNamespace(tower=None)
+    for chat.model.weights.images in (None, images):
+        runtime.profile("glimmer").batch_server()
+    images.tower = object()
+    runtime.profile("glimmer").batch_server()
+    assert budgets == [free * 3 // 4, (free - RESERVE) * 3 // 4, free * 3 // 4]
+    assert [c.kwargs["reserve"] for c in scheduler.call_args_list] == [0, RESERVE, 0]
 
 
 def test_shortened_draft_prices_its_own_page_padding():

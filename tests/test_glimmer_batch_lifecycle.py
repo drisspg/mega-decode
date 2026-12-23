@@ -18,7 +18,7 @@ import torch
 from transformers import AutoTokenizer, MuseGlimmerTextModel
 from triton.runtime.jit import JITFunction
 
-from mega_decode.glimmer import chat, dflash, heads, modelopt, packing, ref
+from mega_decode.glimmer import chat, dflash, heads, modelopt, packing, ref, vision
 from mega_decode.glimmer.batch import DecodeBatch
 from mega_decode.glimmer.dflash import DFlash, DFlash2Config
 from mega_decode.glimmer.target_sm100 import SPLIT_MIN_KEYS, TargetKernel
@@ -341,6 +341,7 @@ def chat_options(models: Models, fmt: Format, checkpoint: Path, monkeypatch) -> 
     package = SimpleNamespace(config=weights.config, precision=fmt.recipe)
     # Everything the loader would read from disk, which the weights and assistant replace.
     monkeypatch.setattr(chat, "check_checkpoint", lambda *_: (package, fmt.kv))
+    monkeypatch.setattr(vision, "unsupported", lambda _: "these weights have no tower")
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *_: tokenizer)
     monkeypatch.setattr(ref, "load_weights", lambda *_, **__: weights)
     monkeypatch.setattr(DFlash2Config, "from_pretrained", lambda _: ASSISTANT)

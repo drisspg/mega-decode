@@ -8,10 +8,11 @@ the actual generated tokens when the client echoes back the message those deltas
 import asyncio
 import json
 import sys
+import time
 import traceback
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Event
@@ -25,14 +26,22 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message, Send
 
 from .chat import Chat, Reply, extends
-from .messages import StreamingReply, TokenPrefix, can_split_turns, template_messages
+from .messages import (
+    StreamingReply,
+    TokenPrefix,
+    can_split_turns,
+    content_parts,
+    template_messages,
+)
 from .paging import PageTable, current_pool
 from .sampling import GREEDY, Sampling
-from .scheduler import AUTO_WIDTH, Scheduler
+from .scheduler import AUTO_WIDTH, Encoders, Scheduler, encode_all
 
 IO_TIMEOUT_S = 60
 KEEPALIVE_S = 15  # a prefill may outlast the client's HTTP body timeout
 COMMENT = b": \n\n"  # SSE comment, not a model delta
+# A client resends every image of its history on each turn. Text alone stays far below this.
+MAX_BODY = 256 << 20
 
 
 def call_ids(messages: list[dict]) -> tuple[str, ...]:
@@ -105,6 +114,7 @@ class Server(ABC):
 
     turn_end = ""  # optional added token isolating adjacent messages
     quoted = False  # whether ``render`` quotes the caller's text
+    reserve = 0  # GPU bytes a later request can need beyond what startup allocated
 
     def __init__(self, chat: Chat, sampling: Sampling = GREEDY):
         self.chat, self.tokenizer = chat, chat.model.tokenizer
@@ -213,6 +223,31 @@ class Server(ABC):
             return ParkedSession([], self.echo, [], {})
         return None
 
+    def open_images(self, messages: list[dict]) -> list:
+        """Replace the messages' image parts in place by what ``render`` reads, and return the
+        images, which must outlive the request. A family without images refuses them: a template
+        can render an image as a placeholder that means nothing without its features."""
+        for part in content_parts(messages):
+            # Templates go by the part's type or by its keys. Clients may send unused keys as null.
+            for name in (str(part.get("type")), *(k for k, v in part.items() if v is not None)):
+                if any(medium in name for medium in ("image", "video", "audio")):
+                    raise ValueError(f"this model takes text only, not {name!r} parts")
+        return []
+
+    def encoders(self, ids: list[int]) -> list[Callable[[], object]]:
+        """GPU work that a prefill of ``ids`` needs first: one call per image."""
+        return []
+
+    def allocate(self, allocate: Callable[[], object]) -> object:
+        """Run ``allocate``, giving up the parked sessions if GPU memory is short."""
+        try:
+            return allocate()
+        except torch.OutOfMemoryError:
+            if not self.parked:
+                raise
+        self.parked.clear()
+        return allocate()
+
     @abstractmethod
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         """Render normalized messages, either ready to generate or ending with the last turn."""
@@ -288,6 +323,7 @@ class Prompt:
     ids: list[int]
     cap: int
     parser: StreamingReply
+    images: list  # keeps them alive until the reply ends
 
 
 def prepare(server: Server, payload: bytes, recent: deque[EchoedReply] | None) -> Prompt:
@@ -301,11 +337,13 @@ def prepare(server: Server, payload: bytes, recent: deque[EchoedReply] | None) -
         if not isinstance(message.get("role"), str):
             raise TypeError("each message's role must be a string")
     limit = token_limit(body)
+    images = server.open_images(body["messages"])
     ids = server.prompt_ids(body, recent)
     room = server.chat.room(ids)
     if room <= 0:
         raise ValueError(f"the conversation would pass max_len = {server.chat.model.max_len}")
-    return Prompt(body, ids, room if limit is None else min(limit, room), server.parser(body))
+    cap = room if limit is None else min(limit, room)
+    return Prompt(body, ids, cap, server.parser(body), images)
 
 
 def event(choice: dict | None = None, **extra) -> bytes:
@@ -337,6 +375,8 @@ class Turn:
         self.events: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.delivered = False
         self.scheduler = scheduler
+        # Text prompts skip even the scan for images.
+        self.encoders: Encoders | None = server.encoders if prompt.images else None
         if scheduler is None:
             self.pending = self.loop.run_in_executor(None, self.serial, sessions)
         else:
@@ -346,6 +386,7 @@ class Turn:
                 self.on_token,
                 on_prefill=lambda: not self.disconnected.is_set(),
                 disconnected=self.disconnected,
+                encoders=self.encoders,
             )
             self.pending = asyncio.wrap_future(work)
         self.pending.add_done_callback(self.completed)
@@ -374,27 +415,47 @@ class Turn:
         device = self.server.chat.model.device
         with torch.cuda.device(device) if device.type == "cuda" else nullcontext():
             self.server.activate(self.prompt.ids, sessions)
-            return self.server.chat.generate(
+            encode_s = 0.0
+            if self.encoders is not None:
+                start = time.perf_counter()
+                if (ended := self.encode_serially()) is not None:
+                    return ended
+                encode_s = time.perf_counter() - start
+            reply = self.server.chat.generate(
                 self.prompt.ids,
                 self.prompt.cap,
                 self.server.sampling,
                 self.on_token,
                 on_prefill=self.on_prefill,
             )
+            reply.prefill_s += encode_s
+            return reply
+
+    def encode_serially(self) -> Reply | None:
+        """Encode the images of the uncached suffix. Return a reply if that ended the request."""
+        ids, cached = self.prompt.ids, self.server.chat.cached
+        suffix = ids[len(cached) :] if extends(ids, cached) else ids
+        for failure in encode_all(self.encoders(suffix), self.server.allocate):
+            if failure is not None or self.disconnected.is_set():
+                return Reply([], 0, 0.0, 0.0, False, failure)
+        if self.disconnected.is_set():  # it may have left during the last one
+            return Reply([], 0, 0.0, 0.0, False)
+        return None
 
     def completed(self, pending: asyncio.Future[Reply]) -> None:
         self.events.put_nowait(None)
         error = pending.exception()
-        if error is None:
+        failure = pending.result().error if error is None else str(error)
+        if failure is None:
             return
         if self.scheduler is not None and self.server.fatal_error:
             return  # the same worker failure completes every queued request
         # Triton can report CUDA 715 as plain RuntimeError. The context cannot recover.
-        if "CUDA" in str(error) and "an illegal instruction was encountered" in str(error):
+        if "CUDA" in failure and "an illegal instruction was encountered" in failure:
             self.server.fatal_error = "CUDA 715: illegal instruction; restart mega-decode."
         elif self.scheduler is not None and self.scheduler.closed:
             self.server.fatal_error = "Decode worker failed; restart mega-decode."
-        if self.server.fatal_error:
+        if self.server.fatal_error and error is not None:
             traceback.print_exception(error)
 
     async def stream(self, recent: deque[EchoedReply] | None) -> AsyncIterator[bytes]:
@@ -407,8 +468,12 @@ class Turn:
             if chunk is None:
                 break
             yield chunk
-        if self.pending.exception() is not None and self.server.fatal_error:
-            yield event(error={"message": self.server.fatal_error, "type": "server_error"})
+        message = self.server.fatal_error
+        if self.pending.exception() is None:
+            failure = self.pending.result().error
+            message = failure and (message or failure)
+        if message:
+            yield event(error={"message": message, "type": "server_error"})
             return
         reply = self.pending.result()
         prompt = self.prompt
@@ -456,8 +521,9 @@ class Turn:
             error = self.pending.exception()
             if isinstance(error, torch.OutOfMemoryError):
                 self.server.parked.clear()
-            elif error is None:
-                self.server.rewind(self.prompt.ids, self.pending.result().prompt_tokens)
+            elif error is None and (prefilled := self.pending.result().prompt_tokens):
+                # Zero: it stopped before the prefill, and the cache still holds the last turn.
+                self.server.rewind(self.prompt.ids, prefilled)
 
 
 def make_app(
@@ -468,7 +534,7 @@ def make_app(
     if sessions != 1 and server.chat.model.device.type == "cuda":
         # Leave half of post-warmup free memory for prefill and temporary allocations.
         free, _ = torch.cuda.mem_get_info(server.chat.model.device)
-        server.snapshot_budget = free // 2
+        server.snapshot_budget = max(0, free - server.reserve) // 2
 
     app = FastAPI(openapi_url=None)
     recent = deque() if scheduler is not None else None
@@ -478,6 +544,8 @@ def make_app(
     async def turn(request: Request) -> AsyncIterator[Turn]:
         if "content-length" not in request.headers:
             raise HTTPException(400, "Content-Length is required")
+        if int(request.headers["content-length"]) > MAX_BODY:
+            raise HTTPException(413, f"the request body exceeds {MAX_BODY >> 20} MiB")
         try:
             async with asyncio.timeout(IO_TIMEOUT_S):
                 payload = await request.body()

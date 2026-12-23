@@ -1,7 +1,8 @@
 """Continuous batching for a fixed-width decode graph, with optional speculative solo turns."""
 
+import traceback
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -15,6 +16,31 @@ from mega_decode.megakernel import chat
 from mega_decode.megakernel.batch import DecodeBatch
 from mega_decode.megakernel.history import Histories, Prefix, RequestCache
 from mega_decode.megakernel.sampling import Sampling
+
+# What a prompt suffix needs on the GPU before its prefill, such as images to encode.
+type Encoders = Callable[[list[int]], Iterable[Callable[[], object]]]
+
+
+def encode_all(
+    encoders: Iterable[Callable[[], object]], allocate: Callable[[Callable[[], object]], object]
+) -> Iterator[str | None]:
+    """Run each encoder through ``allocate``, which can free memory and retry. Yield None before
+    each one, so that the caller can stop or let other streams decode, and end with the message of
+    the first failure. The exception stays here: its frames can own a half-loaded tower."""
+    for encode in encoders:
+        yield None
+        try:
+            allocate(encode)
+        except Exception as error:  # noqa: BLE001 -- it must not reach the shared worker
+            traceback.print_exception(error)
+            if isinstance(error, torch.OutOfMemoryError):
+                failure = "not enough free GPU memory to encode an image"
+            else:
+                failure = f"could not encode an image: {error}"
+        else:
+            continue
+        yield failure
+        return
 
 
 @dataclass
@@ -34,6 +60,7 @@ class _Request:
     cached: int = 0
     reusable: int = 0
     renders: tuple[object, ...] = ()
+    encoders: Encoders | None = None
 
     @property
     def required(self) -> int:
@@ -108,13 +135,15 @@ class Scheduler:
         *,
         solo: chat.Chat | None = None,
         solo_prefix: Prefix | None = None,
+        reserve: int = 0,
     ):
+        """``reserve``: GPU bytes that saved histories must leave for later allocations."""
         if batch is None and solo is None:
             raise ValueError("expected a batch or a solo chat")
         self.solo, self.stops, self.sampling = solo, stops, sampling
         self.batch, self.solo_prefix = batch, solo_prefix
         device = solo.model.device if solo is not None else batch.tokens.device
-        self.histories = Histories(device)
+        self.histories = Histories(device, reserve)
         self._pending: deque[_Request] = deque()
         self._ready = Condition()
         self._rendering: dict[object, None] = {}
@@ -148,12 +177,14 @@ class Scheduler:
         *,
         on_prefill: Callable[[], bool | None] | None = None,
         disconnected: Event | None = None,
+        encoders: Encoders | None = None,
     ) -> Future[chat.Reply]:
-        """Enqueue without waiting, so prompt rendering and admission stay in FIFO order."""
+        """Enqueue without waiting, so prompt rendering and admission stay in FIFO order.
+        ``encoders`` run on the GPU thread, for the part of the prompt no history holds."""
         if not ids or cap <= 0:
             raise ValueError("expected a nonempty prompt and positive token limit")
         cache = RequestCache(self.histories, self.solo_prefix)
-        request = _Request(ids, cap, on_token, on_prefill, disconnected, cache)
+        request = _Request(ids, cap, on_token, on_prefill, disconnected, cache, encoders=encoders)
         with self._ready:
             if self._closed:
                 raise RuntimeError("scheduler is closed")
@@ -193,6 +224,7 @@ class Scheduler:
                     with self._ready:
                         idle = not any(slots)
                         if idle:
+                            head = request = None  # don't hold a finished request while waiting
                             self._ready.wait_for(lambda: self._closed or bool(self._pending))
                         head = self._next()
                         if idle and head is None:
@@ -373,6 +405,24 @@ class Scheduler:
             head = self._next()
             return head is not None and self._fits(self.batch, head)
 
+    def _encode(
+        self, request: _Request, start: int, between: Callable[[], None] | None = None
+    ) -> bool:
+        """Encode what the prompt needs from ``start`` on, calling ``between`` before each
+        piece. False if that ended the request: a failure must not reach the shared worker."""
+        if request.encoders is None:
+            return True
+        encoders = request.encoders(request.ids[start:])
+        for failure in encode_all(encoders, self.histories.allocate):
+            if failure is not None:
+                request.future.set_result(chat.Reply([], 0, 0.0, 0.0, False, failure))
+                return False
+            if request.finish_if_disconnected():
+                return False
+            if between is not None:
+                between()
+        return not request.finish_if_disconnected()  # it may have left during the last one
+
     def _solo(self, request: _Request) -> bool:
         """Return False to yield to the batch at a committed token boundary."""
         handoff = False
@@ -425,8 +475,10 @@ class Scheduler:
                 if paired:
                     return False
         start = perf_counter()
-        reserve = request.cache.reserve_prompt(len(prompt))
         cached = len(self.solo.cached) if self.solo_prefix else 0
+        if not previous and not self._encode(request, cached):
+            return True
+        reserve = request.cache.reserve_prompt(len(prompt))
         fork = (
             self._checkpoint(prompt, cached, solo=True) if self.solo_prefix and not previous else 0
         )
@@ -508,6 +560,17 @@ class Scheduler:
                 # Never split a rounding-sensitive prefill for a sibling. A paged
                 # checkpoint still applies even if the other streams finish early.
                 shared_yield = self._shared_yield(ids, offset, chunk)
+
+        def yield_tick() -> None:
+            if any(other for other in slots if other is not request):
+                # The replay also writes this slot, at the first row that prefill overwrites.
+                request.cache.reserve(offset, offset + 1)
+                batch.tokens[index] = max(ids[offset], 0)
+                batch.positions[index] = offset
+                self._tick(batch, slots, paused=index)
+
+        if not request.tokens and not self._encode(request, offset, yield_tick):
+            return None
         reserve = request.cache.reserve_prompt(len(ids))
         while True:
             interleave = any(other for other in slots if other is not request)
@@ -528,7 +591,8 @@ class Scheduler:
             # The shared replay must not reset this row to position zero. Feed the
             # next anchor at the chunk boundary and overwrite its uncommitted rows
             # when the next prompt chunk resumes from the same position.
-            batch.tokens[index] = ids[end]
+            # Image rows have negative IDs, which are no vocabulary token.
+            batch.tokens[index] = max(ids[end], 0)
             batch.positions[index] = end
             self._tick(batch, slots, paused=index)
             if request.finish_if_disconnected():

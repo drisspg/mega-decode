@@ -1,6 +1,7 @@
 """Muse Glimmer BF16 or ModelOpt FP8/NVFP4 chat with batched prefill and optional DFlash speculation."""
 
 import json
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -186,7 +187,7 @@ class GlimmerChatModel:
     def __init__(self, checkpoint: Path, options: driver.ChatOptions, *, device: torch.device):
         from transformers import AutoTokenizer
 
-        from . import prefill, ref
+        from . import prefill, ref, vision
         from .layer import b200_block
         from .runner import GlimmerStep, GlimmerTreeStep, Target
 
@@ -214,6 +215,10 @@ class GlimmerChatModel:
             pack_if=partial(b200_block, tokens=options.verify_tokens or 1, device=device),
         )
         self.device = self.weights.embed.device
+        if reason := vision.unsupported(checkpoint):
+            driver.console.print(f"Glimmer images: off ({reason})", markup=False)
+        else:
+            self.weights = replace(self.weights, images=vision.Images(checkpoint, self.device))
         self.cache = ref.Cache.empty(self.weights.config, self.max_len, device=self.device, kv=kv)
         self.drafter = None
         if options.backend == "megakernel-spec":

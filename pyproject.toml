@@ -23,6 +23,7 @@ dependencies = [
     "nvidia-cutlass-dsl[cu13]==4.8.1",
     "triton==3.9.0",
     "fastapi>=0.118",
+    "pillow>=12",
     "uvicorn>=0.35",
 ]
 

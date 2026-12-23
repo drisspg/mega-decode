@@ -1054,3 +1054,51 @@ def test_argument_types_follow_the_tool_schema(schema, text, value):
     }
     parsed = typed(text, schema, root)
     assert parsed == value and type(parsed) is type(value)
+
+
+@pytest.mark.parametrize("server", [Qwen4Server, InklingServer])
+@pytest.mark.parametrize(
+    "kind, key",
+    [
+        ("image_url", "image_url"),
+        ("input_image", "image_url"),
+        ("image", "image"),
+        ("video_url", "video_url"),
+        ("input_audio", "input_audio"),
+        ("text", "image_url"),
+        ("image", "url"),
+    ],
+)
+def test_a_family_without_images_refuses_them(server, kind, key):
+    """A template can turn an image into a bare placeholder, which would get a made-up answer."""
+    chat = ScriptedChat()
+    rings = ("conv_k", "conv_v", "conv_attn", "conv_mlp")
+    chat.model.cache = SimpleNamespace(**dict.fromkeys(rings, torch.empty(0)))
+    part = {"type": kind, "text": "hi", key: {"url": "data:image/png;base64,aGk="}}
+    with (
+        listening(server(chat, sampling=Sampling())) as port,
+        request(port, [{"role": "user", "content": [part]}]) as response,
+    ):
+        assert response.status == 400 and b"text only" in response.read()
+    assert not chat.model.prefills
+
+
+def test_an_unused_image_key_is_still_text(endpoint):
+    port, model = endpoint
+    part = {"type": "text", "text": "hi", "image_url": None}
+    with request(port, [{"role": "user", "content": [part]}]) as response:
+        assert response.status == 200
+        response.read()
+    assert model.prefills
+
+
+def test_an_oversized_body_is_refused_unread(endpoint, monkeypatch):
+    monkeypatch.setattr("mega_decode.megakernel.serve.MAX_BODY", 1 << 20)
+    port, model = endpoint
+    with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+        connection.putrequest("POST", "/v1/chat/completions")
+        connection.putheader("Content-Length", (1 << 20) + 1)
+        connection.endheaders()
+        with connection.getresponse() as response:
+            assert response.status == 413 and b"exceeds 1 MiB" in response.read()
+    assert not model.prefills
