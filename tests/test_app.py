@@ -683,6 +683,7 @@ def test_qwen4_spark_defaults(launch, fake_gpu, monkeypatch, args, backend):
         ((10, 0), 148, ["chat"], "dflash2"),
         ((10, 3), 152, ["serve"], "dflash2"),
         ((10, 3), 152, ["pi"], "megakernel-spec"),
+        ((10, 3), 152, ["pi", "--sessions", "2"], "megakernel-spec"),
         ((10, 3), 152, ["--precision", "bf16", "chat"], "megakernel-spec"),
         ((10, 0), 132, ["chat"], "megakernel-spec"),
     ],

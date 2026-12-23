@@ -140,6 +140,7 @@ def profile(
     show_thinking: bool = False,
     batch_size: int | None = None,
     auto_batch: bool = False,
+    pi: bool = False,
     kv_cache: KVCache = "auto",
 ) -> Profile:
     check_model_options(
@@ -179,12 +180,13 @@ def profile(
         if max_len is None:
             max_len = 32768 if spark else 524288
         model_id = str(checkpoint or (QWEN4_MODEL if precision == "bf16" else qwen4_ref.FP8_MODEL))
-        # Measured faster than MTP for one request. Pi's automatic scheduler and draft
-        # shortlists need the MTP backend.
+        # DFlash-2 is measured faster than MTP on short prompts. Pi's automatic scheduler and
+        # draft shortlists need the MTP backend, and on a B200-class GPU MTP is also faster on
+        # Pi's own long turns.
+        b200 = hw is not None and hw.b200_class
         prefer_dflash = (
             backend is None
-            and hw is not None
-            and (spark or hw.b200_class)
+            and (spark or (b200 and not pi))
             and checkpoint is None
             and precision != "bf16"
             and not auto_batch

@@ -312,6 +312,7 @@ def pi(
         thinking=thinking,
         batch_size=batch_size,
         auto_batch=sessions is None and batch_size is None,
+        pi=True,
     )
     # Bind our own ephemeral port. Never send the workspace to a pre-existing listener.
     server = endpoint(selected, 0, sessions, paged)
