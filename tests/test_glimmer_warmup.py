@@ -11,7 +11,16 @@ import pytest
 import torch
 from cuda.bindings import driver as cu
 
-from mega_decode.glimmer import chat, dflash, modelopt, prefill, prefill_gemm, ref, serve
+from mega_decode.glimmer import (
+    chat,
+    dflash,
+    modelopt,
+    prefill,
+    prefill_gemm,
+    ref,
+    serve,
+    spark_gemm,
+)
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel.device import current_device
 from mega_decode.megakernel.dynamic import dynamic_kv
@@ -20,7 +29,7 @@ from mega_decode.megakernel.paging import checked
 from .test_glimmer_chat import checkpoint  # noqa: F401
 from .test_glimmer_dflash import save_dflash2_checkpoint
 from .test_glimmer_layer import _nvfp4_matrix
-from .test_glimmer_target_batch import config, w4_layer
+from .test_glimmer_target_batch import config, spark_model, w4_layer
 
 
 def test_fa4_loads_before_the_prefill_worker(checkpoint, monkeypatch, requires_blackwell):  # noqa: F811
@@ -165,6 +174,29 @@ def test_paged_warm_up_reserves_every_position_it_writes(checkpoint, monkeypatch
     assert max(fed) == chat.CHUNK + 16
 
 
+@torch.no_grad()
+def test_spark_bf16_mlp(requires_gb10, monkeypatch):
+    torch.manual_seed(44)
+    _, _, weights = spark_model("bf16")
+    binding = prefill.bind(weights, None)
+    layer = weights.layers[0]
+    project = spark_gemm._gate_or_up
+    launches = []
+
+    def record(x, weight):
+        launches.append(weight.data_ptr())
+        return project(x, weight)
+
+    monkeypatch.setattr(spark_gemm, "_gate_or_up", record)
+    for rows in (prefill.CAPACITY, 273):
+        x = weights.embed.new_empty((rows, weights.config.hidden_size)).normal_()
+        actual = binding.begin(0, rows).mlp(x, layer).float()
+        assert launches == [layer.gate_proj.data_ptr(), layer.up_proj.data_ptr()]
+        expected = ref.mlp(x, layer, swiglu=binding.rows.swiglu).float()
+        error = (actual - expected).norm(dim=1)
+        assert (error <= torch.finfo(torch.bfloat16).eps * expected.norm(dim=1)).all()
+
+
 @pytest.fixture
 def spark_weights(requires_gb10) -> ref.Weights:
     torch.manual_seed(44)
@@ -180,13 +212,12 @@ def spark_weights(requires_gb10) -> ref.Weights:
     return ref.Weights(cfg, embed, embed, (layer,), norm)
 
 
-def test_spark_full_chunk_mlp(spark_weights):
+@pytest.mark.parametrize("rows", [273, prefill.CAPACITY])
+def test_spark_chunk_mlp(spark_weights, rows):
     # The one-layer warm-up test only observes KV written before the MLP and tail logits.
     binding = prefill.bind(spark_weights, None)
     layer = spark_weights.layers[0]
-    x = spark_weights.embed.new_empty(
-        (prefill.CAPACITY, spark_weights.config.hidden_size)
-    ).normal_()
+    x = spark_weights.embed.new_empty((rows, spark_weights.config.hidden_size)).normal_()
     actual = binding.begin(0, len(x)).mlp(x, layer).float()
     expected = ref.mlp(x, layer).float()  # Independently quantizes gate and up.
     # Allow a BF16 rounding unit per row for different accumulation orders.
@@ -202,7 +233,9 @@ def test_spark_mlp_releases_workspace(spark_weights):
     assert workspace() is None  # No cyclic GC required to release the stream's buffers.
 
 
+@pytest.mark.parametrize("max_len", [512, 2064])
 def test_spark_mlp_warms_every_tile(
+    max_len,
     checkpoint,  # noqa: F811
     spark_weights,
     triton_compiles,
@@ -211,7 +244,7 @@ def test_spark_mlp_warms_every_tile(
 ):
     monkeypatch.setattr(chat, "CHUNK", 2048)
     device = spark_weights.embed.device
-    options = driver.ChatOptions("megakernel", max_len=2064)
+    options = driver.ChatOptions("megakernel", max_len=max_len)
     model = chat.load_chat_model(checkpoint, options, device=device)
     model.weights = spark_weights
     model.cache = ref.Cache.empty(spark_weights.config, model.max_len, device=device)
@@ -228,12 +261,14 @@ def test_spark_mlp_warms_every_tile(
     misses = {fn: fn.cache_info().misses for fn, *_ in inventory}
     triton_compiles.clear()
     reference = ref.Cache.empty(spark_weights.config, model.max_len, device=device)
-    for rows in (17, 15, 16, 1023, 1024, 2063):
+    for rows in (17, 15, 16, 127, 128, 273, 1023, 1024, 2063):
+        if rows >= max_len:
+            break
         ids = [i % spark_weights.config.vocab_size for i in range(rows)]
         launches.clear()
         with torch.compiler.set_stance("fail_on_recompile"):
             actual = model.prefill(ids, 0)
-        unused = portable if rows >= chat.CHUNK else native
+        unused = portable if rows >= 128 else native
         assert launches == (inventory - unused if rows >= 16 else set())
         assert not triton_compiles, (rows, triton_compiles)
         assert all(fn.cache_info().misses == count for fn, count in misses.items())
@@ -241,7 +276,12 @@ def test_spark_mlp_warms_every_tile(
             model.weights, reference, ids, 0, chunk_size=chat.CHUNK, taps=(), commit=None
         )
         assert torch.isfinite(actual).all()
-        assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+        # Only the last chunk contributes logits. The one-layer KV precedes its MLP.
+        if (rows - 1) % chat.CHUNK + 1 >= 128:
+            error = (actual.float() - expected.float()).norm()
+            assert error <= torch.finfo(torch.bfloat16).eps * expected.float().norm()
+        else:
+            assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
         for a, b in ((model.cache.k, reference.k), (model.cache.v, reference.v)):
             assert torch.isfinite(a[:, :rows]).all()
             assert torch.equal(a[:, :rows].view(torch.int16), b[:, :rows].view(torch.int16))

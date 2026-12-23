@@ -1,4 +1,4 @@
-"""GB10 prefill: Warpdrive packs W4A4 operands for QuACK's native FP4 GEMM."""
+"""GB10 prefill: QuACK projections for BF16 and Warpdrive-encoded W4A4."""
 
 import torch
 import torch.nn.functional as F
@@ -7,7 +7,30 @@ from torch._higher_order_ops.flex_gemm import flex_gemm
 from mega_decode.megakernel.constants import STRICT_CHECKS
 
 from . import modelopt, prefill_gemm, prefill_rows, ref
+from .dims import MLP as INTERMEDIATE
+from .dims import H
 from .prefill_config import CAPACITY
+
+# Each scale swizzle tile spans 128 rows.
+TILE_ROWS = 128
+
+
+@torch.compile(fullgraph=True, dynamic=False)
+def _gate_or_up(x, weight):
+    return flex_gemm(torch.mm, (x, weight.T), lambda y: y, kernel_options={"backend": "QUACK"})
+
+
+def bf16_linear(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
+    # Only gate/up beat cuBLAS, and only on a full chunk. Keep down and tails on linear.
+    if (
+        len(x) == CAPACITY
+        and isinstance(weight, torch.Tensor)
+        and weight.shape == (INTERMEDIATE, H)
+        and weight.dtype == torch.bfloat16
+        and weight.is_contiguous()
+    ):
+        return _gate_or_up(x, weight)
+    return ref.linear(x, weight)
 
 
 def blocked(scales: torch.Tensor) -> torch.Tensor:
@@ -17,7 +40,7 @@ def blocked(scales: torch.Tensor) -> torch.Tensor:
     return tiles.permute(0, 3, 2, 1, 4).flatten().view(torch.float8_e4m3fn)
 
 
-@torch.compile(fullgraph=True, dynamic=False)
+@torch.compile(fullgraph=True, dynamic=True)
 def project(a, b, sa, sb, input_scale, weight_scale):
     recipe = [F.ScalingType.BlockWise1x16, F.ScalingType.TensorWise]
     swizzle = [F.SwizzleType.SWIZZLE_32_4_4, F.SwizzleType.NO_SWIZZLE]
@@ -38,7 +61,7 @@ def project(a, b, sa, sb, input_scale, weight_scale):
 
 
 class MLP:
-    """Only full chunks use the two static GEMM shapes. Tails never trigger compilation."""
+    """Encode live rows only; pad the packed GEMM operands to whole scale tiles."""
 
     def __init__(self, rows: prefill_rows.Rows, scales: dict[modelopt.NVFP4, float]):
         self.rows = rows
@@ -56,14 +79,17 @@ class MLP:
         x = inputs[0] if fused else inputs
         self.rows._check(x)
         m, k = x.shape
-        assert m == CAPACITY
-        codes = x.new_empty((m, k // 2), dtype=torch.uint8)
-        scales = x.new_empty((m, k // 16), dtype=torch.uint8)
+        padded = (m + TILE_ROWS - 1) // TILE_ROWS * TILE_ROWS
+        codes = x.new_empty((padded, k // 2), dtype=torch.uint8)
+        scales = x.new_empty((padded, k // 16), dtype=torch.uint8)
+        if padded != m:
+            codes[m:].zero_()
+            scales[m:].zero_()
         prefill_gemm.compile_activations(self.encoders[fused], self.rows.arch)(
             inputs,
             weight.input_scale.view(1),
             self.rows.meta[1:],
-            (codes.view(torch.bfloat16), scales),
+            (codes[:m].view(torch.bfloat16), scales[:m]),
         )
         return codes.view(torch.float4_e2m1fn_x2), blocked(scales)
 
@@ -78,7 +104,7 @@ class MLP:
                 blocked(w.weight_scale),
                 w.input_scale.view(1),
                 w.weight_scale_2.view(1),
-            )
+            )[: len(x)]
 
         g, u, d = layer.gate_proj, layer.up_proj, layer.down_proj
         a = self.encode(x, g)

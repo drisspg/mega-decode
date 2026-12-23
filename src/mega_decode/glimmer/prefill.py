@@ -63,6 +63,17 @@ def supports_rows(config: ref.MuseGlimmerTextConfig, hw: Hardware) -> bool:
     )
 
 
+def spark_attention_input(x: torch.Tensor, weight: modelopt.Projection) -> torch.Tensor:
+    # Reuse decoded Q and gate weights across more rows, not the narrow K/V projections.
+    if (
+        isinstance(weight, modelopt.NVFP4)
+        and weight.input_scale is None
+        and weight.weight.shape[0] == Q
+    ):
+        return weight.linear(x, wide=True)
+    return ref.linear(x, weight)
+
+
 def spark_gate_up(x: torch.Tensor, layer: ref.Layer) -> tuple[torch.Tensor, torch.Tensor]:
     gate, up = layer.gate_proj, layer.up_proj
     assert isinstance(gate, modelopt.NVFP4) and isinstance(up, modelopt.NVFP4)
@@ -214,7 +225,7 @@ class Binding:
     def _projection_path(self, hw: Hardware, matrices: list[modelopt.Projection]) -> str | None:
         if not hw.tcgen05:
             if self.spark is not None:
-                return "Spark NVFP4: Warpdrive encoding + FlexGEMM/QuACK on full chunks"
+                return "Spark NVFP4: Warpdrive encoding + FlexGEMM/QuACK on 128+ rows"
             if self.encoder is not None:
                 return "Spark NVFP4 with Warpdrive SwiGLU quantization"
             if any(isinstance(w, modelopt.NVFP4) for w in matrices):
@@ -239,17 +250,21 @@ class Binding:
         projections = p
         if projections is None:
             projections = KERNELS.compose_projections(rows.swiglu) if rows is not None else KERNELS
+        attention_inputs = projections.attention_inputs
         if encoder is not None:
+            attention_inputs = partial(ref.attention_inputs, linear=spark_attention_input)
             assert rows is not None and p is None
             spark = self.spark
 
             def mlp(x: torch.Tensor, layer: ref.Layer) -> torch.Tensor:
-                if spark is not None and x.shape[0] == CAPACITY:
+                if spark is not None and x.shape[0] >= spark_gemm.TILE_ROWS:
                     return spark(x, layer)
                 return spark_swiglu_down(rows, encoder, *spark_gate_up(x, layer), layer.down_proj)
 
         elif p is not None:
             mlp = partial(p.mlp, swiglu=rows.swiglu if rows is not None else ref.swiglu)
+        elif self.min_live:
+            mlp = partial(ref.mlp, linear=spark_gemm.bf16_linear, swiglu=rows.swiglu)
         else:
             mlp = projections.mlp
 
@@ -257,7 +272,7 @@ class Binding:
         capture = self.route.fallback is None
         return ref.Kernels(
             linear=projections.linear,
-            attention_inputs=projections.attention_inputs,
+            attention_inputs=attention_inputs,
             mlp=mlp,
             attention=partial(fa4, varlen=varlen, cu_q=self.cu_q, cu_k=self.cu_k)
             if varlen is not None
@@ -595,10 +610,9 @@ class Slot:
 
 
 def warmup_chunks(binding: Binding, chunk: int) -> tuple[int, ...]:
-    # Spark W4A4: a wide chunk and a short suffix both miss the 17–1023 row MLP tile.
-    if binding.encoder is not None and chunk >= WIDE_ROWS:
-        if binding.spark is not None and chunk == CAPACITY:
-            return 17, WIDE_ROWS, chunk
+    # A full chunk misses the small Triton MLP tile on either Spark path.
+    threshold = spark_gemm.TILE_ROWS if binding.spark is not None else WIDE_ROWS
+    if binding.encoder is not None and chunk >= threshold:
         return 17, chunk
     return (chunk,)
 
