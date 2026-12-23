@@ -442,6 +442,8 @@ def glimmer_prefill(weights, assistant, arch: str) -> Iterator[tuple]:
             binding = prefill.bind(target, draft)
         if binding.encoder is not None:
             yield prefill_gemm.compile_activations, binding.encoder, arch
+            if getattr(binding, "spark", None) is not None:
+                yield from binding.spark.kernels()
         projections = binding.projections
         if projections is None:
             continue

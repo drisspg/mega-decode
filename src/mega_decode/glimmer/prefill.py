@@ -24,7 +24,16 @@ from mega_decode.megakernel.dynamic import Reserve, prefill_parts
 from mega_decode.megakernel.formats import BF16, NVFP4
 from mega_decode.megakernel.kv_cache import NVFP4Planes, planes
 
-from . import dflash, modelopt, prefill_gemm, prefill_kv, prefill_projections, prefill_rows, ref
+from . import (
+    dflash,
+    modelopt,
+    prefill_gemm,
+    prefill_kv,
+    prefill_projections,
+    prefill_rows,
+    ref,
+    spark_gemm,
+)
 from .dims import DRAFT_HEADS, MLP, NKV, NQ, D, H, K, Q
 from .prefill_config import CAPACITY, WIDE_ROWS
 
@@ -175,6 +184,17 @@ class Binding:
         # On Spark, preserve the eager reduction tree for short prompt tails.
         self.min_live = 16 if inv is not None and hw and hw.gb10 else 0
         self.encoder = encoder
+        self.spark = None
+        if encoder is not None:
+            mlp = [
+                w
+                for layer in weights.layers
+                for w in (layer.gate_proj, layer.up_proj, layer.down_proj)
+            ]
+            if all(prefill_projections.eligible_shape(w, device) for w in mlp):
+                scales = prefill_projections._native_scales(mlp)
+                if all(w in scales for w in mlp):
+                    self.spark = spark_gemm.MLP(self.rows, scales)
         self.submitting = Lock()
         self.embedding: prefill_rows.Embedding | None = None
         self.draft_angles: prefill_rows.Angles | None = None
@@ -193,6 +213,8 @@ class Binding:
 
     def _projection_path(self, hw: Hardware, matrices: list[modelopt.Projection]) -> str | None:
         if not hw.tcgen05:
+            if self.spark is not None:
+                return "Spark NVFP4: Warpdrive encoding + FlexGEMM/QuACK on full chunks"
             if self.encoder is not None:
                 return "Spark NVFP4 with Warpdrive SwiGLU quantization"
             if any(isinstance(w, modelopt.NVFP4) for w in matrices):
@@ -219,8 +241,11 @@ class Binding:
             projections = KERNELS.compose_projections(rows.swiglu) if rows is not None else KERNELS
         if encoder is not None:
             assert rows is not None and p is None
+            spark = self.spark
 
             def mlp(x: torch.Tensor, layer: ref.Layer) -> torch.Tensor:
+                if spark is not None and x.shape[0] == CAPACITY:
+                    return spark(x, layer)
                 return spark_swiglu_down(rows, encoder, *spark_gate_up(x, layer), layer.down_proj)
 
         elif p is not None:
@@ -381,6 +406,8 @@ class Binding:
                 )
             if self.encoder is not None:
                 calls.append((prefill_gemm.compile_activations, self.encoder, self.rows.arch))
+            if self.spark is not None:
+                calls.extend(self.spark.kernels())
         return calls
 
     @torch.no_grad()
@@ -570,6 +597,8 @@ class Slot:
 def warmup_chunks(binding: Binding, chunk: int) -> tuple[int, ...]:
     # Spark W4A4: a wide chunk and a short suffix both miss the 17–1023 row MLP tile.
     if binding.encoder is not None and chunk >= WIDE_ROWS:
+        if binding.spark is not None and chunk == CAPACITY:
+            return 17, WIDE_ROWS, chunk
         return 17, chunk
     return (chunk,)
 

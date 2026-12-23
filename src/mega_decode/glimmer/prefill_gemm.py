@@ -1,4 +1,4 @@
-"""Glimmer prefill projections on datacenter Blackwell.
+"""Glimmer prefill projections on datacenter Blackwell and activation encoding on GB10.
 
 One CTA multiplies W[128,K] by X[rows,K].T, for at most 256 live rows.
 Independent outputs occupy adjacent feature ranges of one grid. Each
@@ -847,7 +847,12 @@ def compile_gemm(op: Pipeline, gpu_arch: str):
 
 
 class Activations(LiveRows):
-    """Quantize each live block once, not once per output-feature tile."""
+    """Quantize each live block once, not once per output-feature tile.
+
+    Native FP4 writes row-major uint8 planes: [rows, K/2] E2M1 codes
+    and [rows, K/16] E4M3 scales. Both callers pass a BF16 view of
+    the codes for the datacenter TMA ABI; GB10 reads them as bytes.
+    """
 
     def __init__(self, native: bool = False, *, swiglu: bool = False):
         self.native = native
@@ -857,11 +862,10 @@ class Activations(LiveRows):
         self.ctas = 2048 if native or swiglu else 512
 
     def get_name(self) -> str:
-        if self.swiglu:
-            return "glimmer_prefill_swiglu_qdq"
-        return (
-            "glimmer_prefill_w4a4_encode" if self.native else "glimmer_prefill_nvfp4_activations"
-        )
+        if self.native:
+            source = "swiglu_" if self.swiglu else ""
+            return f"glimmer_prefill_{source}w4a4_encode"
+        return "glimmer_prefill_swiglu_qdq" if self.swiglu else "glimmer_prefill_nvfp4_activations"
 
     @role(warps=range(4))
     @cute.jit

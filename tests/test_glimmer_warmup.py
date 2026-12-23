@@ -180,6 +180,20 @@ def spark_weights(requires_gb10) -> ref.Weights:
     return ref.Weights(cfg, embed, embed, (layer,), norm)
 
 
+def test_spark_full_chunk_mlp(spark_weights):
+    # The one-layer warm-up test only observes KV written before the MLP and tail logits.
+    binding = prefill.bind(spark_weights, None)
+    layer = spark_weights.layers[0]
+    x = spark_weights.embed.new_empty(
+        (prefill.CAPACITY, spark_weights.config.hidden_size)
+    ).normal_()
+    actual = binding.begin(0, len(x)).mlp(x, layer).float()
+    expected = ref.mlp(x, layer).float()  # Independently quantizes gate and up.
+    # Allow a BF16 rounding unit per row for different accumulation orders.
+    error = (actual - expected).norm(dim=1)
+    assert (error <= torch.finfo(torch.bfloat16).eps * expected.norm(dim=1)).all()
+
+
 def test_spark_mlp_releases_workspace(spark_weights):
     binding = prefill.bind(spark_weights, None)
     assert binding.encoder is not None
@@ -205,7 +219,8 @@ def test_spark_mlp_warms_every_tile(
     model.target.prefill_binding = binding
     model.prefill_slot = binding.capture(model.cache, None)
     inventory = set(binding.kernels())
-    assert any(fn is prefill_gemm.compile_activations for fn, *_ in inventory)
+    native = set(binding.spark.kernels())
+    portable = {(prefill_gemm.compile_activations, binding.encoder, binding.rows.arch)}
     launches = record_compiles(*(sys.modules[fn.__module__] for fn, *_ in inventory))
     modelopt._w4a16.device_caches.clear()
     model.warm_prefill()
@@ -216,8 +231,10 @@ def test_spark_mlp_warms_every_tile(
     for rows in (17, 15, 16, 1023, 1024, 2063):
         ids = [i % spark_weights.config.vocab_size for i in range(rows)]
         launches.clear()
-        actual = model.prefill(ids, 0)
-        assert launches == (inventory if rows >= 16 else set())
+        with torch.compiler.set_stance("fail_on_recompile"):
+            actual = model.prefill(ids, 0)
+        unused = portable if rows >= chat.CHUNK else native
+        assert launches == (inventory - unused if rows >= 16 else set())
         assert not triton_compiles, (rows, triton_compiles)
         assert all(fn.cache_info().misses == count for fn, count in misses.items())
         expected = prefill.prompt(
