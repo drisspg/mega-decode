@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -291,7 +292,39 @@ def test_the_session_sends_the_histories_its_comparisons_claim(tmp_path):
     assert sent["retry"] == sent["disconnect"] == [first]
 
 
-def replay(turns: dict[str, dict], tmp_path: Path) -> tuple[list[dict], list[dict], list[bool]]:
+IMAGE_TURNS = {
+    "image": {"content": real.AMOUNTS[0]},
+    "image_resumed": {"content": "Blue", "prompt": 18, "cached": 11},
+    "image_changed": {"content": "Blue"},
+    "image_other": {"content": real.AMOUNTS[1]},
+}
+
+
+@pytest.mark.parametrize(
+    ("turn", "changes", "failed"),
+    [
+        ("image", {}, set()),
+        ("image", {"content": real.AMOUNTS[1]}, {"image"}),
+        ("image_resumed", {"cached": 0}, {"image_resumed"}),
+        ("image_resumed", {"content": "Red"}, {"image_resumed"}),
+        ("image_changed", {"cached": 4}, {"image_changed"}),
+        ("image_other", {"content": real.AMOUNTS[0]}, {"image_other"}),
+        ("image_other", {"status": 400}, {"image_other"}),
+    ],
+)
+def test_the_image_conversation_requires_each_pictures_own_amount(turn, changes, failed, tmp_path):
+    turns = IMAGE_TURNS | {turn: IMAGE_TURNS[turn] | changes}
+    checks, requests, _ = replay(turns, tmp_path, real.converse_about_images)
+    assert [check["name"] for check in checks] == list(IMAGE_TURNS)
+    assert {check["name"] for check in checks if not check["passed"]} == failed
+    first, resumed, changed, other = (request["messages"] for request in requests)
+    assert resumed[0] == first[0] and changed[0] == other[0] != first[0]
+    assert changed[1:] == resumed[1:]
+
+
+def replay(
+    turns: dict[str, dict], tmp_path: Path, conversation: Callable[[Session], None] = converse
+) -> tuple[list[dict], list[dict], list[bool]]:
     """Run the conversation over loopback. Hold the disconnect reply open at the headers
     and record whether the client hung up while the server was still prefilling."""
     requests, hung_up = [], []
@@ -323,7 +356,7 @@ def replay(turns: dict[str, dict], tmp_path: Path) -> tuple[list[dict], list[dic
         session = Session(httpd.server_port, tmp_path / "transcript.jsonl", summary)
         try:
             with closing(session.transcript):
-                converse(session)
+                conversation(session)
         finally:
             httpd.shutdown()
             thread.join()

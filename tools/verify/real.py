@@ -15,6 +15,13 @@ full-attention KV cache in NVFP4) at temperature 0 and checks:
 - retry: after the client hangs up as the response starts, the same prompt gets exactly the
   fresh reply.
 
+A Glimmer checkpoint then answers about images:
+
+- image: the amount drawn in a picture is read back from an empty cache.
+- image_resumed: that reply sent back with its image, plus a question, reuses every cached token.
+- image_changed: that history with another picture reuses nothing.
+- image_other: the first question about the other picture gets its amount.
+
 Each check needs whole replies: a finish reason and final token usage before the first ``[DONE]``.
 The server and the checks run from a fresh copy of the tree recorded at launch, the checks in
 their own interpreter, whose exit status is the verdict: nonzero unless it made checks and every
@@ -26,6 +33,7 @@ checks so far, exit statuses and verdict), ``transcript.jsonl`` (requests and ev
 killed verify keeps them, under a verdict that stays failed until the run ends normally.
 """
 
+import base64
 import http.client
 import io
 import json
@@ -46,6 +54,7 @@ from pathlib import Path
 from typing import Annotated, BinaryIO, Literal
 
 import typer
+from PIL import Image, ImageDraw, ImageFont
 
 from .gpu import ROOT, Reserve, gate_environment, on_one_gpu, owned, process_group
 
@@ -99,8 +108,26 @@ MODELS: dict[RealModel, list[str]] = {
 }
 
 
+AMOUNTS = ("$4,817.35", "$2,960.48")
+
+
 def user(text: str) -> dict:
     return {"role": "user", "content": text}
+
+
+def ask_about(amount: str) -> dict:
+    """A user message with a picture of an order's total."""
+    image = Image.new("RGB", (900, 400), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, 900, 80), fill=(32, 60, 120))
+    draw.text((30, 20), "Order summary", fill="white", font=ImageFont.load_default(36))
+    draw.text((60, 200), f"Total: {amount}", fill="black", font=ImageFont.load_default(48))
+    data = io.BytesIO()
+    image.save(data, "PNG")
+    url = f"data:image/png;base64,{base64.b64encode(data.getvalue()).decode()}"
+    text = "What is the total in this picture? Reply with only the amount."
+    parts = [{"type": "image_url", "image_url": {"url": url}}, {"type": "text", "text": text}]
+    return {"role": "user", "content": parts}
 
 
 def read_stream(response: BinaryIO) -> tuple[list[dict], bool]:
@@ -385,6 +412,36 @@ def converse(session: Session) -> None:
     )
 
 
+def converse_about_images(session: Session) -> None:
+    first, second = map(ask_about, AMOUNTS)
+    seen = session.post("image", [first])
+    session.check(
+        "image",
+        seen.answered and seen.cached == 0 and AMOUNTS[0] in seen.content,
+        f"{seen.cached} cached; drawn {AMOUNTS[0]}, {seen.content!r}",
+    )
+    follow = [first, seen.message, user("What color is the band across the top? One word.")]
+    resumed = session.post("image_resumed", follow)
+    session.check(
+        "image_resumed",
+        seen.stopped and resumed.reuses(seen) and "blue" in resumed.content.lower(),
+        f"{resumed.cached} of {resumed.usage.get('prompt_tokens')} prompt tokens cached; "
+        f"previous turn {seen.turn}, {resumed.content!r}",
+    )
+    changed = session.post("image_changed", [second, *follow[1:]])
+    session.check(
+        "image_changed",
+        changed.answered and changed.cached == 0,
+        f"{changed.cached} cached, {changed.content!r}",
+    )
+    other = session.post("image_other", [second])
+    session.check(
+        "image_other",
+        other.answered and AMOUNTS[1] in other.content and AMOUNTS[0] not in other.content,
+        f"{other.cached} cached; drawn {AMOUNTS[1]}, {other.content!r}",
+    )
+
+
 def listening_port(server: subprocess.Popen, log: Path) -> int | None:
     """The port the server reports once it has loaded the checkpoint and bound its socket, or
     None if it exits first."""
@@ -602,6 +659,8 @@ def talk(port: int, transcript: Path, summary: Path) -> None:
     session = Session(port, transcript, summary)
     with closing(session.transcript):
         converse(session)
+        if session.summary.get("model", "").startswith("glimmer"):
+            converse_about_images(session)
     if not (session.checks and all(check["passed"] for check in session.checks)):
         raise typer.Exit(1)
 
