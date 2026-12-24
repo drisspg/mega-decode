@@ -900,6 +900,7 @@ def test_family_session_restores_both_caches_after_ring_wrap(family):
             cache.index_k, cache.index_groups = buffer(2, 48, 4), buffer(2, 12, 4)
             rows.extend([cache.index_k[:, :length], cache.index_groups[:, :8]])
         target.tokens = buffer(48)
+        target.mrope = buffer(5)
         target.conv, target.ple_conv = buffer(2, 32, 4), buffer(2, 32, 4)
         target.state = buffer(2, 16, 4)
         context = SimpleNamespace(cache=draft, features=buffer(32, 4))
@@ -907,6 +908,7 @@ def test_family_session_restores_both_caches_after_ring_wrap(family):
         rows.extend(
             [
                 target.tokens[:length],
+                target.mrope,
                 target.conv,
                 target.ple_conv,
                 target.state[:, 2],

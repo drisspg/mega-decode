@@ -9,8 +9,10 @@ import torch
 import torch.nn.functional as F
 from attn_gym.warpdrive.cache.target import CompileTarget, compile_target_scope, get_compile_target
 
+from mega_decode.megakernel import vision
 from mega_decode.megakernel.device import hardware
 from mega_decode.qwen4 import dflash, fast, prefill_attention, prefill_gdn, prefill_moe, ref
+from mega_decode.qwen4 import vision as qwen_vision
 
 # Bound the routed activations (eight rows per token) independently of the KV capacity.
 CHUNK = 16384
@@ -85,6 +87,45 @@ def compile_scope(weights: ref.Qwen4Weights, kernels: ref.Kernels):
     return nullcontext()
 
 
+def image_positions(images: vision.Images, ids: list[int], start: int, mrope: torch.Tensor):
+    """Merged image patches occupy H*W cache rows but only max(H,W) rotary positions.
+    Charge the compression at the final patch so a split image keeps the same origin.
+    """
+    step = qwen_vision.PATCH * qwen_vision.MERGE
+    axes = torch.empty(len(ids), 3, dtype=torch.int32, device="cpu")
+    delta = cursor = 0
+    for rows, image, first in images.locate(ids):
+        h, w = (n // step for n in image.shape[-2:])
+        base = start + delta
+        axes[cursor : rows.start] = torch.arange(base + cursor, base + rows.start, device="cpu")[
+            :, None
+        ]
+        origin = base + rows.start - first
+        stop = first + rows.stop - rows.start
+        patches = torch.arange(first, stop, device="cpu")
+        axes[rows, 0] = origin
+        axes[rows, 1] = origin + patches // w
+        axes[rows, 2] = origin + patches % w
+        if stop == image.tokens:
+            delta += max(h, w) - image.tokens
+        cursor = rows.stop
+    axes[cursor:] = torch.arange(start + delta + cursor, start + delta + len(ids), device="cpu")[
+        :, None
+    ]
+    return axes.to(mrope.device) + mrope[0], delta
+
+
+def commit_positions(mrope: torch.Tensor, axes: torch.Tensor, delta: int, start: int, group: int):
+    # The next chunk or a decode graph can finish a QSA group begun in this image.
+    first = (start + len(axes) - 1) // group * group
+    if first >= start:
+        mrope[2:] = axes[first - start]
+    else:
+        mrope[2:] = torch.where(mrope[1] == first, mrope[2:], first + mrope[0])
+    mrope[1] = first
+    mrope[0].add_(delta)
+
+
 @torch.no_grad()
 def prefill_prompt(
     weights: ref.Qwen4Weights,
@@ -108,15 +149,44 @@ def prefill_prompt(
         raise ValueError(
             f"empty or out-of-bounds prefill [{start}, {end}) for capacity {cache.max_len}"
         )
+    if start == 0:
+        cache.mrope.zero_()
+    images = None
+    vocabulary = ids
+    if vision.has_images(ids):
+        images = weights.images
+        if images is None:
+            raise ValueError("this Qwen4 checkpoint cannot embed images")
+        # PLE n-grams and MTP still consume actual vocabulary IDs, not image row handles.
+        vocabulary = vision.vocabulary_ids(ids, qwen_vision.IMAGE_TOKEN_ID)
+    offset = start
     keep_from = end - dflash.CAPACITY if taps else start
     with compile_scope(weights, kernels):
-        tokens = torch.tensor(ids, device=weights.embed.device)
+        tokens = torch.tensor(vocabulary, device=weights.embed.device)
         for chunk in tokens.split(CHUNK if chunk_size is None else chunk_size):
             end = start + chunk.numel()
             rows = torch.arange(start, end, device=tokens.device)
             keep = end - max(start, keep_from)
             capture = ref.HCTaps(weights, keep, taps) if taps and keep > 0 else None
-            h = ref.hidden_states(weights, chunk, rows, start, cache, kernels, capture)
+            embeddings = axes = None
+            if images is not None:
+                part = ids[start - offset : end - offset]
+                if vision.has_images(part):
+                    embeddings = images.scatter(part, F.embedding(chunk, weights.embed))
+                    axes, delta = image_positions(images, part, start, cache.mrope)
+            h = ref.hidden_states(
+                weights,
+                chunk,
+                rows,
+                start,
+                cache,
+                kernels,
+                capture,
+                embeddings=embeddings,
+                axes=axes,
+            )
+            if axes is not None:
+                commit_positions(cache.mrope, axes, delta, start, weights.config.index_group)
             if commit is not None and keep > 0:
                 commit(h if capture is None else capture.values, rows[-keep:])
             start = end

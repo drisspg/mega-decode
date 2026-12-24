@@ -161,7 +161,7 @@ def chunk_kernels(start: int, positions: torch.Tensor, kernel: int) -> ref.Kerne
 def prefill_chunk(backend: "MegakernelSpec", ids: torch.Tensor, start: int) -> None:
     """Populate the target and drafter caches without doing a vocabulary projection."""
     device = ids.device
-    positions = torch.arange(start, start + ids.numel(), device=device)
+    positions = torch.arange(start, start + len(ids), device=device)
     visits = backend.drafter.config.target_visits
     features = []
 
@@ -200,9 +200,10 @@ def prefill_prompt(
         return backend.prefill_blocks(ids, start)
     k = backend.tokens_per_step
     prefix = (len(ids) - 1) // k * k
-    tokens = torch.tensor(ids[:prefix], device=backend.weights.embed.device)
     # Balance chunks instead of unpacking all experts again for a short remainder.
-    for offset, chunk in prefill_parts(tokens.chunk(math.ceil(prefix / CHUNK)), start, reserve):
+    size = math.ceil(prefix / math.ceil(prefix / CHUNK))
+    chunks = ref.prompt_chunks(backend.weights, ids[:prefix], size)
+    for offset, chunk in prefill_parts(chunks, start, reserve):
         prefill_chunk(backend, chunk, offset)
     if reserve is not None:
         reserve(start + prefix, start + len(ids))

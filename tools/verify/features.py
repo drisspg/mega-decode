@@ -146,7 +146,10 @@ FEATURES: dict[str, tuple[str, ...]] = {
         "tests/test_app.py::test_shortlist_must_fit_local_checkpoint_vocab",
         "tests/test_qwen4_chat.py::test_mtp_drafter_scores_and_samples_only_its_draft_vocabulary",
     ),
-    "glimmer images: serve image_url, pi @FILE, vision tower (needs cached tokenizers)": (
+    "inkling, qwen4 and glimmer images: serve image_url, pi @FILE (needs cached tokenizers)": (
+        "tests/test_vision.py::test_adjacent_repeated_images_across_chunk_boundaries",
+        "tests/test_inkling_images.py::test_template_expands_user_and_tool_images_after_prefix_reuse",
+        "tests/test_qwen4_images.py::test_image_prefill_handoff_and_text_continuation",
         "tests/test_glimmer_vision.py::test_pixels_match_the_transformers_processor",
         "tests/test_glimmer_vision.py::test_images_between_text_match_transformers",
         "tests/test_glimmer_vision.py::test_quantized_towers_expand_to_their_values",

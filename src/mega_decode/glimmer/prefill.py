@@ -17,6 +17,7 @@ import torch
 from attn_gym.warpdrive.cache import get_cache_path
 
 from mega_decode.megakernel import device as cuda_device
+from mega_decode.megakernel import vision
 from mega_decode.megakernel.chat import compile_kernels, console
 from mega_decode.megakernel.constants import STRICT_CHECKS
 from mega_decode.megakernel.device import Hardware, hardware
@@ -33,7 +34,6 @@ from . import (
     prefill_rows,
     ref,
     spark_gemm,
-    vision,
 )
 from .dims import DRAFT_HEADS, MLP, NKV, NQ, D, H, K, Q
 from .prefill_config import CAPACITY, WIDE_ROWS

@@ -104,6 +104,8 @@ class Qwen4Megakernel:
                 if torch_stage is stages.AttnFront or cls is stages.AttnBack
                 else {}
             )
+            if torch_stage is stages.AttnFront:
+                kwargs["mrope"] = cache.mrope
             if cls is ple_kernel.Ple:
                 kwargs["fp8"] = fp8
             stage = cls(c, device=device, **kwargs)
@@ -135,14 +137,19 @@ class Qwen4Megakernel:
         ):
             fused = [i for i in layer_ids if self.layer_modes[i] in ("halves", "attention")]
             if fused:
-                kwargs = {} if linear else {"max_len": cache.max_len}
+                kwargs = {} if linear else {"max_len": cache.max_len, "mrope": cache.mrope}
                 half = half_cls(c, device=device, **kwargs)
                 self.stage_runners.append(half)
                 self.attention_halves.update(dict.fromkeys(fused, half))
             fused = [i for i in layer_ids if self.layer_modes[i] == "visit"]
             if fused:
                 visit = visit_kernel.Visit(
-                    c, linear=linear, max_len=cache.max_len, device=device, fp8=fp8
+                    c,
+                    linear=linear,
+                    max_len=cache.max_len,
+                    device=device,
+                    fp8=fp8,
+                    mrope=cache.mrope,
                 )
                 self.stage_runners.append(visit)
                 self.visits.update(dict.fromkeys(fused, visit))

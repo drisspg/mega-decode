@@ -1124,6 +1124,7 @@ class InklingDecoder:
     per sequence (``multi_kernel``; the speculative verifier and a chunked prefill), with
     runners of its own sharing the layers' kernel-form arguments and gate weights. Calls must
     run one at a time in stream order (they share the runners' state and the step buffers).
+    Both entry points take ``ref.prompt_inputs``' BF16 embeddings in place of IDs at prefill.
     For the block runner, ``tcgen05=None`` auto-selects native experts per eligible visit,
     ``False`` disables them, and ``True`` additionally rejects unsupported targets (see
     ``InklingVisitMegakernel``). A single row never uses native experts."""
@@ -1223,7 +1224,10 @@ class InklingDecoder:
         ``(sequences, vocab)`` otherwise (a buffer the next step overwrites). Syncs nothing:
         the caller keeps ``0 <= pos < cache.max_len``."""
         runners = self.token_runners
-        return self.step(runners, token.reshape(runners.visit.sequences), pos, cache)
+        token = ref.input_rows(token, self.config.hidden_size)
+        if len(token) != runners.visit.sequences:
+            raise ValueError(f"need {runners.visit.sequences} tokens, got {len(token)}")
+        return self.step(runners, token, pos, cache)
 
     def decode_block(
         self,
@@ -1246,9 +1250,9 @@ class InklingDecoder:
         if features or not project:
             check_feature_visits(self.config, self.feature_visits)
         runners = self.block_runners
-        tokens = tokens.reshape(-1)
-        if tokens.numel() != runners.visit.tokens:
-            raise ValueError(f"need {runners.visit.tokens} tokens, got {tokens.numel()}")
+        tokens = ref.input_rows(tokens, self.config.hidden_size)
+        if len(tokens) != runners.visit.tokens:
+            raise ValueError(f"need {runners.visit.tokens} tokens, got {len(tokens)}")
         output = self.step(runners, tokens, pos, cache, project=project)
         if project and not features:
             return output
@@ -1281,8 +1285,14 @@ class InklingDecoder:
         until the next call, so independent slots must save them before reusing the runners."""
         config, weights = self.config, self.weights
         positions = pos.to(torch.int32)
-        embed = EmbedArgs(weights.embed, weights.embed_norm, tokens)
         h = runners.states[0]
+        if tokens.dtype == torch.bfloat16:
+            # The existing no-embedding launch reads h. Keep it in states[0] for
+            # the first block residual and any drafter that taps visit zero.
+            h.copy_(tokens)
+            embed = None
+        else:
+            embed = EmbedArgs(weights.embed, weights.embed_norm, tokens)
         blocks: list[torch.Tensor] = []
         pre_loop = None  # the prelude's output and blocks, where every core pass restarts
         msg_states = None  # multi-token: (block, partial) folded into each message visit

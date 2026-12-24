@@ -59,6 +59,7 @@ class AppendParams:
     outputs: tuple
     inv_freq: cute.Tensor
     position: cute.Tensor
+    mrope: cute.Tensor
 
 
 class AppendHeads(WarpSpecialized):
@@ -84,23 +85,24 @@ class AppendHeads(WarpSpecialized):
         k_cache, v_cache, raw_keys, pooled = p.caches
         queries, gate, index_queries = p.outputs
         pos, inv_freq = p.position[0], p.inv_freq
+        rotary = pos + p.mrope[0]
         if head < HEADS:
             q = _read_head(qg, head * 2 * DIM, lane, DIM)
-            _write_norm_rope(q, q_norm, queries[head, None], inv_freq, pos, lane, self.eps)
+            _write_norm_rope(q, q_norm, queries[head, None], inv_freq, rotary, lane, self.eps)
             for i in cutlass.range_constexpr(DIM // 32):
                 d = lane + 32 * i
                 gate[head * DIM + d] = qg[(head * 2 + 1) * DIM + d]
         elif head < HEADS + KV_HEADS:
             h = head - HEADS
             key = _read_head(k, h * DIM, lane, DIM)
-            _write_norm_rope(key, k_norm, k_cache[h, pos, None], inv_freq, pos, lane, self.eps)
+            _write_norm_rope(key, k_norm, k_cache[h, pos, None], inv_freq, rotary, lane, self.eps)
             for i in cutlass.range_constexpr(DIM // 32):
                 d = lane + 32 * i
                 v_cache[h, pos, d] = v[h * DIM + d]
         elif head < HEADS + KV_HEADS + INDEX_HEADS:
             h = head - HEADS - KV_HEADS
             iq = _read_head(iqk, h * INDEX_DIM, lane, INDEX_DIM)
-            _write_norm_rope(iq, iq_norm, index_queries[h, None], inv_freq, pos, lane, self.eps)
+            _write_norm_rope(iq, iq_norm, index_queries[h, None], inv_freq, rotary, lane, self.eps)
         else:
             key = _read_head(iqk, INDEX_HEADS * INDEX_DIM, lane, INDEX_DIM)
             for i in cutlass.range_constexpr(INDEX_DIM // 32):
@@ -112,19 +114,24 @@ class AppendHeads(WarpSpecialized):
                     for j in cutlass.range_constexpr(GROUP - 1):
                         total += Float32(raw_keys[start + j, lane + 32 * i])
                     key[i] = bf16_round((total + key[i]) * (1.0 / GROUP))
+                # A group spanning image prefill and text decode rotates at the image row,
+                # not at the compressed text position of the group end minus three.
+                first = start + p.mrope[0]
+                if start == p.mrope[1]:
+                    first = p.mrope[2 + lane % 3]
                 _write_norm_rope(
-                    key, ik_norm, pooled[pos // GROUP, None], inv_freq, start, lane, self.eps
+                    key, ik_norm, pooled[pos // GROUP, None], inv_freq, first, lane, self.eps
                 )
 
     @cute.kernel
-    def kernel(self, rows, norms, caches, outputs, inv_freq, pos, bound):
+    def kernel(self, rows, norms, caches, outputs, inv_freq, pos, mrope, bound):
         self.begin_roles(work=bound)
-        self.run_roles(AppendParams(rows, norms, caches, outputs, inv_freq, pos))
+        self.run_roles(AppendParams(rows, norms, caches, outputs, inv_freq, pos, mrope))
 
     @cute.jit
     def __call__(
         self, qg, k, v, iqk, q_norm, k_norm, iq_norm, ik_norm, k_cache, v_cache, raw_keys,
-        pooled, q, gate, iq, inv_freq, pos, stream: cuda.CUstream,
+        pooled, q, gate, iq, inv_freq, pos, mrope, stream: cuda.CUstream,
     ):  # fmt: skip
         bound = self.work.bind((HEADS + KV_HEADS + INDEX_HEADS + 1, 1, 1))
         self.kernel.set_name_prefix(self.get_name())
@@ -135,6 +142,7 @@ class AppendHeads(WarpSpecialized):
             (q, gate, iq),
             inv_freq,
             pos,
+            mrope,
             bound,
         ).launch(**self.launch_config(bound), stream=stream)
 
@@ -161,6 +169,7 @@ def compile_append(op: AppendHeads, gpu_arch: str):
         bf(INDEX_HEADS, INDEX_DIM),
         make_fake_compact_tensor(Float32, (32,), assumed_align=4),
         make_fake_compact_tensor(Int32, (1,), assumed_align=4),
+        make_fake_compact_tensor(Int32, (ref.MROPE_WORDS,), assumed_align=4),
         gpu_arch=gpu_arch,
     )
 
@@ -240,7 +249,15 @@ def compile_scores(op: ScoreGroups, gpu_arch: str):
 class AttnFront:
     """Per-decoder scratch for projections and selected groups, reusable across indexed layers."""
 
-    def __init__(self, config, *, max_len: int, device: torch.device, checked: bool = False):
+    def __init__(
+        self,
+        config,
+        *,
+        max_len: int,
+        device: torch.device,
+        checked: bool = False,
+        mrope: torch.Tensor | None = None,
+    ):
         if (
             config.num_q_heads,
             config.num_kv_heads,
@@ -266,6 +283,7 @@ class AttnFront:
         self.rows = tuple(torch.empty(n, device=device, dtype=torch.bfloat16) for n in PROJ_WIDTHS)
         self.index_q = torch.empty((INDEX_HEADS, INDEX_DIM), device=device, dtype=torch.bfloat16)
         self.scores = torch.empty(max_len // GROUP, device=device, dtype=torch.float32)
+        self.mrope = mrope if mrope is not None else ref.empty_mrope(device)
         self.inv_freq = ref.inverse_frequencies(
             config.rope_theta, config.rotary_dim, self.scores.device
         )
@@ -296,6 +314,7 @@ class AttnFront:
             self.index_q,
             self.inv_freq,
             pos,
+            self.mrope,
         )
         compile_scores(self.score, self.gpu_arch)(
             self.index_q, index_groups, self.scores, pos, self.budget

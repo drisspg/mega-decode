@@ -175,6 +175,7 @@ def indexed_attention(
     start: int,
     cos: torch.Tensor,
     sin: torch.Tensor,
+    *group_rope: torch.Tensor,
 ) -> torch.Tensor:
     """``ref.indexed_attention`` for the tokens ``x`` at host position ``start``
     (``positions`` is ``start + arange(tokens)``); writes the same caches and returns
@@ -191,7 +192,12 @@ def indexed_attention(
     cache.index_k[slot, start:end] = index_k
     if start // group < end // group:
         pool_index_groups(
-            config, w, cache, slot, torch.arange(start // group, end // group, device=x.device)
+            config,
+            w,
+            cache,
+            slot,
+            torch.arange(start // group, end // group, device=x.device),
+            group_rope,
         )
 
     dense = min(count, max(0, dense_positions(config) - start))

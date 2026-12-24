@@ -416,6 +416,7 @@ def commit(root: Path, message: str) -> None:
 
 def test_the_conversation_cannot_pass_without_making_a_check(tmp_path, monkeypatch):
     monkeypatch.setattr(real, "converse", lambda session: None)
+    monkeypatch.setattr(real, "converse_about_images", lambda session: None)
     summary = tmp_path / "summary.json"
     summary.write_text("{}")
     with pytest.raises(typer.Exit) as error:
@@ -697,7 +698,7 @@ def app():
 
 def replies(result: str) -> str:
     """The fake server's replies, answering the tool result with ``result``."""
-    turns = TURNS | {"tool_result": TURNS["tool_result"] | {"content": result}}
+    turns = TURNS | IMAGE_TURNS | {"tool_result": TURNS["tool_result"] | {"content": result}}
     bodies = {name: answer(**turn) for name, turn in turns.items()}
     return f"REPLIES = {bodies!r}\n"
 
@@ -766,7 +767,7 @@ def made(summary: dict) -> list[tuple[str, bool]]:
 
 def failures(root: Path) -> tuple[dict, set[str]]:
     summary = summary_of(root)
-    assert len(summary["checks"]) == 6, summary["checks"]
+    assert len(summary["checks"]) == 10, summary["checks"]
     return summary, {check["name"] for check in summary["checks"] if not check["passed"]}
 
 
@@ -845,7 +846,7 @@ def test_server_replies_from_the_tree_named_in_its_summary(tmp_path, monkeypatch
 )
 def test_the_recorded_trees_checks_decide_the_verdict(tmp_path, response, expected):
     """Any use of stale verifier bytecode, in either the conversation or the process
-    publishing its verdict, would stop the run before it could record all six checks."""
+    publishing its verdict, would stop the run before it could record all ten checks."""
     fake_checkout(tmp_path, response)
     verifier = tmp_path / "tools/verify/real.py"
     seed_stale_bytecode(verifier, stale_module(verifier.read_text()))
@@ -923,7 +924,7 @@ import os, time
 
 class Expiring(dict):
     def __getitem__(self, name):
-        if name == "retry":
+        if name == "image_other":
             if os.fork():
                 os._exit(124)
             with open(f"/proc/{os.getpgid(0)}/stat") as leader:
@@ -966,7 +967,7 @@ def test_a_server_that_expires_after_the_last_reply_keeps_the_verdict_and_says_s
 
 def test_the_summary_publishes_the_conversations_own_exit_status(tmp_path):
     """The conversation's exit status is the verdict, whatever its checks say: one that exits 2
-    after six passing checks fails the run, and the summary records the 2."""
+    after ten passing checks fails the run, and the summary records the 2."""
     fake_checkout(tmp_path, GOOD)
     # Override the conversation's exit status only, after it recorded all its checks.
     (tmp_path / "src/sitecustomize.py").write_text(

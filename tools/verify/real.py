@@ -15,7 +15,7 @@ full-attention KV cache in NVFP4) at temperature 0 and checks:
 - retry: after the client hangs up as the response starts, the same prompt gets exactly the
   fresh reply.
 
-A Glimmer checkpoint then answers about images:
+Each checkpoint then answers questions about images:
 
 - image: the amount drawn in a picture is read back from an empty cache.
 - image_resumed: that reply sent back with its image, plus a question, reuses every cached token.
@@ -659,8 +659,7 @@ def talk(port: int, transcript: Path, summary: Path) -> None:
     session = Session(port, transcript, summary)
     with closing(session.transcript):
         converse(session)
-        if session.summary.get("model", "").startswith("glimmer"):
-            converse_about_images(session)
+        converse_about_images(session)
     if not (session.checks and all(check["passed"] for check in session.checks)):
         raise typer.Exit(1)
 

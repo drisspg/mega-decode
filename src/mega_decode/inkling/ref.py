@@ -56,7 +56,7 @@ keeps the checkpoint's fp32 values (a ~0.4% scale change on some experts).
 
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,10 +71,13 @@ from mega_decode.inkling.act_quant import (
     mxfp8_block_values,
     quantize_dequantize,
 )
+from mega_decode.inkling.vision import IMAGE_TOKEN_ID
+from mega_decode.megakernel import vision
 from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors_cuda, snapshot_dir
 from mega_decode.megakernel.device import indexed
 from mega_decode.megakernel.dynamic import mark_append_only
 from mega_decode.megakernel.formats import NVFP4
+from mega_decode.megakernel.messages import TokenPrefix, template_ids
 from mega_decode.megakernel.paging import kv_pair
 from mega_decode.options import INKLING_MODEL as MODEL
 
@@ -307,6 +310,7 @@ class InklingWeights:
     message_queries: torch.Tensor  # (loop_layers, 4, hidden) fp32: query, key, value, MLP
     layers: tuple[LayerWeights, ...]
     config: InklingConfig = field(default_factory=InklingConfig)
+    images: vision.Images | None = None
 
 
 @dataclass
@@ -402,16 +406,19 @@ def chat_prompt_ids(
     tools: list[dict] | None = None,
     *,
     generation_prompt: bool = True,
+    prefix: TokenPrefix | None = None,
 ) -> list[int]:
-    """Render the checkpoint's chat template with its reasoning effort and optional tools."""
-    text = tokenizer.apply_chat_template(
+    """Expand each image marker after tokenization: a cached template can name new pixels."""
+    images = vision.image_parts(messages)
+    ids = template_ids(
+        tokenizer,
         messages,
+        prefix,
         tools=tools,
-        tokenize=False,
         add_generation_prompt=generation_prompt,
         reasoning_effort=reasoning_effort,
     )
-    return tokenizer(text, add_special_tokens=False).input_ids
+    return vision.expand_images(ids, images, IMAGE_TOKEN_ID) if images else ids
 
 
 def stop_tokens(tokenizer) -> set[int]:
@@ -627,6 +634,43 @@ def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.
     acc = x.float()
     normalized = acc * torch.rsqrt(acc.square().mean(-1, keepdim=True) + eps)
     return (normalized if weight is None else weight * normalized).to(x.dtype)
+
+
+def embed_tokens(weights: InklingWeights, tokens: torch.Tensor) -> torch.Tensor:
+    return rms_norm(F.embedding(tokens, weights.embed), weights.embed_norm, weights.config.rms_eps)
+
+
+def prompt_inputs(weights: InklingWeights, ids: list[int]) -> torch.Tensor:
+    """Vocabulary IDs, or BF16 [rows, hidden] inputs when a chunk includes image rows.
+
+    Inkling2Loop substitutes the projected features *after* normalizing token embeddings.
+    Every row occupies one ordinary position, including partial images on resume.
+    """
+    device = weights.embed.device
+    if not vision.has_images(ids):
+        return torch.tensor(ids, device=device)
+    if weights.images is None:
+        raise ValueError("Inkling image rows require a vision tower")
+    tokens = torch.tensor(vision.vocabulary_ids(ids), device=device)
+    return weights.images.scatter(ids, embed_tokens(weights, tokens))
+
+
+def prompt_chunks(weights: InklingWeights, ids: list[int], size: int) -> Iterator[torch.Tensor]:
+    """Embed only chunks with images. Refeeding the final block must use the same rounding."""
+    if not vision.has_images(ids):
+        yield from torch.tensor(ids, device=weights.embed.device).split(size)
+        return
+    for start in range(0, len(ids), size):
+        yield prompt_inputs(weights, ids[start : start + size])
+
+
+def input_rows(tokens: torch.Tensor, hidden: int) -> torch.Tensor:
+    """Flatten token IDs but keep the hidden dimension of pre-embedded prompt rows."""
+    if tokens.dtype != torch.bfloat16:
+        return tokens.reshape(-1)
+    if tokens.ndim != 2 or tokens.shape[1] != hidden:
+        raise ValueError(f"expected BF16 prompt embeddings of shape (rows, {hidden})")
+    return tokens
 
 
 def l2_clip(x: torch.Tensor, threshold: float) -> torch.Tensor:
@@ -1024,8 +1068,8 @@ def hidden_states(
     kernels: "Kernels | None" = None,
     observe: Callable[[int, torch.Tensor], None] | None = None,
 ) -> torch.Tensor:
-    """The final normalized bf16 (tokens, hidden) states of ``tokens`` at consecutive
-    ``positions``, updating ``cache``. ``start``: the first position on the host for HF's
+    """The final normalized bf16 (tokens, hidden) states of IDs or pre-embedded rows at
+    consecutive ``positions``, updating ``cache``. ``start``: the first position on the host for HF's
     attention spans and rounding, or None for static shapes (see ``attention``). ``kernels``:
     implementations of attention, short convolution, experts and a visit's halves (``Kernels``;
     default: this module's, HF's numerics). ``observe(visit, h)``, when given, receives each
@@ -1033,7 +1077,7 @@ def hidden_states(
     then the final normalized states as visit ``num_visits`` (the DSpark drafter's features)."""
     config = weights.config
     kernels = kernels or REFERENCE
-    h = rms_norm(F.embedding(tokens, weights.embed), weights.embed_norm, config.rms_eps)
+    h = tokens if tokens.dtype == torch.bfloat16 else embed_tokens(weights, tokens)
     blocks: list[torch.Tensor] = []
     pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
     previous: tuple[list[torch.Tensor], torch.Tensor] | None = None  # last pass's blocks, output
@@ -1105,18 +1149,18 @@ def forward_tokens(
     kernels: "Kernels | None" = None,
     observe: Callable[[int, torch.Tensor], None] | None = None,
 ) -> torch.Tensor:
-    """Prefill or decode ``tokens`` at positions ``pos ..``; returns the last token's fp32
-    logits (``all_logits``: every token's, (tokens, vocab)). A host ``pos`` takes HF's
-    attention spans and rounding (``hidden_states``' ``start``); a one-element device ``pos``
-    reads whole caches behind masks: static shapes, no host sync (CUDA-graph capturable), and
-    no check that the positions fit the cache. ``kernels`` and ``observe``: as
-    ``hidden_states``'."""
-    tokens = tokens.reshape(-1)
-    offsets = torch.arange(tokens.numel(), device=tokens.device)
+    """Prefill or decode token IDs or ``prompt_inputs``' BF16 rows at positions ``pos ..``;
+    returns the last token's fp32 logits (``all_logits``: every token's, (tokens, vocab)).
+    A host ``pos`` takes HF's attention spans and rounding (``hidden_states``' ``start``); a
+    one-element device ``pos`` reads whole caches behind masks: static shapes, no host sync
+    (CUDA-graph capturable), and no check that the positions fit the cache. ``kernels`` and
+    ``observe``: as ``hidden_states``'."""
+    tokens = input_rows(tokens, weights.config.hidden_size)
+    offsets = torch.arange(len(tokens), device=tokens.device)
     if isinstance(pos, torch.Tensor):
         start, positions = None, pos.reshape(1).long() + offsets
-    elif pos + tokens.numel() > cache.max_len:
-        raise ValueError(f"positions up to {pos + tokens.numel()} exceed max_len {cache.max_len}")
+    elif pos + len(tokens) > cache.max_len:
+        raise ValueError(f"positions up to {pos + len(tokens)} exceed max_len {cache.max_len}")
     else:
         start, positions = pos, pos + offsets
     h = hidden_states(

@@ -19,6 +19,7 @@ from transformers import AutoTokenizer
 
 from mega_decode.glimmer import chat, serve, vision
 from mega_decode.megakernel import serve as serving
+from mega_decode.megakernel import vision as shared_vision
 from mega_decode.megakernel.scheduler import Scheduler
 from mega_decode.megakernel.serve import make_app
 
@@ -520,7 +521,7 @@ def test_invalid_request_rejected_before_prefill(tokenizer):
             assert response.status == 400 and b"reasoning_effort" in response.read()
         image = {"role": "user", "content": [{"type": "image_url", "image_url": {}}]}
         with request(port, [image]) as response:
-            assert response.status == 400 and b"text messages only" in response.read()
+            assert response.status == 400 and b"text only" in response.read()
         with request(port, []) as response:
             assert response.status == 400 and b"at least one message" in response.read()
         for tools, error in [
@@ -711,7 +712,7 @@ def test_leaving_while_images_encode_keeps_the_last_turn(
 def test_unusable_images_are_rejected_before_prefill(
     tokenizer, tmp_path, monkeypatch, messages, error
 ):
-    monkeypatch.setattr(serve, "MAX_IMAGES", 2)
+    monkeypatch.setattr(shared_vision, "MAX_IMAGES", 2)
     server = endpoint(tokenizer, "")
     images = with_images(server, tmp_path)
     with listening(server) as port, request(port, messages) as response:

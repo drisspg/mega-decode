@@ -24,7 +24,9 @@ from mega_decode.inkling.ref import (
     InklingConfig,
     InklingWeights,
     Kernels,
+    prompt_chunks,
 )
+from mega_decode.megakernel import vision
 
 # The blocks ``megakernel.InklingDecoder`` (``DecoderTargetBlock``) runs; the chat's default (4)
 # and 8 are tested against the oracle (tests/test_inkling_megakernel_multi.py).
@@ -96,18 +98,23 @@ class DecoderTargetBlock:
         """
         k = self.tokens
         padding = -len(ids) % k
-        tokens = torch.tensor(ids + [ids[-1]] * padding, device=self.cache.k.device)
-        positions = torch.arange(start, start + tokens.numel(), device=tokens.device)
-        last = tokens.numel() - k
+        device = self.cache.k.device
+        padded = ids + [max(ids[-1], 0)] * padding
+        if vision.has_images(ids):
+            blocks = prompt_chunks(self.decoder.weights, padded, k)
+        else:
+            blocks = iter(torch.tensor(padded, device=device).split(k))
+        positions = torch.arange(start, start + len(padded), device=device)
+        last = len(padded) - k
         for first in range(0, last, k):
             block = positions[first : first + k]
-            features = self.features(tokens[first : first + k], block[:1])
+            features = self.features(next(blocks), block[:1])
             if drafter is not None:
                 drafter.commit(features, block)
         block = positions[last:]
-        logits, features = self(tokens[last:], block[:1])
+        logits, features = self(next(blocks), block[:1])
         last_row = k - padding - 1
         if drafter is not None:
-            row = torch.arange(last_row, last_row + 1, device=tokens.device) if padding else None
+            row = torch.arange(last_row, last_row + 1, device=device) if padding else None
             drafter.commit(features, block, last=row)
         return logits[last_row]

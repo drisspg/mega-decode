@@ -20,6 +20,10 @@ uv run --locked mega-decode --temperature 0 --no-parallel-prefill serve --verify
 - **Parallel prefill:** Speculative decoding uses [parallel prefill](../../src/mega_decode/inkling/prefill.py) for 512 or more new tokens. Pass `--no-parallel-prefill` to use verification blocks throughout. The two paths can round differently.
 - **Local checkpoints & Varloop:** Local checkpoints default to no adapter and, outside Pi, a 40,960-token cache. Packed weights (`hf_quant_config.json`) use the megakernel, speculating when `mtp.safetensors` is present; unpacked weights use the PyTorch reference backend. For Varloop, `--loops N` sets a positive number of core passes — use target-only decoding (`--backend megakernel` for packed checkpoints; omit `--backend` for unpacked checkpoints) because DSpark expects features from fixed passes.
 
+## Images
+
+In [Pi or HTTP requests](../usage.md#images), Inkling pads the right and bottom edges to whole 40 × 40 pixel tiles. Each tile takes one ordinary sequence position. The tower's projected rows replace text embeddings **after** normalization. The server leaves 3 GiB for loading and running the tower on the first image.
+
 ## GB200 Fixture Replay
 
 On GB200, replay the [Inkling fixtures](../../examples/inkling_decode_gb200.json) against the [unadapted checkpoint](https://huggingface.co/thinkingmachines/Inkling-2-Mini/tree/fcd43a4241eb71e9f56f5f4d4bb125438cc613d9) to check logits, cache contents, and greedy replies:

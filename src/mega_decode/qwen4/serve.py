@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mega_decode.megakernel import serve
+from mega_decode.megakernel import serve, vision
 from mega_decode.megakernel.messages import (
     CONSTRAINTS,
     IncrementalReply,
@@ -42,6 +42,7 @@ from mega_decode.megakernel.messages import (
     typed,
 )
 from mega_decode.options import QWEN4_MODEL
+from mega_decode.qwen4 import vision as qwen_vision
 from mega_decode.qwen4.dflash import DFlash
 
 if TYPE_CHECKING:
@@ -200,6 +201,7 @@ def session_views(
         yield cache.index_groups[:, : (length + group - 1) // group]
 
     yield cache.tokens[:length]
+    yield cache.mrope
     yield cache.conv
     yield cache.ple_conv
     # Continuation reads only the predecessor; the other ring slots support rewind.
@@ -227,7 +229,8 @@ class Qwen4Server(serve.Server):
         return EFFORTS.get(effort, effort)
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
-        return template_ids(
+        images = vision.image_parts(messages)
+        ids = template_ids(
             self.tokenizer,
             messages,
             self.prefix,
@@ -235,6 +238,19 @@ class Qwen4Server(serve.Server):
             add_generation_prompt=generation_prompt,
             reasoning_effort=self.effort(body),
         )
+
+        if not images:
+            return ids
+        pad = qwen_vision.IMAGE_TOKEN_ID
+        for i, token in enumerate(ids):
+            if token == pad and (
+                i == 0
+                or i + 1 == len(ids)
+                or ids[i - 1] != qwen_vision.VISION_START_TOKEN_ID
+                or ids[i + 1] != qwen_vision.VISION_END_TOKEN_ID
+            ):
+                raise ValueError("expected vision markers around every image placeholder")
+        return vision.expand_images(ids, images, pad)
 
     def parser(self, body: dict) -> ReplyParser:
         return ReplyParser(self.tokenizer, self.effort(body) != "off", body.get("tools") or [])

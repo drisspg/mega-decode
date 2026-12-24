@@ -20,6 +20,7 @@ from mega_decode.glimmer import (
 )
 from mega_decode.megakernel import chat as driver
 from mega_decode.megakernel import device
+from mega_decode.megakernel import vision as shared_vision
 from mega_decode.megakernel.dynamic import dynamic_kv, mark_append_only
 from mega_decode.megakernel.kv_cache import planes
 
@@ -125,7 +126,10 @@ def test_image_rows_run_the_recorded_kernels(
     features = ref.rms_norm(table, weights.config.rms_norm_eps).cpu()
     ids = tokens.copy()
     spans = [(20, 1500), (1500, 3000), (4100, 4999)]
-    opened = [vision.Image(i, b - a, None, None, features[a:b]) for i, (a, b) in enumerate(spans)]
+    opened = [
+        shared_vision.Image(i, b - a, (), None, None, features[a:b])
+        for i, (a, b) in enumerate(spans)
+    ]
     for image, (a, b) in zip(opened, spans, strict=True):
         images._live[image.number] = image
         ids[a:b] = image.ids

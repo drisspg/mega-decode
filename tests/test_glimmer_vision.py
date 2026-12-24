@@ -15,6 +15,7 @@ from transformers import (
 )
 
 from mega_decode.glimmer import ref, vision
+from mega_decode.megakernel import vision as shared_vision
 
 from .image_support import SIZES, data_url, encoded, gradient
 
@@ -175,7 +176,7 @@ def test_ids_name_the_bytes_not_the_request(images):
 
 
 def test_forgotten_bytes_get_new_ids(images, monkeypatch):
-    monkeypatch.setattr(vision, "KNOWN", 1)
+    monkeypatch.setattr(shared_vision, "KNOWN", 1)
     ids = list(images.open(data_url(SQUARE)).ids)
     images.open(data_url(gradient(8, 8)))
     assert set(images.open(data_url(SQUARE)).ids).isdisjoint(ids)
@@ -245,7 +246,7 @@ def test_images_between_text_match_transformers(model, checkpoint, chunk):
     for start in range(0, len(ids), chunk):
         part = ids[start : start + chunk]
         kernels = images.bind(part, ref.REFERENCE)
-        tokens = torch.tensor(vision.vocabulary_ids(part))
+        tokens = torch.tensor(shared_vision.vocabulary_ids(part))
         logits, _ = ref.forward_tokens(weights, cache, tokens, start, eager=True, kernels=kernels)
         actual.append(logits)
     torch.testing.assert_close(torch.cat(actual), expected.float(), rtol=0.02, atol=0.02)
@@ -258,7 +259,7 @@ def test_encoded_images_are_reused_until_the_budget_evicts_them(checkpoint, monk
     for url in (urls[0], urls[0]):
         images.encode(images.open(url))
     assert images.encoded == 1  # no live request held it in between
-    monkeypatch.setattr(vision, "RETAINED", 6 * 96 * 2)  # one 6-token image
+    monkeypatch.setattr(shared_vision, "RETAINED", 6 * 96 * 2)  # one 6-token image
     images.encode(images.open(urls[1]))
     assert images.missing(list(images.open(urls[1]).ids)) == []
     evicted = images.open(urls[0])

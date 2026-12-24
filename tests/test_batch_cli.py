@@ -216,7 +216,7 @@ def test_batch_slots_leave_room_for_the_first_image(monkeypatch, resident):
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (free, 2 * free))
     budgets = []
     monkeypatch.setattr(batching.Batches, "automatic", lambda self, n: budgets.append(n))
-    images = SimpleNamespace(tower=None)
+    images = SimpleNamespace(tower=None, reserve_bytes=RESERVE)
     for chat.model.weights.images in (None, images):
         runtime.profile("glimmer").batch_server()
     images.tower = object()

@@ -18,7 +18,7 @@ from mega_decode.inkling.chat import PART, parse_effort
 from mega_decode.inkling.dspark import DSparkCache
 from mega_decode.megakernel import serve
 from mega_decode.megakernel.chat import Chat, Sampling, SpecBackend
-from mega_decode.megakernel.messages import StreamingReply, function_call, parse_json, template_ids
+from mega_decode.megakernel.messages import StreamingReply, function_call, parse_json
 
 # The opening of a tool call body in the chat template's form.
 CALL_PREFIX = re.compile(r'\{"name":\s*"([^"]*)",\s*"args":\s*')
@@ -142,13 +142,13 @@ class Server(serve.Server):
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort")
-        return template_ids(
+        return ref.chat_prompt_ids(
             self.tokenizer,
             messages,
-            self.prefix,
+            prefix=self.prefix,
             reasoning_effort=self.chat.model.effort if effort is None else parse_effort(effort),
             tools=body.get("tools") or None,
-            add_generation_prompt=generation_prompt,
+            generation_prompt=generation_prompt,
         )
 
     def parser(self, body: dict) -> ReplyParser:

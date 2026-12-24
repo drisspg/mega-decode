@@ -79,8 +79,12 @@ def test_disjoint_dense_and_sparse_histories(sequences, steps):
     cfg = replace(ref.KERNEL_TEST_CONFIG, layer_types=(ref.INDEXED,), ple_layers=(), num_experts=8)
     layer = ref.random_weights(cfg, seed=45, device=device).layers[0]
     hc, w = layer.attn_hc, layer.mixer
-    half = BlockIndexedHalf(cfg, rows, max_len=capacity, device=device, sequences=sequences)
-    solo = BlockIndexedHalf(cfg, 2, max_len=capacity, device=device)
+    axes = ref.empty_mrope(device, sequences)
+    single = ref.empty_mrope(device)
+    half = BlockIndexedHalf(
+        cfg, rows, max_len=capacity, device=device, sequences=sequences, mrope=axes
+    )
+    solo = BlockIndexedHalf(cfg, 2, max_len=capacity, device=device, mrope=single)
     rng = torch.Generator(device=device).manual_seed(7)
     h = hc.norm.new_zeros(rows, cfg.hc_size)
     out = torch.empty_like(h)
@@ -97,6 +101,10 @@ def test_disjoint_dense_and_sparse_histories(sequences, steps):
     graph, _ = capture_graph(device, run, run)
     for starts in ((31, 8195, 0, 2051), (0, 8196, 1, 2052)):
         pos.copy_(pos.new_tensor(starts[:sequences]))
+        # Two different images end mid-group. Reuse the same graph for plain text next.
+        axes.zero_()
+        if starts[0]:
+            axes[:2].copy_(axes.new_tensor([[-6, 28, 18, 19, 22], [-12, 8192, 8177, 8179, 8180]]))
         h.normal_(generator=rng)
         for x in caches:
             x.normal_(generator=rng)
@@ -104,12 +112,19 @@ def test_disjoint_dense_and_sparse_histories(sequences, steps):
             k[i, :, start:] = v[i, :, start:] = raw[i, start:] = pool[i, start // 4 :] = torch.nan
         expected = [x.clone() for x in caches]
         graph.replay()
+        if starts[0]:
+            # Check the first pooled key independently of the solo and batched GPU paths.
+            mean = raw[0, 28:32].float().mean(0, keepdim=True).bfloat16()
+            key = ref.rms_norm(mean, w.index_k_norm, cfg.rms_eps)
+            cos, sin = ref.rope_cos_sin(cfg, axes[0:1, 2:])
+            torch.testing.assert_close(pool[0, 7], ref.rope(key, cos, sin)[0], rtol=0, atol=0)
         for i, start in enumerate(starts[:sequences]):
             batch_rows = slice(i * steps, (i + 1) * steps)
             x = h[batch_rows]
             if steps == 1:
                 x = x.repeat(2, 1)
             y = torch.empty_like(x)
+            single.copy_(axes[i])
             solo(hc, w, *(c[i] for c in expected), x, pos[i : i + 1], y)
             assert torch.equal(out[batch_rows], y[:steps])
             assert torch.equal(half.groups[batch_rows], solo.groups[:steps])
@@ -119,3 +134,10 @@ def test_disjoint_dense_and_sparse_histories(sequences, steps):
                     end //= cfg.index_group
                 assert torch.equal(got[i, ..., :end, :], want[i, ..., :end, :])
                 assert torch.isnan(got[i, ..., end:, :]).all()
+        if starts[0]:
+            # Text at the compressed position must write exactly the same K.
+            compressed = k[0, :, 31].clone()
+            axes.zero_()
+            pos[0] = 25
+            graph.replay()
+            assert torch.equal(k[0, :, 25], compressed)

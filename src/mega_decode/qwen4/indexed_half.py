@@ -168,7 +168,7 @@ class IndexedRows:
         "iwq", "iwk", "iwv", "iwi", "iwo", "iqnorm", "iknorm", "iiqnorm", "iiknorm",
         "ikcache", "ivcache", "iraw", "ipool", "ipos",
         # IndexedWorkspace.buffers:
-        "ifreq", "irows", "iq", "igate", "iiq", "iscores", "igroups", "itree", "inodes",
+        "ifreq", "imrope", "irows", "iq", "igate", "iiq", "iscores", "igroups", "itree", "inodes",
         "istripes", "iflags", "iprob", "ipartial", "igated",
     )  # fmt: skip
 
@@ -199,6 +199,7 @@ class IndexedRows:
             bf(*prefix, capacity, INDEX_DIM),
             buf(Int32, sequences),
             buf(Float32, 32),
+            buf(Int32, *prefix, ref.MROPE_WORDS),
             bf(sum(PROJ_WIDTHS)),
             bf(HEADS, DIM),
             bf(HEADS * DIM),
@@ -299,6 +300,7 @@ class IndexedRows:
                 (p.iq, p.igate, p.iiq),
                 p.ifreq,
                 p.ipos,
+                p.imrope,
             )
             AppendHeads.append_head(self, args, head, me.lane)
         self.ready(p.iflags, F_APPEND + head, epoch, me)
@@ -663,7 +665,16 @@ class IndexedWorkspace:
     arguments. Only the group scores, the selection tree and its node and stripe flags scale
     with ``max_len``."""
 
-    def __init__(self, config, *, max_len: int, device: torch.device, tokens: int | None = None):
+    def __init__(
+        self,
+        config,
+        *,
+        max_len: int,
+        device: torch.device,
+        tokens: int | None = None,
+        sequences: int = 1,
+        mrope: torch.Tensor | None = None,
+    ):
         if (
             config.hidden_size,
             config.num_q_heads,
@@ -697,6 +708,7 @@ class IndexedWorkspace:
         ifreq = ref.inverse_frequencies(config.rope_theta, config.rotary_dim, irows.device)
         self.buffers = {
             "ifreq": ifreq,
+            "imrope": mrope if mrope is not None else ref.empty_mrope(device, sequences),
             "irows": irows,
             "iq": empty(HEADS, DIM),
             "igate": empty(HEADS * DIM),
@@ -739,8 +751,16 @@ class IndexedWorkspace:
 class IndexedHalf:
     """One persistent launch for a layer's indexed-attention half. Reuse on one stream."""
 
-    def __init__(self, config, *, max_len: int, device: torch.device, checked: bool = False):
-        self.workspace = IndexedWorkspace(config, max_len=max_len, device=device)
+    def __init__(
+        self,
+        config,
+        *,
+        max_len: int,
+        device: torch.device,
+        checked: bool = False,
+        mrope: torch.Tensor | None = None,
+    ):
+        self.workspace = IndexedWorkspace(config, max_len=max_len, device=device, mrope=mrope)
         op = IndexedKernel.get_or_build(
             config.hidden_size,
             config.hc_lowrank,

@@ -133,7 +133,9 @@ def test_qwen4_gdn_prefill_requires_only_the_selected_gpu_to_match(
     with pytest.raises(typer.BadParameter, match=error):
         profile("qwen4", backend=backend, temperature=0.0)
     with pytest.raises(ValueError, match=error):
-        prefill.prefill_prompt(weights, SimpleNamespace(max_len=4), [1], 0)
+        prefill.prefill_prompt(
+            weights, SimpleNamespace(max_len=4, mrope=qwen4_ref.empty_mrope("cpu")), [1], 0
+        )
     monkeypatch.setattr(CuTeDSL._get_dsl().envar, "_arch", arch)
     assert profile("qwen4", backend=backend, temperature=0.0).device == device
 
@@ -153,14 +155,16 @@ def test_qwen4_prefill_keys_external_kernels_by_arch_without_changing_the_defaul
     weights = SimpleNamespace(embed=SimpleNamespace(device=device), config=qwen4_ref.Qwen4Config())
     targets = []
 
-    def hidden_states(*args):
+    def hidden_states(*args, **kwargs):
         targets.append(get_compile_target().gpu_arch)
         return torch.zeros(1)
 
     monkeypatch.setattr(qwen4_ref, "hidden_states", hidden_states)
     monkeypatch.setattr(qwen4_ref, "project_logits", lambda weights, h: h)
     with compile_target_scope(CompileTarget("cuda", capability=(12, 1))):
-        prefill.prefill_prompt(weights, SimpleNamespace(max_len=4), [1], 0)
+        prefill.prefill_prompt(
+            weights, SimpleNamespace(max_len=4, mrope=qwen4_ref.empty_mrope("cpu")), [1], 0
+        )
         assert targets == ["sm_100a"]
         assert get_compile_target().gpu_arch == "sm_121a"
 
@@ -1064,7 +1068,7 @@ def test_pi_offers_images_only_with_a_usable_tower(sm100_host, monkeypatch, tmp_
         return "image" in entry.get("input", ["text"])  # Pi's own default
 
     assert offered("glimmer") and offered("glimmer", precision="nvfp4")
-    assert not offered("inkling") and not offered("qwen4")
+    assert offered("inkling") and offered("qwen4") and offered("qwen4", precision="bf16")
     (tmp_path / "config.json").write_text(json.dumps({"text_config": {}}))
     assert not offered("glimmer", checkpoint=tmp_path)
     monkeypatch.setattr("mega_decode.glimmer.vision.unsupported", lambda _: None)

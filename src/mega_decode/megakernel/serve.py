@@ -15,6 +15,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from threading import Event
 from typing import Annotated
 
@@ -25,6 +26,7 @@ from jinja2 import TemplateError
 from starlette.requests import ClientDisconnect
 from starlette.types import Message, Send
 
+from . import vision
 from .chat import Chat, Reply, extends
 from .messages import (
     StreamingReply,
@@ -114,7 +116,6 @@ class Server(ABC):
 
     turn_end = ""  # optional added token isolating adjacent messages
     quoted = False  # whether ``render`` quotes the caller's text
-    reserve = 0  # GPU bytes a later request can need beyond what startup allocated
 
     def __init__(self, chat: Chat, sampling: Sampling = GREEDY):
         self.chat, self.tokenizer = chat, chat.model.tokenizer
@@ -223,20 +224,49 @@ class Server(ABC):
             return ParkedSession([], self.echo, [], {})
         return None
 
-    def open_images(self, messages: list[dict]) -> list:
-        """Replace the messages' image parts in place by what ``render`` reads, and return the
-        images, which must outlive the request. A family without images refuses them: a template
-        can render an image as a placeholder that means nothing without its features."""
+    @property
+    def images(self) -> vision.Images | None:
+        return getattr(getattr(self.chat.model, "weights", None), "images", None)
+
+    @property
+    def reserve(self) -> int:
+        """Leave space for the first image when sizing slots and parked histories."""
+        images = self.images
+        return images.reserve_bytes if images is not None and images.tower is None else 0
+
+    def open_images(self, messages: list[dict]) -> list[vision.Image]:
+        """Validate before rendering and hold each image until the request ends."""
+        images = self.images
+        found = []
         for part in content_parts(messages):
-            # Templates go by the part's type or by its keys. Clients may send unused keys as null.
+            if images is not None and part.get("type") == "image_url":
+                found.append(part)
+                continue
+            # Templates may go by a part's type or by its keys. Unused keys can be null.
             for name in (str(part.get("type")), *(k for k, v in part.items() if v is not None)):
                 if any(medium in name for medium in ("image", "video", "audio")):
-                    raise ValueError(f"this model takes text only, not {name!r} parts")
-        return []
+                    if images is None:
+                        raise ValueError(f"this model takes text only, not {name!r} parts")
+                    raise ValueError(f"this model does not support {name!r} content parts")
+        if len(found) > vision.MAX_IMAGES:
+            raise ValueError(
+                f"a request can hold up to {vision.MAX_IMAGES} images, not {len(found)}"
+            )
+        opened = []
+        for part in found:
+            source = part.get("image_url")
+            image = images.open(source.get("url") if isinstance(source, dict) else source)
+            opened.append(image)
+            part.clear()  # release the encoded text
+            part.update(type="image", image=image)
+        return opened
 
     def encoders(self, ids: list[int]) -> list[Callable[[], object]]:
-        """GPU work that a prefill of ``ids`` needs first: one call per image."""
-        return []
+        """GPU work that a prefill of the uncached suffix needs first."""
+        images = self.images
+        if images is None:
+            return []
+        return [partial(images.encode, image) for image in images.missing(ids)]
 
     def allocate(self, allocate: Callable[[], object]) -> object:
         """Run ``allocate``, giving up the parked sessions if GPU memory is short."""

@@ -85,7 +85,13 @@ class BlockTarget:
         )
         self.indexed = (
             BlockIndexedHalf(
-                c, tokens, max_len=cache.max_len, device=device, leased=True, sequences=sequences
+                c,
+                tokens,
+                max_len=cache.max_len,
+                device=device,
+                leased=True,
+                sequences=sequences,
+                mrope=cache.mrope,
             )
             if c.attention_layers
             else None

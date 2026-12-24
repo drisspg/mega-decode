@@ -123,8 +123,9 @@ def check_tensor(
     t: torch.Tensor,
     shape: tuple[int, ...],
     dtype: torch.dtype = torch.bfloat16,
+    alignment: int = 16,
 ) -> None:
-    """Check a compact, 16-byte-aligned kernel operand without reading device data."""
+    """Check layout and alignment (16 bytes by default) without reading device data."""
     if t.shape != shape or t.dtype != dtype or t.device != device:
         raise ValueError(
             f"{name}: expected {shape} {dtype} on {device}, "
@@ -134,8 +135,8 @@ def check_tensor(
         raise ValueError(f"{name}: expected contiguous layout, got strides {t.stride()}")
     # Meta tensors expose only the byte offset from an assumed aligned allocation.
     address = t.storage_offset() * t.element_size() if t.is_meta else t.data_ptr()
-    if address % 16:
-        raise ValueError(f"{name}: expected a 16-byte aligned operand")
+    if address % alignment:
+        raise ValueError(f"{name}: expected a {alignment}-byte aligned operand")
 
 
 def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, sequences=1) -> None:
@@ -252,6 +253,7 @@ def check_geometry(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, sequence
     )
     tensor("cache.ple_conv", cache.ple_conv, (len(c.ple_layers), *batch, ref.CONV_RING, hc))
     tensor("cache.tokens", cache.tokens, (*batch, length), torch.long)
+    tensor("cache.mrope", cache.mrope, (*batch, ref.MROPE_WORDS), torch.int32, alignment=4)
 
 
 def check_model(weights: ref.Qwen4Weights, cache: ref.Qwen4Cache, *, sequences=1) -> None:

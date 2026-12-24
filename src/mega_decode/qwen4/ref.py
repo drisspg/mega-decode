@@ -46,6 +46,7 @@ from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors
 from mega_decode.megakernel.device import hardware, indexed
 from mega_decode.megakernel.dynamic import DynamicPool
 from mega_decode.megakernel.paging import current_pool, kv_alloc, kv_pair
+from mega_decode.megakernel.vision import Images
 
 CONV_RING = 32  # convolution inputs kept per layer, by position
 STATE_RING = 16  # recurrent states kept per linear-attention layer, by position
@@ -262,6 +263,7 @@ class Qwen4Weights:
     layers: tuple[LayerWeights, ...]
     final_mixer: HyperConnection
     config: Qwen4Config = field(default_factory=Qwen4Config)
+    images: Images | None = None
 
     @property
     def fp8(self) -> bool:
@@ -806,6 +808,14 @@ def expert_matrix(
 # Caches -------------------------------------------------------------------------------------
 
 
+MROPE_WORDS = 5  # Text delta, then absolute start and T/H/W positions of a partial QSA group.
+
+
+def empty_mrope(device: torch.device | str, sequences: int = 1) -> torch.Tensor:
+    shape = (MROPE_WORDS,) if sequences == 1 else (sequences, MROPE_WORDS)
+    return torch.zeros(shape, dtype=torch.int32, device=device)
+
+
 @dataclass
 class Qwen4Cache:
     """Decode state by absolute position (module docstring). Zero-initialized: masked cache
@@ -821,6 +831,7 @@ class Qwen4Cache:
     state: torch.Tensor  # (linear layers, STATE_RING, v_heads, k_dim, v_dim) fp32
     ple_conv: torch.Tensor  # (PLE layers, CONV_RING, hc_size) bf16 PLE convolution inputs
     tokens: torch.Tensor  # (max_len,) int64
+    mrope: torch.Tensor  # (MROPE_WORDS,) int32, updated only by prefill
 
     @classmethod
     def empty(
@@ -858,6 +869,7 @@ class Qwen4Cache:
             state=zeros(*state, config.linear_v_dim, dtype=torch.float32),
             ple_conv=zeros(len(config.ple_layers), *batch, CONV_RING, config.hc_size),
             tokens=zeros(*batch, max_len, dtype=torch.long),
+            mrope=empty_mrope(device, sequences),
         )
 
     @property
@@ -875,6 +887,7 @@ class Qwen4Cache:
             self.state[:, index],
             self.ple_conv[:, index],
             self.tokens[index],
+            self.mrope[index],
         )
 
     @property
@@ -920,7 +933,12 @@ def rope_cos_sin(config: Qwen4Config, positions: torch.Tensor):
     them (inverse frequencies on the CPU, angles on the device). Text tokens' three M-RoPE
     position axes are equal, so its sections change nothing."""
     inv_freq = inverse_frequencies(config.rope_theta, config.rotary_dim, positions.device)
-    freqs = positions.float()[:, None] * inv_freq[None, :]
+    if positions.ndim == 2:
+        # Interleaved M-RoPE sections [11, 11, 10] across the 32 rotate-half pairs.
+        positions = positions.repeat(1, math.ceil(inv_freq.numel() / 3))[:, : inv_freq.numel()]
+    else:
+        positions = positions[:, None]
+    freqs = positions.float() * inv_freq[None, :]
     angles = torch.cat((freqs, freqs), dim=-1)
     return angles.cos().to(torch.bfloat16), angles.sin().to(torch.bfloat16)
 
@@ -1181,13 +1199,23 @@ def linear_attention(
     return F.linear(out.reshape(count, -1), w.out)
 
 
-def pool_index_groups(config, w: IndexedAttention, cache, slot: int, groups: torch.Tensor):
+def group_positions(mrope, starts):
+    """QSA keys rotate at the group's first row, even if an image ended inside the group."""
+    # touched_groups can wrap its extra row to group zero. That row always rotates at
+    # the origin, not at the negative delta of a later image.
+    text = torch.where(starts == 0, 0, starts + mrope[0])
+    return torch.where(starts[:, None] == mrope[1], mrope[2:], text[:, None])
+
+
+def pool_index_groups(
+    config, w: IndexedAttention, cache, slot: int, groups: torch.Tensor, group_rope=()
+):
     """Rebuild the given QSA group rows from the layer's position-indexed raw keys."""
     starts = groups * config.index_group
     offsets = torch.arange(config.index_group, device=groups.device)
     raw = cache.index_k[slot][starts[:, None] + offsets]
     pooled = rms_norm(raw.float().mean(dim=1).to(raw.dtype), w.index_k_norm, config.rms_eps)
-    first_cos, first_sin = rope_cos_sin(config, starts)
+    first_cos, first_sin = group_rope or rope_cos_sin(config, starts)
     cache.index_groups[slot, groups] = rope(pooled, first_cos, first_sin)
 
 
@@ -1205,7 +1233,7 @@ def touched_groups(rows: torch.Tensor, group: int, capacity: int) -> torch.Tenso
     return (first + torch.arange(count, device=rows.device)) % capacity
 
 
-def indexer(config, w: IndexedAttention, cache, slot, x, positions, start, cos, sin):
+def indexer(config, w: IndexedAttention, cache, slot, x, positions, start, cos, sin, *group_rope):
     """HF's ``Qwen4MoeTextQSAIndexer`` as a selection mask (tokens, keys) over the attention
     span (``[0, start + tokens)`` at a host position, the whole cache otherwise): each query
     sees the tokens of its top ``index_budget / index_group`` scored complete groups and the
@@ -1221,7 +1249,7 @@ def indexer(config, w: IndexedAttention, cache, slot, x, positions, start, cos, 
         groups = touched_groups(positions, group, cache.max_len // group)
     else:
         groups = positions[(positions + 1) % group == 0] // group
-    pool_index_groups(config, w, cache, slot, groups)
+    pool_index_groups(config, w, cache, slot, groups, group_rope)
 
     keys = cache.max_len if start is None else start + count
     candidates = math.ceil(keys / group)  # HF's compressed-state capacity
@@ -1239,7 +1267,9 @@ def indexer(config, w: IndexedAttention, cache, slot, x, positions, start, cos, 
     return picked[0][:, key_positions // group] | tail
 
 
-def indexed_attention(config, w: IndexedAttention, cache, slot, x, positions, start, cos, sin):
+def indexed_attention(
+    config, w: IndexedAttention, cache, slot, x, positions, start, cos, sin, *group_rope
+):
     """HF's ``Qwen4MoeTextAttention``: gated GQA over the indexer's selection; writes the
     layer's K/V at ``positions``. A host ``start`` runs HF's eager attention over its key span
     (per-query-head GEMMs, an additive bf16 mask); a device position reads the whole cache with
@@ -1254,7 +1284,7 @@ def indexed_attention(config, w: IndexedAttention, cache, slot, x, positions, st
     cache.k[slot][:, positions] = k
     cache.v[slot][:, positions] = v
 
-    selected = indexer(config, w, cache, slot, x, positions, start, cos, sin)
+    selected = indexer(config, w, cache, slot, x, positions, start, cos, sin, *group_rope)
     span = cache.max_len if start is None else start + count
     keys, values = cache.k[slot, :, :span], cache.v[slot, :, :span]
     return selected_attention(q, gate, keys, values, selected, w.o, grouped=start is None)
@@ -1365,6 +1395,7 @@ def decoder_layer(
     sin,
     kernels: Kernels,
     taps: HCTaps | None = None,
+    group_rope=(),
 ):
     config, w = weights.config, weights.layers[layer]
     slot = config.slot(layer)
@@ -1379,7 +1410,7 @@ def decoder_layer(
         out = kernels.linear_attention(config, w.mixer, cache, slot, x, positions, start)
     else:
         out = kernels.indexed_attention(
-            config, w.mixer, cache, slot, x, positions, start, cos, sin
+            config, w.mixer, cache, slot, x, positions, start, cos, sin, *group_rope
         )
     h = kernels.inject(h, out, weights_out)
     x, weights_out = kernels.hyper_connection(config, w.mlp_hc, h)
@@ -1394,13 +1425,40 @@ def hidden_states(
     cache: Qwen4Cache,
     kernels: Kernels,
     taps: HCTaps | None = None,
+    *,
+    embeddings: torch.Tensor | None = None,
+    axes: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Feed consecutive token IDs and return their final HC streams, before the LM head."""
     cache.tokens[positions] = tokens
-    cos, sin = rope_cos_sin(weights.config, positions)
-    h = F.embedding(tokens, weights.embed).repeat(1, weights.config.hc_count)
-    for layer in range(weights.config.num_layers):
-        h = decoder_layer(weights, layer, cache, h, positions, start, cos, sin, kernels, taps)
+    config = weights.config
+    group_rope = ()
+    if weights.images is not None:
+        group = config.index_group
+        if start is None:
+            groups = touched_groups(positions, group, cache.max_len // group)
+        else:
+            groups = torch.arange(
+                start // group, (start + len(tokens)) // group, device=tokens.device
+            )
+        starts = groups * group
+        first = group_positions(cache.mrope, starts)
+        if axes is None:
+            axes = positions + cache.mrope[0]
+        else:
+            # Only the first group can start before this chunk.
+            first = torch.where(
+                (starts >= start)[:, None], axes[(starts - start).clamp_min(0)], first
+            )
+        group_rope = rope_cos_sin(config, first)
+    cos, sin = rope_cos_sin(config, positions if axes is None else axes)
+    if embeddings is None:
+        embeddings = F.embedding(tokens, weights.embed)
+    h = embeddings.repeat(1, config.hc_count)
+    for layer in range(config.num_layers):
+        h = decoder_layer(
+            weights, layer, cache, h, positions, start, cos, sin, kernels, taps, group_rope
+        )
     return h
 
 

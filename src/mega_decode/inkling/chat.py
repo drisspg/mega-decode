@@ -57,7 +57,7 @@ from pathlib import Path
 import torch
 import typer
 
-from mega_decode.inkling import quant, ref
+from mega_decode.inkling import quant, ref, vision
 from mega_decode.inkling.dspark import (
     DSparkDrafter,
     load_dspark_weights,
@@ -82,6 +82,7 @@ from mega_decode.megakernel.chat import (
     SpecBackend,
     check_room,
     check_sampling,
+    console,
     download,
 )
 from mega_decode.megakernel.checkpoint import snapshot_dir
@@ -130,7 +131,7 @@ class Backend:
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """Feed ``ids`` at positions ``start ..`` into the caches with one oracle forward pass
         (``quant.forward_tokens``); the last token's logits."""
-        tokens = torch.tensor(ids, device=self.weights.embed.device)
+        tokens = ref.prompt_inputs(self.weights, ids)
         return quant.forward_tokens(self.weights, tokens, start, self.cache)
 
 
@@ -191,11 +192,10 @@ class Megakernel(Backend):
         the last token's logits."""
         if len(ids) > ORACLE_PREFILL:
             return super().prefill(ids, start)
-        tokens = torch.tensor(ids, device=self.weights.embed.device)
-        pos = torch.empty(1, device=tokens.device, dtype=torch.int32)
-        for i in range(len(ids)):
+        pos = torch.empty(1, device=self.weights.embed.device, dtype=torch.int32)
+        for i, token in enumerate(ref.prompt_chunks(self.weights, ids, 1)):
             pos.fill_(start + i)
-            logits = self.decoder(tokens[i : i + 1], pos, self.cache)
+            logits = self.decoder(token, pos, self.cache)
         return logits
 
 
@@ -249,7 +249,7 @@ class SpecTorch(Speculative):
     def prefill(self, ids: list[int], start: int) -> torch.Tensor:
         """The oracle's prefill of ``ids`` at ``start ..``, also committing their drafter
         features; the last token's logits."""
-        tokens = torch.tensor(ids, device=self.weights.embed.device)
+        tokens = ref.prompt_inputs(self.weights, ids)
         logits, features = target_forward(
             self.weights, tokens, start, self.cache, self.visits, all_logits=False
         )
@@ -427,6 +427,10 @@ class InklingChatModel:
         load = quant.load_quantized_inkling_weights if backend.quantized else load_inkling_weights
         self.weights = load(checkpoint, device=device)
         self.device = self.weights.embed.device
+        if reason := vision.unsupported(checkpoint):
+            console.print(f"Inkling images: off ({reason})", markup=False)
+        else:
+            self.weights = replace(self.weights, images=vision.Images(checkpoint, self.device))
         if options.adapter is not None:
             merge_lora(self.weights, options.adapter)
         if options.loops is not None:

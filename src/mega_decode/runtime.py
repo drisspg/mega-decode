@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from types import ModuleType
 from typing import ClassVar
 
 import torch
@@ -13,10 +14,11 @@ import typer
 from . import batching
 from .glimmer import chat as glimmer_chat
 from .glimmer import serve as glimmer_serve
-from .glimmer import vision
+from .glimmer import vision as glimmer_vision
 from .inkling import chat as inkling_chat
 from .inkling import ref as inkling_ref
 from .inkling import serve as inkling_serve
+from .inkling import vision as inkling_vision
 from .megakernel import chat as driver
 from .megakernel import serve
 from .megakernel.batch import UnsupportedBatch
@@ -27,6 +29,7 @@ from .megakernel.scheduler import Scheduler
 from .options import QWEN4_MODEL, Backend, KVCache, Model, Precision, check_model_options
 from .qwen4 import chat as qwen4_chat
 from .qwen4 import ref as qwen4_ref
+from .qwen4 import vision as qwen4_vision
 from .qwen4.serve import Qwen4Server
 
 
@@ -40,6 +43,7 @@ class Profile(ABC):
     batch_size: int | None = None
     provider: ClassVar[Model]
     server: ClassVar[type[serve.Server]]
+    vision: ClassVar[ModuleType]
 
     def load(self) -> driver.Chat:
         driver.quiet_libraries()
@@ -47,8 +51,9 @@ class Profile(ABC):
 
     @property
     def images(self) -> bool:
-        """Whether the server takes images."""
-        return False
+        """The pinned releases have a tower; local checkpoints can be text-only."""
+        path = Path(self.checkpoint)
+        return not path.is_dir() or self.vision.unsupported(path) is None
 
     @abstractmethod
     def load_chat(self) -> driver.Chat: ...
@@ -99,6 +104,7 @@ class Profile(ABC):
 
 class Inkling(Profile):
     provider = "inkling"
+    vision = inkling_vision
     server = inkling_serve.Server
 
     def load_chat(self) -> driver.Chat:
@@ -109,6 +115,7 @@ class Inkling(Profile):
 
 class Qwen4(Profile):
     provider = "qwen4"
+    vision = qwen4_vision
     server = Qwen4Server
 
     def load_chat(self) -> driver.Chat:
@@ -120,12 +127,8 @@ class Qwen4(Profile):
 
 class Glimmer(Profile):
     provider = "glimmer"
+    vision = glimmer_vision
     server = glimmer_serve.GlimmerServer
-
-    @property
-    def images(self) -> bool:
-        path = Path(self.checkpoint)  # the pinned Hub releases both have the vision tower
-        return not path.is_dir() or vision.unsupported(path) is None
 
     def load_chat(self) -> driver.Chat:
         return driver.load_chat(

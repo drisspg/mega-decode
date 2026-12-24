@@ -158,7 +158,7 @@ class DecodeBatch(batch.DecodeBatch[InklingCache]):
         kernels = quant.QUANTIZED
         if isinstance(weights.layers[0].w13, quant.QuantExperts):
             kernels = prefill.PARALLEL if len(ids) >= prefill.MIN_PREFILL else prefill.ROUTED
-        parts = self.tokens.new_tensor(ids).split(self.prefill_chunk)
+        parts = ref.prompt_chunks(weights, ids, self.prefill_chunk)
         for offset, tokens in prefill_parts(parts, start, reserve):
             if draft is not None:
                 logits, features = dspark.target_forward(

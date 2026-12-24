@@ -108,14 +108,15 @@ class Moe(TorchStage):
 
 
 class AttnFront(TorchStage):
-    def __init__(self, config, *, device: torch.device, max_len):
+    def __init__(self, config, *, device: torch.device, max_len, mrope=None):
+        self.mrope = mrope if mrope is not None else ref.empty_mrope(device)
         super().__init__(config, device=device)
         self.group_ids = torch.arange(max_len // config.index_group, device=device)
 
     def __call__(self, w, x, k_cache, v_cache, index_k, index_groups, pos, q, gate, groups):
         c = self.config
         pos = pos.long()
-        cos, sin = ref.rope_cos_sin(c, pos)
+        cos, sin = ref.rope_cos_sin(c, pos + self.mrope[0])
         query, raw_gate = F.linear(x[None], w.q).view(c.num_q_heads, 2 * c.head_dim).chunk(2, -1)
         q.copy_(ref.rope(ref.rms_norm(query, w.q_norm, c.rms_eps), cos, sin))
         gate.copy_(raw_gate.flatten())
@@ -130,7 +131,10 @@ class AttnFront(TorchStage):
         # an old row at the same group ID can exist after a rewind.
         current = pos // c.index_group
         previous = index_groups[current]
-        selected = ref.indexer(c, w, cache, 0, x[None], pos, None, cos, sin)
+        first = ref.group_positions(self.mrope, current * c.index_group)
+        selected = ref.indexer(
+            c, w, cache, 0, x[None], pos, None, cos, sin, *ref.rope_cos_sin(c, first)
+        )
         index_groups[current] = torch.where(
             (pos + 1) % c.index_group == 0, index_groups[current], previous
         )

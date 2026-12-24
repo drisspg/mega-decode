@@ -27,6 +27,10 @@ uv run --locked mega-decode --model qwen4 serve
 - **DGX Spark:** Pass `--backend spark` to select single-token PyTorch decode instead of Warpdrive.
 - **Mixed GPUs:** Decode kernels target the selected GPU. Until Attention Gym accepts a compile target for its GDN prefill kernels, Qwen4 also requires CuTeDSL's default to match that GPU. If it differs, set `CUTE_DSL_ARCH` to `sm_100a`, `sm_103a` or `sm_121a` for the selected GPU before starting the process.
 
+## Images
+
+In [Pi or HTTP requests](../usage.md#images), each image uses a grid of 32 × 32 pixel tiles. Each tile occupies one cache row, but the next text position advances by the longer grid dimension, not by the area. The server preserves that offset when resuming a conversation and leaves 5 GiB for the vision tower and its scratch space.
+
 ## Why Prompt Length Can Affect Results
 
 For short turns, the [chat driver](../../src/mega_decode/qwen4/chat.py) can replay known tokens through the decode kernels without drafting or sampling. Longer prompts, or blocks that can't be padded within the cache, use [batched prefill](../../src/mega_decode/qwen4/prefill.py).

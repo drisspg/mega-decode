@@ -35,9 +35,9 @@ For a new family, follow the [model-port skill](../../../.agents/skills/adding-m
 
 ## Images
 
-- Cache reuse compares token IDs and nothing else, so an input that is not a token needs IDs that name its content. Each image row has a negative ID of its own, tied to a digest of the image's bytes (`glimmer.vision.Images`). Resume, saved histories, forks, page sharing and handoffs then need no image code. An ID may be forgotten but never reused for other bytes.
+- Cache reuse compares token IDs and nothing else, so an input that is not a token needs IDs that name its content. Each image row has a negative ID of its own, tied to a digest of the image's bytes (`megakernel.vision.Images`). Resume, saved histories, forks, page sharing and handoffs then need no image code. An ID may be forgotten but never reused for other bytes.
 - Decode graphs and embeddings take vocabulary tokens only: clamp a prompt ID before feeding it as an anchor, as `Scheduler._prefill` does, and give image rows their features before the first layer.
-- A family with images overrides `Server.open_images` (HTTP thread: check the request, raise `ValueError` for a 400), `encoders` (GPU thread: one call per image that the uncached suffix needs) and `reserve` (bytes the first image needs, which batch slots and saved histories leave free). The default `open_images` refuses images, because a template can render one as a bare placeholder.
+- A family with images installs its `vision.Images` adapter on `model.weights.images` and expands placeholders in template order. The shared server validates and opens images on the HTTP thread, schedules one GPU call per missing image in the uncached suffix, and leaves `reserve_bytes` free for the first image. Without an adapter, requests with images get a 400 rather than a bare placeholder.
 - Encoders run before their prompt's prefill through `scheduler.encode_all`. Other streams decode between images, a client that leaves stops the rest, and a failure ends that request alone, with `Reply.error` set.
 - A prefill chunk with image rows launches the kernels its graph recorded, uncaptured. Text chunks replay the graph, so text costs nothing extra.
 

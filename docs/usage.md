@@ -7,7 +7,7 @@
 Use Linux (x86-64 or Arm64) on a **DGX Spark** (GB10, SM121) or an **SM100 GPU** (such as B200 or GB200). The fused kernels use hardware features specific to these GPUs, and even the reference backends require CUDA.
 
 - All three families also accept **SM103** (GB300) and use the SM100 schedules with an `sm_103a` compile target. Glimmer 1.5 ran on GB300 and, with NVFP4, on GB10. SM100 coverage is offline only ([hardware coverage](models/glimmer.md#hardware-coverage)). For Inkling and Qwen4, the GPU tests exercise this dispatch on GB300.
-- All three models support text and tool calls. Glimmer also takes [images](#images) through `pi` and `serve`. None takes video.
+- All three models support text and tool calls, and take [images](#images) through `pi` and `serve`. None takes video.
 - A model loads on the GPU current at launch, so pick one with `CUDA_VISIBLE_DEVICES`. On mixed hosts, check [Qwen4's GDN prefill target](models/qwen4.md#options--behavior).
 - Weights, KV cache, and workspace must fit in GPU memory together. Use `--max-len` to save memory when you don't need the full default context.
 
@@ -83,7 +83,7 @@ uv run --project /path/to/mega-decode --locked mega-decode --model glimmer pi
 
 ## Images
 
-Glimmer 1.5 reads screenshots, photos and other pictures. In Pi, paste or attach one, or ask Pi to open an image file. To attach a file to a one-shot prompt, write `@` before its path:
+Inkling 2 Mini, Qwen4 and Glimmer 1.5 read screenshots, photos and other pictures. In Pi, paste or attach one, or ask Pi to open an image file. To attach a file to a one-shot prompt, write `@` before its path:
 
 ```bash
 uv run --locked mega-decode --model glimmer --precision nvfp4 pi @screenshot.png 'What is the order total?'
@@ -100,13 +100,13 @@ printf '{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{
   curl -N http://127.0.0.1:8765/v1/chat/completions -H 'Content-Type: application/json' -d @-
 ```
 
-- **Formats:** PNG, JPEG, WebP and GIF. An animation counts as its first frame. A photo is turned upright by its EXIF orientation, and transparency becomes white.
-- **Size:** An image uses one token per 28 × 28 pixels, up to 4,096. The server scales down larger images, so a 4K screenshot takes 4,080 tokens. Pi first shrinks images to at most 2,000 pixels a side.
+- **Formats:** PNG, JPEG, WebP and GIF. An animation counts as its first frame. A photo is turned upright by its EXIF orientation, and transparency is composited on a checkerboard for Inkling or on white for Glimmer and Qwen4.
+- **Size:** Pi first shrinks images to at most 2,000 pixels a side. Inkling pads to whole 40 × 40 pixel tokens and rejects images over 4,096 tokens. Glimmer resizes to a 28 × 28 pixel grid (up to 4,096 tokens); Qwen4 uses 32 × 32 pixels per token (up to 16,384). Images and text must fit in the context together.
 - **Limits:** 64 million pixels per image, 128 images per request and 256 MiB per request body. A longer body gets a 413. A malformed or oversized image, a remote `http(s)` URL or a part of another type gets a 400 that says why.
 - **History:** Send every image again with the rest of the conversation. An unchanged image is matched by its bytes and reuses the cache as text does. A changed one never reuses the old image's cache.
 - **Memory and speed:** The first image loads the vision tower. [Glimmer's guide](models/glimmer.md#images) has the measurements.
 
-Inkling and Qwen4 answer a request with an image with a 400.
+If startup disables images for a local checkpoint, the server still serves text and rejects image requests with HTTP 400. Errors during tower loading or encoding are reported in the response stream.
 
 ## Streaming HTTP Server
 

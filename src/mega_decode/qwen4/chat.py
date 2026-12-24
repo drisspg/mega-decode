@@ -1,4 +1,4 @@
-"""Qwen4-35B-A3B text chat. The production megakernels replay short prompts; longer prompts
+"""Qwen4-35B-A3B chat. The production megakernels replay short text prompts; longer prompts
 and the developer backends use token-batched prefill. Decode backends:
 
 - ``megakernel`` (SM100, SM103 and GB10): cooperative layer fusion over the oracle's
@@ -25,7 +25,9 @@ with the filtered draft and target distributions; ``--temperature 0`` selects gr
 """
 
 import json
+import sys
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Annotated
@@ -108,7 +110,8 @@ from mega_decode.megakernel.device import (
 )
 from mega_decode.megakernel.dynamic import DynamicPool, mark_append_only
 from mega_decode.megakernel.paging import current_pool
-from mega_decode.qwen4 import dflash, fast, geometry, mtp, prefill, ref, spec
+from mega_decode.megakernel.vision import has_images
+from mega_decode.qwen4 import dflash, fast, geometry, mtp, prefill, ref, spec, vision
 from mega_decode.qwen4.serve import ReplyTextDecoder
 
 
@@ -241,8 +244,11 @@ class StepPrefill(Reference):
             0 < count < self.BATCH_PREFILL_MIN_TOKENS
             and 0 <= start
             and start + count + padding <= self.cache.max_len
+            and not has_images(ids)
         ):
             return self.batched_prefill(ids, start)
+        if start == 0:
+            self.cache.mrope.zero_()
         blocks = self.prompt_tokens.new_tensor(ids + [ids[-1]] * padding).view(-1, width)
         self.reserve_steps(len(blocks) + (2 if self.prompt_graph is None else 0))
         for i, block in enumerate(blocks.unbind()):
@@ -561,6 +567,11 @@ class Qwen4ChatModel:
             )
         weights = ref.load_qwen4_weights(checkpoint, device=device)
         self.device, config = weights.embed.device, weights.config
+        if reason := vision.unsupported(checkpoint):
+            print(f"Qwen4 images: off ({reason})", file=sys.stderr)
+        else:
+            weights = replace(weights, images=vision.Images(checkpoint, self.device))
+        self.weights = weights
         # After discarding a chat replay, prefill at L needs the conv inputs back to L - lookback
         # and the GDN recurrent state at L - 1, untouched by the SYNC_EVERY discarded positions.
         spec.check_rewind(config, SYNC_EVERY)

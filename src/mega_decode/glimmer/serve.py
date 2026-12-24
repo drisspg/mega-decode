@@ -6,9 +6,8 @@ The prompt ends at ``<|start|>assistant``. Each message continues with
 """
 
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from datetime import date
-from functools import partial
 from io import StringIO
 from typing import TYPE_CHECKING
 
@@ -19,15 +18,13 @@ from mega_decode.megakernel import serve
 from mega_decode.megakernel.messages import (
     IncrementalReply,
     TokenPrefix,
-    content_parts,
     function_call,
     quote,
     template_ids,
     template_messages,
     typed,
 )
-
-from .vision import MAX_IMAGES, RESERVE, Image
+from mega_decode.megakernel.vision import Image, expand_images, image_parts
 
 if TYPE_CHECKING:
     from . import ref
@@ -69,39 +66,18 @@ def joined(message: dict) -> dict:
         return message
     parts = [{"type": "text", "text": ""}]
     for part in content:
-        if part["type"] == "image":
+        if part.get("type") == "image":
             parts += {"type": "image"}, {"type": "text", "text": ""}
         else:
             parts[-1]["text"] += part.get("text", "")
     return {**message, "content": parts if len(parts) > 1 else parts[0]["text"]}
 
 
-def image_parts(messages: list[dict]) -> list[Image]:
-    """The images ``GlimmerServer.open_images`` put in the messages, in prompt order. Raise
-    ValueError for any other part that is not text."""
-    images = []
-    for part in content_parts(messages):
-        if part["type"] == "image" and isinstance(part.get("image"), Image):
-            images.append(part["image"])
-        elif part["type"] != "text":
-            raise ValueError(f"Glimmer does not support {part['type']!r} content parts")
-    return images
-
-
 def insert_images(tokenizer, ids: list[int], images: list[Image]) -> list[int]:
     """Replace each placeholder, one per image, by the image's own rows between its markers.
     Quoted text cannot hold a placeholder."""
     placeholder, start, end = tokenizer.convert_tokens_to_ids(IMAGE_TOKENS)
-    if ids.count(placeholder) != len(images):
-        raise ValueError("the chat template did not place every image")
-    rest = iter(images)
-    out = []
-    for token in ids:
-        if token == placeholder:
-            out += start, *next(rest).ids, end
-        else:
-            out.append(token)
-    return out
+    return expand_images(ids, images, placeholder, before=(start,), after=(end,))
 
 
 def render(
@@ -277,33 +253,6 @@ class GlimmerServer(serve.Server):
         model = self.chat.model
         draft = model.drafter.cache if model.drafter is not None else None
         return session_views(model.cache, draft, length)
-
-    @property
-    def reserve(self) -> int:
-        images = self.chat.model.weights.images
-        return RESERVE if images is not None and images.tower is None else 0
-
-    def open_images(self, messages: list[dict]) -> list[Image]:
-        found = [part for part in content_parts(messages) if part.get("type") == "image_url"]
-        if not found:
-            return []
-        images = self.chat.model.weights.images
-        if images is None:
-            raise ValueError("this checkpoint has no usable vision tower: send text messages only")
-        if len(found) > MAX_IMAGES:
-            raise ValueError(f"a request can hold up to {MAX_IMAGES} images, not {len(found)}")
-        opened = []
-        for part in found:
-            source = part.get("image_url")
-            image = images.open(source.get("url") if isinstance(source, dict) else source)
-            opened.append(image)
-            part.clear()  # releases the encoded text
-            part.update(type="image", image=image)
-        return opened
-
-    def encoders(self, ids: list[int]) -> list[Callable[[], object]]:
-        images = self.chat.model.weights.images
-        return [partial(images.encode, image) for image in images.missing(ids)]
 
     def render(self, body: dict, messages: list[dict], *, generation_prompt: bool) -> list[int]:
         effort = body.get("reasoning_effort") or self.chat.model.effort

@@ -1,36 +1,19 @@
-"""Image input: check and resize a client's image, name its prompt rows and encode it.
+"""Glimmer's image grid, vision tower and post-normalization embedding injection."""
 
-Every cache decision (resume, histories, forks, shared pages, handoffs) compares token IDs. The
-checkpoint gives all images the same placeholder ID, so here each image row gets a negative ID of
-its own instead. Equal IDs then mean equal image bytes, and no cache needs to know about images.
-Prefill looks the IDs up again (``Images.bind``); decode only ever feeds vocabulary tokens.
-
-The tower is Transformers' own, loaded in BF16 by the first image that needs it. It runs before a
-prompt's prefill, so the captured prefill and decode graphs of text do not change.
-"""
-
-import base64
-import binascii
-import io
 import itertools
 import json
 import math
-import re
-from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from functools import partial
-from hashlib import sha256
 from pathlib import Path
-from threading import Lock
-from typing import TYPE_CHECKING, Any
-from weakref import WeakValueDictionary
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 from torch import Tensor
 
-from mega_decode.megakernel.checkpoint import can_parallel_h2d, load_safetensors_cuda
+from mega_decode.megakernel import vision
 
 from . import modelopt
 
@@ -41,16 +24,10 @@ if TYPE_CHECKING:
 
 PREFIX = "model.vision_"
 PATCH, MERGE, FRAMES = 14, 2, 2  # a still image fills both frames of a temporal patch
-MAX_TOKENS = 4096  # per image, and the stride of the images' ID ranges
-MAX_PIXELS = 64_000_000  # per image as sent: 192 MB once decoded
-MAX_IMAGES = 128  # per request: this many full-size images fill Pi's 524,288-token context
-FORMATS = ("PNG", "JPEG", "WEBP", "GIF")
-DATA_URL = re.compile(r"data:image/[\w.+-]+;base64,", re.IGNORECASE)
+MAX_TOKENS = 4096  # per image
 # GPU memory that startup leaves for the first image. The tower takes 3.87 GB. It peaked at
 # 4.29 GB while loading the NVFP4 checkpoint's and at 4.87 GB while encoding 4,080 tokens.
 RESERVE = 6 << 30
-RETAINED = 1 << 30  # host bytes of encoded images kept for prompts whose K/V is gone
-KNOWN = 1 << 16  # image digests remembered; forgetting one costs a prefill, never a wrong match
 # What preprocess implements, by the names of processor_config.json.
 PROCESSOR = {
     "image_processor_type": "MuseGlimmerImageProcessor",
@@ -92,33 +69,8 @@ def target_size(height: int, width: int) -> tuple[int, int]:
 def preprocess(data: bytes) -> Tensor:
     """The first frame of an encoded image as uint8 RGB [3, height, width], at the tower's
     resolution. Raise ValueError for anything but a complete image of a supported format."""
-    from PIL import Image, ImageOps
-
-    try:
-        with Image.open(io.BytesIO(data), formats=FORMATS) as image:
-            width, height = image.size  # from the header, before any pixel is decoded
-            if width * height > MAX_PIXELS:
-                raise ValueError(f"{width} x {height} exceeds {MAX_PIXELS:,} pixels")
-            target_size(height, width)
-            image = ImageOps.exif_transpose(image)
-            if image.mode.startswith("I"):  # 16-bit gray, which converting to RGB would clip
-                samples = torch.frombuffer(
-                    bytearray(image.convert("I").tobytes()), dtype=torch.int32
-                )
-                levels = (samples >> 8).to(torch.uint8)
-                if (transparent := image.info.get("transparency")) is not None:
-                    levels[samples == transparent] = 255
-                image = Image.frombytes("L", image.size, levels.numpy().tobytes())
-            if image.has_transparency_data:  # white, as Transformers' processor does
-                image = image.convert("RGBA")
-                white = Image.new("RGBA", image.size, "white")
-                image = Image.alpha_composite(white, image)
-            pixels = torch.frombuffer(bytearray(image.convert("RGB").tobytes()), dtype=torch.uint8)
-            width, height = image.size
-    except Exception as error:
-        kind = "" if isinstance(error, ValueError) else f"{type(error).__name__}: "
-        raise ValueError(f"unusable image: {kind}{error}") from error
-    pixels = pixels.view(height, width, 3).permute(2, 0, 1)
+    pixels = vision.decode_rgb(data)
+    height, width = pixels.shape[1:]
     size = target_size(height, width)
     if size == (height, width):
         return pixels.contiguous()
@@ -190,17 +142,7 @@ def load_tower(checkpoint: Path, device: torch.device) -> "MuseGlimmerModel":
     config = MuseGlimmerConfig.from_dict(metadata)
     config.text_config.num_hidden_layers = 0
 
-    def keys(source: Any) -> list[str]:
-        return [key for key in source.offset_keys() if key.startswith(PREFIX)]
-
-    shards = sorted(checkpoint.glob("*.safetensors"))
-    if can_parallel_h2d(device):
-        state = load_safetensors_cuda(shards, keys, device)
-    else:
-        state = {}
-        for shard in shards:
-            with safe_open(shard, framework="pt") as source:
-                state.update((key, source.get_tensor(key).to(device)) for key in keys(source))
+    state = vision.load_state(checkpoint, PREFIX, device)
     with torch.device("meta"):
         model = modeling.MuseGlimmerModel(config)
     model.language_model = None
@@ -211,119 +153,28 @@ def load_tower(checkpoint: Path, device: torch.device) -> "MuseGlimmerModel":
     return model.eval()
 
 
-@dataclass(eq=False)
-class Image:
-    """One image of a live request. Requests that carry the same bytes share it."""
+class Images(vision.Images):
+    reserve_bytes = RESERVE
+    preprocess = staticmethod(preprocess)
 
-    number: int
-    tokens: int
-    data: bytes | None  # as sent; released with the pixels once encoded
-    pixels: Tensor | None  # ``preprocess``
-    features: Tensor | None = None  # BF16 [tokens, hidden] on the host
+    def tokens(self, pixels: Tensor) -> int:
+        height, width = pixels.shape[1:]
+        return height * width // (PATCH * MERGE) ** 2
 
-    @property
-    def ids(self) -> range:
-        """A distinct negative ID per row, never given to other bytes."""
-        first = -1 - self.number * MAX_TOKENS
-        return range(first, first - self.tokens, -1)
+    def load_tower(self) -> "MuseGlimmerModel":
+        return load_tower(self.checkpoint, self.device)
 
-
-class Images:
-    """The images of one server's conversations and the tower that encodes them.
-
-    HTTP threads open images; only the thread that owns the GPU encodes them."""
-
-    def __init__(self, checkpoint: Path, device: torch.device):
-        self.checkpoint, self.device = checkpoint, device
-        self.tower: MuseGlimmerModel | None = None
-        self.encoded = 0  # tower runs
-        self._lock = Lock()
-        self._decoding = Lock()  # bounds host memory to one image as sent
-        self._numbers = itertools.count()
-        self._known: OrderedDict[bytes, tuple[int, int]] = OrderedDict()  # number and tokens
-        self._live: WeakValueDictionary[int, Image] = WeakValueDictionary()
-        self._recent: OrderedDict[int, Image] = OrderedDict()  # encoded, latest last
-
-    def open(self, url: object) -> Image:
-        """The image in a data URL. A new one is decoded here, where an error still belongs to its
-        request; one already seen is only hashed."""
-        if not isinstance(url, str):
-            raise TypeError("image_url needs a url string")
-        header = DATA_URL.match(url)
-        if header is None:
-            raise ValueError(
-                "image_url must be a base64 data URL (data:image/png;base64,...): "
-                "remote images are not fetched"
-            )
-        try:
-            data = base64.b64decode(url[header.end() :], validate=True)
-        except (binascii.Error, ValueError) as error:
-            raise ValueError(f"unusable image: invalid base64: {error}") from error
-        digest = sha256(data).digest()
-        with self._lock:
-            known = self._known.get(digest)
-        pixels = None
-        if known is None:
-            with self._decoding:
-                pixels = preprocess(data)
-        with self._lock:
-            known = self._known.get(digest)
-            if known is None:
-                height, width = pixels.shape[1:]
-                known = next(self._numbers), height * width // (PATCH * MERGE) ** 2
-            self._known[digest] = known
-            self._known.move_to_end(digest)
-            if len(self._known) > KNOWN:
-                self._known.popitem(last=False)
-            image = self._live.get(known[0])
-            if image is None:
-                image = self._live[known[0]] = Image(*known, data, pixels)
-            return image
-
-    def missing(self, ids: list[int]) -> list[Image]:
-        """The images with rows in ``ids`` that are not encoded yet, in order."""
-        numbers = dict.fromkeys((-1 - i) // MAX_TOKENS for i in ids if i < 0)
-        with self._lock:
-            images = [self._live[number] for number in numbers]
-        return [image for image in images if image.features is None]
-
-    @torch.no_grad()
-    def encode(self, image: Image) -> Tensor:
-        """The image's prompt rows, which replace its placeholders' normalized embeddings."""
-        if image.features is None:
-            if self.tower is None:
-                self.tower = load_tower(self.checkpoint, self.device)
-            pixels = image.pixels if image.pixels is not None else preprocess(image.data)
-            grid = [[1, pixels.shape[1] // PATCH, pixels.shape[2] // PATCH]]
-            output = self.tower.get_image_features(
-                patchify(pixels.to(self.device)), torch.tensor(grid, device=self.device)
-            )
-            image.features = output.pooler_output[0].cpu()
-            image.data = image.pixels = None
-            self.encoded += 1
-        with self._lock:
-            self._recent[image.number] = image
-            self._recent.move_to_end(image.number)
-            while sum(i.features.nbytes for i in self._recent.values()) > RETAINED:
-                self._recent.popitem(last=False)
-        return image.features
+    def project(self, pixels: Tensor) -> Tensor:
+        grid = [[1, pixels.shape[1] // PATCH, pixels.shape[2] // PATCH]]
+        output = self.tower.get_image_features(
+            patchify(pixels.to(self.device)), torch.tensor(grid, device=self.device)
+        )
+        return output.pooler_output[0]
 
     def bind(self, ids: list[int], kernels: "ref.Kernels") -> "ref.Kernels":
         """``kernels`` for a chunk of these IDs: its image rows enter the first layer as encoded,
         after the norm that applies to token embeddings only."""
-        spans = []
-        row = 0
-        for number, group in itertools.groupby(
-            ids, lambda i: (-1 - i) // MAX_TOKENS if i < 0 else -1
-        ):
-            count = sum(1 for _ in group)
-            if number >= 0:
-                with self._lock:
-                    image = self._live[number]
-                first = (-1 - ids[row]) % MAX_TOKENS
-                spans.append((slice(row, row + count), self.encode(image)[first : first + count]))
-            row += count
-        return replace(kernels, rms_norm=partial(_scatter, kernels.rms_norm, spans))
+        return replace(kernels, rms_norm=partial(_scatter, kernels.rms_norm, self.spans(ids)))
 
 
 def _scatter(norm, spans: list[tuple[slice, Tensor]], x: Tensor, eps: float) -> Tensor:
@@ -331,12 +182,3 @@ def _scatter(norm, spans: list[tuple[slice, Tensor]], x: Tensor, eps: float) -> 
     for rows, features in spans:
         x[rows] = features.to(x.device)
     return x
-
-
-def has_images(ids: list[int]) -> bool:
-    return min(ids) < 0
-
-
-def vocabulary_ids(ids: list[int]) -> list[int]:
-    """A valid token for every row: ``bind`` replaces the embedding of an image's."""
-    return [max(i, 0) for i in ids]

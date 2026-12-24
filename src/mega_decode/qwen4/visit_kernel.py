@@ -72,6 +72,7 @@ class Visit:
         device: torch.device,
         checked=False,
         fp8=False,
+        mrope: torch.Tensor | None = None,
     ):
         if fp8 and not geometry.streams_fp8(device):
             raise ValueError("FP8 visits require SM100 or SM103")
@@ -91,7 +92,9 @@ class Visit:
             attention_rows = gdn_half.GdnRows.body_rows(op)
             self.attention_args = gdn_half.body_args
         else:
-            workspace = indexed_half.IndexedWorkspace(config, max_len=max_len, device=device)
+            workspace = indexed_half.IndexedWorkspace(
+                config, max_len=max_len, device=device, mrope=mrope
+            )
             attention_rows = indexed_half.indexed_rows(max_len)
             self.attention_args = workspace.args
         rows = common.half_rows(op, attention_rows) + [

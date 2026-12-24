@@ -115,7 +115,7 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
         f = make_fake_compact_tensor
         t = self.tokens
         capacity, nodes, stripes = cute.sym_int(), cute.sym_int(), cute.sym_int()
-        args = self.fake_body_args(self.sequences)[:15]  # weights, cache, position, RoPE
+        args = self.fake_body_args(self.sequences)[:16]  # weights, cache, position, RoPE
 
         def buf(dtype, *shape):
             return f(dtype, (t, *shape), assumed_align=dtype.width // 8)
@@ -203,6 +203,10 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
             cute.make_tensor(p.irows[t, None].iterator + off, cute.make_layout(width))
             for off, width in zip(ix.PROJ_OFFSETS, PROJ_WIDTHS)
         )
+        if cutlass.const_expr(self.sequences == 1):
+            mrope = p.imrope
+        else:
+            mrope = p.imrope[t // self.steps, None]
         args = AppendParams(
             rows,
             (p.iqnorm, p.iknorm, p.iiqnorm, p.iiknorm),
@@ -210,6 +214,7 @@ class TmaIndexedKernel(bc.TmaBlockKernel, ix.IndexedRows):
             (p.iq[t, None, None], p.igate[t, None], p.iiq[t, None, None]),
             p.ifreq,
             pos,
+            mrope,
         )
         AppendHeads.append_head(self, args, head, me.lane)
 
@@ -298,6 +303,7 @@ class BlockIndexedHalf:
         checked=False,
         leased=False,
         sequences=1,
+        mrope: torch.Tensor | None = None,
     ):
         geometry.check_config(config)
         geometry.check_capacity(max_len, GROUP)
@@ -315,7 +321,9 @@ class BlockIndexedHalf:
         self.shell = bc.TmaBlockHalf(
             op, device=device, rows=body_rows(max_len, tokens), leased=leased
         )
-        self.workspace = ix.IndexedWorkspace(config, max_len=max_len, device=device, tokens=tokens)
+        self.workspace = ix.IndexedWorkspace(
+            config, max_len=max_len, device=device, tokens=tokens, sequences=sequences, mrope=mrope
+        )
         self.q, self.gate, self.iq, self.groups = (
             self.workspace.buffers[k] for k in ("iq", "igate", "iiq", "igroups")
         )
