@@ -159,6 +159,10 @@ def test_spark_split_dispatch(monkeypatch):
             short, split = solo.mixed_ops[1], solo.split_ops[1]
             assert (split.factors, split.kv) == (short.factors, short.kv) and split.kv == kv
             assert {op for _, op, _ in solo.kernels()} == {*solo.mixed_ops, *solo.split_ops}
+        assert stack(blocks, tokens=1).op.split_kv
+        assert not stack(blocks, tokens=1, kv=NVFP4).op.split_kv
+        assert not stack(blocks, tokens=1, slots=1).op.split_kv
+        assert not stack(blocks, tokens=2).op.split_kv
         tree = stack(blocks, tree=True)
         assert tree.split_from == 8192
         assert [(op.tree, op.split_ctas) for op in tree.split_ops] == [(True, 0), (True, 48)]
@@ -296,6 +300,33 @@ def spark_model(weight_format):
         "fp8-w4": lambda: mixed_weights(hf, "mixed"),
     }[weight_format]()
     return c, hf, weights
+
+
+@pytest.mark.usefixtures("fp32_bf16_matmul_reductions", "release_cuda_memory")
+@pytest.mark.parametrize("weight_format", ["bf16", "w4a4"])
+@torch.no_grad()
+def test_spark_single_token_attention(weight_format, spark_grid):
+    c, hf, weights = spark_model(weight_format)
+    cache = ref.Cache.empty(c, 8200, device="cuda")
+    stack = layer.Layers(c, weights.layers, cache, 1, TAPS)
+    assert stack.op.split_kv
+    for start in (0, 8197):
+        ids = torch.randint(3, c.vocab_size, (1,), device="cuda")
+        x = ref.rms_norm(weights.embed[ids], c.rms_norm_eps)
+        pos = torch.tensor([start], device="cuda")
+        planes = cache.k, cache.v
+        for plane in planes:
+            plane.normal_()
+        high, *exact = oracle(hf, x, cache, start)
+        _, low = ref.ReferenceTarget(weights, cache, 1, TAPS)(ids, pos)
+        row = slice(start, start + 1)
+        eager = [plane[:, row].clone() for plane in planes]
+        for plane in planes:
+            plane[:, start:].fill_(torch.nan)
+        assert_bf16_accuracy(stack(x, pos), low, high)
+        for plane, expected, precise in zip(planes, eager, exact, strict=True):
+            assert_bf16_accuracy(plane[:, row], expected, precise)
+            assert plane[:, start + 1 :].isnan().all()
 
 
 @pytest.mark.usefixtures("fp32_bf16_matmul_reductions", "release_cuda_memory")

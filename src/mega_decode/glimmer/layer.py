@@ -117,7 +117,7 @@ class LayerKernel(WarpSpecialized):
         self.packed_draft = packed_draft
         if packed_draft:
             assert self.stream_draft and groups == 2 and not (h % 512 or q % 512 or m % 512)
-        # Intra-CTA target splits are SM100 only (drafts are excluded here). Let the loader donate
+        # Multi-group target splits are SM100 only. Let the loader donate
         # registers for the paired W4A4 accumulators: with only the last group clamped this
         # removed spills at 64 rows (GB300, 30B, 64 keys: 472 -> 427 us per layer).
         if not draft and split_kv and groups >= 4 and self.factors[-3] == 5:
@@ -164,6 +164,8 @@ class LayerKernel(WarpSpecialized):
             kind += "_batch"
         if self.mixed:
             kind += "_mixed_" + "".join(map(str, self.factors))
+        if self.split_kv and not self.draft and self.w.n == 2:
+            kind += "_warp_split"
         if self.split_ctas:
             kind += "_spark_split"
         if self.tree:
@@ -846,7 +848,16 @@ class Layers:
         self.ctas = hw.sms
         # A single noise block has only 128 (token, KV head) tasks. Split
         # each task across the eight compute warps even on a smaller grid.
-        split_kv = not independent if draft else hw.tcgen05
+        # A solo Glimmer token has just four attention tasks. Stripe each over eight
+        # warps on Spark too, rather than scanning the entire prefix in one warp.
+        spark_token = (
+            hw.gb10
+            and not independent
+            and tokens == 1
+            and (nq, nkv) == (32, 2)
+            and cache.kv_format == BF16
+        )
+        split_kv = not independent if draft else hw.tcgen05 or spark_token
         specialized = b200_block(config, steps, device, sequences=sequences)
         batch = sequences if independent else 0
         if (

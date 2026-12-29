@@ -554,7 +554,7 @@ def glimmer_target_layer(packed: bool = True):
         ((10, 0), 147, "sm_100a", False, (147, 6, 4, True)),
         ((10, 3), 152, "sm_103a", True, (136, 6, 4, True)),
         ((10, 3), 136, "sm_103a", False, (136, 6, 4, True)),
-        ((12, 1), 24, "sm_121a", False, (24, 2, 1, False)),
+        ((12, 1), 24, "sm_121a", False, (24, 2, 1, True)),
     ],
     ids=["B200", "GB200", "smaller-SM100", "GB300", "smaller-SM103", "GB10"],
 )
